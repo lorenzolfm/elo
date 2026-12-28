@@ -531,7 +531,7 @@ fn info_json(info: crate::mempool::Info) -> crate::json::Value {
     ])
 }
 
-fn parse_amount(text: &str) -> Option<i64> {
+pub(super) fn parse_amount(text: &str) -> Option<i64> {
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (text, 0),

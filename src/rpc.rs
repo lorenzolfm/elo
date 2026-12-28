@@ -7,9 +7,11 @@ use crate::serialize::Decode;
 
 mod auth;
 pub(crate) mod block_details;
+mod block_stats;
 mod mempool;
 mod mining;
 mod peer_control;
+mod psbt;
 mod utxo;
 
 pub use auth::{
@@ -158,6 +160,7 @@ enum RpcMethod {
     GetBlockFilter,
     GetBlockHash,
     GetBlockHeader,
+    GetBlockStats,
     GetChainStates,
     GetChainTips,
     GetDifficulty,
@@ -197,12 +200,22 @@ enum RpcMethod {
     GetPeerInfo,
     ListBanned,
     SetBan,
+    AnalyzePsbt,
+    CombinePsbt,
+    CombineRawTransaction,
+    ConvertToPsbt,
+    CreatePsbt,
+    CreateRawTransaction,
+    DecodePsbt,
     DecodeRawTransaction,
     DecodeScript,
+    FinalizePsbt,
     GetRawTransaction,
+    JoinPsbts,
     SendRawTransaction,
     SubmitPackage,
     TestMempoolAccept,
+    UtxoUpdatePsbt,
     EstimateSmartFee,
     ValidateAddress,
     GetZmqNotifications,
@@ -481,6 +494,7 @@ impl RpcMethod {
         RpcMethod::GetBlockFilter,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
+        RpcMethod::GetBlockStats,
         RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
@@ -523,12 +537,22 @@ impl RpcMethod {
         RpcMethod::GetPeerInfo,
         RpcMethod::ListBanned,
         RpcMethod::SetBan,
+        RpcMethod::AnalyzePsbt,
+        RpcMethod::CombinePsbt,
+        RpcMethod::CombineRawTransaction,
+        RpcMethod::ConvertToPsbt,
+        RpcMethod::CreatePsbt,
+        RpcMethod::CreateRawTransaction,
+        RpcMethod::DecodePsbt,
         RpcMethod::DecodeRawTransaction,
         RpcMethod::DecodeScript,
+        RpcMethod::FinalizePsbt,
         RpcMethod::GetRawTransaction,
+        RpcMethod::JoinPsbts,
         RpcMethod::SendRawTransaction,
         RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
+        RpcMethod::UtxoUpdatePsbt,
         RpcMethod::EstimateSmartFee,
         RpcMethod::ValidateAddress,
         RpcMethod::GetZmqNotifications,
@@ -756,6 +780,7 @@ For verbose = true:
 }",
                 ),
             },
+            RpcMethod::GetBlockStats => block_stats::GET_BLOCK_STATS_HELP,
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getchaintips",
@@ -977,6 +1002,16 @@ For verbose = true:
   ...
 ]",
             },
+            RpcMethod::AnalyzePsbt => psbt::ANALYZE_PSBT_HELP,
+            RpcMethod::CombinePsbt => psbt::COMBINE_PSBT_HELP,
+            RpcMethod::CombineRawTransaction => psbt::COMBINE_RAW_TRANSACTION_HELP,
+            RpcMethod::ConvertToPsbt => psbt::CONVERT_TO_PSBT_HELP,
+            RpcMethod::CreatePsbt => psbt::CREATE_PSBT_HELP,
+            RpcMethod::CreateRawTransaction => psbt::CREATE_RAW_TRANSACTION_HELP,
+            RpcMethod::DecodePsbt => psbt::DECODE_PSBT_HELP,
+            RpcMethod::FinalizePsbt => psbt::FINALIZE_PSBT_HELP,
+            RpcMethod::JoinPsbts => psbt::JOIN_PSBTS_HELP,
+            RpcMethod::UtxoUpdatePsbt => psbt::UTXO_UPDATE_PSBT_HELP,
             RpcMethod::DecodeRawTransaction => HelpEntry {
                 category: HelpCategory::Rawtransactions,
                 name: "decoderawtransaction",
@@ -1300,11 +1335,20 @@ impl ConnectionType {
         matches!(self, ConnectionType::Inbound)
     }
 
-    const fn relays_transactions(self) -> bool {
+    const fn peer_role(self) -> crate::peer_manager::PeerRole {
         match self {
-            ConnectionType::BlockRelayOnly | ConnectionType::Inbound => false,
-            ConnectionType::OutboundFullRelay | ConnectionType::Manual => true,
+            ConnectionType::BlockRelayOnly => crate::peer_manager::PeerRole::BlockRelayOnly,
+            ConnectionType::OutboundFullRelay => crate::peer_manager::PeerRole::OutboundFull,
+            ConnectionType::Manual => crate::peer_manager::PeerRole::Manual,
+            ConnectionType::Inbound => crate::peer_manager::PeerRole::Inbound,
         }
+    }
+
+    const fn relays_transactions(self) -> bool {
+        matches!(
+            self.peer_role().relay(),
+            crate::tx_relay::Relay::Transactions
+        )
     }
 
     fn as_str(self) -> &'static str {
@@ -1422,6 +1466,10 @@ impl PeerInfo {
 
     pub const fn is_inbound(&self) -> bool {
         self.connection_type.is_inbound()
+    }
+
+    pub(crate) const fn relays_transactions(&self) -> bool {
+        self.relays_transactions
     }
 
     pub fn set_synced_headers(&mut self, height: usize) {
@@ -2755,6 +2803,7 @@ impl Server {
             RpcMethod::GetBlockFilter => return self.get_block_filter(params, target).await,
             RpcMethod::GetBlockHash => self.get_block_hash(params).await?,
             RpcMethod::GetBlockHeader => self.get_block_header(params).await?,
+            RpcMethod::GetBlockStats => return self.get_block_stats(params, target).await,
             RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 self.get_blockchain_info()
@@ -2833,6 +2882,16 @@ impl Server {
                 require_no_params(params)?;
                 self.get_peer_info()
             }
+            RpcMethod::AnalyzePsbt => self.analyze_psbt(params).await?,
+            RpcMethod::CombinePsbt => self.combine_psbt(params).await?,
+            RpcMethod::CombineRawTransaction => self.combine_raw_transaction(params).await?,
+            RpcMethod::ConvertToPsbt => self.convert_to_psbt(params).await?,
+            RpcMethod::CreatePsbt => self.create_psbt(params).await?,
+            RpcMethod::CreateRawTransaction => self.create_raw_transaction(params).await?,
+            RpcMethod::DecodePsbt => self.decode_psbt(params).await?,
+            RpcMethod::FinalizePsbt => self.finalize_psbt(params).await?,
+            RpcMethod::JoinPsbts => self.join_psbts(params).await?,
+            RpcMethod::UtxoUpdatePsbt => self.utxo_update_psbt(params).await?,
             RpcMethod::GetRawTransaction => {
                 return self.get_raw_transaction(params, target).await;
             }
@@ -2893,6 +2952,29 @@ impl Server {
         self.with_block_in_slot(hash, read_slot, execute).await
     }
 
+    async fn with_block_by_height(
+        &self,
+        height: usize,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
+        let read_slot = self.block_read_slot().await;
+        let plan = self
+            .chain
+            .block_read_plan_by_height(height)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(|error| match error {
+                crate::chain::ReadStoredBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range")
+                }
+                other => read_stored_block_error(other),
+            })?;
+        assert_eq!(plan.info().height, height);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
     async fn with_block_in_slot(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -2907,6 +2989,17 @@ impl Server {
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
+        assert_eq!(plan.info().hash, hash);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
+    async fn run_block_plan(
+        plan: crate::chain::BlockReadPlan,
+        read_slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
         tokio::task::spawn_blocking(move || {
             let _read_slot = read_slot;
             execute(plan)
@@ -4324,6 +4417,9 @@ fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
     match error {
         ReadIndexError::CommitInFlight => {
             RpcError::new(RPC_INTERNAL_ERROR, "Storage commit in flight")
+        }
+        ReadIndexError::ElectrumIndexSyncing => {
+            RpcError::new(RPC_INTERNAL_ERROR, "Electrum index is syncing")
         }
         ReadIndexError::BlockNotFound => {
             RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
@@ -6142,6 +6238,36 @@ pub(crate) fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
     hex_lower(&reversed)
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        out.push(char::from(TABLE[usize::from(a >> 2)]));
+        out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+        out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
+        out.push(char::from(TABLE[usize::from(c & 0x3f)]));
+    }
+    match remainder {
+        [] => {}
+        [a] => {
+            out.push(char::from(TABLE[usize::from(a >> 2)]));
+            out.push(char::from(TABLE[usize::from((a & 0x03) << 4)]));
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            out.push(char::from(TABLE[usize::from(a >> 2)]));
+            out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+            out.push(char::from(TABLE[usize::from((b & 0x0f) << 2)]));
+            out.push('=');
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(out.len(), input.len().div_ceil(3) * 4);
+    out
+}
+
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
     if !remainder.is_empty() {
@@ -6562,35 +6688,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    pub(super) fn encode_base64(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        let (chunks, remainder) = input.as_chunks::<3>();
-        for &[a, b, c] in chunks {
-            out.push(char::from(TABLE[usize::from(a >> 2)]));
-            out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
-            out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
-            out.push(char::from(TABLE[usize::from(c & 0x3f)]));
-        }
-        match remainder {
-            [] => {}
-            [a] => {
-                out.push(char::from(TABLE[usize::from(a >> 2)]));
-                out.push(char::from(TABLE[usize::from((a & 0x03) << 4)]));
-                out.push('=');
-                out.push('=');
-            }
-            [a, b] => {
-                out.push(char::from(TABLE[usize::from(a >> 2)]));
-                out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
-                out.push(char::from(TABLE[usize::from((b & 0x0f) << 2)]));
-                out.push('=');
-            }
-            _ => unreachable!(),
-        }
-        out
-    }
+    pub(super) use super::encode_base64;
 
     pub(super) fn temp_cookie(tag: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -14979,11 +15077,27 @@ mod tests {
             crate::protocol::ServiceFlags::NETWORK_WITNESS,
             12,
         );
+        let version_blocks_only = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket("127.0.0.1:18444".parse().unwrap()),
+            1_700_000_000,
+            43,
+            crate::tx_relay::Relay::BlocksOnly,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            12,
+        );
         let inbound_peer = super::PeerInfo::inbound(
             1,
             crate::net::RemoteAddr::Socket("127.0.0.1:41000".parse().unwrap()),
             &version,
             1_700_000_001,
+            None,
+            None,
+        );
+        let inbound_blocks_only = super::PeerInfo::inbound(
+            3,
+            crate::net::RemoteAddr::Socket("127.0.0.1:41001".parse().unwrap()),
+            &version_blocks_only,
+            1_700_000_003,
             None,
             None,
         );
@@ -14996,7 +15110,7 @@ mod tests {
             super::ConnectionType::OutboundFullRelay,
             None,
         );
-        let peers = vec![inbound_peer, outbound_peer];
+        let peers = vec![inbound_peer, inbound_blocks_only, outbound_peer];
         let local_services = crate::protocol::ServiceFlags::NETWORK_WITNESS
             .with(crate::protocol::ServiceFlags::P2P_V2);
         let listen_addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
@@ -15013,8 +15127,8 @@ mod tests {
         .with_local_addresses(vec![listen_addr]);
 
         let net_info = server.get_network_info();
-        assert_eq!(field(&net_info, "connections").as_i64(), Some(2));
-        assert_eq!(field(&net_info, "connections_in").as_i64(), Some(1));
+        assert_eq!(field(&net_info, "connections").as_i64(), Some(3));
+        assert_eq!(field(&net_info, "connections_in").as_i64(), Some(2));
         assert_eq!(field(&net_info, "connections_out").as_i64(), Some(1));
         assert_eq!(
             field(&net_info, "localservices").as_str(),
@@ -15039,15 +15153,23 @@ mod tests {
         let crate::json::Value::Array(ref entries) = peer_info else {
             panic!("expected array");
         };
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(field(&entries[0], "inbound").as_bool(), Some(true));
+        assert_eq!(field(&entries[0], "relaytxes").as_bool(), Some(true));
         assert_eq!(
             field(&entries[0], "connection_type").as_str(),
             Some("inbound")
         );
-        assert_eq!(field(&entries[1], "inbound").as_bool(), Some(false));
+        assert_eq!(field(&entries[1], "inbound").as_bool(), Some(true));
+        assert_eq!(field(&entries[1], "relaytxes").as_bool(), Some(false));
         assert_eq!(
             field(&entries[1], "connection_type").as_str(),
+            Some("inbound")
+        );
+        assert_eq!(field(&entries[2], "inbound").as_bool(), Some(false));
+        assert_eq!(field(&entries[2], "relaytxes").as_bool(), Some(true));
+        assert_eq!(
+            field(&entries[2], "connection_type").as_str(),
             Some("outbound-full-relay")
         );
 
@@ -16100,5 +16222,12 @@ mod tests {
             txindex: false,
             electrumindex: true,
         });
+    }
+
+    #[test]
+    fn index_error_maps_electrum_index_syncing_to_internal_error() {
+        let error = super::index_error(crate::chain::ReadIndexError::ElectrumIndexSyncing);
+        assert_eq!(error.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(error.message, "Electrum index is syncing");
     }
 }

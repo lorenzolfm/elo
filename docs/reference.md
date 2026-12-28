@@ -516,8 +516,12 @@ level=info event=stop signal=SIGTERM
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
+| `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
+| `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
+| `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
+| `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
 | `mempool_reload` | `info` | `loaded` `expired` `rejected` `errors`: summary of transactions reloaded from `mempool.dat` at startup |
@@ -577,6 +581,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, `txid`, or `electrum`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
+| `elo_storage_size_bytes` | gauge | The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage |
+| `elo_prune_height` | gauge | The height of the highest block pruned from storage, or 0 when unpruned |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
 | `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
@@ -603,6 +609,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
+| `elo_electrum_connections` | gauge | The open Electrum client connections, at most 64 |
+| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the 64-connection cap. A clean client disconnect does not count |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received
@@ -786,6 +794,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
+| `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. |
 | `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
@@ -813,7 +822,7 @@ progress continue. Send the request again later.
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
-| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". |
+| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". Requests with longpollid are not available in a batch. |
 | `Mining` | `getmininginfo` | Returns a json object containing mining-related information. |
 | `Mining` | `getnetworkhashps ( nblocks height )` | Returns the estimated network hashes per second based on the last n blocks. |
 | `Mining` | `getprioritisedtransactions` | Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool. |
@@ -828,12 +837,22 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
+| `Rawtransactions` | `analyzepsbt "psbt"` | Analyzes and provides information about the current status of a PSBT and its inputs. |
+| `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
+| `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |
+| `Rawtransactions` | `converttopsbt "hexstring" ( permitsigdata iswitness )` | Converts a network serialized transaction to a PSBT. |
+| `Rawtransactions` | `createpsbt [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Creates a transaction in the Partially Signed Transaction format. |
+| `Rawtransactions` | `createrawtransaction [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Create a transaction spending the given inputs and creating new outputs. |
+| `Rawtransactions` | `decodepsbt "psbt"` | Return a JSON object representing the serialized, base64-encoded partially signed Bitcoin transaction. |
 | `Rawtransactions` | `decoderawtransaction "hexstring" ( iswitness )` | Return a JSON object representing the serialized, hex-encoded transaction. |
 | `Rawtransactions` | `decodescript "hexstring"` | Decode a hex-encoded script. |
+| `Rawtransactions` | `finalizepsbt "psbt" ( extract )` | Finalize the inputs of a PSBT. If the transaction is fully signed, it will produce a network serialized transaction which can be broadcast with sendrawtransaction. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `joinpsbts ["psbt",...]` | Joins multiple distinct PSBTs with different inputs and outputs into one PSBT with inputs and outputs from all of the PSBTs. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
+| `Rawtransactions` | `utxoupdatepsbt "psbt" ( ["",{"desc":"str","range":n or [n,n]},...] )` | Updates all segwit inputs and outputs in a PSBT with data from output descriptors, the UTXO set, txindex, or the mempool. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
@@ -867,6 +886,10 @@ the undo data of a block is more than 4 MiB, both get error `-1`, which Bitcoin 
 Blocks that spend only standard outputs stay below the limit, and verbosity 0 and 1 always serve
 the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
 `prevout`.
+
+`getblockstats` computes per-block statistics on demand from the stored block and undo data. Blocks
+other than genesis require `--datadir`, and the same 4 MiB undo data limit applies (returning error
+`-1`, which Bitcoin Core does not do).
 
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
@@ -1021,7 +1044,8 @@ must pass `{"rules": ["segwit"]}` when SegWit is active. On non-regtest networks
 `-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
 set to the value returned by a previous template, the request uses one of the 16 slots in the
 [wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
-timeout) until a new tip connects or the mempool changes. With `mode` set to `"proposal"` and `data`
+timeout) until a new tip connects or the mempool changes. A `getblocktemplate` template request
+with `longpollid` in a batch gets error `-32600`. With `mode` set to `"proposal"` and `data`
 set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
 work) without connecting it and returns `null` when valid or a reject reason string otherwise.
 

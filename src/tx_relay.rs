@@ -6,11 +6,15 @@ type PeerId = crate::p2p_bounds::PeerId;
 
 type Instant = std::time::Instant;
 
-const INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(2);
+const OUTBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+const INBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(5);
 
 const INV_COUNT_TARGET: usize = 70;
 
 const TXID_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+const NONPREFERRED_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 const FEE_FILTER_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -31,6 +35,13 @@ const ORPHAN_LATENCY_INPUTS_DIVISOR: usize = 10;
 const PACKAGE_1P1C_ATTEMPTS_MAX: usize = 8;
 
 const _: () = assert!(INV_COUNT_TARGET <= crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
+const _: () = assert!(OUTBOUND_INV_INTERVAL_MEAN.as_secs() >= 1);
+const _: () = assert!(OUTBOUND_INV_INTERVAL_MEAN.as_secs() < INBOUND_INV_INTERVAL_MEAN.as_secs());
+const _: () = assert!(NONPREFERRED_REQUEST_DELAY.as_secs() >= 1);
+const _: () = assert!(
+    TXID_REQUEST_DELAY.as_secs() + NONPREFERRED_REQUEST_DELAY.as_secs()
+        < crate::p2p_bounds::TX_REQUEST_TIMEOUT.as_secs()
+);
 const _: () = assert!(LAG_UNBROADCAST_COOLDOWN.as_secs() < UNBROADCAST_INTERVAL.as_secs());
 const _: () = assert!(ORPHAN_LATENCY_INPUTS_DIVISOR >= 1);
 const _: () = assert!(PACKAGE_1P1C_ATTEMPTS_MAX >= 1);
@@ -45,6 +56,18 @@ pub(crate) enum Relay {
 pub(crate) enum IdKind {
     Txid,
     Wtxid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerDirection {
+    Outbound,
+    Inbound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvSchedule {
+    Outbound(Instant),
+    Inbound,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +194,10 @@ impl Received {
             transaction,
             _permit: permit,
         }
+    }
+
+    pub(crate) const fn wtxid(&self) -> Hash {
+        self.wtxid
     }
 }
 
@@ -700,6 +727,7 @@ impl Offers {
 
 struct Peer {
     protocol: PeerProtocol,
+    inv_schedule: InvSchedule,
     offers: Offers,
     in_flight: std::collections::BTreeMap<crate::protocol::TxHash, Instant>,
     known: crate::rolling_set::RollingSet<
@@ -708,7 +736,6 @@ struct Peer {
     >,
     announce_queue: std::collections::VecDeque<Announcement>,
     package_info_requests: std::collections::VecDeque<(Hash, Instant)>,
-    next_inv: Instant,
     fee_filter: u64,
     fee_filter_sent: Option<u64>,
     next_fee_filter: Instant,
@@ -741,6 +768,7 @@ pub(crate) struct TxRelay {
     accept_queue: std::collections::VecDeque<Box<Received>>,
     accept_package_queue: std::collections::VecDeque<PendingPackage>,
     fee_filter_rates: Vec<u64>,
+    next_inbound_inv: Instant,
     next_unbroadcast: Instant,
     last_unbroadcast: Option<Instant>,
     last_served: Option<PeerId>,
@@ -762,12 +790,14 @@ fn after<T>(peers: &std::collections::BTreeMap<PeerId, T>, last: Option<PeerId>)
 impl TxRelay {
     pub(crate) fn new(now: Instant) -> TxRelay {
         let rate_min = crate::policy::MIN_RELAY_FEE_SAT_PER_KVB;
-        let fee_filter_rates = std::iter::successors(Some(rate_min as f64), |rate| {
+        let fee_filter_rates: Vec<u64> = std::iter::successors(Some(rate_min as f64), |rate| {
             Some(rate * FEE_FILTER_SPACING)
         })
         .take_while(|&rate| rate <= FEE_FILTER_RATE_MAX)
         .map(|rate| rate as u64)
         .collect();
+        assert!(!fee_filter_rates.is_empty());
+        assert_eq!(fee_filter_rates[0], rate_min);
         TxRelay {
             peers: std::collections::BTreeMap::new(),
             requested: std::collections::HashMap::new(),
@@ -777,6 +807,7 @@ impl TxRelay {
             accept_queue: std::collections::VecDeque::new(),
             accept_package_queue: std::collections::VecDeque::new(),
             fee_filter_rates,
+            next_inbound_inv: now,
             next_unbroadcast: now + UNBROADCAST_INTERVAL,
             last_unbroadcast: None,
             last_served: None,
@@ -791,21 +822,32 @@ impl TxRelay {
         self.next_unbroadcast = self.next_unbroadcast.min(earliest);
     }
 
-    pub(crate) fn add_peer(&mut self, id: PeerId, protocol: PeerProtocol, now: Instant) {
+    pub(crate) fn add_peer(
+        &mut self,
+        id: PeerId,
+        protocol: PeerProtocol,
+        direction: PeerDirection,
+        now: Instant,
+    ) {
+        let inv_schedule = match direction {
+            PeerDirection::Outbound => InvSchedule::Outbound(now),
+            PeerDirection::Inbound => InvSchedule::Inbound,
+        };
         let peer = Peer {
             protocol,
+            inv_schedule,
             offers: Offers::default(),
             in_flight: std::collections::BTreeMap::new(),
             known: crate::rolling_set::RollingSet::default(),
             announce_queue: std::collections::VecDeque::new(),
             package_info_requests: std::collections::VecDeque::new(),
-            next_inv: now,
             fee_filter: 0,
             fee_filter_sent: None,
             next_fee_filter: now,
             serve_queue: std::collections::VecDeque::new(),
         };
         assert!(self.peers.insert(id, peer).is_none());
+        assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
     }
 
     pub(crate) fn remove_peer(&mut self, id: PeerId, now: Instant) {
@@ -876,6 +918,7 @@ impl TxRelay {
         entries: &[crate::protocol::TxEntry],
         now: Instant,
     ) {
+        assert!(entries.len() <= crate::p2p_bounds::INV_COUNT_MAX);
         let has_wtxid_peer = self
             .peers
             .values()
@@ -883,8 +926,9 @@ impl TxRelay {
         let Some(peer) = self.peers.get_mut(&from) else {
             return;
         };
+        let is_inbound = peer.is_inbound();
         for entry in entries {
-            let ready_at = match (peer.protocol.id_kind(), entry.hash()) {
+            let mut ready_at = match (peer.protocol.id_kind(), entry.hash()) {
                 (IdKind::Wtxid, crate::protocol::TxHash::Wtxid(_)) => now,
                 (IdKind::Txid, crate::protocol::TxHash::Txid(_)) if has_wtxid_peer => {
                     now + TXID_REQUEST_DELAY
@@ -892,6 +936,13 @@ impl TxRelay {
                 (IdKind::Txid, crate::protocol::TxHash::Txid(_)) => now,
                 _ => continue,
             };
+            if is_inbound {
+                ready_at += NONPREFERRED_REQUEST_DELAY;
+            }
+            assert!(ready_at >= now);
+            if is_inbound {
+                assert!(ready_at >= now + NONPREFERRED_REQUEST_DELAY);
+            }
             peer.known.insert(entry.hash());
             if !self.rejects.contains(&entry.hash())
                 && !self.fee_rejects.contains(&entry.hash())
@@ -945,13 +996,19 @@ impl TxRelay {
         {
             return;
         }
+        let ready_at = if peer.is_inbound() {
+            now + NONPREFERRED_REQUEST_DELAY
+        } else {
+            now
+        };
+        assert!(ready_at >= now);
         if let Some(parents) = self.orphanage.missing_parent_txids(info.wtxid) {
             let mut queued_any = false;
             for parent_txid in parents {
                 let parent_hash = crate::protocol::TxHash::Txid(parent_txid);
                 if !self.rejects.contains(&parent_hash)
                     && !peer.in_flight.contains_key(&parent_hash)
-                    && peer.offers.insert(parent_hash, now)
+                    && peer.offers.insert(parent_hash, ready_at)
                 {
                     queued_any = true;
                 }
@@ -964,7 +1021,7 @@ impl TxRelay {
             }
             return;
         }
-        if peer.offers.insert(hash, now) {
+        if peer.offers.insert(hash, ready_at) {
             peer.track_package_info_request(
                 info.wtxid,
                 now + crate::p2p_bounds::TX_REQUEST_TIMEOUT,
@@ -994,15 +1051,13 @@ impl TxRelay {
         from: PeerId,
         transaction: crate::transaction::Transaction,
         permit: Option<crate::net::ReceivePermit>,
-    ) {
+    ) -> Option<&Received> {
         let received = Received::new(from, transaction, permit);
         let hashes = [
             crate::protocol::TxHash::Txid(received.txid),
             crate::protocol::TxHash::Wtxid(received.wtxid),
         ];
-        let Some(peer) = self.peers.get_mut(&from) else {
-            return;
-        };
+        let peer = self.peers.get_mut(&from)?;
         let mut is_requested = false;
         peer.remove_package_info_request(received.wtxid);
         for hash in hashes {
@@ -1011,7 +1066,9 @@ impl TxRelay {
         }
         if is_requested {
             self.accept_queue.push_back(Box::new(received));
+            return self.accept_queue.back().map(Box::as_ref);
         }
+        None
     }
 
     pub(crate) fn announce(&mut self, announcement: Announcement) {
@@ -1119,7 +1176,18 @@ impl TxRelay {
 
     fn next_request(&mut self, conditions: &Conditions) -> Option<Job> {
         let now = conditions.now;
-        for id in after(&self.peers, self.last_requested) {
+        let ids = after(&self.peers, self.last_requested);
+        let mut outbound = Vec::with_capacity(ids.len());
+        let mut inbound = Vec::new();
+        for id in ids {
+            if self.peers.get(&id).is_some_and(Peer::is_inbound) {
+                inbound.push(id);
+            } else {
+                outbound.push(id);
+            }
+        }
+        assert_eq!(outbound.len() + inbound.len(), self.peers.len());
+        for id in outbound.into_iter().chain(inbound) {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
@@ -1437,6 +1505,15 @@ impl TxRelay {
     ) -> Vec<(PeerId, Outbound)> {
         let now = conditions.now;
         let mut outbounds = Vec::new();
+        let has_inbound_announcements = self
+            .peers
+            .values()
+            .any(|peer| peer.is_inbound() && !peer.announce_queue.is_empty());
+        let flush_inbound = now >= self.next_inbound_inv && has_inbound_announcements;
+        if flush_inbound {
+            self.next_inbound_inv = now + delay(INBOUND_INV_INTERVAL_MEAN, random());
+            assert!(self.next_inbound_inv >= now);
+        }
         let ids: Vec<PeerId> = self.peers.keys().copied().collect();
         for id in ids {
             let rate = self.fee_filter_rate(conditions, random());
@@ -1452,8 +1529,23 @@ impl TxRelay {
                     outbounds.push((id, Outbound::FeeFilter(rate)));
                 }
             }
-            if now >= peer.next_inv && !peer.announce_queue.is_empty() {
-                peer.next_inv = now + delay(INV_INTERVAL_MEAN, random());
+            let should_flush = if peer.announce_queue.is_empty() {
+                false
+            } else {
+                match &mut peer.inv_schedule {
+                    InvSchedule::Outbound(next_inv) => {
+                        if now >= *next_inv {
+                            *next_inv = now + delay(OUTBOUND_INV_INTERVAL_MEAN, random());
+                            assert!(*next_inv >= now);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    InvSchedule::Inbound => flush_inbound,
+                }
+            };
+            if should_flush {
                 let (inv, package_infos) = peer.next_announcements();
                 for info in package_infos {
                     outbounds.push((id, Outbound::AncPkgInfo(info)));
@@ -1463,6 +1555,10 @@ impl TxRelay {
                 }
             }
         }
+        assert!(
+            outbounds.len()
+                <= self.peers.len() * (2 + crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX)
+        );
         outbounds
     }
 
@@ -1474,10 +1570,12 @@ impl TxRelay {
             if peer.announce_queue.is_empty() {
                 peer.next_fee_filter
             } else {
-                peer.next_fee_filter.min(peer.next_inv)
+                peer.next_fee_filter
+                    .min(peer.next_inv(self.next_inbound_inv))
             }
         });
         let next_tick = ticks.min();
+        assert!(next_tick.is_some());
         if has_job {
             return next_tick;
         }
@@ -1500,6 +1598,17 @@ impl TxRelay {
 }
 
 impl Peer {
+    const fn is_inbound(&self) -> bool {
+        matches!(self.inv_schedule, InvSchedule::Inbound)
+    }
+
+    const fn next_inv(&self, inbound_next_inv: Instant) -> Instant {
+        match self.inv_schedule {
+            InvSchedule::Outbound(next_inv) => next_inv,
+            InvSchedule::Inbound => inbound_next_inv,
+        }
+    }
+
     fn expire_package_info_requests(&mut self, now: Instant) {
         self.package_info_requests
             .retain(|&(_, deadline)| deadline > now);
@@ -1681,7 +1790,12 @@ mod tests {
     fn relay(kinds: &[(PeerId, IdKind)], now: Instant) -> TxRelay {
         let mut relay = TxRelay::new(now);
         for &(id, id_kind) in kinds {
-            relay.add_peer(id, PeerProtocol::from_negotiated(id_kind, false), now);
+            relay.add_peer(
+                id,
+                PeerProtocol::from_negotiated(id_kind, false),
+                super::PeerDirection::Outbound,
+                now,
+            );
         }
         relay
     }
@@ -2182,7 +2296,7 @@ mod tests {
         relay.tick(&conditions(now - MINUTE), || 0);
         assert_eq!(relay.next_wake(now, false), Some(now));
         for peer in relay.peers.values_mut() {
-            peer.next_inv = now + MINUTE;
+            peer.inv_schedule = super::InvSchedule::Outbound(now + MINUTE);
             peer.next_fee_filter = now + MINUTE;
         }
         assert_eq!(relay.next_wake(now, false), Some(now + super::SERVE_RETRY));
@@ -2549,11 +2663,279 @@ mod tests {
     }
 
     #[test]
+    fn inbound_peers_share_a_single_five_second_poisson_trickle_timer() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        let inbound_a = PeerId::new(1);
+        let inbound_b = PeerId::new(2);
+        let inbound_c = PeerId::new(3);
+        let outbound = PeerId::new(4);
+        relay.add_peer(
+            inbound_a,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+        );
+        relay.add_peer(
+            inbound_b,
+            PeerProtocol::Txid,
+            super::PeerDirection::Inbound,
+            now,
+        );
+        relay.add_peer(
+            outbound,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Outbound,
+            now,
+        );
+
+        let first = announcement(1);
+        relay.announce(first);
+        let half = 1_u64 << 63;
+        let expected_inbound_delay = super::delay(super::INBOUND_INV_INTERVAL_MEAN, half);
+        let expected_outbound_delay = super::delay(super::OUTBOUND_INV_INTERVAL_MEAN, half);
+        assert!(expected_inbound_delay > expected_outbound_delay);
+
+        let outbounds: Vec<(PeerId, TxEntries)> = relay
+            .tick(&conditions(now), || half)
+            .into_iter()
+            .filter_map(|(id, outbound)| match outbound {
+                Outbound::Inv(entries) => Some((id, entries)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outbounds,
+            vec![
+                (
+                    inbound_a,
+                    TxEntries::announce([TxHash::Wtxid(first.wtxid)].into_iter()),
+                ),
+                (
+                    inbound_b,
+                    TxEntries::announce([TxHash::Txid(first.txid)].into_iter()),
+                ),
+                (
+                    outbound,
+                    TxEntries::announce([TxHash::Wtxid(first.wtxid)].into_iter()),
+                ),
+            ]
+        );
+        assert_eq!(relay.next_inbound_inv, now + expected_inbound_delay);
+
+        let mid = now + expected_outbound_delay;
+        relay.add_peer(
+            inbound_c,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            mid,
+        );
+        let second = announcement(2);
+        relay.announce(second);
+        let mid_invs: Vec<(PeerId, TxEntries)> = relay
+            .tick(&conditions(mid), || half)
+            .into_iter()
+            .filter_map(|(id, outbound)| match outbound {
+                Outbound::Inv(entries) => Some((id, entries)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mid_invs,
+            vec![(
+                outbound,
+                TxEntries::announce([TxHash::Wtxid(second.wtxid)].into_iter()),
+            )]
+        );
+        assert_eq!(
+            relay.next_wake(mid, true),
+            Some(now + expected_inbound_delay)
+        );
+
+        let shared_due = now + expected_inbound_delay;
+        let inbound_invs: Vec<(PeerId, TxEntries)> = relay
+            .tick(&conditions(shared_due), || half)
+            .into_iter()
+            .filter_map(|(id, outbound)| match outbound {
+                Outbound::Inv(entries) => Some((id, entries)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inbound_invs,
+            vec![
+                (
+                    inbound_a,
+                    TxEntries::announce([TxHash::Wtxid(second.wtxid)].into_iter()),
+                ),
+                (
+                    inbound_b,
+                    TxEntries::announce([TxHash::Txid(second.txid)].into_iter()),
+                ),
+                (
+                    inbound_c,
+                    TxEntries::announce([TxHash::Wtxid(second.wtxid)].into_iter()),
+                ),
+            ]
+        );
+        assert_eq!(relay.next_inbound_inv, shared_due + expected_inbound_delay);
+    }
+
+    #[test]
+    fn outbound_peers_are_preferred_over_inbound_peers_for_tx_requests() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        let inbound = PeerId::new(1);
+        let outbound_a = PeerId::new(2);
+        let outbound_b = PeerId::new(3);
+        relay.add_peer(
+            inbound,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+        );
+        relay.add_peer(
+            outbound_a,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(
+            outbound_b,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Outbound,
+            now,
+        );
+
+        relay.receive_inv(inbound, &[wtxid(1)], now);
+        assert_eq!(request(&mut relay, now), None);
+        relay.receive_inv(outbound_a, &[wtxid(1)], now);
+        relay.receive_inv(outbound_b, &[wtxid(1)], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((outbound_a, vec![wtxid(1).hash()]))
+        );
+        assert_eq!(request(&mut relay, now), None);
+
+        relay.receive_not_found(outbound_a, &[wtxid(1)], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((outbound_b, vec![wtxid(1).hash()]))
+        );
+        relay.receive_not_found(outbound_b, &[wtxid(1)], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((inbound, vec![wtxid(1).hash()]))
+        );
+
+        relay.receive_inv(inbound, &[wtxid(2)], now);
+        assert_eq!(request(&mut relay, now), None);
+        let after_delay = now + super::NONPREFERRED_REQUEST_DELAY;
+        relay.receive_inv(outbound_a, &[wtxid(2)], after_delay);
+        assert_eq!(
+            request(&mut relay, after_delay),
+            Some((outbound_a, vec![wtxid(2).hash()]))
+        );
+        relay.receive_not_found(outbound_a, &[wtxid(2)], after_delay);
+        assert_eq!(
+            request(&mut relay, after_delay),
+            Some((inbound, vec![wtxid(2).hash()]))
+        );
+
+        relay.receive_inv(inbound, &[wtxid(3)], now);
+        assert_eq!(request(&mut relay, now), None);
+        assert_eq!(
+            request(&mut relay, after_delay),
+            Some((inbound, vec![wtxid(3).hash()]))
+        );
+
+        let inbound_pkg = PeerId::new(4);
+        relay.add_peer(
+            inbound_pkg,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Inbound,
+            now,
+        );
+        relay.receive_ancpkginfo(inbound_pkg, crate::protocol::AncPkgInfo::new(hash(4)), now);
+        assert_eq!(request(&mut relay, now), None);
+        assert_eq!(
+            request(&mut relay, after_delay),
+            Some((inbound_pkg, vec![TxHash::Wtxid(hash(4))]))
+        );
+    }
+
+    #[test]
+    fn inbound_peers_honor_feefilter_and_suppress_requests_during_ibd() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        let inbound = PeerId::new(1);
+        relay.add_peer(
+            inbound,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+        );
+
+        let syncing = Conditions {
+            is_initial_download: true,
+            ..conditions(now)
+        };
+        relay.receive_inv(inbound, &[wtxid(1)], now);
+        let after_delay = now + super::NONPREFERRED_REQUEST_DELAY;
+        assert!(
+            relay
+                .next_job(
+                    &Conditions {
+                        now: after_delay,
+                        ..syncing
+                    },
+                    |_| true,
+                )
+                .is_none()
+        );
+        let money_max = crate::transaction::MONEY_MAX.unsigned_abs();
+        assert_eq!(
+            relay.tick(&syncing, || 0),
+            vec![(inbound, Outbound::FeeFilter(money_max))]
+        );
+
+        relay.receive_fee_filter(inbound, 2_000);
+        let low_fee = Announcement {
+            txid: hash(10),
+            wtxid: hash(11),
+            fee_sats: 1_000,
+            virtual_size: 1_000,
+            package_parent: None,
+        };
+        let high_fee = Announcement {
+            txid: hash(12),
+            wtxid: hash(13),
+            fee_sats: 2_000,
+            virtual_size: 1_000,
+            package_parent: None,
+        };
+        relay.announce(low_fee);
+        relay.announce(high_fee);
+        assert_eq!(
+            invs(&mut relay, after_delay),
+            vec![(
+                inbound,
+                TxEntries::announce([TxHash::Wtxid(high_fee.wtxid)].into_iter()),
+            )]
+        );
+    }
+
+    #[test]
     fn ancpkginfo_triggers_wtxid_fetch_and_1p1c_package_submission() {
         let now = Instant::now();
         let mut relay = TxRelay::new(now);
-        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
-        relay.add_peer(B, PeerProtocol::Wtxid, now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(B, PeerProtocol::Wtxid, super::PeerDirection::Outbound, now);
 
         let parent = transaction(hash(100), 0);
         let child = transaction(parent.txid(), 0);
@@ -2608,8 +2990,13 @@ mod tests {
     fn ancpkginfo_emitted_for_low_fee_parent_1p1c_to_negotiated_peers_only() {
         let now = Instant::now();
         let mut relay = TxRelay::new(now);
-        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
-        relay.add_peer(B, PeerProtocol::Wtxid, now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(B, PeerProtocol::Wtxid, super::PeerDirection::Outbound, now);
         relay.receive_fee_filter(A, 1_000);
         relay.receive_fee_filter(B, 1_000);
 
@@ -2660,7 +3047,12 @@ mod tests {
     fn ancpkginfo_requests_are_bounded_per_peer() {
         let now = Instant::now();
         let mut relay = TxRelay::new(now);
-        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
         let limit = u32::try_from(crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX).unwrap();
         for tag in 0..(limit + 20) {
             relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(hash(500 + tag)), now);
@@ -2675,7 +3067,12 @@ mod tests {
     fn ancpkginfo_releases_quota_for_known_tx_and_deduplicates_in_flight_requests() {
         let now = Instant::now();
         let mut relay = TxRelay::new(now);
-        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
 
         let known_wtxid = hash(700);
         relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(known_wtxid), now);
@@ -2714,7 +3111,12 @@ mod tests {
     fn ancpkginfo_defers_excess_packages_and_suppresses_parent_inv_at_zero_feefilter() {
         let now = Instant::now();
         let mut relay = TxRelay::new(now);
-        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
 
         let parent = Announcement {
             txid: hash(900),

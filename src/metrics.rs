@@ -158,6 +158,16 @@ const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
     "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
 );
 
+const STORAGE_SIZE_BYTES: Definition = Definition::gauge(
+    "elo_storage_size_bytes",
+    "The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.",
+);
+
+const PRUNE_HEIGHT: Definition = Definition::gauge(
+    "elo_prune_height",
+    "The height of the highest block pruned from storage, or 0 when unpruned.",
+);
+
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
@@ -291,6 +301,16 @@ const ZMQ_FAILURES: Definition = Definition::counter(
     "The ZMQ publisher or subscriber connections that failed: an accept error, a read or write error, or a handshake or unsubscribed timeout.",
 );
 
+const ELECTRUM_CONNECTIONS: Definition = Definition::gauge(
+    "elo_electrum_connections",
+    "The open Electrum client connections.",
+);
+
+const ELECTRUM_FAILURES: Definition = Definition::counter(
+    "elo_electrum_failures_total",
+    "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
+);
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -331,6 +351,8 @@ pub struct Metrics {
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_failures: [std::cell::Cell<u64>; crate::zmq::Failure::ALL.len()],
+    electrum_connections: std::cell::Cell<usize>,
+    electrum_failures: [std::cell::Cell<u64>; crate::electrum::Failure::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -500,6 +522,9 @@ impl Metrics {
             zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_failures: [const { std::cell::Cell::new(0) }; crate::zmq::Failure::ALL.len()],
+            electrum_connections: std::cell::Cell::new(0),
+            electrum_failures: [const { std::cell::Cell::new(0) };
+                crate::electrum::Failure::ALL.len()],
         }
     }
 
@@ -701,6 +726,20 @@ impl Metrics {
         assert!(failures.get() >= before);
     }
 
+    pub(crate) fn set_electrum_connections(&self, count: usize) {
+        assert!(count <= crate::electrum::CONNECTIONS_MAX);
+        self.electrum_connections.set(count);
+    }
+
+    pub fn electrum_failed(&self, failure: crate::electrum::Failure) {
+        let index = failure.index();
+        assert!(index < self.electrum_failures.len());
+        let failures = &self.electrum_failures[index];
+        let before = failures.get();
+        failures.set(before.saturating_add(1));
+        assert!(failures.get() >= before);
+    }
+
     pub fn listen(
         address: std::net::SocketAddr,
     ) -> Result<tokio::net::TcpListener, std::io::Error> {
@@ -866,6 +905,10 @@ impl Metrics {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
         }
+        text.family(STORAGE_SIZE_BYTES)
+            .sample(snapshot.size_on_disk());
+        text.family(PRUNE_HEIGHT)
+            .sample(snapshot.prune_state().prune_height());
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -983,6 +1026,16 @@ impl Metrics {
                 "kind",
                 failure.name(),
                 self.zmq_failures[failure.index()].get(),
+            );
+        }
+        text.family(ELECTRUM_CONNECTIONS)
+            .sample(self.electrum_connections.get());
+        let mut family = text.family(ELECTRUM_FAILURES);
+        for failure in crate::electrum::Failure::ALL {
+            family.sample_labelled(
+                "kind",
+                failure.name(),
+                self.electrum_failures[failure.index()].get(),
             );
         }
         let mut family = text.family(METRICS_FAILURES);
@@ -1346,6 +1399,12 @@ elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
 elo_index_lag_blocks{name=\"electrum\"} 0
+# HELP elo_storage_size_bytes The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.
+# TYPE elo_storage_size_bytes gauge
+elo_storage_size_bytes 0
+# HELP elo_prune_height The height of the highest block pruned from storage, or 0 when unpruned.
+# TYPE elo_prune_height gauge
+elo_prune_height 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -1464,6 +1523,18 @@ elo_zmq_messages_dropped_total{topic=\"sequence\"} 0
 elo_zmq_failures_total{kind=\"accept\"} 0
 elo_zmq_failures_total{kind=\"io\"} 0
 elo_zmq_failures_total{kind=\"timeout\"} 0
+";
+
+    const EXPECTED_ELECTRUM_ZERO: &str = "\
+# HELP elo_electrum_connections The open Electrum client connections.
+# TYPE elo_electrum_connections gauge
+elo_electrum_connections 0
+# HELP elo_electrum_failures_total The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.
+# TYPE elo_electrum_failures_total counter
+elo_electrum_failures_total{kind=\"accept\"} 0
+elo_electrum_failures_total{kind=\"io\"} 0
+elo_electrum_failures_total{kind=\"timeout\"} 0
+elo_electrum_failures_total{kind=\"busy\"} 0
 ";
 
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
@@ -1778,9 +1849,35 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
     }
 
     #[test]
+    fn text_has_the_electrum_connections_and_failures_of_each_kind() {
+        let metrics = metrics();
+        metrics.set_electrum_connections(12);
+        metrics.electrum_failed(crate::electrum::Failure::Accept);
+        metrics.electrum_failed(crate::electrum::Failure::Io);
+        metrics.electrum_failed(crate::electrum::Failure::Io);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        let text = metrics.text();
+        for line in [
+            "elo_electrum_connections 12\n",
+            "elo_electrum_failures_total{kind=\"accept\"} 1\n",
+            "elo_electrum_failures_total{kind=\"io\"} 2\n",
+            "elo_electrum_failures_total{kind=\"timeout\"} 3\n",
+            "elo_electrum_failures_total{kind=\"busy\"} 4\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+    }
+
+    #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 31]),
             traffic(1, [0; 31]),
@@ -3022,5 +3119,128 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
         });
         let text = metrics.text();
         assert!(text.contains("elo_peers_connected{role=\"inbound\"} 117\n"));
+    }
+
+    #[test]
+    fn storage_and_prune_gauges_reflect_unpruned_and_pruned_snapshots() {
+        let memory_chain = crate::chain_owner::test_support::TestChain::at(0);
+        let memory_metrics = super::Metrics::from_handle(&memory_chain.handle);
+        let memory_text = memory_metrics.text();
+        assert!(memory_text.len() <= super::BODY_LENGTH_MAX);
+        assert!(
+            memory_text.contains("elo_storage_size_bytes 0\n"),
+            "{memory_text}"
+        );
+        assert!(
+            memory_text.contains("elo_prune_height 0\n"),
+            "{memory_text}"
+        );
+
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let mut prev = genesis;
+        let total_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 10;
+        let mut blocks = Vec::with_capacity(total_blocks);
+        for height in 1..=total_blocks {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x00);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000_i64 >> (height / 150),
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: *coinbase.txid().as_byte_array(),
+                time: prev.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(prev.time) + 1_000;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            crate::chain::Chain::open_with_storage(regtest, Box::new(shared), clock).unwrap();
+        chain.set_segment_sectors_max_for_test(1);
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (index, block) in blocks.iter().enumerate() {
+            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+            let pos = chain.block_position(height).unwrap();
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap();
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.checkpoint_utxo_for_test().unwrap();
+        chain.set_prune_mode_for_test(crate::chain::PruneMode::Manual);
+
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+
+        let before_snapshot = chain.handle.snapshot();
+        let size_before = before_snapshot.size_on_disk();
+        assert!(size_before > 0);
+        assert_eq!(before_snapshot.prune_state().prune_height(), 0);
+        let before_text = metrics.text();
+        assert!(before_text.len() <= super::BODY_LENGTH_MAX);
+        assert!(
+            before_text.contains(&format!("elo_storage_size_bytes {size_before}\n")),
+            "{before_text}"
+        );
+        assert!(
+            before_text.contains("elo_prune_height 0\n"),
+            "{before_text}"
+        );
+
+        let pruned_height = chain
+            .block_on(chain.handle.prune_blockchain(6))
+            .unwrap()
+            .unwrap();
+        assert!(pruned_height > 0);
+
+        let after_snapshot = chain.handle.snapshot();
+        let size_after = after_snapshot.size_on_disk();
+        assert!(size_after < size_before);
+        assert_eq!(after_snapshot.prune_state().prune_height(), pruned_height);
+        let after_text = metrics.text();
+        assert!(after_text.len() <= super::BODY_LENGTH_MAX);
+        assert!(
+            after_text.contains(&format!("elo_storage_size_bytes {size_after}\n")),
+            "{after_text}"
+        );
+        assert!(
+            after_text.contains(&format!("elo_prune_height {pruned_height}\n")),
+            "{after_text}"
+        );
     }
 }
