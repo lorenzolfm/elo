@@ -225,6 +225,7 @@ const _: () = assert!(CFCHECKPT_INTERVAL >= 1);
 const _: () = assert!(1 + 32 + 32 + 3 + CFHEADERS_COUNT_MAX * 32 <= PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(1 + 32 + 5 + CFILTER_BYTES_MAX == PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(1 + 32 + 5 + CFCHECKPT_COUNT_MAX * 32 <= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(1 + 32 + 5 + (CFCHECKPT_COUNT_MAX + 1) * 32 > PAYLOAD_LENGTH_MAX as usize);
 
 const _: () = assert!(PEERS_COUNT_MAX == 135);
 const _: () = assert!(PEERS_COUNT_MAX >= 12);

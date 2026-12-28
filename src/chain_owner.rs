@@ -220,18 +220,6 @@ type NodeSyncedTickResult = Result<
     crate::net_processing::PeerError,
 >;
 
-#[derive(Debug)]
-pub(crate) enum ReadFilterHeadersError {
-    Range(crate::chain::FilterRangeError),
-    Index,
-}
-
-impl From<crate::index::IndexError> for ReadFilterHeadersError {
-    fn from(_: crate::index::IndexError) -> Self {
-        Self::Index
-    }
-}
-
 enum ChainCommand {
     BlockHash {
         height: usize,
@@ -1230,42 +1218,56 @@ impl ChainHandle {
         .await
     }
 
-    pub(crate) async fn read_filter_headers(
+    pub(crate) async fn filter_headers_read_plan(
         &self,
         start_height: u32,
         stop_hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<
-        Result<Option<crate::chain::FilterHeadersResult>, ReadFilterHeadersError>,
+        Result<Option<crate::chain::FilterHeadersReadPlan>, crate::chain::FilterRangeError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::FilterHeadersReadPlan {
+            start_height,
+            stop_hash,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn filter_checkpoints_read_plan(
+        &self,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::FilterCheckpointsReadPlan>, ChainCallError> {
+        self.call(|reply| ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply })
+            .await
+    }
+
+    pub(crate) async fn read_filter_headers(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<
+        Result<Option<crate::chain::FilterHeadersResult>, crate::index::IndexError>,
         ChainCallError,
     > {
         retry_index_read(|| async {
             let plan = match self
-                .call(|reply| ChainCommand::FilterHeadersReadPlan {
-                    start_height,
-                    stop_hash,
-                    reply,
-                })
+                .filter_headers_read_plan(start_height, stop_hash)
                 .await?
             {
                 Ok(Some(plan)) => plan,
-                Ok(None) => return Ok(IndexReadAttempt::Settled(Ok(None))),
-                Err(range_error) => {
-                    return Ok(IndexReadAttempt::Settled(Err(
-                        ReadFilterHeadersError::Range(range_error),
-                    )));
-                }
+                Ok(None) | Err(_) => return Ok(IndexReadAttempt::Settled(Ok(None))),
             };
             let epoch = plan.epoch();
-            let result = spawn_index_read((), move || plan.read()).await;
+            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
             if let Err(error) = &result
                 && error.is_corrupt()
                 && self.filter_read_epoch().await? != Some(epoch)
             {
                 return Ok(IndexReadAttempt::Stale);
             }
-            Ok(IndexReadAttempt::Settled(
-                result.map_err(|_| ReadFilterHeadersError::Index),
-            ))
+            Ok(IndexReadAttempt::Settled(result))
         })
         .await
     }
@@ -1273,19 +1275,17 @@ impl ChainHandle {
     pub(crate) async fn read_filter_checkpoints(
         &self,
         stop_hash: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
     ) -> Result<
         Result<Option<Vec<bitcoin_hashes::sha256d::Hash>>, crate::index::IndexError>,
         ChainCallError,
     > {
         retry_index_read(|| async {
-            let Some(plan) = self
-                .call(|reply| ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply })
-                .await?
-            else {
+            let Some(plan) = self.filter_checkpoints_read_plan(stop_hash).await? else {
                 return Ok(IndexReadAttempt::Settled(Ok(None)));
             };
             let epoch = plan.epoch();
-            let result = spawn_index_read((), move || plan.read()).await;
+            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
             if let Err(error) = &result
                 && error.is_corrupt()
                 && self.filter_read_epoch().await? != Some(epoch)
