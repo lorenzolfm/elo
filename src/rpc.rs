@@ -6222,6 +6222,7 @@ fn encode_base64(input: &[u8]) -> String {
         }
         _ => unreachable!(),
     }
+    assert_eq!(out.len(), input.len().div_ceil(3) * 4);
     out
 }
 
