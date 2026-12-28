@@ -491,6 +491,11 @@ pub enum SettingError {
     InvalidBind(String),
     InvalidPort(String),
     InvalidMaxConnections(String),
+    RequiresListen(&'static str),
+    MaxConnectionsTooLow {
+        value: usize,
+        min: usize,
+    },
     InvalidPrune(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
@@ -620,6 +625,21 @@ impl SettingError {
                 "invalid value '{value}' for '{prefix}maxconnections' (expected 1..={})",
                 crate::p2p_bounds::PEERS_COUNT_MAX
             ),
+            SettingError::RequiresListen(setting) => write!(
+                f,
+                "'{}' requires '{prefix}listen' or '{prefix}bind'",
+                style.setting(setting)
+            ),
+            SettingError::MaxConnectionsTooLow { value, min } => {
+                assert!(*value > 0);
+                assert!(*value < *min);
+                assert!(*min <= crate::p2p_bounds::PEERS_COUNT_MAX);
+                write!(
+                    f,
+                    "'{prefix}maxconnections' value {value} leaves no inbound slots (expected {min}..={})",
+                    crate::p2p_bounds::PEERS_COUNT_MAX
+                )
+            }
             SettingError::InvalidPrune(value) => write!(
                 f,
                 "invalid value '{value}' for '{prefix}prune' (expected 0, 1, or >= {})",
@@ -1176,6 +1196,37 @@ impl Config {
                 .seed_nodes_for(signet.as_ref().map(|entry| &entry.value))
         });
         let rpc_whitelist = self.rpc_whitelist_for(network, None);
+        let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
+        let section_enables_via_bind = specific.listen.is_none() && specific.bind.is_some();
+        let listen =
+            if section_enables_via_bind && self.global.listen.is_some_and(|entry| !entry.value) {
+                None
+            } else {
+                specific.listen.or(self.global.listen)
+            };
+        let bind = if section_disables_listen {
+            specific.bind
+        } else {
+            specific.bind.or(self.global.bind)
+        };
+        let port = if section_disables_listen {
+            specific.port
+        } else {
+            specific.port.or(self.global.port)
+        };
+        let maxconnections = if section_disables_listen {
+            specific.maxconnections
+        } else {
+            specific.maxconnections.or(self.global.maxconnections)
+        };
+        if section_disables_listen {
+            assert_eq!(bind, specific.bind);
+            assert_eq!(port, specific.port);
+            assert_eq!(maxconnections, specific.maxconnections);
+        }
+        if section_enables_via_bind {
+            assert!(listen.is_none_or(|entry| entry.value));
+        }
         Section {
             datadir: specific
                 .datadir
@@ -1213,10 +1264,10 @@ impl Config {
             zmqpubhashtx: specific.zmqpubhashtx.or(self.global.zmqpubhashtx),
             zmqpubsequence: specific.zmqpubsequence.or(self.global.zmqpubsequence),
             v1: specific.v1.or(self.global.v1),
-            listen: specific.listen.or(self.global.listen),
-            bind: specific.bind.or(self.global.bind),
-            port: specific.port.or(self.global.port),
-            maxconnections: specific.maxconnections.or(self.global.maxconnections),
+            listen,
+            bind,
+            port,
+            maxconnections,
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
             proxy: specific.proxy.or(self.global.proxy),
@@ -2968,6 +3019,41 @@ pub(crate) mod fuzz {
                         specific.zmqpubsequence.or(config.global.zmqpubsequence)
                     );
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
+                    let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
+                    let section_enables_via_bind =
+                        specific.listen.is_none() && specific.bind.is_some();
+                    let expected_listen = if section_enables_via_bind
+                        && config.global.listen.is_some_and(|entry| !entry.value)
+                    {
+                        None
+                    } else {
+                        specific.listen.or(config.global.listen)
+                    };
+                    assert_eq!(resolved.listen, expected_listen);
+                    assert_eq!(
+                        resolved.bind,
+                        if section_disables_listen {
+                            specific.bind
+                        } else {
+                            specific.bind.or(config.global.bind)
+                        }
+                    );
+                    assert_eq!(
+                        resolved.port,
+                        if section_disables_listen {
+                            specific.port
+                        } else {
+                            specific.port.or(config.global.port)
+                        }
+                    );
+                    assert_eq!(
+                        resolved.maxconnections,
+                        if section_disables_listen {
+                            specific.maxconnections
+                        } else {
+                            specific.maxconnections.or(config.global.maxconnections)
+                        }
+                    );
                     assert_eq!(
                         resolved.script_threads,
                         specific.script_threads.or(config.global.script_threads)
@@ -5254,5 +5340,111 @@ rpc-whitelist = ['alice:uptime']
             let parsed = parse(text).unwrap();
             assert_eq!(parsed.global.prune.map(|s| s.value), Some(expected));
         }
+    }
+
+    #[test]
+    fn listen_setting_errors_format_and_section_listen_false_suppresses_inherited_keys() {
+        struct DisplayAs(SettingError, ErrorStyle);
+        impl std::fmt::Display for DisplayAs {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt_with(self.1, f)
+            }
+        }
+
+        assert_eq!(
+            DisplayAs(SettingError::RequiresListen("port"), ErrorStyle::Cli).to_string(),
+            "'--port' requires '--listen' or '--bind'"
+        );
+        assert_eq!(
+            DisplayAs(SettingError::RequiresListen("port"), ErrorStyle::Config).to_string(),
+            "'port' requires 'listen' or 'bind'"
+        );
+        assert_eq!(
+            DisplayAs(
+                SettingError::RequiresListen("maxconnections"),
+                ErrorStyle::Cli
+            )
+            .to_string(),
+            "'--maxconnections' requires '--listen' or '--bind'"
+        );
+        assert_eq!(
+            DisplayAs(
+                SettingError::RequiresListen("maxconnections"),
+                ErrorStyle::Config
+            )
+            .to_string(),
+            "'maxconnections' requires 'listen' or 'bind'"
+        );
+        assert_eq!(
+            DisplayAs(
+                SettingError::MaxConnectionsTooLow { value: 19, min: 20 },
+                ErrorStyle::Cli
+            )
+            .to_string(),
+            "'--maxconnections' value 19 leaves no inbound slots (expected 20..=135)"
+        );
+        assert_eq!(
+            DisplayAs(
+                SettingError::MaxConnectionsTooLow { value: 8, min: 9 },
+                ErrorStyle::Config
+            )
+            .to_string(),
+            "'maxconnections' value 8 leaves no inbound slots (expected 9..=135)"
+        );
+
+        let parsed = parse(
+            "listen = true\nbind = \"127.0.0.1:8333\"\nport = 8333\nmaxconnections = 64\n\n[regtest]\nlisten = false\n\n[testnet4]\nlisten = true\n\n[signet]\nlisten = false\nbind = \"127.0.0.1:38333\"\nport = 38333\nmaxconnections = 32\n",
+        )
+        .unwrap();
+
+        let mainnet = parsed.for_network(crate::chainparams::Network::Mainnet);
+        assert_eq!(mainnet.listen.map(|s| s.value), Some(true));
+        assert_eq!(
+            mainnet.bind.map(|s| s.value),
+            super::P2pBindAddr::parse("127.0.0.1:8333")
+        );
+        assert_eq!(mainnet.port.map(|s| s.value.get()), Some(8333));
+        assert_eq!(mainnet.maxconnections.map(|s| s.value.get()), Some(64));
+
+        let regtest = parsed.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(regtest.listen.map(|s| s.value), Some(false));
+        assert_eq!(regtest.bind, None);
+        assert_eq!(regtest.port, None);
+        assert_eq!(regtest.maxconnections, None);
+
+        let testnet4 = parsed.for_network(crate::chainparams::Network::Testnet4);
+        assert_eq!(testnet4.listen.map(|s| s.value), Some(true));
+        assert_eq!(
+            testnet4.bind.map(|s| s.value),
+            super::P2pBindAddr::parse("127.0.0.1:8333")
+        );
+        assert_eq!(testnet4.port.map(|s| s.value.get()), Some(8333));
+        assert_eq!(testnet4.maxconnections.map(|s| s.value.get()), Some(64));
+
+        let signet = parsed.for_network(crate::chainparams::Network::Signet);
+        assert_eq!(signet.listen.map(|s| s.value), Some(false));
+        assert_eq!(
+            signet.bind.map(|s| s.value),
+            super::P2pBindAddr::parse("127.0.0.1:38333")
+        );
+        assert_eq!(signet.port.map(|s| s.value.get()), Some(38333));
+        assert_eq!(signet.maxconnections.map(|s| s.value.get()), Some(32));
+
+        let bind_overrides_global_false = parse(
+            "listen = false\n\n[testnet4]\nbind = \"127.0.0.1:48333\"\nmaxconnections = 40\n",
+        )
+        .unwrap();
+        let t4_bind =
+            bind_overrides_global_false.for_network(crate::chainparams::Network::Testnet4);
+        assert_eq!(t4_bind.listen, None);
+        assert_eq!(
+            t4_bind.bind.map(|s| s.value),
+            super::P2pBindAddr::parse("127.0.0.1:48333")
+        );
+        assert_eq!(t4_bind.maxconnections.map(|s| s.value.get()), Some(40));
+        let main_off =
+            bind_overrides_global_false.for_network(crate::chainparams::Network::Mainnet);
+        assert_eq!(main_off.listen.map(|s| s.value), Some(false));
+        assert_eq!(main_off.bind, None);
     }
 }

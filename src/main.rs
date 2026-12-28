@@ -169,10 +169,11 @@ Options:
       Default: 0.0.0.0:<port>.
   --port <port>
       Default TCP port for inbound P2P connections (1..=65535).
-      Default: network default port.
+      Default: network default port. Requires --listen or --bind.
   --maxconnections <count>
-      Maximum total P2P connections including inbound slots (1..=135).
-      Default: 135.
+      Maximum total P2P connections including inbound slots (1..=135; at least 20
+      in automatic mode, or 9 with --connect or standalone regtest).
+      Default: 135. Requires --listen or --bind.
   --script-threads <count>
       Number of script verification threads (1..=64).
       Default: CPUs - 1 clamped to 1..=64.
@@ -362,6 +363,14 @@ struct ConfigFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ListenOptions {
     bind: std::net::SocketAddr,
+    max_connections: std::num::NonZeroUsize,
+    inbound_slots: std::num::NonZeroUsize,
+}
+
+struct BoundP2pListener {
+    listener: tokio::net::TcpListener,
+    address: std::net::SocketAddr,
+    inbound_slots: std::num::NonZeroUsize,
     max_connections: std::num::NonZeroUsize,
 }
 
@@ -753,10 +762,7 @@ async fn run_opened(
         peer_config = peer_config.with_max_connections(listen.max_connections.get());
     }
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
-    let listen_active = options
-        .listen
-        .filter(|_| peer_manager.inbound_slots_limit() > 0);
-    let local_services = if listen_active.is_some() {
+    let local_services = if options.listen.is_some() {
         let mut services = if options
             .storage
             .as_ref()
@@ -780,19 +786,30 @@ async fn run_opened(
     } else {
         elo::net::ServiceFlags::NONE
     };
-    let p2p_listener = listen_active
+    let p2p_listener = options
+        .listen
         .map(|listen| {
+            assert_eq!(
+                peer_manager.inbound_slots_limit(),
+                listen.inbound_slots.get()
+            );
             let listener = elo::net::listen_p2p(listen.bind)
                 .map_err(|error| RunFailure::Fatal(format!("p2p: {}: {error}", listen.bind)))?;
             let address = listener
                 .local_addr()
                 .map_err(|error| RunFailure::Fatal(format!("p2p: {}: {error}", listen.bind)))?;
-            Ok((listener, address))
+            assert_ne!(address.port(), 0);
+            Ok(BoundP2pListener {
+                listener,
+                address,
+                inbound_slots: listen.inbound_slots,
+                max_connections: listen.max_connections,
+            })
         })
         .transpose()?;
     let local_addresses: Vec<std::net::SocketAddr> = p2p_listener
         .as_ref()
-        .map(|(_, addr)| vec![*addr])
+        .map(|bound| vec![bound.address])
         .unwrap_or_default();
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
@@ -941,6 +958,14 @@ async fn run_opened(
             Some(server.into_runner(listener))
         }
     };
+    if let Some(bound) = &p2p_listener {
+        log(&elo::logging::Event::P2pListen {
+            address: bound.address,
+            inbound_slots: bound.inbound_slots,
+            max_connections: bound.max_connections,
+        })
+        .map_err(RunFailure::Stdout)?;
+    }
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
@@ -994,8 +1019,8 @@ async fn run_opened(
     .with_peer_commands(peer_commands)
     .with_local_services(local_services)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
-    if let Some((listener, _)) = p2p_listener {
-        node = node.with_p2p_listener(listener);
+    if let Some(bound) = p2p_listener {
+        node = node.with_p2p_listener(bound.listener);
     }
     let done = {
         let prune_serve = async {
@@ -2751,6 +2776,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
     let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
     let mut electrum = electrum.map(|setting| (setting, OptionSource::Cli));
+    let mut listen = listen.map(|flag| (flag, OptionSource::Cli));
+    let mut bind = bind.map(|addr| (addr, OptionSource::Cli));
+    let mut port = port.map(|value| (value, OptionSource::Cli));
+    let mut maxconnections = maxconnections.map(|count| (count, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
     let mut signet_seed_nodes = signet_seed_nodes.map(|seeds| (seeds, OptionSource::Cli));
@@ -2844,10 +2873,18 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         zmqpubhashtx = zmqpubhashtx.or_else(|| section.zmqpubhashtx.map(|entry| entry.value));
         zmqpubsequence = zmqpubsequence.or_else(|| section.zmqpubsequence.map(|entry| entry.value));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
-        listen = listen.or_else(|| section.listen.map(|entry| entry.value));
-        bind = bind.or_else(|| section.bind.map(|entry| entry.value));
-        port = port.or_else(|| section.port.map(|entry| entry.value));
-        maxconnections = maxconnections.or_else(|| section.maxconnections.map(|entry| entry.value));
+        listen = listen.or_else(|| {
+            section
+                .listen
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        bind = bind.or_else(|| section.bind.map(|entry| (entry.value, source(entry.line))));
+        port = port.or_else(|| section.port.map(|entry| (entry.value, source(entry.line))));
+        maxconnections = maxconnections.or_else(|| {
+            section
+                .maxconnections
+                .map(|entry| (entry.value, source(entry.line)))
+        });
         script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
             section.asmap.map(|entry| match entry.value {
@@ -3105,8 +3142,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.setting_error(elo::config::SettingError::NoReachableNetwork));
     }
-    let listen_options = if listen.unwrap_or(bind.is_some()) {
-        let default_port = port.unwrap_or_else(|| network.default_port());
+    let listening = match (listen, bind) {
+        (Some((enabled, OptionSource::Cli)), _) => enabled,
+        (_, Some((_, OptionSource::Cli))) => true,
+        (Some((enabled, OptionSource::Config(..))), _) => enabled,
+        (None, Some((_, OptionSource::Config(..)))) => true,
+        (None, None) => false,
+    };
+    let listen_options = if listening {
+        let default_port = port.map_or_else(|| network.default_port(), |(value, _)| value);
         let bind_addr = bind.map_or_else(
             || {
                 std::net::SocketAddr::new(
@@ -3114,17 +3158,51 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     default_port.get(),
                 )
             },
-            |entry| entry.resolve(default_port),
+            |(entry, _)| entry.resolve(default_port),
         );
-        let max_connections = maxconnections.unwrap_or(
-            std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
+        let reserved = peers.reserved_outbound_slots();
+        let min_connections = reserved + 1;
+        assert!(reserved < elo::peer_manager::PEERS_COUNT_MAX);
+        assert!(min_connections <= elo::peer_manager::PEERS_COUNT_MAX);
+        let max_connections = match maxconnections {
+            Some((count, source)) => {
+                if count.get() < min_connections {
+                    return Err(source.setting_error(
+                        elo::config::SettingError::MaxConnectionsTooLow {
+                            value: count.get(),
+                            min: min_connections,
+                        },
+                    ));
+                }
+                count
+            }
+            None => std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
                 .expect("PEERS_COUNT_MAX is non-zero"),
-        );
+        };
+        assert!(max_connections.get() <= elo::peer_manager::PEERS_COUNT_MAX);
+        let inbound_slots = std::num::NonZeroUsize::new(max_connections.get() - reserved)
+            .expect("validated max_connections leaves at least one inbound slot");
+        assert_eq!(inbound_slots.get() + reserved, max_connections.get());
         Some(ListenOptions {
             bind: bind_addr,
             max_connections,
+            inbound_slots,
         })
     } else {
+        let cli_disabled = matches!(listen, Some((false, OptionSource::Cli)));
+        for (setting, source) in [
+            ("port", port.map(|(_, source)| source)),
+            ("maxconnections", maxconnections.map(|(_, source)| source)),
+        ] {
+            if let Some(source) = source {
+                let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
+                if !suppressed {
+                    return Err(
+                        source.setting_error(elo::config::SettingError::RequiresListen(setting))
+                    );
+                }
+            }
+        }
         None
     };
     if peers.is_standalone() && rpc.is_none() && listen_options.is_none() {
@@ -8180,6 +8258,8 @@ rpc-whitelist-default = true
                 bind: "0.0.0.0:8333".parse().unwrap(),
                 max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
                     .unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(elo::peer_manager::INBOUND_PEERS_MAX)
+                    .unwrap(),
             })
         );
 
@@ -8189,6 +8269,8 @@ rpc-whitelist-default = true
             Some(super::ListenOptions {
                 bind: "127.0.0.1:48333".parse().unwrap(),
                 max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
+                    .unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(elo::peer_manager::INBOUND_PEERS_MAX)
                     .unwrap(),
             })
         );
@@ -8209,6 +8291,7 @@ rpc-whitelist-default = true
             Some(super::ListenOptions {
                 bind: "0.0.0.0:19444".parse().unwrap(),
                 max_connections: std::num::NonZeroUsize::new(32).unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(24).unwrap(),
             })
         );
 
@@ -8246,10 +8329,234 @@ rpc-whitelist-default = true
             Some(super::ListenOptions {
                 bind: "127.0.0.1:18445".parse().unwrap(),
                 max_connections: std::num::NonZeroUsize::new(40).unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(32).unwrap(),
             })
         );
         let overridden = parse_options(&["--conf", conf, "--no-listen", "mainnet"]).unwrap();
         assert_eq!(overridden.listen, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn listen_validation_rejects_zero_inbound_and_orphan_flags_while_no_listen_suppresses_config() {
+        assert_eq!(
+            parse_result(&["--listen", "--maxconnections", "19", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::MaxConnectionsTooLow { value: 19, min: 20 }
+            ))
+        );
+        assert!(parse_options(&["--listen", "--maxconnections", "20", "mainnet"]).is_ok());
+
+        assert_eq!(
+            parse_result(&["--bind", "127.0.0.1:0", "--maxconnections", "19", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::MaxConnectionsTooLow { value: 19, min: 20 }
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--listen",
+                "--maxconnections",
+                "8",
+                "--connect",
+                "127.0.0.1:8333",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::MaxConnectionsTooLow { value: 8, min: 9 }
+            ))
+        );
+        assert!(
+            parse_options(&[
+                "--listen",
+                "--maxconnections",
+                "9",
+                "--connect",
+                "127.0.0.1:8333",
+                "mainnet",
+            ])
+            .is_ok()
+        );
+
+        assert_eq!(
+            parse_result(&["--listen", "--maxconnections", "8", "regtest"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::MaxConnectionsTooLow { value: 8, min: 9 }
+            ))
+        );
+        assert!(parse_options(&["--listen", "--maxconnections", "9", "regtest"]).is_ok());
+
+        assert_eq!(
+            parse_result(&["--port", "8333", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("port")
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--maxconnections", "50", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("maxconnections")
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--no-listen", "--port", "8333", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("port")
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--no-listen", "--maxconnections", "50", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("maxconnections")
+            ))
+        );
+
+        let dir = temp_dir("listen-validation");
+
+        let global_listen = dir.join("global-listen.toml");
+        std::fs::write(
+            &global_listen,
+            "listen = true\nbind = \"127.0.0.1:8333\"\nport = 8333\nmaxconnections = 64\n\n[regtest]\nlisten = false\n",
+        )
+        .unwrap();
+        let global_conf = global_listen.to_str().unwrap();
+
+        let no_listen_override =
+            parse_options(&["--conf", global_conf, "--no-listen", "mainnet"]).unwrap();
+        assert_eq!(no_listen_override.listen, None);
+
+        let cli_reenable_regtest =
+            parse_options(&["--conf", global_conf, "--listen", "regtest"]).unwrap();
+        assert_eq!(
+            cli_reenable_regtest.listen,
+            Some(super::ListenOptions {
+                bind: "0.0.0.0:18444".parse().unwrap(),
+                max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
+                    .unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(
+                    elo::peer_manager::PEERS_COUNT_MAX - elo::peer_manager::MANUAL_PEERS_MAX,
+                )
+                .unwrap(),
+            })
+        );
+
+        let cli_bind_over_section_false = parse_options(&[
+            "--conf",
+            global_conf,
+            "--bind",
+            "127.0.0.1:18445",
+            "--maxconnections",
+            "40",
+            "regtest",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_bind_over_section_false.listen,
+            Some(super::ListenOptions {
+                bind: "127.0.0.1:18445".parse().unwrap(),
+                max_connections: std::num::NonZeroUsize::new(40).unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(32).unwrap(),
+            })
+        );
+
+        let global_false_section_bind = dir.join("global-false-section-bind.toml");
+        std::fs::write(
+            &global_false_section_bind,
+            "listen = false\n\n[testnet4]\nbind = \"127.0.0.1:48333\"\nmaxconnections = 40\n",
+        )
+        .unwrap();
+        let section_bind_enabled = parse_options(&[
+            "--conf",
+            global_false_section_bind.to_str().unwrap(),
+            "testnet4",
+        ])
+        .unwrap();
+        assert_eq!(
+            section_bind_enabled.listen,
+            Some(super::ListenOptions {
+                bind: "127.0.0.1:48333".parse().unwrap(),
+                max_connections: std::num::NonZeroUsize::new(40).unwrap(),
+                inbound_slots: std::num::NonZeroUsize::new(21).unwrap(),
+            })
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--conf",
+                global_conf,
+                "--no-listen",
+                "--port",
+                "9999",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("port")
+            ))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--conf",
+                global_conf,
+                "--no-listen",
+                "--maxconnections",
+                "50",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresListen("maxconnections")
+            ))
+        );
+
+        let section_disabled = parse_options(&[
+            "--conf",
+            global_conf,
+            "--rpc",
+            "127.0.0.1:0",
+            "--rpc-cookie",
+            "/tmp/elo-cookie",
+            "regtest",
+        ])
+        .unwrap();
+        assert_eq!(section_disabled.listen, None);
+
+        let bad_toml = dir.join("bad-listen.toml");
+        std::fs::write(&bad_toml, "listen = true\nmaxconnections = 19\n").unwrap();
+        let err = parse_result(&["--conf", bad_toml.to_str().unwrap(), "mainnet"]).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(":2:"), "{message}");
+        assert!(
+            message
+                .contains("'maxconnections' value 19 leaves no inbound slots (expected 20..=135)"),
+            "{message}"
+        );
+
+        let orphan_port_toml = dir.join("orphan-port.toml");
+        std::fs::write(&orphan_port_toml, "port = 8333\n").unwrap();
+        let err =
+            parse_result(&["--conf", orphan_port_toml.to_str().unwrap(), "mainnet"]).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(":1:"), "{message}");
+        assert!(
+            message.contains("'port' requires 'listen' or 'bind'"),
+            "{message}"
+        );
+
+        let same_section_conflict = dir.join("same-section.toml");
+        std::fs::write(
+            &same_section_conflict,
+            "[regtest]\nlisten = false\nmaxconnections = 32\n",
+        )
+        .unwrap();
+        let err = parse_result(&["--conf", same_section_conflict.to_str().unwrap(), "regtest"])
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(":3:"), "{message}");
+        assert!(
+            message.contains("'maxconnections' requires 'listen' or 'bind'"),
+            "{message}"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

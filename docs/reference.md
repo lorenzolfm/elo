@@ -208,14 +208,16 @@ elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--listen` enables inbound P2P connections (off by default unless `--listen` or `--bind` is set),
-while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`).
-`--bind <ip>[:<port>]` sets the bind address for inbound P2P connections (implies `--listen` unless
-`--no-listen` is set; default `0.0.0.0:<port>`). `--port <port>` sets the default TCP port for
-inbound P2P connections (`1..=65535`; defaults to the network port: `8333` on `mainnet`, `48333` on
-`testnet4`, `38333` on `signet`, and `18444` on `regtest`). `--maxconnections <count>` sets the
-maximum total P2P connections including inbound slots (`1..=135`, default `135`). Inbound slots equal
-`--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap); if no
-inbound slots remain, elo does not start a P2P listener.
+while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
+and suppresses inherited `bind`, `port`, and `maxconnections` from configuration. `--bind <ip>[:<port>]` sets
+the bind address for inbound P2P connections (implies `--listen` unless `--no-listen` is set; default
+`0.0.0.0:<port>`). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
+defaults to the network port: `8333` on `mainnet`, `48333` on `testnet4`, `38333` on `signet`, and
+`18444` on `regtest`) and `--maxconnections <count>` sets the maximum total P2P connections including
+inbound slots (`1..=135`, default `135`); both require `--listen` or `--bind`. Inbound slots equal
+`--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
+`--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
+slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
 `--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
@@ -393,6 +395,14 @@ no-proxy = true
 distinct `ipv4`, `ipv6`, and/or `onion` strings; the active network section's
 `onlynet` replaces the global list, and CLI `--onlynet` replaces the configured set.
 
+`listen` takes a boolean, `bind` takes a quoted `<ip>[:<port>]` or `localhost[:<port>]`
+string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
+(`1..=135`). `port` and `maxconnections` require `listen = true` or `bind` (or CLI
+`--listen`/`--bind`), and `maxconnections` must be at least `20` in automatic mode or
+`9` with `connect` or standalone regtest. Setting `listen = false` in a network section
+(or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
+global `bind`, `port`, and `maxconnections` keys.
+
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every
 section, including inactive sections. Omitted ports use the network default,
@@ -509,6 +519,7 @@ level=info event=stop signal=SIGTERM
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
+| `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
