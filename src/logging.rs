@@ -35,7 +35,7 @@ impl BootstrapWarning {
 
 const FIELDS_COUNT_MAX: usize = 12;
 
-const KEY_LENGTH_MAX: usize = 16;
+const KEY_LENGTH_MAX: usize = 18;
 
 const ESCAPE_LENGTH_MAX: usize = 6;
 
@@ -210,6 +210,7 @@ pub enum Event<'a> {
         name: &'static str,
         height: usize,
     },
+    Prune(crate::chain::PruneEvent),
     MempoolWipe {
         evicted: u64,
         height: usize,
@@ -312,6 +313,7 @@ impl Event<'_> {
             Event::ZmqSaturated { .. } => "zmq_saturated",
             Event::Electrum { .. } => "electrum",
             Event::Index { .. } => "index",
+            Event::Prune(_) => "prune",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
             Event::MempoolReload(_) => "mempool_reload",
@@ -343,6 +345,7 @@ impl Event<'_> {
             | Event::Zmq { .. }
             | Event::Electrum { .. }
             | Event::Index { .. }
+            | Event::Prune(_)
             | Event::MempoolReload(_)
             | Event::FeeEstimatesReload(_)
             | Event::Migrate(_)
@@ -596,6 +599,11 @@ impl Event<'_> {
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
+            }
+            Event::Prune(event) => {
+                line.field("mode", event.mode.name());
+                line.field("prune_height", event.prune_height);
+                line.field("size_on_disk_bytes", event.size_on_disk_bytes);
             }
             Event::MempoolWipe {
                 evicted,
@@ -1528,11 +1536,11 @@ mod tests {
         let value = "\u{1}".repeat(super::VALUE_LENGTH_MAX + 1);
         let mut line = super::Line::new(super::Level::Error, "abcdefghijklmnopqrstuv");
         for _ in 2..super::FIELDS_COUNT_MAX {
-            line.field("abcdefghijklmnop", &value);
+            line.field("abcdefghijklmnopqr", &value);
         }
         let line = line.end();
         let field = format!(
-            "abcdefghijklmnop=\"{}...\"",
+            "abcdefghijklmnopqr=\"{}...\"",
             r"\u0001".repeat(super::VALUE_LENGTH_MAX)
         );
         let fields = vec![field; super::FIELDS_COUNT_MAX - 2];
@@ -2130,5 +2138,45 @@ mod tests {
             );
             assert!(formatted.len() <= super::LINE_LENGTH_MAX);
         }
+    }
+
+    #[test]
+    fn prune_events_format_auto_and_manual_at_info_within_limits() {
+        let auto = line(super::Event::Prune(crate::chain::PruneEvent {
+            mode: crate::chain::PruneTrigger::Auto,
+            prune_height: std::num::NonZeroU64::new(288).unwrap(),
+            size_on_disk_bytes: 576_716_800,
+        }));
+        assert_eq!(
+            auto,
+            "level=info event=prune mode=auto prune_height=288 size_on_disk_bytes=576716800\n"
+        );
+        assert!(auto.len() <= super::LINE_LENGTH_MAX);
+
+        let manual = line(super::Event::Prune(crate::chain::PruneEvent {
+            mode: crate::chain::PruneTrigger::Manual,
+            prune_height: std::num::NonZeroU64::new(500).unwrap(),
+            size_on_disk_bytes: 419_430_400,
+        }));
+        assert_eq!(
+            manual,
+            "level=info event=prune mode=manual prune_height=500 size_on_disk_bytes=419430400\n"
+        );
+        assert!(manual.len() <= super::LINE_LENGTH_MAX);
+
+        let max = line(super::Event::Prune(crate::chain::PruneEvent {
+            mode: crate::chain::PruneTrigger::Manual,
+            prune_height: std::num::NonZeroU64::MAX,
+            size_on_disk_bytes: u64::MAX,
+        }));
+        assert_eq!(
+            max,
+            format!(
+                "level=info event=prune mode=manual prune_height={} size_on_disk_bytes={}\n",
+                u64::MAX,
+                u64::MAX
+            )
+        );
+        assert!(max.len() <= super::LINE_LENGTH_MAX);
     }
 }

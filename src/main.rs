@@ -952,6 +952,7 @@ async fn run_opened(
             None => std::future::pending().await,
         }
     };
+    let mut prune_events = chain.watch_prune_events();
     let index_chain = chain.clone();
     let index_serve = async {
         match &mut index_runner {
@@ -995,6 +996,24 @@ async fn run_opened(
         node = node.with_p2p_listener(listener);
     }
     let done = {
+        let prune_serve = async {
+            loop {
+                match prune_events.recv().await {
+                    Ok(event) => {
+                        log(&elo::logging::Event::Prune(event))?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return std::future::pending().await;
+                    }
+                }
+            }
+        };
+        let zmq_and_prune_serve = async {
+            match either(zmq_serve, prune_serve).await {
+                Either::First(result) | Either::Second(result) => result,
+            }
+        };
         let (rpc_server, rpc_listener) = rpc.unzip();
         let stop_rpc = async {
             if let Some(server) = &rpc_server {
@@ -1034,7 +1053,7 @@ async fn run_opened(
             beside(
                 stop_rpc,
                 either(
-                    zmq_serve,
+                    zmq_and_prune_serve,
                     either(
                         index_serve,
                         either(rpc_serve.as_mut(), signals.unless(node.run(log))),
@@ -1095,7 +1114,12 @@ async fn run_opened(
             let shutdown =
                 node.shutdown_with_log(anchors_dir.as_deref(), |phase| stopping.enter(phase), log);
             match signals.during(stopping, shutdown).await {
-                Ok(()) => Ok(reason),
+                Ok(()) => {
+                    drain_prune_events(&mut prune_events, log).map_err(|error| {
+                        RunFailure::Shutdown(elo::node::ShutdownError::Stdout(error))
+                    })?;
+                    Ok(reason)
+                }
                 Err(error) => Err(RunFailure::Shutdown(error)),
             }
         }
@@ -1105,6 +1129,24 @@ async fn run_opened(
             Err(error)
         }
     }
+}
+
+fn drain_prune_events(
+    prune_events: &mut tokio::sync::broadcast::Receiver<elo::chain::PruneEvent>,
+    mut on_log: impl FnMut(&elo::logging::Event<'_>) -> Result<(), std::io::Error>,
+) -> Result<(), std::io::Error> {
+    const DRAIN_ITERATIONS_MAX: usize = elo::chain::PRUNE_EVENTS_CAPACITY + 1;
+    for _ in 0..DRAIN_ITERATIONS_MAX {
+        match prune_events.try_recv() {
+            Ok(event) => on_log(&elo::logging::Event::Prune(event))?,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    Ok(())
 }
 
 fn network_dir(options: &Options) -> Option<std::path::PathBuf> {
@@ -2826,18 +2868,23 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
     let storage = if let Some((datadir, source)) = datadir {
+        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
+        if prune_mode.is_enabled() {
+            if let Some(txindex_source) = txindex {
+                return Err(txindex_source
+                    .setting_error(elo::config::SettingError::IncompatibleWithPrune("txindex")));
+            }
+            if let Some(electrum_source) = electrumindex {
+                return Err(electrum_source.setting_error(
+                    elo::config::SettingError::IncompatibleWithPrune("electrumindex"),
+                ));
+            }
+        }
         if let Some(electrum_source) = electrumindex
             && txindex.is_none()
         {
             return Err(electrum_source
                 .setting_error(elo::config::SettingError::RequiresTxindex("electrumindex")));
-        }
-        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
-        if prune_mode.is_enabled()
-            && let Some(txindex_source) = txindex
-        {
-            return Err(txindex_source
-                .setting_error(elo::config::SettingError::IncompatibleWithPrune("txindex")));
         }
         Some((
             StorageOptions {
@@ -8295,6 +8342,75 @@ rpc-whitelist-default = true
                 elo::config::SettingError::IncompatibleWithPrune("txindex")
             ))
         );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("electrumindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "1",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("electrumindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--txindex",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("txindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "0",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresTxindex("electrumindex")
+            ))
+        );
+        let prune_electrum_conf = dir.join("prune-electrum.toml");
+        std::fs::write(
+            &prune_electrum_conf,
+            "datadir = '/tmp/elo'\nprune = 550\nelectrumindex = true\n",
+        )
+        .unwrap();
+        let prune_electrum_str = prune_electrum_conf.to_str().unwrap();
+        let conf_err = parse_options(&["--conf", prune_electrum_str, "mainnet"]).unwrap_err();
+        assert_eq!(
+            conf_err.to_string(),
+            format!("{prune_electrum_str}:3: 'electrumindex' cannot be used with 'prune'")
+        );
         assert!(
             parse_options(&[
                 "--no-conf",
@@ -8668,5 +8784,74 @@ no-rpc-auth = true
             }))
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drain_prune_events_logs_queued_handles_lag_and_propagates_io_errors() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(elo::chain::PRUNE_EVENTS_CAPACITY);
+        let first = elo::chain::PruneEvent {
+            mode: elo::chain::PruneTrigger::Auto,
+            prune_height: std::num::NonZeroU64::new(10).unwrap(),
+            size_on_disk_bytes: 1_024,
+        };
+        let second = elo::chain::PruneEvent {
+            mode: elo::chain::PruneTrigger::Manual,
+            prune_height: std::num::NonZeroU64::new(20).unwrap(),
+            size_on_disk_bytes: 512,
+        };
+        tx.send(first).unwrap();
+        tx.send(second).unwrap();
+
+        let mut logged = Vec::new();
+        super::drain_prune_events(&mut rx, |event| {
+            let mut buf = Vec::new();
+            event.write(&mut buf)?;
+            logged.push(String::from_utf8(buf).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            logged,
+            vec![
+                "level=info event=prune mode=auto prune_height=10 size_on_disk_bytes=1024\n",
+                "level=info event=prune mode=manual prune_height=20 size_on_disk_bytes=512\n",
+            ]
+        );
+
+        let overflow_count = elo::chain::PRUNE_EVENTS_CAPACITY + 3;
+        for height in 1..=overflow_count {
+            tx.send(elo::chain::PruneEvent {
+                mode: elo::chain::PruneTrigger::Auto,
+                prune_height: std::num::NonZeroU64::new(u64::try_from(height).unwrap()).unwrap(),
+                size_on_disk_bytes: 256,
+            })
+            .unwrap();
+        }
+        let mut drained = Vec::new();
+        super::drain_prune_events(&mut rx, |event| {
+            let mut buf = Vec::new();
+            event.write(&mut buf)?;
+            drained.push(String::from_utf8(buf).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drained.len(), elo::chain::PRUNE_EVENTS_CAPACITY);
+        assert_eq!(
+            drained.first().unwrap(),
+            "level=info event=prune mode=auto prune_height=4 size_on_disk_bytes=256\n"
+        );
+        assert_eq!(
+            drained.last().unwrap(),
+            &format!(
+                "level=info event=prune mode=auto prune_height={overflow_count} size_on_disk_bytes=256\n"
+            )
+        );
+
+        tx.send(first).unwrap();
+        let err = super::drain_prune_events(&mut rx, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

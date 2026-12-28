@@ -4,8 +4,11 @@ pub(crate) const CHAIN_COMMAND_CAPACITY: usize = 32;
 
 const DEFERRED_COMMANDS_MAX: usize = CHAIN_COMMAND_CAPACITY;
 
+pub const PRUNE_EVENTS_CAPACITY: usize = 16;
+
 const _: () = assert!(CHAIN_COMMAND_CAPACITY >= 1);
 const _: () = assert!(DEFERRED_COMMANDS_MAX >= 1);
+const _: () = assert!(PRUNE_EVENTS_CAPACITY >= 1);
 
 #[derive(Debug)]
 pub enum ChainThreadError {
@@ -725,6 +728,7 @@ pub struct ChainHandle {
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
     mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+    prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
 }
 
 #[derive(Debug)]
@@ -763,6 +767,8 @@ impl ChainOwner {
         let owner_announcements = announcements.clone();
         let mempool_wipes = crate::mempool_desk::mempool_wipes();
         let owner_wipes = mempool_wipes.clone();
+        let (prune_events, _) = tokio::sync::broadcast::channel(PRUNE_EVENTS_CAPACITY);
+        let owner_prune_events = prune_events.clone();
         let (compaction_tx, compaction_rx) = tokio::sync::watch::channel(CompactionState::Idle);
         let worker = crate::utxo_worker::UtxoWorker::spawn().map_err(ChainThreadError::Spawn)?;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
@@ -771,7 +777,15 @@ impl ChainOwner {
             .spawn(move || {
                 let desk =
                     crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
-                Owner::new(inner, desk, owner_wipes, worker, compaction_tx).run(cmd_rx);
+                Owner::new(
+                    inner,
+                    desk,
+                    owner_wipes,
+                    owner_prune_events,
+                    worker,
+                    compaction_tx,
+                )
+                .run(cmd_rx);
             })
             .map_err(ChainThreadError::Spawn)?;
         Ok(Self::with_handle(
@@ -784,6 +798,7 @@ impl ChainOwner {
             announcements,
             mempool_deltas,
             mempool_wipes,
+            prune_events,
             join,
         ))
     }
@@ -802,6 +817,7 @@ impl ChainOwner {
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
         mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
         mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+        prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
@@ -814,6 +830,7 @@ impl ChainOwner {
             announcements,
             mempool_deltas,
             mempool_wipes,
+            prune_events,
             peers: Default::default(),
             indexes: Default::default(),
             utxo_scans: Default::default(),
@@ -887,6 +904,8 @@ impl ChainOwner {
         let owner_announcements = announcements.clone();
         let mempool_wipes = crate::mempool_desk::mempool_wipes();
         let owner_wipes = mempool_wipes.clone();
+        let (prune_events, _) = tokio::sync::broadcast::channel(PRUNE_EVENTS_CAPACITY);
+        let owner_prune_events = prune_events.clone();
         let (compaction_tx, compaction_rx) = tokio::sync::watch::channel(CompactionState::Idle);
         let worker = crate::utxo_worker::UtxoWorker::spawn()
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
@@ -924,7 +943,15 @@ impl ChainOwner {
                             &mut inner,
                             owner_announcements,
                         );
-                        Owner::new(inner, desk, owner_wipes, worker, compaction_tx).run(cmd_rx);
+                        Owner::new(
+                            inner,
+                            desk,
+                            owner_wipes,
+                            owner_prune_events,
+                            worker,
+                            compaction_tx,
+                        )
+                        .run(cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -945,6 +972,7 @@ impl ChainOwner {
                     announcements,
                     mempool_deltas,
                     mempool_wipes,
+                    prune_events,
                     join,
                 ));
             }
@@ -2328,6 +2356,10 @@ impl ChainHandle {
         self.mempool_wipes.subscribe()
     }
 
+    pub fn watch_prune_events(&self) -> tokio::sync::broadcast::Receiver<crate::chain::PruneEvent> {
+        self.prune_events.subscribe()
+    }
+
     #[cfg(test)]
     pub(crate) fn announcements_sender(
         &self,
@@ -2715,6 +2747,7 @@ struct Owner {
     inner: crate::chain::ChainInner,
     desk: crate::mempool_desk::MempoolDesk,
     mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+    prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
     block_pool: crate::submission::BlockPool,
     worker: crate::utxo_worker::UtxoWorker,
     running_job: Option<tokio::sync::oneshot::Receiver<crate::chain::CompletedUtxoJob>>,
@@ -2732,6 +2765,7 @@ impl Owner {
         inner: crate::chain::ChainInner,
         desk: crate::mempool_desk::MempoolDesk,
         mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+        prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
         worker: crate::utxo_worker::UtxoWorker,
         compaction: tokio::sync::watch::Sender<CompactionState>,
     ) -> Owner {
@@ -2739,6 +2773,7 @@ impl Owner {
             inner,
             desk,
             mempool_wipes,
+            prune_events,
             block_pool: crate::submission::BlockPool::default(),
             worker,
             running_job: None,
@@ -2752,13 +2787,24 @@ impl Owner {
         }
     }
 
+    fn emit_prune(&self, event: crate::chain::PruneEvent) {
+        let _ = self.prune_events.send(event);
+    }
+
     fn run(mut self, mut commands: tokio::sync::mpsc::Receiver<ChainCommand>) {
         while self.stopped.is_none()
             && let Some(event) = self.next_event(&mut commands)
         {
             match event {
                 OwnerEvent::UtxoJobDone(completed) => {
-                    let finished = self.inner.finish_utxo_job(completed);
+                    let finished = match self.inner.finish_utxo_job(completed) {
+                        Ok(Some(pruned)) => {
+                            self.emit_prune(pruned);
+                            Ok(())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    };
                     self.advance_utxo_jobs(finished);
                 }
                 OwnerEvent::Command(command) if self.must_wait(&command) => {
@@ -2846,9 +2892,13 @@ impl Owner {
             Ok(None) => {
                 if self.auto_prune_pending {
                     self.auto_prune_pending = false;
-                    if let Err(error) = self.inner.maybe_auto_prune() {
-                        self.reply_failed(error);
-                        return;
+                    match self.inner.maybe_auto_prune() {
+                        Ok(Some(pruned)) => self.emit_prune(pruned),
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.reply_failed(error);
+                            return;
+                        }
                     }
                 }
                 self.set_compaction(CompactionState::Idle);
@@ -2991,7 +3041,15 @@ impl Owner {
                 height_or_timestamp,
                 reply,
             } => {
-                let _ = reply.send(inner.prune_blockchain(height_or_timestamp));
+                let result = match inner.prune_blockchain_with_event(height_or_timestamp) {
+                    Ok((height, Some(pruned))) => {
+                        self.emit_prune(pruned);
+                        Ok(height)
+                    }
+                    Ok((height, None)) => Ok(height),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
             }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();
@@ -3117,15 +3175,19 @@ impl Owner {
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
-                let prune_error = if self.running_job.is_none() {
-                    inner.maybe_auto_prune_without_publish().err()
+                let prune_result = if self.running_job.is_none() {
+                    inner
+                        .maybe_auto_prune_without_publish()
+                        .map(crate::chain::AutoPruneOutcome::event)
                 } else {
                     self.auto_prune_pending = true;
-                    None
+                    Ok(None)
                 };
                 inner.publish_snapshot();
-                if let Some(error) = prune_error {
-                    self.set_compaction(CompactionState::Failed(error));
+                match prune_result {
+                    Ok(Some(pruned)) => self.emit_prune(pruned),
+                    Ok(None) => {}
+                    Err(error) => self.set_compaction(CompactionState::Failed(error)),
                 }
                 let _ = reply.send(());
             }
@@ -6600,5 +6662,114 @@ mod tests {
             owner.shutdown().await.unwrap();
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_prune_events_emits_only_when_prune_height_advances() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let mut prev = genesis;
+        let total_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 10;
+        let mut blocks = Vec::with_capacity(total_blocks);
+        for height in 1..=total_blocks {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x00);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000_i64 >> (height / 150),
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: *coinbase.txid().as_byte_array(),
+                time: prev.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(prev.time) + 1_000;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            crate::chain::Chain::open_with_storage(regtest, Box::new(shared), clock).unwrap();
+        chain.set_segment_sectors_max_for_test(1);
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (index, block) in blocks.iter().enumerate() {
+            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+            let pos = chain.block_position(height).unwrap();
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap();
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.checkpoint_utxo_for_test().unwrap();
+        chain.set_prune_mode_for_test(crate::chain::PruneMode::Manual);
+
+        let chain = super::test_support::TestChain::from_chain(chain);
+        let mut rx = chain.handle.watch_prune_events();
+
+        let none_height = chain
+            .block_on(chain.handle.prune_blockchain(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(none_height, 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let pruned_height = chain
+            .block_on(chain.handle.prune_blockchain(6))
+            .unwrap()
+            .unwrap();
+        assert!(pruned_height > 0);
+        let snapshot = chain.handle.snapshot();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            crate::chain::PruneEvent {
+                mode: crate::chain::PruneTrigger::Manual,
+                prune_height: std::num::NonZeroU64::new(pruned_height).unwrap(),
+                size_on_disk_bytes: snapshot.size_on_disk(),
+            }
+        );
+
+        let same_height = chain
+            .block_on(chain.handle.prune_blockchain(pruned_height))
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_height, pruned_height);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
     }
 }
