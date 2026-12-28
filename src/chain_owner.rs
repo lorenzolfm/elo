@@ -2521,12 +2521,17 @@ fn open_chain_and_mempool<E>(
         script_pool,
         &mut |event| on_event(OpenEvent::Migration(event)),
     )?;
-    let loaded_fees = crate::fee_persist::load(dir, network)
-        .map_err(|error| OpenChainProgressError::Open(OpenChainError::FeeEstimates(error)))?;
-    let fee_outcome = loaded_fees.outcome();
-    if let crate::fee_persist::LoadResult::Loaded(saved) = loaded_fees {
-        mempool.restore_fee_estimator(saved, inner.connected_height());
-    }
+    let fee_outcome = match crate::fee_persist::load(dir, network)
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::FeeEstimates(error)))?
+    {
+        crate::fee_persist::LoadResult::Loaded(saved) => mempool
+            .restore_fee_estimator(saved, inner.connected_height())
+            .into(),
+        crate::fee_persist::LoadResult::Missing => crate::fee_persist::LoadOutcome::Missing,
+        crate::fee_persist::LoadResult::Corrupt(error) => {
+            crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Corrupt(error))
+        }
+    };
     let mempool_outcome = match crate::mempool_persist::load(dir, network)
         .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?
     {
@@ -3931,7 +3936,7 @@ mod tests {
     }
 
     #[test]
-    fn fee_estimates_load_outcome_reports_missing_loaded_corrupt_and_io_error() {
+    fn fee_estimates_load_outcome_reports_missing_empty_loaded_rollback_corrupt_and_io_error() {
         let dir = temp_dir("fee-estimates-open");
         let path = dir.join("fee_estimates.dat");
         let network = crate::chainparams::Network::Regtest;
@@ -3951,23 +3956,65 @@ mod tests {
                 handle.fee_estimates_load_outcome(),
                 crate::fee_persist::LoadOutcome::Missing
             );
-            let snapshot = handle.fee_estimator_snapshot().await.unwrap();
+            let empty_snapshot = handle.fee_estimator_snapshot().await.unwrap();
             owner.shutdown().await.unwrap();
 
-            crate::fee_persist::save(&dir, network, &snapshot).unwrap();
+            crate::fee_persist::save(&dir, network, &empty_snapshot).unwrap();
             let (owner, handle) = open().await.unwrap();
             assert_eq!(
                 handle.fee_estimates_load_outcome(),
-                crate::fee_persist::LoadOutcome::Loaded
+                crate::fee_persist::LoadOutcome::Empty
             );
-            assert_eq!(handle.fee_estimator_snapshot().await.unwrap(), snapshot);
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                empty_snapshot
+            );
+            owner.shutdown().await.unwrap();
+
+            let mut populated_at_zero = crate::fee_estimator::FeeEstimator::new();
+            let txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+            populated_at_zero.add(txid, 0, 25_000);
+            let populated_zero_snapshot = populated_at_zero.snapshot();
+            crate::fee_persist::save(&dir, network, &populated_zero_snapshot).unwrap();
+            let (owner, handle) = open().await.unwrap();
+            assert_eq!(
+                handle.fee_estimates_load_outcome(),
+                crate::fee_persist::LoadOutcome::Loaded(
+                    crate::fee_persist::ReloadReport::new(0, 0).unwrap()
+                )
+            );
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                populated_zero_snapshot
+            );
+            owner.shutdown().await.unwrap();
+
+            let mut ahead = crate::fee_estimator::FeeEstimator::new();
+            ahead.add(txid, 0, 25_000);
+            ahead.connect_block(1, std::iter::once(txid));
+            crate::fee_persist::save(&dir, network, &ahead.snapshot()).unwrap();
+            let (owner, handle) = open().await.unwrap();
+            assert_eq!(
+                handle.fee_estimates_load_outcome(),
+                crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Rollback)
+            );
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                empty_snapshot
+            );
             owner.shutdown().await.unwrap();
 
             std::fs::write(&path, b"corrupt-fee-estimates").unwrap();
             let (owner, handle) = open().await.unwrap();
             assert_eq!(
                 handle.fee_estimates_load_outcome(),
-                crate::fee_persist::LoadOutcome::Corrupt
+                crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::TooShort
+                ))
+            );
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                empty_snapshot
             );
             owner.shutdown().await.unwrap();
 
