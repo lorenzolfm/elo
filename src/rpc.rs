@@ -4418,6 +4418,9 @@ fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
         ReadIndexError::CommitInFlight => {
             RpcError::new(RPC_INTERNAL_ERROR, "Storage commit in flight")
         }
+        ReadIndexError::ElectrumIndexSyncing => {
+            RpcError::new(RPC_INTERNAL_ERROR, "Electrum index is syncing")
+        }
         ReadIndexError::BlockNotFound => {
             RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
         }
@@ -16219,5 +16222,12 @@ mod tests {
             txindex: false,
             electrumindex: true,
         });
+    }
+
+    #[test]
+    fn index_error_maps_electrum_index_syncing_to_internal_error() {
+        let error = super::index_error(crate::chain::ReadIndexError::ElectrumIndexSyncing);
+        assert_eq!(error.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(error.message, "Electrum index is syncing");
     }
 }

@@ -15264,11 +15264,35 @@ impl HeaderStore {
         self.key_index_meta::<ElectrumIndex>(height)
     }
 
+    #[cfg(test)]
     pub(crate) fn electrum_lookup_plan(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
         candidates_max: usize,
     ) -> Result<Option<StoredTxIndexLookupPlan>, CandidateLookupError> {
+        self.key_index_lookup_plan::<ElectrumIndex>(prefix, candidates_max)
+    }
+
+    pub(crate) fn electrum_lookup_plan_at(
+        &self,
+        prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
+        candidates_max: usize,
+        expected_height: usize,
+        expected_block_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<StoredTxIndexLookupPlan>, CandidateLookupError> {
+        let Some(txpos_tip) = self.txpos_tip() else {
+            return Ok(None);
+        };
+        let Some(electrum_tip) = self.electrum_tip() else {
+            return Ok(None);
+        };
+        if txpos_tip.height != expected_height
+            || txpos_tip.block_hash != expected_block_hash
+            || electrum_tip.height != expected_height
+            || electrum_tip.block_hash != expected_block_hash
+        {
+            return Ok(None);
+        }
         self.key_index_lookup_plan::<ElectrumIndex>(prefix, candidates_max)
     }
 
@@ -33549,6 +33573,180 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn electrum_lookup_plan_at_requires_matching_txpos_and_electrum_tips() {
+        const CANDIDATES_MAX: usize = crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX;
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(3);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 64).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let raw_block = [0x11u8; 128];
+        let raw_undo = [0x22u8; super::UNDO_RAW_SIZE_MIN as usize];
+        let block_records: Vec<super::BlockRecord<'_>> = (1..headers.len())
+            .map(|_| super::BlockRecord {
+                raw_block: &raw_block,
+                raw_undo: &raw_undo,
+                tx_count: 1,
+                out_count: 1,
+            })
+            .collect();
+        store.stage_blocks(&block_records).unwrap();
+        let prepared_blocks = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared_blocks, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+
+        let key0 = crate::txindex::TxidKey::from_script_pubkey(
+            &[0x51, 0x01],
+            crate::txindex::TxNum::new(0).unwrap(),
+        );
+        let key1 = crate::txindex::TxidKey::from_script_pubkey(
+            &[0x51, 0x02],
+            crate::txindex::TxNum::new(1).unwrap(),
+        );
+        let pos0 = crate::txindex::TxPos {
+            block_height: 0,
+            offset: 82,
+            len: 100,
+        };
+        let pos1 = crate::txindex::TxPos {
+            block_height: 1,
+            offset: 82,
+            len: 100,
+        };
+        let hash0 = headers[0].hash();
+        let hash1 = headers[1].hash();
+        let alt_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]);
+
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: *hash0.as_byte_array(),
+                positions: &[pos0],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .append_electrum(&[super::ElectrumBlockRecord {
+                block_hash: *hash0.as_byte_array(),
+                tx_count: 1,
+                keys: &[key0],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, alt_hash)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: *hash1.as_byte_array(),
+                positions: &[pos1],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .append_electrum(&[super::ElectrumBlockRecord {
+                block_hash: *alt_hash.as_byte_array(),
+                tx_count: 1,
+                keys: &[key1],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_none()
+        );
+
+        store.truncate_electrum_to(1).unwrap();
+        store
+            .append_electrum(&[super::ElectrumBlockRecord {
+                block_hash: *hash1.as_byte_array(),
+                tx_count: 1,
+                keys: &[key1],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_some()
+        );
+
+        store.truncate_txpos_to(1).unwrap();
+        store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: *alt_hash.as_byte_array(),
+                positions: &[pos1],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_none()
+        );
+
+        store.truncate_txpos_to(0).unwrap();
+        assert!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
