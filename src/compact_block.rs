@@ -358,6 +358,12 @@ impl CompactBlockManager {
         self.partials.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn recent_tx_count(&self) -> usize {
+        self.assert_invariants();
+        self.recent_txs.entries.len()
+    }
+
     pub(crate) fn next_wake(&self) -> Option<std::time::Instant> {
         self.assert_invariants();
         self.partials

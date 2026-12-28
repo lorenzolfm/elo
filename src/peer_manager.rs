@@ -82,12 +82,18 @@ impl PeerRole {
         matches!(self, Self::OutboundFull | Self::BlockRelayOnly)
     }
 
-    pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
+    pub(crate) const fn tx_relay_direction(self) -> Option<crate::tx_relay::PeerDirection> {
         match self {
-            Self::OutboundFull | Self::Manual => crate::tx_relay::Relay::Transactions,
-            Self::BlockRelayOnly | Self::Feeler | Self::Inbound => {
-                crate::tx_relay::Relay::BlocksOnly
-            }
+            Self::OutboundFull | Self::Manual => Some(crate::tx_relay::PeerDirection::Outbound),
+            Self::Inbound => Some(crate::tx_relay::PeerDirection::Inbound),
+            Self::BlockRelayOnly | Self::Feeler => None,
+        }
+    }
+
+    pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
+        match self.tx_relay_direction() {
+            Some(_) => crate::tx_relay::Relay::Transactions,
+            None => crate::tx_relay::Relay::BlocksOnly,
         }
     }
 }

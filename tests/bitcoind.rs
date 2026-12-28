@@ -8621,6 +8621,117 @@ fn compact_block_relay_negotiates_v2_and_reconstructs_block_with_mempool_txs() {
 }
 
 #[test]
+fn inbound_bitcoind_peer_receives_transaction_relayed_from_outbound_peer() {
+    let source = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1", "-txindex=1"]);
+    source.cli(&["generatetodescriptor", "101", WITNESS_OP_TRUE]);
+    let block_1_hash = source.cli(&["getblockhash", "1"]);
+    let block_1 = source.cli(&["getblock", block_1_hash.trim_end(), "1"]);
+    let coin = SpendableCoin {
+        txid_little_endian: decode_hex_32(&reverse_hex(array_string(&block_1, "tx", 0))),
+        vout: 0,
+        value: regtest_subsidy(1),
+        kind: SpendableKind::P2wsh,
+    };
+    let best = source.cli(&["getbestblockhash"]);
+    let best = best.trim_end();
+
+    let elo_datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-inbound-relay-{}-{}",
+            std::process::id(),
+            source.peer.port()
+        )),
+    );
+    std::fs::create_dir(&elo_datadir.0).unwrap();
+    let elo = Elo::start_with(&[
+        "--datadir",
+        elo_datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--bind",
+        "127.0.0.1:0",
+        "--peer",
+        &source.peer.to_string(),
+        "regtest",
+    ]);
+    let elo_rpc_port = rpc_address(&elo).port();
+    let elo_cli = |args: &[&str]| {
+        let output = cli_command(
+            &[
+                "-noconf",
+                "-regtest",
+                &format!("-datadir={}", elo_datadir.0.display()),
+                &format!("-rpcport={elo_rpc_port}"),
+            ],
+            args,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let sync_start = std::time::Instant::now();
+    while elo_cli(&["getbestblockhash"]).trim_end() != best {
+        assert!(
+            sync_start.elapsed() < SYNC_TIMEOUT,
+            "elo did not sync to source tip"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let net_info = elo_cli(&["getnetworkinfo"]);
+    let local_section = net_info
+        .split_once("\"localaddresses\"")
+        .expect("localaddresses field in getnetworkinfo")
+        .1;
+    let listen_ip = string_field(local_section, "address");
+    let listen_port = u64_field(local_section, "port");
+    let elo_p2p = format!("{listen_ip}:{listen_port}");
+
+    let inbound_peer = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1"]);
+    inbound_peer.cli(&["addnode", &elo_p2p, "onetry"]);
+
+    let connect_start = std::time::Instant::now();
+    loop {
+        let elo_peers = elo_cli(&["getpeerinfo"]);
+        let inbound_synced = inbound_peer.cli(&["getbestblockhash"]).trim_end() == best;
+        let has_relaying_inbound = elo_peers.split("\"id\":").skip(1).any(|entry| {
+            entry.contains("\"inbound\": true")
+                && entry.contains("\"connection_type\": \"inbound\"")
+                && entry.contains("\"relaytxes\": true")
+        });
+        if inbound_synced && has_relaying_inbound {
+            break;
+        }
+        assert!(
+            connect_start.elapsed() < SYNC_TIMEOUT,
+            "inbound bitcoind did not sync with relaytxes=true: {elo_peers}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let value = coin.value - 2_000;
+    let output = (value, OutputKind::Spendable(SpendableKind::P2wsh));
+    let (tx_hex, txid_le) = build_raw_tx(&[coin], &[output]);
+    let txid = bytes_to_display_hex(&txid_le);
+    source.cli(&["sendrawtransaction", &tx_hex]);
+
+    let relay_start = std::time::Instant::now();
+    loop {
+        let elo_mempool = elo_cli(&["getrawmempool"]);
+        let inbound_mempool = inbound_peer.cli(&["getrawmempool"]);
+        if elo_mempool.contains(&txid) && inbound_mempool.contains(&txid) {
+            break;
+        }
+        assert!(
+            relay_start.elapsed() < SYNC_TIMEOUT,
+            "tx {txid} did not relay to inbound peer; elo={elo_mempool} inbound={inbound_mempool}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn bitcoind_reconstructs_block_served_by_elo_via_cmpctblock_and_blocktxn() {
     let mut pair = RelayPair::start(2);
 
