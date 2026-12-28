@@ -3,7 +3,7 @@ use crate::utxo_forest::PrefetchSource;
 
 pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
 
-const BLOCK_SUBSIDY_INITIAL: i64 = 50 * crate::transaction::COIN;
+pub(crate) const BLOCK_SUBSIDY_INITIAL: i64 = 50 * crate::transaction::COIN;
 
 const SUBSIDY_HALVINGS_MAX: u32 = 64;
 

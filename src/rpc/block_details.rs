@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::json::{Value, hex_lower};
 
-const UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
+pub(super) const UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransactionDetails {
@@ -293,7 +293,10 @@ pub(super) fn mempool_transaction_json(
     transaction_fields(&hashed, &raw, &mut coins, network, details).map(Value::Object)
 }
 
-fn check_tx_count(status: crate::chain::HeaderStatus, count: usize) -> Result<(), &'static str> {
+pub(super) fn check_tx_count(
+    status: crate::chain::HeaderStatus,
+    count: usize,
+) -> Result<(), &'static str> {
     assert!(count > 0);
     if let crate::chain::HeaderStatus::Connected {
         tx_count: Some(tx_count),

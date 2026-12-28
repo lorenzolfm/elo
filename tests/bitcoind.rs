@@ -6766,6 +6766,34 @@ fn rest_and_getblock_replies_match_bitcoind_for_every_endpoint_format_and_error(
             assert_eq!(ours, bitcoind.cli(&command), "{command:?}");
         }
     }
+    let quoted_genesis = format!("\"{genesis}\"");
+    let quoted_zoo = format!("\"{zoo}\"");
+    let quoted_spending = format!("\"{spending}\"");
+    for command in [
+        vec!["getblockstats", "0"],
+        vec!["getblockstats", "103"],
+        vec!["getblockstats", "104"],
+        vec!["getblockstats", &quoted_genesis],
+        vec!["getblockstats", &quoted_zoo],
+        vec!["getblockstats", &quoted_spending],
+        vec![
+            "getblockstats",
+            "104",
+            r#"["txs","totalfee","utxo_size_inc_actual"]"#,
+        ],
+    ] {
+        let output = cli_command(
+            &[
+                "-regtest",
+                &format!("-datadir={}", datadir.0.display()),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            &command,
+        );
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        let ours = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(ours, bitcoind.cli(&command), "{command:?}");
+    }
     let hex = bitcoind.cli(&["getblock", &zoo, "0"]);
     assert_eq!(hex_bytes(&raw), hex.trim_end());
     let block_size = raw.len();

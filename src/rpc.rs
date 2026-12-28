@@ -7,6 +7,7 @@ use crate::serialize::Decode;
 
 mod auth;
 pub(crate) mod block_details;
+mod block_stats;
 mod mempool;
 mod mining;
 mod peer_control;
@@ -159,6 +160,7 @@ enum RpcMethod {
     GetBlockFilter,
     GetBlockHash,
     GetBlockHeader,
+    GetBlockStats,
     GetChainStates,
     GetChainTips,
     GetDifficulty,
@@ -492,6 +494,7 @@ impl RpcMethod {
         RpcMethod::GetBlockFilter,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
+        RpcMethod::GetBlockStats,
         RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
@@ -777,6 +780,7 @@ For verbose = true:
 }",
                 ),
             },
+            RpcMethod::GetBlockStats => block_stats::GET_BLOCK_STATS_HELP,
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getchaintips",
@@ -2799,6 +2803,7 @@ impl Server {
             RpcMethod::GetBlockFilter => return self.get_block_filter(params, target).await,
             RpcMethod::GetBlockHash => self.get_block_hash(params).await?,
             RpcMethod::GetBlockHeader => self.get_block_header(params).await?,
+            RpcMethod::GetBlockStats => return self.get_block_stats(params, target).await,
             RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 self.get_blockchain_info()
@@ -2947,6 +2952,29 @@ impl Server {
         self.with_block_in_slot(hash, read_slot, execute).await
     }
 
+    async fn with_block_by_height(
+        &self,
+        height: usize,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
+        let read_slot = self.block_read_slot().await;
+        let plan = self
+            .chain
+            .block_read_plan_by_height(height)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(|error| match error {
+                crate::chain::ReadStoredBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range")
+                }
+                other => read_stored_block_error(other),
+            })?;
+        assert_eq!(plan.info().height, height);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
     async fn with_block_in_slot(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -2961,6 +2989,17 @@ impl Server {
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
+        assert_eq!(plan.info().hash, hash);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
+    async fn run_block_plan(
+        plan: crate::chain::BlockReadPlan,
+        read_slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
         tokio::task::spawn_blocking(move || {
             let _read_slot = read_slot;
             execute(plan)

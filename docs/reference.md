@@ -775,6 +775,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
+| `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. |
 | `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
@@ -866,6 +867,10 @@ the undo data of a block is more than 4 MiB, both get error `-1`, which Bitcoin 
 Blocks that spend only standard outputs stay below the limit, and verbosity 0 and 1 always serve
 the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
 `prevout`.
+
+`getblockstats` computes per-block statistics on demand from the stored block and undo data. Blocks
+other than genesis require `--datadir`, and the same 4 MiB undo data limit applies (returning error
+`-1`, which Bitcoin Core does not do).
 
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
