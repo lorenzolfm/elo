@@ -802,7 +802,7 @@ progress continue. Send the request again later.
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
-| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". |
+| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". Requests with longpollid are not available in a batch. |
 | `Mining` | `getmininginfo` | Returns a json object containing mining-related information. |
 | `Mining` | `getnetworkhashps ( nblocks height )` | Returns the estimated network hashes per second based on the last n blocks. |
 | `Mining` | `getprioritisedtransactions` | Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool. |
@@ -1010,7 +1010,8 @@ must pass `{"rules": ["segwit"]}` when SegWit is active. On non-regtest networks
 `-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
 set to the value returned by a previous template, the request uses one of the 16 slots in the
 [wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
-timeout) until a new tip connects or the mempool changes. With `mode` set to `"proposal"` and `data`
+timeout) until a new tip connects or the mempool changes. A `getblocktemplate` template request
+with `longpollid` in a batch gets error `-32600`. With `mode` set to `"proposal"` and `data`
 set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
 work) without connecting it and returns `null` when valid or a reject reason string otherwise.
 
