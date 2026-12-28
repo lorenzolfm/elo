@@ -3612,6 +3612,175 @@ impl ChainInner {
         self.active_index_height(tip.height, tip.block_hash)
     }
 
+    fn active_filter_height(&self, store: &crate::storage::HeaderStore) -> Option<usize> {
+        let tip = store.filter_tip()?;
+        let height = self.active_index_height(tip.height, tip.block_hash)?;
+        assert!(height < store.filter_count());
+        Some(height)
+    }
+
+    fn resolve_filter_range(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+        max_count: usize,
+    ) -> Result<Option<(usize, usize)>, FilterRangeError> {
+        assert!(max_count >= 1);
+        let Some(stop_height) = self.header_height(stop_hash) else {
+            return Ok(None);
+        };
+        if stop_height > self.connected_height() {
+            return Ok(None);
+        }
+        let start = usize::try_from(start_height).expect("start height fits in usize");
+        if start > stop_height {
+            return Err(FilterRangeError::StartAfterStop {
+                start_height,
+                stop_height: u32::try_from(stop_height).expect("stop height fits in u32"),
+            });
+        }
+        let count = (stop_height - start)
+            .checked_add(1)
+            .expect("filter range count fits in usize");
+        if count > max_count {
+            return Err(FilterRangeError::TooMany { count });
+        }
+        assert!(start <= stop_height);
+        assert!(count <= max_count);
+        Ok(Some((start, stop_height)))
+    }
+
+    pub(crate) fn filter_read_plans_range(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<FilterRangeReadPlan>, FilterRangeError> {
+        let Some((start, stop_height)) = self.resolve_filter_range(
+            start_height,
+            stop_hash,
+            crate::p2p_bounds::CFILTERS_COUNT_MAX,
+        )?
+        else {
+            return Ok(None);
+        };
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
+        let store = lock_header_store(store);
+        let Some(filter_height) = self.active_filter_height(&store) else {
+            return Ok(None);
+        };
+        if stop_height > filter_height {
+            return Ok(None);
+        }
+        let epoch = store.filter_read_epoch();
+        let count = (stop_height - start) + 1;
+        assert!(count >= 1);
+        assert!(crate::p2p_bounds::check_cfilters_count(count).is_ok());
+        let mut plans = Vec::with_capacity(count);
+        for height in start..=stop_height {
+            plans.push(FilterReadPlan {
+                height,
+                expected_hash: self.header_at(height).hash(),
+                epoch,
+                plan: store.filter_read_plan(height),
+            });
+        }
+        assert_eq!(plans.len(), count);
+        Ok(Some(FilterRangeReadPlan { plans }))
+    }
+
+    pub(crate) fn filter_headers_read_plan(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<FilterHeadersReadPlan>, FilterRangeError> {
+        let Some((start, stop_height)) = self.resolve_filter_range(
+            start_height,
+            stop_hash,
+            crate::p2p_bounds::CFHEADERS_COUNT_MAX,
+        )?
+        else {
+            return Ok(None);
+        };
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
+        let store = lock_header_store(store);
+        let Some(filter_height) = self.active_filter_height(&store) else {
+            return Ok(None);
+        };
+        if stop_height > filter_height {
+            return Ok(None);
+        }
+        let epoch = store.filter_read_epoch();
+        let prev_plan = (start > 0).then(|| {
+            let prev_height = start - 1;
+            FilterMetaReadPlan {
+                height: prev_height,
+                expected_hash: self.header_at(prev_height).hash(),
+                plan: store.filter_meta_read_plan(prev_height),
+            }
+        });
+        let count = (stop_height - start) + 1;
+        assert!(count >= 1);
+        assert!(crate::p2p_bounds::check_cfheaders_count(count).is_ok());
+        let mut plans = Vec::with_capacity(count);
+        for height in start..=stop_height {
+            plans.push(FilterMetaReadPlan {
+                height,
+                expected_hash: self.header_at(height).hash(),
+                plan: store.filter_meta_read_plan(height),
+            });
+        }
+        assert_eq!(plans.len(), count);
+        Ok(Some(FilterHeadersReadPlan {
+            epoch,
+            prev_plan,
+            plans,
+        }))
+    }
+
+    pub(crate) fn filter_checkpoints_read_plan(
+        &self,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<FilterCheckpointsReadPlan> {
+        let stop_height = self.header_height(stop_hash)?;
+        if stop_height > self.connected_height() {
+            return None;
+        }
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let store = lock_header_store(store);
+        let filter_height = self.active_filter_height(&store)?;
+        if stop_height > filter_height {
+            return None;
+        }
+        let epoch = store.filter_read_epoch();
+        let count = stop_height / crate::p2p_bounds::CFCHECKPT_INTERVAL;
+        assert!(count * crate::p2p_bounds::CFCHECKPT_INTERVAL <= stop_height);
+        assert!(
+            stop_height - count * crate::p2p_bounds::CFCHECKPT_INTERVAL
+                < crate::p2p_bounds::CFCHECKPT_INTERVAL
+        );
+        if crate::p2p_bounds::check_cfcheckpt_count(count).is_err() {
+            return None;
+        }
+        let mut plans = Vec::with_capacity(count);
+        for index in 1..=count {
+            let height = index * crate::p2p_bounds::CFCHECKPT_INTERVAL;
+            assert!(height <= stop_height);
+            plans.push(FilterMetaReadPlan {
+                height,
+                expected_hash: self.header_at(height).hash(),
+                plan: store.filter_meta_read_plan(height),
+            });
+        }
+        assert_eq!(plans.len(), count);
+        Some(FilterCheckpointsReadPlan { epoch, plans })
+    }
+
     #[cfg(test)]
     pub(crate) fn read_block_filter(
         &self,
@@ -7868,10 +8037,25 @@ impl FilterReadPlan {
         self.epoch
     }
 
+    pub(crate) fn expected_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.expected_hash
+    }
+
     pub(crate) fn read(
         &self,
     ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
-        let data = match self.plan.read(*self.expected_hash.as_byte_array()) {
+        let mut cache = crate::storage::StoredFilterMetaSectorCache::default();
+        self.read_cached(&mut cache)
+    }
+
+    pub(crate) fn read_cached(
+        &self,
+        cache: &mut crate::storage::StoredFilterMetaSectorCache,
+    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
+        let data = match self
+            .plan
+            .read_cached(*self.expected_hash.as_byte_array(), cache)
+        {
             Ok(Some(data)) => data,
             Ok(None) => return Ok(None),
             Err(crate::storage::StoredFilterReadError::Io(error)) => {
@@ -7900,6 +8084,143 @@ impl FilterReadPlan {
             filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(data.filter_header),
             bytes: data.bytes,
         }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterRangeError {
+    StartAfterStop { start_height: u32, stop_height: u32 },
+    TooMany { count: usize },
+}
+
+#[derive(Debug)]
+pub(crate) struct FilterRangeReadPlan {
+    plans: Vec<FilterReadPlan>,
+}
+
+impl FilterRangeReadPlan {
+    pub(crate) fn into_plans(self) -> Vec<FilterReadPlan> {
+        assert!(!self.plans.is_empty());
+        assert!(crate::p2p_bounds::check_cfilters_count(self.plans.len()).is_ok());
+        self.plans
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FilterMetaHashes {
+    filter_hash: bitcoin_hashes::sha256d::Hash,
+    filter_header: bitcoin_hashes::sha256d::Hash,
+}
+
+#[derive(Debug)]
+struct FilterMetaReadPlan {
+    height: usize,
+    expected_hash: bitcoin_hashes::sha256d::Hash,
+    plan: crate::storage::StoredFilterMetaReadPlan,
+}
+
+impl FilterMetaReadPlan {
+    fn read(
+        &self,
+        cache: &mut crate::storage::StoredFilterMetaSectorCache,
+    ) -> Result<Option<FilterMetaHashes>, crate::index::IndexError> {
+        let meta = match self
+            .plan
+            .read_cached(*self.expected_hash.as_byte_array(), cache)
+        {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(None),
+            Err(crate::storage::StoredFilterMetaReadError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::StoredFilterMetaReadError::CorruptMeta) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilterMeta {
+                        height: self.height,
+                    },
+                ));
+            }
+        };
+        Ok(Some(FilterMetaHashes {
+            filter_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_hash),
+            filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_header),
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilterHeadersResult {
+    pub(crate) previous_filter_header: bitcoin_hashes::sha256d::Hash,
+    pub(crate) filter_hashes: Vec<bitcoin_hashes::sha256d::Hash>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FilterHeadersReadPlan {
+    epoch: crate::storage::FilterReadEpoch,
+    prev_plan: Option<FilterMetaReadPlan>,
+    plans: Vec<FilterMetaReadPlan>,
+}
+
+impl FilterHeadersReadPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn read(&self) -> Result<Option<FilterHeadersResult>, crate::index::IndexError> {
+        assert!(!self.plans.is_empty());
+        assert!(crate::p2p_bounds::check_cfheaders_count(self.plans.len()).is_ok());
+        let mut cache = crate::storage::StoredFilterMetaSectorCache::default();
+        let previous_filter_header = match &self.prev_plan {
+            None => crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+            Some(prev) => {
+                let Some(meta) = prev.read(&mut cache)? else {
+                    return Ok(None);
+                };
+                meta.filter_header
+            }
+        };
+        let mut filter_hashes = Vec::with_capacity(self.plans.len());
+        for plan in &self.plans {
+            let Some(meta) = plan.read(&mut cache)? else {
+                return Ok(None);
+            };
+            filter_hashes.push(meta.filter_hash);
+        }
+        assert_eq!(filter_hashes.len(), self.plans.len());
+        Ok(Some(FilterHeadersResult {
+            previous_filter_header,
+            filter_hashes,
+        }))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FilterCheckpointsReadPlan {
+    epoch: crate::storage::FilterReadEpoch,
+    plans: Vec<FilterMetaReadPlan>,
+}
+
+impl FilterCheckpointsReadPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn read(
+        &self,
+    ) -> Result<Option<Vec<bitcoin_hashes::sha256d::Hash>>, crate::index::IndexError> {
+        assert!(crate::p2p_bounds::check_cfcheckpt_count(self.plans.len()).is_ok());
+        let mut cache = crate::storage::StoredFilterMetaSectorCache::default();
+        let mut filter_headers = Vec::with_capacity(self.plans.len());
+        for plan in &self.plans {
+            let Some(meta) = plan.read(&mut cache)? else {
+                return Ok(None);
+            };
+            filter_headers.push(meta.filter_header);
+        }
+        assert_eq!(filter_headers.len(), self.plans.len());
+        Ok(Some(filter_headers))
     }
 }
 

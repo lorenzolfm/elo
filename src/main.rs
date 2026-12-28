@@ -766,6 +766,13 @@ async fn run_opened(
         } else {
             elo::net::ServiceFlags::NONE
         };
+        if options
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.blockfilterindex)
+        {
+            services = services.with(elo::net::ServiceFlags::COMPACT_FILTERS);
+        }
         if options.transport != elo::net::Transport::V1Only {
             services = services.with(elo::net::ServiceFlags::P2P_V2);
         }

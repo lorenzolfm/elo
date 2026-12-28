@@ -129,8 +129,9 @@ Inbound P2P connections are off by default unless `--listen` or `--bind` is set 
 is not set). When listening with available inbound slots within `--maxconnections` (default `135`),
 elo accepts incoming connections, rejects banned, discouraged, or duplicate addresses, and evicts
 an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
-unless `--v1` is set, and with unpruned persistent storage (`--datadir` without `--prune`) also
-advertises `NODE_NETWORK` and `NODE_WITNESS`. Inbound peers appear with `role="inbound"` in metrics
+unless `--v1` is set, with unpruned persistent storage (`--datadir` without `--prune`) also
+advertises `NODE_NETWORK` and `NODE_WITNESS`, and with `--blockfilterindex` also advertises
+`NODE_COMPACT_FILTERS`. Inbound peers appear with `role="inbound"` in metrics
 and `role=inbound` in logs.
 
 ## CLI
@@ -579,7 +580,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
