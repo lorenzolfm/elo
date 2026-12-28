@@ -17,6 +17,12 @@ const RADIANS = Math.PI / 180;
 const CAMERA = 2.1;
 const CHAIN_RISE = 0.33;
 const CAPTION_GAP = 0.005;
+const LINK_REACH = BEND + WIRE;
+const STATUS_GAP = 12;
+const STATUS_R_MIN = 0.022;
+const STATUS_PARK_MARGIN = 0.25;
+const KEYLINE_PORTRAIT = 2.4;
+const KEYLINE_WIDE = 4;
 const FOCUS_GAP = 40;
 const LOWEST = -1.06;
 const DEPTH = 0;
@@ -73,9 +79,9 @@ const wide = {
     { at: 1, x: 0.62, y: 0, r: 0.048, tilt: 0, roll: 0, twist: 890, pull: 188 },
   ],
   status: [
-    { at: 0, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 930, pull: 209 },
-    { at: 0.6, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 955, pull: 214.4 },
-    { at: 1, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 960, pull: 215 },
+    { at: 0, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 930, pull: 209, between: 1 },
+    { at: 0.6, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 955, pull: 214.4, between: 1 },
+    { at: 1, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 960, pull: 215, between: 1 },
   ],
   install: [
     { at: 0, x: 0.68, y: 0.05, r: 0.078, tilt: 0, roll: 6, twist: 1025, pull: 230.4 },
@@ -402,6 +408,7 @@ const light = unit([-0.55, 0.62, 0.62]);
 const rest = [0, 0, 0, 1];
 
 let forge = null;
+let observer = null;
 let layout = null;
 let here = null;
 let pending = 0;
@@ -429,6 +436,8 @@ const wear = (look) => {
 
 const goStill = () => {
   if (!forge) return;
+  observer?.disconnect();
+  observer = null;
   forge = null;
   fence = null;
   wear("still");
@@ -469,6 +478,19 @@ const captionEnd = () => {
   return Math.max(...[...steps.querySelectorAll("dd")].map((line) => steps.offsetTop + line.offsetTop + line.offsetHeight));
 };
 
+const keylineWidth = (portrait) => (portrait ? KEYLINE_PORTRAIT : KEYLINE_WIDE);
+
+const statusBand = () => {
+  const stage = document.querySelector("#status .stage");
+  const built = stage.querySelector(".built");
+  const unbuilt = stage.querySelector(".unbuilt");
+  return {
+    top: built.offsetTop + built.offsetHeight,
+    bottom: unbuilt.offsetTop,
+    overflows: stage.scrollHeight > stage.clientHeight + 1,
+  };
+};
+
 const measure = () => {
   const height = innerHeight;
   const portrait = innerWidth < height * 0.86 || innerWidth < 760;
@@ -482,7 +504,26 @@ const measure = () => {
     (wide[id] || []).map((key) => ({ ...key, ...(portrait ? tall[id] : {}), ...(height < 720 ? (portrait ? lowTall : low)[id] : {}), scroll: top + key.at * length })),
   );
   const clearance = 1 - 2 * (captionEnd() / height + CHAIN_RISE + CAPTION_GAP);
-  for (const key of keys) if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
+  const canvasHeight = canvas.clientHeight || height;
+  const band = statusBand();
+  const swell = keylineWidth(portrait) / height;
+  const availHalf = (band.bottom - band.top) / 2 - STATUS_GAP;
+  const availFrac = availHalf > 0 ? availHalf / canvasHeight : 0;
+  const maxReach = availFrac > 0 ? (availFrac * CAMERA) / Math.hypot(CAMERA, availFrac) : 0;
+  const maxStatusR = maxReach > swell ? (maxReach - swell) / LINK_REACH : 0;
+  for (const key of keys) {
+    if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
+    if (key.between) {
+      if (!band.overflows && maxStatusR >= STATUS_R_MIN) {
+        key.r = Math.min(key.r, maxStatusR);
+        key.y = 1 - (band.top + band.bottom) / canvasHeight;
+      } else {
+        const reach = LINK_REACH * key.r + swell;
+        const halfFrac = reach < CAMERA ? (reach * CAMERA) / Math.sqrt(CAMERA * CAMERA - reach * reach) : 1;
+        key.y = 1 + 2 * halfFrac + STATUS_PARK_MARGIN;
+      }
+    }
+  }
   const rider = keys.at(-1);
   if (rider.ride) rider.y += (2 * (rider.scroll - keys.at(-2).scroll)) / height;
   const marks = spans.flatMap(({ element, top, length }) =>
@@ -747,7 +788,7 @@ const draw = () => {
     edges: [edge(visible[0]), edge(visible[1])],
     ghosts: visible.map(({ id }) => (id === "headers" ? 1 : id === "status" ? 2 : 0)),
     proof: mix(-0.02, 1.02, ramp(headers, 0.52, 0.86)) * canvas.height,
-    line: layout.portrait ? 2.4 : 4,
+    line: keylineWidth(layout.portrait),
     breaking: broken > 0 && scroll < layout.spans.find(({ id }) => id === "plug").top,
     fly: broken < 0.3 ? 0 : (broken - 0.3) / 0.45,
     close: ramp(broken, 0.5, 0.64),
@@ -770,9 +811,10 @@ const draw = () => {
   gl.depthMask(true);
   gl.clear(gl.DEPTH_BUFFER_BIT);
 
+  const statusTop = layout.spans.find(({ id }) => id === "status").top;
   const twin = progressOf("code", scroll);
-  const apart = ramp(twin, 0.42, 0.6);
-  if (apart > 0 && scroll < layout.spans.find(({ id }) => id === "status").top + height * 0.05) {
+  const apart = ramp(twin, 0.42, 0.6) * (1 - ramp(scroll, statusTop - height * 0.75, statusTop - height * 0.26));
+  if (apart > 0) {
     const gap = apart * (layout.portrait ? 0 : 0.19);
     const lift = apart * (layout.portrait ? 0.17 : 0);
     drawChain({ ...pose, y: pose.y + lift }, state, -gap);
@@ -831,6 +873,10 @@ const begin = () => {
   addEventListener("scroll", request, { passive: true, capture: true });
   addEventListener("resize", remeasure);
   document.fonts.ready.then(remeasure);
+  if (typeof ResizeObserver === "function") {
+    observer = new ResizeObserver(remeasure);
+    document.querySelectorAll("#status .stage, #status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
+  }
   canvas.addEventListener("webglcontextlost", goStill);
 };
 
