@@ -907,23 +907,61 @@ fn dump_error(error: crate::chain_owner::DumpTxOutSetCallError) -> super::RpcErr
     }
 }
 
-fn snapshot_network_names(
+struct LoadErrorNetworkMismatch {
     expected: crate::chainparams::Network,
     found: crate::chainparams::Network,
-) -> (&'static str, &'static str) {
-    let expected_name = expected.rpc_chain_name();
-    let found_name = found.rpc_chain_name();
-    if expected_name == found_name {
-        (expected.dir_name(), found.dir_name())
-    } else {
-        (expected_name, found_name)
-    }
 }
 
-fn load_error(
+fn load_error_network_names(mismatch: LoadErrorNetworkMismatch) -> (&'static str, &'static str) {
+    assert_ne!(mismatch.expected, mismatch.found);
+    let expected_name = mismatch.expected.rpc_chain_name();
+    let found_name = mismatch.found.rpc_chain_name();
+    let names = if expected_name == found_name {
+        (mismatch.expected.dir_name(), mismatch.found.dir_name())
+    } else {
+        (expected_name, found_name)
+    };
+    assert!(!names.0.is_empty());
+    assert!(!names.1.is_empty());
+    if mismatch.expected.magic() != mismatch.found.magic() {
+        assert_ne!(names.0, names.1);
+    }
+    names
+}
+
+fn load_error_unknown_snapshot_block(
     network: crate::chainparams::Network,
-    error: crate::chain::LoadSnapshotError,
-) -> super::RpcError {
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> String {
+    use std::fmt::Write;
+
+    assert!(
+        network
+            .assumeutxo_for_height(height)
+            .is_none_or(|data| data.block_hash != *hash.as_byte_array())
+    );
+    let mut message = format!(
+        "Assumeutxo parameters are not known for snapshot block {} at height {height}. ",
+        crate::chain::hash_display(hash)
+    );
+    let supported = network.assumeutxo_data();
+    if supported.is_empty() {
+        message.push_str("No assumeutxo heights are supported on this network");
+    } else {
+        message.push_str("Supported heights: ");
+        for (index, entry) in supported.iter().enumerate() {
+            assert!(entry.height > 0);
+            if index > 0 {
+                message.push_str(", ");
+            }
+            write!(&mut message, "{}", entry.height).expect("String formatting is infallible");
+        }
+    }
+    message
+}
+
+fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
     use crate::chain::LoadSnapshotError;
     match error {
         LoadSnapshotError::SnapshotAlreadyActive => super::RpcError::new(
@@ -942,7 +980,8 @@ fn load_error(
             format!("Unable to parse UTXO snapshot: {error}"),
         ),
         LoadSnapshotError::NetworkMismatch { expected, found } => {
-            let (expected_name, found_name) = snapshot_network_names(expected, found);
+            let (expected_name, found_name) =
+                load_error_network_names(LoadErrorNetworkMismatch { expected, found });
             super::RpcError::new(
                 super::RPC_INVALID_PARAMETER,
                 format!(
@@ -966,25 +1005,14 @@ fn load_error(
                 "Snapshot height {snapshot_height} is not ahead of current chain tip height {connected_height}"
             ),
         ),
-        LoadSnapshotError::UnknownSnapshotBlock { height, hash } => {
-            let supported = network.assumeutxo_data();
-            let details = if supported.is_empty() {
-                String::from("No assumeutxo heights are supported on this network")
-            } else {
-                let heights: Vec<String> = supported
-                    .iter()
-                    .map(|entry| entry.height.to_string())
-                    .collect();
-                format!("Supported heights: {}", heights.join(", "))
-            };
-            super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                format!(
-                    "Assumeutxo parameters are not known for snapshot block {} at height {height}. {details}",
-                    crate::chain::hash_display(hash)
-                ),
-            )
-        }
+        LoadSnapshotError::UnknownSnapshotBlock {
+            network,
+            height,
+            hash,
+        } => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            load_error_unknown_snapshot_block(network, height, hash),
+        ),
         LoadSnapshotError::CoinHeightExceedsSnapshot {
             coin_height,
             snapshot_height,
@@ -1213,13 +1241,12 @@ impl super::Server {
         let parsed =
             resolve_snapshot_request(load_tx_out_set_params(params, self.snapshot_dir.as_deref()))
                 .await;
-        let network = self.chain.network();
         self.answer_utxo_wait(
             parsed,
             reply,
             |path| self.chain.load_tx_out_set(path.into_path_buf()),
             load_info_json,
-            move |error| load_error(network, error),
+            load_error,
         )
         .await
     }
@@ -2395,17 +2422,15 @@ mod tests {
             (Network::Mainnet, Network::Signet, "main", "signet"),
             (Network::Testnet4, Network::Regtest, "testnet4", "regtest"),
             (Network::Mainnet, custom_a, "main", "signet"),
+            (custom_a, Network::Mainnet, "signet", "main"),
             (Network::Signet, custom_a, "signet", custom_a_dir),
             (custom_a, Network::Signet, custom_a_dir, "signet"),
             (custom_a, custom_b, custom_a_dir, custom_b_dir),
         ] {
-            let err = super::load_error(
-                expected,
-                LoadSnapshotError::NetworkMismatch { expected, found },
-            );
-            assert_eq!(err.code, super::super::RPC_INVALID_PARAMETER);
+            let error = super::load_error(LoadSnapshotError::NetworkMismatch { expected, found });
+            assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
             assert_eq!(
-                err.message,
+                error.message,
                 format!(
                     "Snapshot network magic mismatch: expected {expected_label}, found {found_label}"
                 )
@@ -2422,28 +2447,32 @@ mod tests {
         let display = crate::chain::hash_display(hash);
         let custom_signet = SignetConfig::from_hex("53").unwrap().into_network();
 
-        for (network, expected_suffix) in [
-            (Network::Mainnet, "Supported heights: 840000"),
-            (Network::Signet, "Supported heights: 160000"),
-            (Network::Regtest, "Supported heights: 10, 110"),
+        for (network, height, expected_suffix) in [
+            (Network::Mainnet, 42, "Supported heights: 840000"),
+            (Network::Signet, 42, "Supported heights: 160000"),
+            (Network::Regtest, 42, "Supported heights: 10, 110"),
+            (Network::Regtest, 10, "Supported heights: 10, 110"),
             (
                 Network::Testnet4,
+                42,
                 "No assumeutxo heights are supported on this network",
             ),
             (
                 custom_signet,
+                42,
                 "No assumeutxo heights are supported on this network",
             ),
         ] {
-            let err = super::load_error(
+            let error = super::load_error(LoadSnapshotError::UnknownSnapshotBlock {
                 network,
-                LoadSnapshotError::UnknownSnapshotBlock { height: 42, hash },
-            );
-            assert_eq!(err.code, super::super::RPC_INVALID_PARAMETER);
+                height,
+                hash,
+            });
+            assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
             assert_eq!(
-                err.message,
+                error.message,
                 format!(
-                    "Assumeutxo parameters are not known for snapshot block {display} at height 42. {expected_suffix}"
+                    "Assumeutxo parameters are not known for snapshot block {display} at height {height}. {expected_suffix}"
                 )
             );
         }

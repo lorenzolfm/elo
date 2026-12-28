@@ -357,6 +357,7 @@ pub(crate) enum LoadSnapshotError {
         connected_height: usize,
     },
     UnknownSnapshotBlock {
+        network: crate::chainparams::Network,
         height: usize,
         hash: bitcoin_hashes::sha256d::Hash,
     },
@@ -5410,6 +5411,7 @@ impl ChainInner {
         };
         let snapshot_height_u64 = u64::try_from(snapshot_height).map_err(|_| {
             LoadSnapshotError::UnknownSnapshotBlock {
+                network,
                 height: snapshot_height,
                 hash: base_hash,
             }
@@ -5419,6 +5421,7 @@ impl ChainInner {
             .filter(|data| data.block_hash == *base_hash.as_byte_array())
         else {
             return Err(LoadSnapshotError::UnknownSnapshotBlock {
+                network,
                 height: snapshot_height,
                 hash: base_hash,
             });
