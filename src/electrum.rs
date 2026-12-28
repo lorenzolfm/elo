@@ -21,6 +21,8 @@ pub const SCRIPT_HASH_CANDIDATES_MAX: usize = 10_000;
 
 pub const RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
+const RESPONSE_BYTES_MIN: usize = 128;
+
 pub const BLOCK_HEADERS_COUNT_MAX: usize = 2_016;
 
 const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
@@ -56,6 +58,16 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL: i64 = -32603;
 const ERR_ELECTRUM: i64 = 1;
 
+const ERROR_RESPONSE_OVERSIZED_MESSAGE: &str = "error response exceeds maximum size";
+
+const ERROR_ENVELOPE_OVERHEAD_BYTES: usize =
+    r#"{"jsonrpc":"2.0","error":{"code":,"message":""},"id":null}"#.len();
+
+const I64_DECIMAL_BYTES_MAX: usize = "-9223372036854775808".len();
+
+const STATIC_ERROR_ENVELOPE_BYTES_MAX: usize =
+    ERROR_ENVELOPE_OVERHEAD_BYTES + I64_DECIMAL_BYTES_MAX + ERROR_RESPONSE_OVERSIZED_MESSAGE.len();
+
 const _: () = assert!(LISTEN_BACKLOG as usize == CONNECTIONS_MAX);
 const _: () = assert!(CONNECTIONS_MAX >= 1);
 const _: () = assert!(SUBSCRIPTIONS_PER_CONNECTION_MAX >= 1);
@@ -66,6 +78,20 @@ const _: () = assert!(BATCH_REQUESTS_MAX >= SUBSCRIPTIONS_PER_CONNECTION_MAX);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX >= 1);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= REQUEST_LINE_BYTES_MAX);
+const _: () = assert!(RESPONSE_BYTES_MIN >= STATIC_ERROR_ENVELOPE_BYTES_MAX);
+const _: () = assert!(RESPONSE_BYTES_MAX >= RESPONSE_BYTES_MIN);
+const _: () = {
+    let bytes = ERROR_RESPONSE_OVERSIZED_MESSAGE.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        assert!(byte >= 0x20);
+        assert!(byte < 0x7f);
+        assert!(byte != b'"');
+        assert!(byte != b'\\');
+        index += 1;
+    }
+};
 const _: () = assert!(BLOCK_HEADERS_COUNT_MAX == 2_016);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX >= 1);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX <= CONNECTIONS_MAX);
@@ -131,7 +157,7 @@ impl Server {
         assert!(candidates_max >= 1);
         assert!(candidates_max <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
         assert!(subscriptions_max >= 1);
-        assert!(response_bytes_max >= 128);
+        assert!(response_bytes_max >= RESPONSE_BYTES_MIN);
         self.candidates_max = candidates_max;
         self.subscriptions_max = subscriptions_max;
         self.response_bytes_max = response_bytes_max;
@@ -1043,7 +1069,11 @@ async fn dispatch_single(
 }
 
 fn encode_result_response(id: &Value, result: &Value, bytes_max: usize) -> String {
-    assert!(bytes_max >= 128);
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    assert!(matches!(
+        id,
+        Value::Null | Value::Number(_) | Value::String(_)
+    ));
     let envelope = Value::Object(vec![
         (String::from("jsonrpc"), Value::String(String::from("2.0"))),
         (String::from("result"), result.clone()),
@@ -1055,45 +1085,53 @@ fn encode_result_response(id: &Value, result: &Value, bytes_max: usize) -> Strin
     }
 }
 
-fn build_error_envelope(id: &Value, code: i64, message: &str) -> Value {
-    Value::Object(vec![
-        (String::from("jsonrpc"), Value::String(String::from("2.0"))),
-        (
-            String::from("error"),
-            Value::Object(vec![
-                (String::from("code"), Value::integer(code)),
-                (
-                    String::from("message"),
-                    Value::String(String::from(message)),
-                ),
-            ]),
-        ),
-        (String::from("id"), id.clone()),
-    ])
+fn encode_error_envelope(
+    id: &Value,
+    code: i64,
+    message: &str,
+    bytes_max: usize,
+) -> Result<String, std::fmt::Error> {
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    assert!(matches!(
+        id,
+        Value::Null | Value::Number(_) | Value::String(_)
+    ));
+    let mut out = crate::json::Writer::new(bytes_max);
+    write!(
+        out,
+        r#"{{"jsonrpc":"2.0","error":{{"code":{code},"message":"#
+    )?;
+    Value::String(String::from(message)).write_to(&mut out)?;
+    out.write_str(r#"},"id":"#)?;
+    id.write_to(&mut out)?;
+    out.write_str("}")?;
+    let encoded = out.into_string();
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= bytes_max);
+    Ok(encoded)
 }
 
 fn error_response(id: &Value, code: i64, message: &str, bytes_max: usize) -> String {
-    assert!(bytes_max >= 128);
-    let envelope = build_error_envelope(id, code, message);
-    match crate::json::Encoded::from_value(&envelope, bytes_max) {
-        Ok(encoded) => encoded.into_string(),
-        Err(_) => {
-            let fallback = build_error_envelope(&Value::Null, code, message);
-            match crate::json::Encoded::from_value(&fallback, bytes_max) {
-                Ok(encoded) => encoded.into_string(),
-                Err(_) => {
-                    let static_fallback = build_error_envelope(
-                        &Value::Null,
-                        code,
-                        "error response exceeds maximum size",
-                    );
-                    crate::json::Encoded::from_value(&static_fallback, bytes_max)
-                        .expect("static null-id error response fits in minimum response budget")
-                        .into_string()
-                }
-            }
-        }
-    }
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    assert!(matches!(
+        id,
+        Value::Null | Value::Number(_) | Value::String(_)
+    ));
+    let encoded = encode_error_envelope(id, code, message, bytes_max)
+        .or_else(|_| encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, bytes_max))
+        .or_else(|_| encode_error_envelope(&Value::Null, code, message, bytes_max))
+        .or_else(|_| {
+            encode_error_envelope(
+                &Value::Null,
+                code,
+                ERROR_RESPONSE_OVERSIZED_MESSAGE,
+                bytes_max,
+            )
+        })
+        .expect("static null-id error response fits in minimum response budget");
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= bytes_max);
+    encoded
 }
 
 async fn execute_request(
@@ -2305,27 +2343,82 @@ mod tests {
         assert!(encoded.len() <= 256, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
         assert!(field(&parsed, "id").is_null());
+        assert_eq!(
+            field(field(&parsed, "error"), "code").as_i64(),
+            Some(ERR_INVALID_REQUEST)
+        );
+        assert_eq!(
+            field(field(&parsed, "error"), "message").as_str(),
+            Some("too big")
+        );
     }
 
     #[test]
     fn error_response_bounds_oversized_messages() {
         let huge_message = "m".repeat(512);
-        let encoded = error_response(&Value::integer(1), ERR_METHOD_NOT_FOUND, &huge_message, 128);
-        assert!(encoded.len() <= 128, "len={}", encoded.len());
+        let encoded = error_response(
+            &Value::integer(1),
+            ERR_METHOD_NOT_FOUND,
+            &huge_message,
+            RESPONSE_BYTES_MIN,
+        );
+        assert!(encoded.len() <= RESPONSE_BYTES_MIN, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
-        assert!(field(&parsed, "id").is_null());
+        assert_eq!(field(&parsed, "id").as_i64(), Some(1));
         assert_eq!(
             field(field(&parsed, "error"), "code").as_i64(),
             Some(ERR_METHOD_NOT_FOUND)
         );
         assert_eq!(
             field(field(&parsed, "error"), "message").as_str(),
-            Some("error response exceeds maximum size")
+            Some(ERROR_RESPONSE_OVERSIZED_MESSAGE)
+        );
+
+        let null_id_oversized = error_response(
+            &Value::Null,
+            ERR_METHOD_NOT_FOUND,
+            &huge_message,
+            RESPONSE_BYTES_MIN,
+        );
+        assert!(
+            null_id_oversized.len() <= RESPONSE_BYTES_MIN,
+            "len={}",
+            null_id_oversized.len()
+        );
+        let parsed_null = crate::json::parse(null_id_oversized.as_bytes()).unwrap();
+        assert!(field(&parsed_null, "id").is_null());
+        assert_eq!(
+            field(field(&parsed_null, "error"), "code").as_i64(),
+            Some(ERR_METHOD_NOT_FOUND)
+        );
+        assert_eq!(
+            field(field(&parsed_null, "error"), "message").as_str(),
+            Some(ERROR_RESPONSE_OVERSIZED_MESSAGE)
+        );
+
+        let medium_id = Value::String("i".repeat(50));
+        let medium_message = "m".repeat(60);
+        let borderline = error_response(&medium_id, ERR_METHOD_NOT_FOUND, &medium_message, 160);
+        assert!(borderline.len() <= 160, "len={}", borderline.len());
+        let parsed_borderline = crate::json::parse(borderline.as_bytes()).unwrap();
+        assert_eq!(field(&parsed_borderline, "id"), &medium_id);
+        assert_eq!(
+            field(field(&parsed_borderline, "error"), "code").as_i64(),
+            Some(ERR_METHOD_NOT_FOUND)
+        );
+        assert_eq!(
+            field(field(&parsed_borderline, "error"), "message").as_str(),
+            Some(ERROR_RESPONSE_OVERSIZED_MESSAGE)
         );
 
         let huge_id = Value::String("x".repeat(512));
-        let both_oversized = error_response(&huge_id, i64::MIN, &huge_message, 128);
-        assert!(both_oversized.len() <= 128, "len={}", both_oversized.len());
+        let both_oversized = error_response(&huge_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN);
+        assert_eq!(both_oversized.len(), STATIC_ERROR_ENVELOPE_BYTES_MAX);
+        assert!(
+            both_oversized.len() <= RESPONSE_BYTES_MIN,
+            "len={}",
+            both_oversized.len()
+        );
         let parsed_both = crate::json::parse(both_oversized.as_bytes()).unwrap();
         assert!(field(&parsed_both, "id").is_null());
         assert_eq!(
@@ -2334,7 +2427,7 @@ mod tests {
         );
         assert_eq!(
             field(field(&parsed_both, "error"), "message").as_str(),
-            Some("error response exceeds maximum size")
+            Some(ERROR_RESPONSE_OVERSIZED_MESSAGE)
         );
     }
 
