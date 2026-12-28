@@ -2016,6 +2016,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     self.relay.receive_fee_filter(peer_id, sat_per_kvb);
                 }
             }
+            crate::protocol::ANCPKGINFO => {
+                let info = crate::protocol::AncPkgInfo::from_bytes(input).map_err(|error| {
+                    crate::net::RunError::from(crate::net_processing::PeerError::InvalidAncPkgInfo(
+                        error,
+                    ))
+                })?;
+                let now = tokio::time::Instant::now().into_std();
+                self.relay.receive_ancpkginfo(peer_id, info, now);
+            }
             _ => {}
         }
         Ok(())
@@ -2147,6 +2156,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 version,
                 addr_format,
                 tx_id_kind,
+                package_relay,
                 session_id,
                 handshake_sent,
                 handshake_received,
@@ -2337,7 +2347,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 assert!(self.connected.len() <= crate::peer_manager::PEERS_COUNT_MAX);
                 let now = tokio::time::Instant::now().into_std();
                 if role.relay() == crate::tx_relay::Relay::Transactions && version.relay() {
-                    self.relay.add_peer(peer_id, tx_id_kind, now);
+                    self.relay.add_peer(peer_id, tx_id_kind, package_relay, now);
                 }
                 self.update_rpc_stats(peer_id, now);
                 self.refresh_metrics(now);
@@ -3280,6 +3290,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
         if self.relay.has_peer(peer_id) {
             if let Err(error) = self.receive_relay_part(peer_id, &message) {
+                self.record_run_misbehavior(peer_id, &error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                 return self.recover_after_peer_drop(on_log).await;
             }
@@ -7627,6 +7638,7 @@ mod tests {
                     address: manual_addr.into(),
                     role: crate::peer_manager::PeerRole::Manual,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: None,
@@ -8368,6 +8380,7 @@ mod tests {
                         address: addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
                         tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                        package_relay: false,
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V1,
                         session_id: None,
@@ -9457,6 +9470,7 @@ mod tests {
                     address: auto_during_seed_addr.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: None,
@@ -9523,6 +9537,7 @@ mod tests {
                     address: auto_idle_addr.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: None,
@@ -10021,6 +10036,7 @@ mod tests {
                         address: remote,
                         role: crate::peer_manager::PeerRole::Manual,
                         tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                        package_relay: false,
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V1,
                         session_id: None,
@@ -11304,6 +11320,7 @@ mod tests {
                     address: addr1.into(),
                     role: crate::peer_manager::PeerRole::Manual,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: None,
@@ -11366,6 +11383,7 @@ mod tests {
                     address: addr2.into(),
                     role: crate::peer_manager::PeerRole::Manual,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: Some(sid),
@@ -13077,6 +13095,7 @@ mod tests {
                         address: addr.into(),
                         role,
                         tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                        package_relay: false,
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V1,
                         session_id: None,
@@ -13203,6 +13222,7 @@ mod tests {
                         address: manual_addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
                         tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                        package_relay: false,
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V1,
                         session_id: None,
@@ -13349,6 +13369,7 @@ mod tests {
                     address: addr_a.into(),
                     role: crate::peer_manager::PeerRole::Manual,
                     tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: false,
                     version: fake_version(),
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     session_id: None,
@@ -13637,6 +13658,7 @@ mod tests {
                         address: addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
                         tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                        package_relay: false,
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V1,
                         session_id: None,
@@ -16691,6 +16713,7 @@ mod tests {
             node.relay.add_peer(
                 peer_id,
                 crate::tx_relay::IdKind::Wtxid,
+                false,
                 tokio::time::Instant::now().into_std(),
             );
 
@@ -16701,6 +16724,7 @@ mod tests {
                 wtxid: hash,
                 fee_sats: 1_000,
                 virtual_size: 200,
+                package_parent: None,
             };
             let mut lines = Vec::new();
             let mut on_log = |event: &crate::logging::Event<'_>| {
@@ -16808,7 +16832,7 @@ mod tests {
             let peer_id = crate::peer_manager::PeerId::new(1);
             let now = tokio::time::Instant::now().into_std();
             node.relay
-                .add_peer(peer_id, crate::tx_relay::IdKind::Wtxid, now);
+                .add_peer(peer_id, crate::tx_relay::IdKind::Wtxid, false, now);
             let tx = crate::transaction::Transaction::new(
                 2,
                 vec![crate::transaction::TxIn {
@@ -17257,6 +17281,7 @@ mod tests {
                         version: fake_version(),
                         addr_format: crate::addr_relay::AddrFormat::V2,
                         tx_id_kind: crate::tx_relay::IdKind::Txid,
+                        package_relay: false,
                         session_id: None,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
@@ -17547,7 +17572,7 @@ mod tests {
                 super::PeerSync::Synced(synced2),
             );
             node.relay
-                .add_peer(peer2, crate::tx_relay::IdKind::Wtxid, start);
+                .add_peer(peer2, crate::tx_relay::IdKind::Wtxid, false, start);
             node.handle_peer_message(
                 peer2,
                 test_message(crate::protocol::SENDCMPCT, &sendcmpct_bytes),

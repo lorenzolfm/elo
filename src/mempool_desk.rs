@@ -219,10 +219,51 @@ impl MempoolDesk {
         self.mempool.block_template(height, prev_median_time_past)
     }
 
+    fn announcement_of(&self, entry: &crate::mempool::Entry) -> crate::tx_relay::Announcement {
+        let mut single_parent: Option<Hash> = None;
+        for input in entry.transaction.checked().inputs() {
+            let prev = input.previous_output().outpoint().txid;
+            if self.mempool.get(prev).is_some() {
+                match single_parent {
+                    None => single_parent = Some(prev),
+                    Some(existing) if existing == prev => {}
+                    Some(_) => return crate::tx_relay::Announcement::of(entry),
+                }
+            }
+        }
+        let Some(parent_txid) = single_parent else {
+            return crate::tx_relay::Announcement::of(entry);
+        };
+        let Some(parent_entry) = self.mempool.get(parent_txid) else {
+            return crate::tx_relay::Announcement::of(entry);
+        };
+        let parent_has_mempool_parent = parent_entry.transaction.checked().inputs().any(|input| {
+            self.mempool
+                .get(input.previous_output().outpoint().txid)
+                .is_some()
+        });
+        if parent_has_mempool_parent
+            || parent_entry
+                .transaction
+                .weight()
+                .saturating_add(entry.transaction.weight())
+                > crate::mempool_accept::PACKAGE_WEIGHT_MAX
+        {
+            return crate::tx_relay::Announcement::of(entry);
+        }
+        crate::tx_relay::Announcement::with_package_parent(
+            entry,
+            Some(crate::tx_relay::PackageParent {
+                txid: parent_entry.transaction.txid(),
+                wtxid: parent_entry.transaction.wtxid(),
+                fee_sats: parent_entry.fee.satoshis(),
+                virtual_size: parent_entry.virtual_size(),
+            }),
+        )
+    }
+
     fn announce_entry(&self, entry: &crate::mempool::Entry) {
-        let _ = self
-            .announcements
-            .send(crate::tx_relay::Announcement::of(entry));
+        let _ = self.announcements.send(self.announcement_of(entry));
     }
 
     fn notify_accepted(&self, txid: Hash, chain: &mut crate::chain::ChainInner) {
@@ -421,7 +462,7 @@ impl MempoolDesk {
                     .mempool
                     .unbroadcast()
                     .take(crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX)
-                    .map(crate::tx_relay::Announcement::of)
+                    .map(|entry| self.announcement_of(entry))
                     .collect();
                 let _ = reply.send(unbroadcast);
             }

@@ -2630,6 +2630,7 @@ pub(crate) enum ConnToOwner {
         version: crate::protocol::Version,
         addr_format: crate::addr_relay::AddrFormat,
         tx_id_kind: crate::tx_relay::IdKind,
+        package_relay: bool,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
@@ -2876,6 +2877,26 @@ impl PeerSocket {
         Ok(wire_length)
     }
 
+    async fn send_features_and_verack(
+        &mut self,
+        send_packages: bool,
+        sent: &mut Vec<(crate::protocol::MessageType, usize)>,
+    ) -> Result<(), std::io::Error> {
+        for msg_type in [crate::protocol::WTXIDRELAY, crate::protocol::SENDADDRV2] {
+            let len = self.send(msg_type, &[]).await?;
+            sent.push((msg_type, len));
+        }
+        if send_packages {
+            let mut payload = Vec::new();
+            crate::protocol::SendPackages::V1.encode(&mut payload);
+            let len = self.send(crate::protocol::SENDPACKAGES, &payload).await?;
+            sent.push((crate::protocol::SENDPACKAGES, len));
+        }
+        let len = self.send(crate::protocol::VERACK, &[]).await?;
+        sent.push((crate::protocol::VERACK, len));
+        Ok(())
+    }
+
     async fn send_handshake_outbound(
         &mut self,
         outbound: &crate::net_processing::HandshakeOutbound,
@@ -2887,29 +2908,16 @@ impl PeerSocket {
                 sent.push((crate::protocol::VERSION, len));
                 Ok(())
             }
-            crate::net_processing::HandshakeOutbound::FeaturesAndVerack => {
-                for msg_type in [
-                    crate::protocol::WTXIDRELAY,
-                    crate::protocol::SENDADDRV2,
-                    crate::protocol::VERACK,
-                ] {
-                    let len = self.send(msg_type, &[]).await?;
-                    sent.push((msg_type, len));
-                }
-                Ok(())
+            crate::net_processing::HandshakeOutbound::FeaturesAndVerack { send_packages } => {
+                self.send_features_and_verack(*send_packages, sent).await
             }
-            crate::net_processing::HandshakeOutbound::VersionAndFeaturesAndVerack(payload) => {
+            crate::net_processing::HandshakeOutbound::VersionAndFeaturesAndVerack {
+                payload,
+                send_packages,
+            } => {
                 let len = self.send(crate::protocol::VERSION, payload).await?;
                 sent.push((crate::protocol::VERSION, len));
-                for msg_type in [
-                    crate::protocol::WTXIDRELAY,
-                    crate::protocol::SENDADDRV2,
-                    crate::protocol::VERACK,
-                ] {
-                    let len = self.send(msg_type, &[]).await?;
-                    sent.push((msg_type, len));
-                }
-                Ok(())
+                self.send_features_and_verack(*send_packages, sent).await
             }
         }
     }
@@ -3191,7 +3199,15 @@ async fn connect_plan_for_task(
     }
 }
 
-const HANDSHAKE_CORE_SENT_COUNT: usize = 4;
+const HANDSHAKE_CORE_SENT_COUNT_MIN: usize = 4;
+const HANDSHAKE_CORE_SENT_COUNT_MAX: usize = 5;
+
+const fn handshake_core_sent_count(relay: crate::tx_relay::Relay) -> usize {
+    match relay {
+        crate::tx_relay::Relay::Transactions => HANDSHAKE_CORE_SENT_COUNT_MAX,
+        crate::tx_relay::Relay::BlocksOnly => HANDSHAKE_CORE_SENT_COUNT_MIN,
+    }
+}
 
 #[derive(Default)]
 struct HandshakeTraffic {
@@ -3199,32 +3215,25 @@ struct HandshakeTraffic {
     received: Vec<(crate::protocol::MessageType, usize)>,
 }
 
+struct HandshakeNegotiated {
+    version: crate::protocol::Version,
+    addr_format: crate::addr_relay::AddrFormat,
+    tx_id_kind: crate::tx_relay::IdKind,
+    package_relay: bool,
+}
+
 struct HandshakeOutcome {
     v2_fallback: bool,
     traffic: HandshakeTraffic,
-    result: Result<
-        (
-            PeerSocket,
-            crate::protocol::Version,
-            crate::addr_relay::AddrFormat,
-            crate::tx_relay::IdKind,
-        ),
-        HandshakeError,
-    >,
+    result: Result<(PeerSocket, HandshakeNegotiated), HandshakeError>,
 }
 
 async fn drive_handshake_machine(
     socket: &mut PeerSocket,
     mut machine: crate::net_processing::HandshakeMachine,
+    relay: crate::tx_relay::Relay,
     traffic: &mut HandshakeTraffic,
-) -> Result<
-    (
-        crate::protocol::Version,
-        crate::addr_relay::AddrFormat,
-        crate::tx_relay::IdKind,
-    ),
-    HandshakeError,
-> {
+) -> Result<HandshakeNegotiated, HandshakeError> {
     assert!(traffic.sent.len() <= 1);
     assert!(traffic.received.is_empty());
     for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
@@ -3248,8 +3257,9 @@ async fn drive_handshake_machine(
                 version,
                 addr_format,
                 tx_id_kind,
+                package_relay,
             } => {
-                assert_eq!(traffic.sent.len(), HANDSHAKE_CORE_SENT_COUNT);
+                assert_eq!(traffic.sent.len(), handshake_core_sent_count(relay));
                 assert!(traffic.received.len() >= 2);
                 assert!(
                     traffic.received.len()
@@ -3258,7 +3268,12 @@ async fn drive_handshake_machine(
                         )
                         .unwrap()
                 );
-                return Ok((version, addr_format, tx_id_kind));
+                return Ok(HandshakeNegotiated {
+                    version,
+                    addr_format,
+                    tx_id_kind,
+                    package_relay,
+                });
             }
         }
     }
@@ -3313,8 +3328,7 @@ async fn run_connection_handshake(
             .send_handshake_outbound(&outbound, &mut traffic.sent)
             .await
             .map_err(HandshakeError::Io)?;
-        let (version, addr_format, tx_id_kind) =
-            drive_handshake_machine(&mut socket, machine, &mut traffic).await?;
+        let negotiated = drive_handshake_machine(&mut socket, machine, relay, &mut traffic).await?;
         let mut payload = Vec::new();
         crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
         let len = socket
@@ -3322,7 +3336,7 @@ async fn run_connection_handshake(
             .await
             .map_err(HandshakeError::Io)?;
         traffic.sent.push((crate::protocol::SENDCMPCT, len));
-        Ok((socket, version, addr_format, tx_id_kind))
+        Ok((socket, negotiated))
     })
     .await
     {
@@ -3334,9 +3348,9 @@ async fn run_connection_handshake(
         traffic.received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
     );
-    if let Ok((ref socket, _, _, _)) = result {
+    if let Ok((ref socket, _)) = result {
         assert_eq!(socket.session_id().is_some(), try_v2 && !v2_fallback);
-        assert_eq!(traffic.sent.len(), HANDSHAKE_CORE_SENT_COUNT + 1);
+        assert_eq!(traffic.sent.len(), handshake_core_sent_count(relay) + 1);
         assert!(traffic.received.len() >= 2);
     }
     HandshakeOutcome {
@@ -3359,15 +3373,7 @@ async fn exchange_inbound_handshake(
     start_height: i32,
     network: crate::chainparams::Network,
     traffic: &mut HandshakeTraffic,
-) -> Result<
-    (
-        PeerSocket,
-        crate::protocol::Version,
-        crate::addr_relay::AddrFormat,
-        crate::tx_relay::IdKind,
-    ),
-    HandshakeError,
-> {
+) -> Result<(PeerSocket, HandshakeNegotiated), HandshakeError> {
     let mut socket = accept_transport(stream, network, transport).await?;
     let machine = crate::net_processing::HandshakeMachine::begin_inbound(
         address,
@@ -3377,9 +3383,8 @@ async fn exchange_inbound_handshake(
         local_services,
         start_height,
     );
-    let (version, addr_format, tx_id_kind) =
-        drive_handshake_machine(&mut socket, machine, traffic).await?;
-    Ok((socket, version, addr_format, tx_id_kind))
+    let negotiated = drive_handshake_machine(&mut socket, machine, relay, traffic).await?;
+    Ok((socket, negotiated))
 }
 
 enum ConnLoopEvent {
@@ -3425,9 +3430,7 @@ struct ConnectedPeer {
     peer_id: crate::peer_manager::PeerId,
     target: ConnectedTarget,
     socket: PeerSocket,
-    version: crate::protocol::Version,
-    addr_format: crate::addr_relay::AddrFormat,
-    tx_id_kind: crate::tx_relay::IdKind,
+    negotiated: HandshakeNegotiated,
     handshake: HandshakeTraffic,
 }
 
@@ -3437,7 +3440,7 @@ async fn finish_connected_peer(
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
     receive_budget: ReceiveBudget,
 ) {
-    assert!(peer.handshake.sent.len() >= HANDSHAKE_CORE_SENT_COUNT);
+    assert!(peer.handshake.sent.len() >= HANDSHAKE_CORE_SENT_COUNT_MIN);
     assert!(peer.handshake.received.len() >= 2);
     assert!(
         peer.handshake.received.len()
@@ -3474,9 +3477,10 @@ async fn finish_connected_peer(
             destination,
             address,
             role,
-            version: peer.version,
-            addr_format: peer.addr_format,
-            tx_id_kind: peer.tx_id_kind,
+            version: peer.negotiated.version,
+            addr_format: peer.negotiated.addr_format,
+            tx_id_kind: peer.negotiated.tx_id_kind,
+            package_relay: peer.negotiated.package_relay,
             session_id,
             handshake_sent: peer.handshake.sent,
             handshake_received: peer.handshake.received,
@@ -3507,7 +3511,7 @@ async fn send_dial_failed(
     error: HandshakeError,
 ) {
     assert_ne!(role, crate::peer_manager::PeerRole::Inbound);
-    assert!(handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT);
+    assert!(handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT_MAX);
     assert!(
         handshake.received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
@@ -3530,7 +3534,7 @@ async fn send_inbound_failed(
     handshake: HandshakeTraffic,
     error: HandshakeError,
 ) {
-    assert!(handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT);
+    assert!(handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT_MAX);
     assert!(
         handshake.received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
@@ -3622,7 +3626,7 @@ async fn run_connection(
             return;
         }
     }
-    let (socket, version, addr_format, tx_id_kind) = match handshake.result {
+    let (socket, negotiated) = match handshake.result {
         Ok(ready) => ready,
         Err(error) => {
             send_dial_failed(
@@ -3646,9 +3650,7 @@ async fn run_connection(
                 role,
             },
             socket,
-            version,
-            addr_format,
-            tx_id_kind,
+            negotiated,
             handshake: handshake.traffic,
         },
         from_owner,
@@ -3692,7 +3694,7 @@ async fn run_inbound_connection(
     .await
     .map_err(|_| HandshakeError::HandshakeTimeout)
     .and_then(|result| result);
-    let (socket, version, addr_format, tx_id_kind) = match exchanged {
+    let (socket, negotiated) = match exchanged {
         Ok(ready) => ready,
         Err(error) => {
             send_inbound_failed(&to_owner, peer_id, handshake, error).await;
@@ -3711,9 +3713,7 @@ async fn run_inbound_connection(
                 address: net_socket,
             },
             socket,
-            version,
-            addr_format,
-            tx_id_kind,
+            negotiated,
             handshake,
         },
         from_owner,
@@ -4196,6 +4196,7 @@ mod tests {
             .unwrap();
         read_empty(&mut stream, crate::protocol::WTXIDRELAY);
         read_empty(&mut stream, crate::protocol::SENDADDRV2);
+        read_sendpackages_v1(&mut stream);
         read_empty(&mut stream, crate::protocol::VERACK);
         stream
             .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
@@ -4207,6 +4208,15 @@ mod tests {
         let message = read_message(stream);
         assert_eq!(message.msg_type(), msg_type);
         assert!(message.payload().is_empty());
+    }
+
+    fn read_sendpackages_v1(stream: &mut std::net::TcpStream) {
+        let message = read_message(stream);
+        assert_eq!(message.msg_type(), crate::protocol::SENDPACKAGES);
+        assert_eq!(
+            crate::protocol::SendPackages::from_bytes(message.payload()),
+            Ok(crate::protocol::SendPackages::V1)
+        );
     }
 
     fn spawn_test_connection(
@@ -4249,6 +4259,7 @@ mod tests {
                 .unwrap();
             read_empty(&mut stream, crate::protocol::WTXIDRELAY);
             read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_sendpackages_v1(&mut stream);
             let verack = read_frame(&mut stream);
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
@@ -4455,6 +4466,7 @@ mod tests {
                 .unwrap();
             read_empty(&mut stream, crate::protocol::WTXIDRELAY);
             read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_sendpackages_v1(&mut stream);
             read_empty(&mut stream, crate::protocol::VERACK);
             let mut frames = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
             frames.extend(crate::fixtures::hex(crate::fixtures::PING_FRAME));
@@ -5088,15 +5100,26 @@ mod tests {
                 Some(crate::protocol::VERSION),
                 &crate::fixtures::version_payload(),
             );
-            for msg_type in [
-                crate::protocol::WTXIDRELAY,
-                crate::protocol::SENDADDRV2,
-                crate::protocol::VERACK,
-            ] {
+            for msg_type in [crate::protocol::WTXIDRELAY, crate::protocol::SENDADDRV2] {
                 let message = v2_recv(&mut stream, &mut cipher);
                 assert_eq!(message[0], 0);
                 assert_eq!(&message[1..], msg_type.as_bytes());
             }
+            let sendpackages = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(sendpackages[0], 0);
+            assert_eq!(
+                &sendpackages[1..1 + crate::protocol::MESSAGE_TYPE_SIZE],
+                crate::protocol::SENDPACKAGES.as_bytes()
+            );
+            assert_eq!(
+                crate::protocol::SendPackages::from_bytes(
+                    &sendpackages[1 + crate::protocol::MESSAGE_TYPE_SIZE..]
+                ),
+                Ok(crate::protocol::SendPackages::V1)
+            );
+            let verack = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(verack[0], 0);
+            assert_eq!(&verack[1..], crate::protocol::VERACK.as_bytes());
             v2_send(
                 &mut stream,
                 &mut cipher,
@@ -7908,5 +7931,124 @@ mod tests {
             v2_peer.await.unwrap();
             assert_eq!(budget.global_receive_bytes(), 0);
         });
+    }
+
+    #[test]
+    fn sendpackages_is_negotiated_on_tx_relay_and_omitted_on_block_relay() {
+        use crate::serialize::Encode;
+        let tx_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tx_addr = tx_listener.local_addr().unwrap();
+        let tx_peer = std::thread::spawn(move || {
+            let (mut stream, _) = tx_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            read_frame(&mut stream);
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
+                .unwrap();
+            read_empty(&mut stream, crate::protocol::WTXIDRELAY);
+            read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_sendpackages_v1(&mut stream);
+            read_empty(&mut stream, crate::protocol::VERACK);
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::WTXIDRELAY_FRAME))
+                .unwrap();
+            let mut sp_payload = Vec::new();
+            crate::protocol::SendPackages::V1.encode(&mut sp_payload);
+            let sp_frame = crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                crate::protocol::SENDPACKAGES,
+                &sp_payload,
+            );
+            stream.write_all(&sp_frame).unwrap();
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
+                .unwrap();
+            let _ = read_message(&mut stream);
+        });
+
+        let tx_event = block_on(async {
+            let (cmd_tx, mut rx, handle) = spawn_test_connection(tx_addr, super::Transport::V1Only);
+            let event = rx.recv().await.unwrap();
+            let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
+            handle.await.unwrap();
+            event
+        });
+        tx_peer.join().unwrap();
+        assert!(
+            matches!(
+                tx_event,
+                super::ConnToOwner::Connected {
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
+                    package_relay: true,
+                    ..
+                }
+            ),
+            "{tx_event:?}"
+        );
+
+        let block_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let block_addr = block_listener.local_addr().unwrap();
+        let block_peer = std::thread::spawn(move || {
+            let (mut stream, _) = block_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            read_frame(&mut stream);
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
+                .unwrap();
+            read_empty(&mut stream, crate::protocol::WTXIDRELAY);
+            read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_empty(&mut stream, crate::protocol::VERACK);
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::WTXIDRELAY_FRAME))
+                .unwrap();
+            let mut sp_payload = Vec::new();
+            crate::protocol::SendPackages::V1.encode(&mut sp_payload);
+            let sp_frame = crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                crate::protocol::SENDPACKAGES,
+                &sp_payload,
+            );
+            stream.write_all(&sp_frame).unwrap();
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
+                .unwrap();
+            let _ = read_message(&mut stream);
+        });
+
+        let block_event = block_on(async {
+            let (to_owner, mut rx) = tokio::sync::mpsc::channel(64);
+            let (cmd_tx, handle) = super::spawn_connection(
+                crate::peer_manager::PeerId::new(2),
+                destination(block_addr),
+                crate::peer_manager::PeerRole::BlockRelayOnly,
+                crate::chainparams::Network::Regtest,
+                super::Transport::V1Only,
+                super::ProxyConfig::default(),
+                crate::protocol::ServiceFlags::NONE,
+                0,
+                Vec::new(),
+                to_owner,
+                super::ReceiveBudget::new(),
+            );
+            let event = rx.recv().await.unwrap();
+            let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
+            handle.await.unwrap();
+            event
+        });
+        block_peer.join().unwrap();
+        assert!(
+            matches!(
+                block_event,
+                super::ConnToOwner::Connected {
+                    package_relay: false,
+                    ..
+                }
+            ),
+            "{block_event:?}"
+        );
     }
 }

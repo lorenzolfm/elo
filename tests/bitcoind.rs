@@ -6851,6 +6851,10 @@ struct RelayPair {
 
 impl RelayPair {
     fn start(coins_count: u32) -> Self {
+        Self::start_with(coins_count, &[])
+    }
+
+    fn start_with(coins_count: u32, extra_elo_args: &[&str]) -> Self {
         let bitcoind = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1", "-txindex=1"]);
         let blocks_count = (coins_count + 100).to_string();
         bitcoind.cli(&["generatetodescriptor", &blocks_count, WITNESS_OP_TRUE]);
@@ -6874,15 +6878,18 @@ impl RelayPair {
             )),
         );
         std::fs::create_dir(&elo_datadir.0).unwrap();
-        let elo = Elo::start_with(&[
+        let peer_arg = bitcoind.peer.to_string();
+        let mut args = vec![
             "--datadir",
             elo_datadir.0.to_str().unwrap(),
             "--rpc",
             "127.0.0.1:0",
             "--peer",
-            &bitcoind.peer.to_string(),
-            "regtest",
-        ]);
+            &peer_arg,
+        ];
+        args.extend_from_slice(extra_elo_args);
+        args.push("regtest");
+        let elo = Elo::start_with(&args);
         let elo_port = rpc_address(&elo).port();
         let pair = Self {
             elo,
@@ -8652,4 +8659,30 @@ fn bitcoind_reconstructs_block_served_by_elo_via_cmpctblock_and_blocktxn() {
         sent.contains("\"getblocktxn\"") && received.contains("\"blocktxn\""),
         "expected bitcoind getblocktxn -> elo blocktxn exchange for missing tx: {peer_info}"
     );
+}
+
+#[test]
+fn bip331_1p1c_package_relays_both_ways_with_bitcoind() {
+    let pair = RelayPair::start_with(2, &["--listen", "--bind", "127.0.0.1:0"]);
+    pair.wait_for_mempools(&[]);
+
+    let (parent1_hex, parent1, parent1_coin) = pair.spend(&[pair.coins[0]], 0);
+    let (child1_hex, child1, _) = pair.spend(&[parent1_coin], 2_000);
+    let package1 = format!(r#"["{parent1_hex}","{child1_hex}"]"#);
+    let bitcoind_submit = pair.bitcoind.cli(&["submitpackage", &package1]);
+    assert!(
+        bitcoind_submit.contains(r#""package_msg": "success""#),
+        "{bitcoind_submit}"
+    );
+    pair.wait_for_mempools(&[&parent1, &child1]);
+
+    let (parent2_hex, parent2, parent2_coin) = pair.spend(&[pair.coins[1]], 0);
+    let (child2_hex, child2, _) = pair.spend(&[parent2_coin], 2_000);
+    let package2 = format!(r#"["{parent2_hex}","{child2_hex}"]"#);
+    let elo_submit = pair.elo_cli(&["submitpackage", &package2]);
+    assert!(
+        elo_submit.contains(r#""package_msg": "success""#),
+        "{elo_submit}"
+    );
+    pair.wait_for_mempools(&[&parent1, &child1, &parent2, &child2]);
 }

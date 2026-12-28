@@ -3028,7 +3028,8 @@ impl SimPeerManager {
             | crate::misbehavior::Violation::OversizedAddrMessage
             | crate::misbehavior::Violation::OversizedInvMessage
             | crate::misbehavior::Violation::InvalidCompactBlock
-            | crate::misbehavior::Violation::OversizedCompactBlockMessage => {}
+            | crate::misbehavior::Violation::OversizedCompactBlockMessage
+            | crate::misbehavior::Violation::InvalidPackageRelay => {}
         }
     }
 
@@ -4217,6 +4218,107 @@ pub(crate) mod fuzz {
                 panic!("safety invariant violated: {violation:?}");
             }
         }
+        fuzz_package_relay(data);
+    }
+
+    fn fuzz_package_relay(data: &[u8]) {
+        use crate::serialize::Encode;
+        let now = std::time::Instant::now();
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        let peer_a = crate::p2p_bounds::PeerId::new(1);
+        let peer_b = crate::p2p_bounds::PeerId::new(2);
+        relay.add_peer(peer_a, crate::tx_relay::IdKind::Wtxid, true, now);
+        relay.add_peer(peer_b, crate::tx_relay::IdKind::Wtxid, false, now);
+
+        let _ = crate::protocol::SendPackages::from_bytes(data);
+        let _ = crate::protocol::AncPkgInfo::from_bytes(data);
+
+        let peer_addr = crate::net::RemoteAddr::Socket("127.0.0.1:8333".parse().unwrap());
+        let (machine, _) = crate::net_processing::HandshakeMachine::begin(
+            peer_addr.clone(),
+            1_700_000_000,
+            1,
+            crate::tx_relay::Relay::Transactions,
+        );
+        let their_ver = crate::net_processing::our_version(
+            peer_addr,
+            1_700_000_000,
+            2,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            0,
+        );
+        let mut ver_payload = Vec::new();
+        their_ver.encode(&mut ver_payload);
+        let decode_frame = |msg_type: crate::protocol::MessageType, payload: &[u8]| {
+            let frame =
+                crate::transport::encode(crate::chainparams::Network::Regtest, msg_type, payload);
+            let (header, rest) = frame.split_first_chunk().expect("encoded frame has header");
+            let header =
+                crate::transport::decode_header(crate::chainparams::Network::Regtest, header)
+                    .expect("encoded header decodes");
+            crate::transport::check_payload(header, rest.to_vec()).expect("encoded payload valid")
+        };
+        let ver_msg = decode_frame(crate::protocol::VERSION, &ver_payload);
+        if let Ok(crate::net_processing::HandshakeMachineStep::Reply(machine, _)) =
+            machine.receive(&ver_msg)
+        {
+            let wtxid_msg = decode_frame(crate::protocol::WTXIDRELAY, &[]);
+            if let Ok(crate::net_processing::HandshakeMachineStep::Wait(machine)) =
+                machine.receive(&wtxid_msg)
+            {
+                let sp_slice = &data[..data.len().min(16)];
+                let sp_msg = decode_frame(crate::protocol::SENDPACKAGES, sp_slice);
+                if let Ok(crate::net_processing::HandshakeMachineStep::Wait(machine)) =
+                    machine.receive(&sp_msg)
+                {
+                    let verack_msg = decode_frame(crate::protocol::VERACK, &[]);
+                    let _ = machine.receive(&verack_msg);
+                }
+            }
+        }
+
+        for (index, chunk) in data.chunks(32).take(128).enumerate() {
+            let mut bytes = [0_u8; 32];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            bytes[0] ^= u8::try_from(index & 0xff).unwrap_or(0);
+            let wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes);
+            let target = if index.is_multiple_of(2) {
+                peer_a
+            } else {
+                peer_b
+            };
+            relay.receive_ancpkginfo(target, crate::protocol::AncPkgInfo::new(wtxid), now);
+        }
+
+        let parent_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let child_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]);
+        relay.receive_fee_filter(peer_a, 1_000);
+        relay.announce(crate::tx_relay::Announcement {
+            txid: child_hash,
+            wtxid: child_hash,
+            fee_sats: 1_000,
+            virtual_size: 200,
+            package_parent: Some(crate::tx_relay::PackageParent {
+                txid: parent_hash,
+                wtxid: parent_hash,
+                fee_sats: 0,
+                virtual_size: 200,
+            }),
+        });
+        let conditions = crate::tx_relay::Conditions {
+            now,
+            is_initial_download: false,
+            min_sat_per_kvb: 1_000,
+        };
+        let outbounds = relay.tick(&conditions, || 0);
+        assert!(
+            outbounds
+                .iter()
+                .filter(|(_, out)| matches!(out, crate::tx_relay::Outbound::AncPkgInfo(_)))
+                .count()
+                <= crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX
+        );
     }
 
     #[cfg(test)]
@@ -12184,7 +12286,7 @@ mod tests {
         let second_flooder = crate::p2p_bounds::PeerId::new(3);
         let third_flooder = crate::p2p_bounds::PeerId::new(4);
         for peer in [honest, flooder, second_flooder, third_flooder] {
-            relay.add_peer(peer, crate::tx_relay::IdKind::Wtxid, now);
+            relay.add_peer(peer, crate::tx_relay::IdKind::Wtxid, false, now);
         }
 
         let make_orphan = |seed: u32, vout: u32, script_len: usize| {

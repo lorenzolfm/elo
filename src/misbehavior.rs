@@ -22,6 +22,7 @@ pub enum Violation {
     OversizedInvMessage,
     InvalidCompactBlock,
     OversizedCompactBlockMessage,
+    InvalidPackageRelay,
 }
 
 impl std::fmt::Display for Violation {
@@ -39,6 +40,7 @@ impl std::fmt::Display for Violation {
             Violation::OversizedInvMessage => "oversized inv message",
             Violation::InvalidCompactBlock => "invalid compact block",
             Violation::OversizedCompactBlockMessage => "oversized compact block message",
+            Violation::InvalidPackageRelay => "invalid package relay",
         };
         f.write_str(text)
     }
@@ -57,7 +59,8 @@ impl Violation {
             | Violation::OversizedHeadersMessage
             | Violation::OversizedInvMessage
             | Violation::InvalidCompactBlock
-            | Violation::OversizedCompactBlockMessage => Penalty::DisconnectAndDiscourage,
+            | Violation::OversizedCompactBlockMessage
+            | Violation::InvalidPackageRelay => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -192,6 +195,9 @@ impl Violation {
                 | crate::protocol::BlockTxnError::CountMismatch { .. }
                 | crate::protocol::BlockTxnError::TrailingBytes(_),
             ) => Some(Violation::InvalidCompactBlock),
+            crate::net_processing::PeerError::InvalidAncPkgInfo(_) => {
+                Some(Violation::InvalidPackageRelay)
+            }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
                 | crate::chain::ExtendError::NotOnBranch
@@ -224,7 +230,8 @@ impl Violation {
             | crate::net_processing::PeerError::BlockTimeout
             | crate::net_processing::PeerError::BlockStallTimeout(_)
             | crate::net_processing::PeerError::LateWtxidRelay
-            | crate::net_processing::PeerError::LateSendAddrV2 => None,
+            | crate::net_processing::PeerError::LateSendAddrV2
+            | crate::net_processing::PeerError::LateSendPackages => None,
         }
     }
 }
@@ -339,6 +346,10 @@ mod tests {
             ),
             (
                 super::Violation::OversizedInvMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::InvalidPackageRelay,
                 super::Penalty::DisconnectAndDiscourage,
             ),
         ] {
@@ -563,6 +574,12 @@ mod tests {
                 ),
                 super::Violation::InvalidCompactBlock,
             ),
+            (
+                crate::net_processing::PeerError::InvalidAncPkgInfo(
+                    crate::serialize::Error::UnexpectedEnd,
+                ),
+                super::Violation::InvalidPackageRelay,
+            ),
         ] {
             assert_eq!(
                 super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
@@ -613,6 +630,7 @@ mod tests {
             super::Violation::OversizedMessage,
             super::Violation::OversizedHeadersMessage,
             super::Violation::OversizedInvMessage,
+            super::Violation::InvalidPackageRelay,
         ];
         let mut texts = std::collections::BTreeSet::new();
         for violation in all {

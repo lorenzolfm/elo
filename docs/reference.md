@@ -1169,7 +1169,14 @@ than 336 h. The others keep their time of entry, and elo announces those that no
 A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
 unless the file is missing. Without `--datadir`, a restart empties the mempool.
 
-elo does not negotiate BIP331 P2P package relay messages (`sendpackages`, `ancpkginfo`, `getpkgtxns`).
+On transaction-relay connections, elo negotiates BIP331 version 1 package relay by sending
+`sendpackages` (version 1) before `verack` alongside `wtxidrelay` (BIP339) and rejects
+`sendpackages` received after `verack`. Block-relay-only connections do not negotiate or send
+`sendpackages`. When both `wtxidrelay` and `sendpackages` version 1 are negotiated, elo accepts
+`ancpkginfo` announcements (bounded per peer) to fetch unknown 1p1c children and their missing
+parents via `getdata` and submit matched 1p1c pairs through `accept_package`, and emits `ancpkginfo`
+for local 1p1c packages whose parent alone falls below the peer's fee filter. Multi-transaction
+BIP331 messages (`getpkgtxns`, `pkgtxns`, `pckginfo`) are not supported.
 
 ## Build
 
