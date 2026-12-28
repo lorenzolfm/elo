@@ -25,7 +25,6 @@
       ../build.rs
       (rustOf ../src)
       (rustOf ../tests)
-      ../fuzz/Cargo.lock
       ../fuzz/Cargo.toml
       (rustOf ../fuzz/fuzz_targets)
     ];
