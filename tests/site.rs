@@ -2290,6 +2290,7 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         &[
             (".still .top nav", "background", "var(--orange)"),
             (".still .top nav", "box-shadow", "0 0 0 10px var(--orange)"),
+            (".still .hero .stage", "padding-top", "max(74px, 5.63vw)"),
             (".still .stage > *", "max-width", STILL_COLUMN_MAX_WIDTH),
             (".still .inside", "max-width", STILL_COLUMN_MAX_WIDTH),
             (
@@ -2304,6 +2305,16 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
                 STILL_COLUMN_MAX_WIDTH,
             ),
             (".still .hero h1", "max-width", "none"),
+            (
+                ".still #plug article:nth-child(2)",
+                "padding",
+                "5vh min(32px, var(--edge))",
+            ),
+            (
+                ".still #plug article:nth-child(2)",
+                "margin-left",
+                "calc(-1 * min(32px, var(--edge)))",
+            ),
             (".still .threaded", "left", "55%"),
             (".still .threaded", "width", "45%"),
         ],
@@ -2333,6 +2344,9 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
             (".still .lede", "max-width"),
             (".still .top nav", "background"),
             (".still .top nav", "background-color"),
+            (".still .hero .stage", "padding-top"),
+            (".still #plug article:nth-child(2)", "padding"),
+            (".still #plug article:nth-child(2)", "margin-left"),
         ],
     )?;
 
@@ -2340,6 +2354,7 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         css,
         STILL_HERO_MEDIA,
         &[
+            (".still .hero .stage", "padding-top", "max(74px, 22.56vw)"),
             (".still .top nav", "box-shadow", "0 0 0 5px var(--orange)"),
             (".still .lede", "max-width", "64%"),
         ],
@@ -2353,6 +2368,8 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
             (".still .pin", "padding-top"),
             (".still .install", "padding-top"),
             (".still .stage > *", "max-width"),
+            (".still #plug article:nth-child(2)", "padding"),
+            (".still #plug article:nth-child(2)", "margin-left"),
         ],
     )
 }
@@ -2804,6 +2821,13 @@ fn site_still_contrast_layout_detects_drift() {
             "background-image: url(stills/headers.webp);",
         ),
         (".still .pin .stage > *,", ".still .stage > *,"),
+        ("padding-top: max(74px, 5.63vw);", "padding-top: 5.63vw;"),
+        ("padding-top: max(74px, 22.56vw);", "padding-top: 22.56vw;"),
+        ("padding: 5vh min(32px, var(--edge));", "padding: 5vh 32px;"),
+        (
+            "margin-left: calc(-1 * min(32px, var(--edge)));",
+            "margin-left: -32px;",
+        ),
     ] {
         let drifted = mutated(&css, from, to);
         assert!(
@@ -2823,6 +2847,13 @@ fn site_still_contrast_layout_detects_drift() {
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .top nav { background: transparent; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .pin { padding-top: 0; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #headers { background-size: cover; } }",
+        ".still .hero .stage { padding-top: 5.63vw; }",
+        ".still #plug article:nth-child(2) { padding: 5vh 32px; }",
+        ".still #plug article:nth-child(2) { margin-left: -32px; }",
+        "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still .hero .stage { padding-top: 5.63vw; } }",
+        "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still #plug article:nth-child(2) { margin-left: -32px; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .hero .stage { padding-top: 22.56vw; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #plug article:nth-child(2) { margin-left: -32px; } }",
     ] {
         let overridden = format!("{css}\n{extra}");
         assert!(
