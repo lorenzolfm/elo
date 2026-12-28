@@ -506,6 +506,9 @@ level=info event=stop signal=SIGTERM
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
+| `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
+| `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
+| `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
@@ -595,6 +598,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
+| `elo_electrum_connections` | gauge | The open Electrum client connections, at most 64 |
+| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the 64-connection cap. A clean client disconnect does not count |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received

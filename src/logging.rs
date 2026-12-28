@@ -13,6 +13,9 @@ const RPC_REST_EXPOSED_REASON: &str =
 
 const ZMQ_EXPOSED_REASON: &str = "unauthenticated cleartext ZMTP on non-loopback address";
 
+const ELECTRUM_EXPOSED_REASON: &str =
+    "unauthenticated cleartext Electrum protocol on non-loopback address";
+
 const ONION_BOOTSTRAP_REASON: &str = "DNS and clearnet fixed seeds are unavailable under --onlynet onion; pass --peer, --connect, or a populated addrman.dat";
 
 const CUSTOM_SIGNET_BOOTSTRAP_REASON: &str =
@@ -206,6 +209,15 @@ pub enum Event<'a> {
     Electrum {
         address: std::net::SocketAddr,
     },
+    ElectrumExposed {
+        address: std::net::SocketAddr,
+    },
+    ElectrumFailure {
+        kind: crate::electrum::Failure,
+    },
+    ElectrumSaturated {
+        limit: std::num::NonZeroUsize,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -312,6 +324,9 @@ impl Event<'_> {
             Event::ZmqFailure { .. } => "zmq_failure",
             Event::ZmqSaturated { .. } => "zmq_saturated",
             Event::Electrum { .. } => "electrum",
+            Event::ElectrumExposed { .. } => "electrum_exposed",
+            Event::ElectrumFailure { .. } => "electrum_failure",
+            Event::ElectrumSaturated { .. } => "electrum_saturated",
             Event::Index { .. } => "index",
             Event::Prune(_) => "prune",
             Event::MempoolWipe { .. } => "mempool_wipe",
@@ -361,6 +376,9 @@ impl Event<'_> {
             | Event::ZmqExposed { .. }
             | Event::ZmqFailure { .. }
             | Event::ZmqSaturated { .. }
+            | Event::ElectrumExposed { .. }
+            | Event::ElectrumFailure { .. }
+            | Event::ElectrumSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
             | Event::MempoolSave { .. }
@@ -596,6 +614,16 @@ impl Event<'_> {
                 line.field("limit", limit);
             }
             Event::Electrum { address } => line.field("address", address),
+            Event::ElectrumExposed { address } => {
+                assert!(!address.ip().to_canonical().is_loopback());
+                line.field("address", address);
+                line.field("reason", ELECTRUM_EXPOSED_REASON);
+            }
+            Event::ElectrumFailure { kind } => line.field("kind", kind.name()),
+            Event::ElectrumSaturated { limit } => {
+                line.field("connections", limit);
+                line.field("limit", limit);
+            }
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -1359,6 +1387,48 @@ mod tests {
                     limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=zmq_saturated connections=64 limit=64",
+            ),
+            (
+                super::Event::ElectrumExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 50001)),
+                },
+                "level=warn event=electrum_exposed address=0.0.0.0:50001 reason=\"unauthenticated cleartext Electrum protocol on non-loopback address\"",
+            ),
+            (
+                super::Event::ElectrumExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 50001)),
+                },
+                "level=warn event=electrum_exposed address=[::]:50001 reason=\"unauthenticated cleartext Electrum protocol on non-loopback address\"",
+            ),
+            (
+                super::Event::ElectrumFailure {
+                    kind: crate::electrum::Failure::Accept,
+                },
+                "level=warn event=electrum_failure kind=accept",
+            ),
+            (
+                super::Event::ElectrumFailure {
+                    kind: crate::electrum::Failure::Io,
+                },
+                "level=warn event=electrum_failure kind=io",
+            ),
+            (
+                super::Event::ElectrumFailure {
+                    kind: crate::electrum::Failure::Timeout,
+                },
+                "level=warn event=electrum_failure kind=timeout",
+            ),
+            (
+                super::Event::ElectrumFailure {
+                    kind: crate::electrum::Failure::Busy,
+                },
+                "level=warn event=electrum_failure kind=busy",
+            ),
+            (
+                super::Event::ElectrumSaturated {
+                    limit: std::num::NonZeroUsize::new(64).unwrap(),
+                },
+                "level=warn event=electrum_saturated connections=64 limit=64",
             ),
             (
                 super::Event::Index {

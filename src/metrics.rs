@@ -301,6 +301,16 @@ const ZMQ_FAILURES: Definition = Definition::counter(
     "The ZMQ publisher or subscriber connections that failed: an accept error, a read or write error, or a handshake or unsubscribed timeout.",
 );
 
+const ELECTRUM_CONNECTIONS: Definition = Definition::gauge(
+    "elo_electrum_connections",
+    "The open Electrum client connections.",
+);
+
+const ELECTRUM_FAILURES: Definition = Definition::counter(
+    "elo_electrum_failures_total",
+    "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
+);
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -341,6 +351,8 @@ pub struct Metrics {
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_failures: [std::cell::Cell<u64>; crate::zmq::Failure::ALL.len()],
+    electrum_connections: std::cell::Cell<usize>,
+    electrum_failures: [std::cell::Cell<u64>; crate::electrum::Failure::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -510,6 +522,9 @@ impl Metrics {
             zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_failures: [const { std::cell::Cell::new(0) }; crate::zmq::Failure::ALL.len()],
+            electrum_connections: std::cell::Cell::new(0),
+            electrum_failures: [const { std::cell::Cell::new(0) };
+                crate::electrum::Failure::ALL.len()],
         }
     }
 
@@ -706,6 +721,20 @@ impl Metrics {
         let index = failure.index();
         assert!(index < self.zmq_failures.len());
         let failures = &self.zmq_failures[index];
+        let before = failures.get();
+        failures.set(before.saturating_add(1));
+        assert!(failures.get() >= before);
+    }
+
+    pub(crate) fn set_electrum_connections(&self, count: usize) {
+        assert!(count <= crate::electrum::CONNECTIONS_MAX);
+        self.electrum_connections.set(count);
+    }
+
+    pub fn electrum_failed(&self, failure: crate::electrum::Failure) {
+        let index = failure.index();
+        assert!(index < self.electrum_failures.len());
+        let failures = &self.electrum_failures[index];
         let before = failures.get();
         failures.set(before.saturating_add(1));
         assert!(failures.get() >= before);
@@ -997,6 +1026,16 @@ impl Metrics {
                 "kind",
                 failure.name(),
                 self.zmq_failures[failure.index()].get(),
+            );
+        }
+        text.family(ELECTRUM_CONNECTIONS)
+            .sample(self.electrum_connections.get());
+        let mut family = text.family(ELECTRUM_FAILURES);
+        for failure in crate::electrum::Failure::ALL {
+            family.sample_labelled(
+                "kind",
+                failure.name(),
+                self.electrum_failures[failure.index()].get(),
             );
         }
         let mut family = text.family(METRICS_FAILURES);
@@ -1486,6 +1525,18 @@ elo_zmq_failures_total{kind=\"io\"} 0
 elo_zmq_failures_total{kind=\"timeout\"} 0
 ";
 
+    const EXPECTED_ELECTRUM_ZERO: &str = "\
+# HELP elo_electrum_connections The open Electrum client connections.
+# TYPE elo_electrum_connections gauge
+elo_electrum_connections 0
+# HELP elo_electrum_failures_total The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.
+# TYPE elo_electrum_failures_total counter
+elo_electrum_failures_total{kind=\"accept\"} 0
+elo_electrum_failures_total{kind=\"io\"} 0
+elo_electrum_failures_total{kind=\"timeout\"} 0
+elo_electrum_failures_total{kind=\"busy\"} 0
+";
+
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
         "\
 # HELP elo_peer_received_messages_total The messages from the peer that elo read whole and checked, by command: other for each command that elo does not know.
@@ -1798,9 +1849,35 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
     }
 
     #[test]
+    fn text_has_the_electrum_connections_and_failures_of_each_kind() {
+        let metrics = metrics();
+        metrics.set_electrum_connections(12);
+        metrics.electrum_failed(crate::electrum::Failure::Accept);
+        metrics.electrum_failed(crate::electrum::Failure::Io);
+        metrics.electrum_failed(crate::electrum::Failure::Io);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Timeout);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        metrics.electrum_failed(crate::electrum::Failure::Busy);
+        let text = metrics.text();
+        for line in [
+            "elo_electrum_connections 12\n",
+            "elo_electrum_failures_total{kind=\"accept\"} 1\n",
+            "elo_electrum_failures_total{kind=\"io\"} 2\n",
+            "elo_electrum_failures_total{kind=\"timeout\"} 3\n",
+            "elo_electrum_failures_total{kind=\"busy\"} 4\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+    }
+
+    #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 31]),
             traffic(1, [0; 31]),
