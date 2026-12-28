@@ -209,7 +209,7 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--listen` enables inbound P2P connections (off by default unless `--listen` or `--bind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
-and suppresses inherited `port` and `maxconnections` from configuration. `--bind <ip>[:<port>]` sets
+and suppresses inherited `bind`, `port`, and `maxconnections` from configuration. `--bind <ip>[:<port>]` sets
 the bind address for inbound P2P connections (implies `--listen` unless `--no-listen` is set; default
 `0.0.0.0:<port>`). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
 defaults to the network port: `8333` on `mainnet`, `48333` on `testnet4`, `38333` on `signet`, and
@@ -401,7 +401,7 @@ string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an int
 `--listen`/`--bind`), and `maxconnections` must be at least `20` in automatic mode or
 `9` with `connect` or standalone regtest. Setting `listen = false` in a network section
 (or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
-global `port` and `maxconnections` keys.
+global `bind`, `port`, and `maxconnections` keys.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every

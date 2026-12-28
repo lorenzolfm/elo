@@ -307,6 +307,18 @@ impl PeerMode {
         matches!(self, PeerMode::Automatic { .. })
     }
 
+    pub const fn reserved_outbound_slots(&self) -> usize {
+        let slots = match self {
+            PeerMode::Automatic { .. } => crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX,
+            PeerMode::ConnectOnly { .. } | PeerMode::Standalone => {
+                crate::peer_manager::MANUAL_PEERS_MAX
+            }
+        };
+        assert!(slots > 0);
+        assert!(slots < crate::peer_manager::PEERS_COUNT_MAX);
+        slots
+    }
+
     pub fn targets(&self) -> &[PeerTarget] {
         match self {
             PeerMode::Automatic { manual_peers } => manual_peers,
@@ -6694,11 +6706,69 @@ mod tests {
             ),
         );
         assert_eq!(mgr_auto.named_manual_slots(), 1);
+        assert_eq!(
+            mode_auto.reserved_outbound_slots(),
+            crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX
+        );
+        let auto_reserved = mode_auto.reserved_outbound_slots();
+        let auto_zero = crate::peer_manager::PeerManager::new(
+            mode_auto
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(auto_reserved),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(auto_zero.inbound_slots_limit(), 0);
+        let auto_one = crate::peer_manager::PeerManager::new(
+            mode_auto
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(auto_reserved + 1),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(auto_one.inbound_slots_limit(), 1);
 
         let mode_conn = super::PeerMode::ConnectOnly {
             peers: vec![target_addr, target_name],
         };
         assert!(mode_conn.is_connect_only());
+        assert_eq!(
+            mode_conn.reserved_outbound_slots(),
+            crate::peer_manager::MANUAL_PEERS_MAX
+        );
+        let conn_reserved = mode_conn.reserved_outbound_slots();
+        let conn_zero = crate::peer_manager::PeerManager::new(
+            mode_conn
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(conn_reserved),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(conn_zero.inbound_slots_limit(), 0);
+        let conn_one = crate::peer_manager::PeerManager::new(
+            mode_conn
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(conn_reserved + 1),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(conn_one.inbound_slots_limit(), 1);
         let cfg_conn = mode_conn.build_policy(Vec::new()).unwrap();
         let mgr_conn = crate::peer_manager::PeerManager::new(
             cfg_conn,
@@ -6715,6 +6785,35 @@ mod tests {
         assert!(!mode_standalone.is_automatic());
         assert!(!mode_standalone.is_connect_only());
         assert_eq!(mode_standalone.targets(), &[]);
+        assert_eq!(
+            mode_standalone.reserved_outbound_slots(),
+            crate::peer_manager::MANUAL_PEERS_MAX
+        );
+        let standalone_reserved = mode_standalone.reserved_outbound_slots();
+        let standalone_zero = crate::peer_manager::PeerManager::new(
+            mode_standalone
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(standalone_reserved),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(standalone_zero.inbound_slots_limit(), 0);
+        let standalone_one = crate::peer_manager::PeerManager::new(
+            mode_standalone
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_max_connections(standalone_reserved + 1),
+            crate::addrman::AddrMan::new(
+                [0u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            ),
+        );
+        assert_eq!(standalone_one.inbound_slots_limit(), 1);
         let cfg_standalone = mode_standalone.build_policy(Vec::new()).unwrap();
         let mut addrman = crate::addrman::AddrMan::new(
             [0u8; 32],

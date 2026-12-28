@@ -25,14 +25,6 @@ pub const TOTAL_PEERS_WITH_EXTRA_MAX: usize = TOTAL_PEERS_MAX + EXTRA_OUTBOUND_F
 pub const INBOUND_PEERS_MAX: usize =
     crate::p2p_bounds::PEERS_COUNT_MAX - TOTAL_PEERS_WITH_EXTRA_MAX;
 
-pub const fn reserved_outbound_slots(automatic: bool) -> usize {
-    if automatic {
-        TOTAL_PEERS_WITH_EXTRA_MAX
-    } else {
-        MANUAL_PEERS_MAX
-    }
-}
-
 pub const DIAL_TIMEOUT_SECS_DEFAULT: u64 = 65;
 
 pub const STALE_CHECK_INTERVAL_SECS: u64 = 10 * 60;
@@ -6645,41 +6637,5 @@ mod tests {
                 peer: peer_domain_8334,
             }]
         );
-    }
-
-    #[test]
-    fn reserved_outbound_slots_matches_policy_reservation() {
-        assert_eq!(
-            super::reserved_outbound_slots(true),
-            super::TOTAL_PEERS_WITH_EXTRA_MAX
-        );
-        assert_eq!(
-            super::reserved_outbound_slots(false),
-            super::MANUAL_PEERS_MAX
-        );
-
-        let auto_reserved = super::reserved_outbound_slots(true);
-        let auto_zero =
-            super::PeerManagerConfig::default_automatic().with_max_connections(auto_reserved);
-        assert_eq!(auto_zero.inbound_slots, 0);
-        let auto_one =
-            super::PeerManagerConfig::default_automatic().with_max_connections(auto_reserved + 1);
-        assert_eq!(auto_one.inbound_slots, 1);
-
-        let manual_reserved = super::reserved_outbound_slots(false);
-        let standalone_zero = super::PeerManagerConfig::new(
-            super::PeerPolicy::Standalone,
-            super::DIAL_TIMEOUT_SECS_DEFAULT,
-        )
-        .unwrap()
-        .with_max_connections(manual_reserved);
-        assert_eq!(standalone_zero.inbound_slots, 0);
-        let standalone_one = super::PeerManagerConfig::new(
-            super::PeerPolicy::Standalone,
-            super::DIAL_TIMEOUT_SECS_DEFAULT,
-        )
-        .unwrap()
-        .with_max_connections(manual_reserved + 1);
-        assert_eq!(standalone_one.inbound_slots, 1);
     }
 }

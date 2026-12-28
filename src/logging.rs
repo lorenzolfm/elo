@@ -220,7 +220,7 @@ pub enum Event<'a> {
     },
     P2pListen {
         address: std::net::SocketAddr,
-        inbound_slots: usize,
+        inbound_slots: std::num::NonZeroUsize,
         max_connections: std::num::NonZeroUsize,
     },
     Index {
@@ -636,7 +636,9 @@ impl Event<'_> {
                 inbound_slots,
                 max_connections,
             } => {
-                assert!(inbound_slots > 0);
+                assert_ne!(address.port(), 0);
+                assert!(inbound_slots.get() < max_connections.get());
+                assert!(max_connections.get() <= crate::p2p_bounds::PEERS_COUNT_MAX);
                 line.field("address", address);
                 line.field("inbound_slots", inbound_slots);
                 line.field("max_connections", max_connections);
@@ -2142,7 +2144,7 @@ mod tests {
     fn p2p_listen_event_formats_address_inbound_slots_and_max_connections() {
         let rendered = line(super::Event::P2pListen {
             address: "127.0.0.1:18444".parse().unwrap(),
-            inbound_slots: 127,
+            inbound_slots: std::num::NonZeroUsize::new(127).unwrap(),
             max_connections: std::num::NonZeroUsize::new(135).unwrap(),
         });
         assert_eq!(

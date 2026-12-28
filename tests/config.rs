@@ -796,8 +796,27 @@ fn p2p_listen_validation_exits_with_code_2_and_active_listener_logs_event() {
         );
         lines.push(line.trim_end().to_owned());
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+
+    const OUTPUT_LINES_MAX: usize = 64;
+    let mut saw_eof = false;
+    for _ in 0..OUTPUT_LINES_MAX {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        if read == 0 {
+            saw_eof = true;
+            break;
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    assert!(saw_eof, "elo emitted too many lines on shutdown: {lines:?}");
+    let exit_status = child.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0), "{lines:?}");
 
     assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
     assert!(lines[1].starts_with("level=info event=ready "), "{lines:?}");
