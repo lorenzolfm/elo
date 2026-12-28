@@ -1518,34 +1518,127 @@ fn expect_rpc_auth(value: TomlValue) -> Result<RpcAuthSetting, ConfigErrorKind> 
     }
 }
 
-fn expect_rpc_auth_disabled(value: TomlValue) -> Result<RpcAuthSetting, ConfigErrorKind> {
-    if expect_bool("no-rpc-auth", value)? {
-        Ok(RpcAuthSetting::Disabled)
-    } else {
-        Err(ConfigErrorKind::NegationNotTrue("no-rpc-auth"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPolarity {
+    Positive,
+    Negative,
+}
+
+trait NegatableSetting {
+    fn key_polarity(&self) -> KeyPolarity;
+}
+
+impl NegatableSetting for AsmapConfig {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::File(_) => KeyPolarity::Positive,
+            Self::Disabled | Self::Embedded => KeyPolarity::Negative,
+        }
     }
 }
 
-fn set_rpc_auth(
-    slot: &mut Option<Spanned<RpcAuthSetting>>,
-    setting: RpcAuthSetting,
+impl NegatableSetting for ProxySetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Address(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
+impl NegatableSetting for ZmqEndpointSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Address(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
+impl NegatableSetting for RpcAuthSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Users(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NegatableKeys {
+    positive: &'static str,
+    negative: &'static str,
+}
+
+impl NegatableKeys {
+    const fn new(positive: &'static str, negative: &'static str) -> Self {
+        let positive_bytes = positive.as_bytes();
+        let negative_bytes = negative.as_bytes();
+        assert!(!positive_bytes.is_empty());
+        assert!(negative_bytes.len() == 3 + positive_bytes.len());
+        assert!(negative_bytes[0] == b'n');
+        assert!(negative_bytes[1] == b'o');
+        assert!(negative_bytes[2] == b'-');
+        let mut index = 0;
+        while index < positive_bytes.len() {
+            assert!(negative_bytes[index + 3] == positive_bytes[index]);
+            index += 1;
+        }
+        Self { positive, negative }
+    }
+
+    const fn for_polarity(self, polarity: KeyPolarity) -> &'static str {
+        match polarity {
+            KeyPolarity::Positive => self.positive,
+            KeyPolarity::Negative => self.negative,
+        }
+    }
+}
+
+const RPC_AUTH_KEYS: NegatableKeys = NegatableKeys::new("rpc-auth", "no-rpc-auth");
+const ASMAP_KEYS: NegatableKeys = NegatableKeys::new("asmap", "no-asmap");
+const PROXY_KEYS: NegatableKeys = NegatableKeys::new("proxy", "no-proxy");
+const ONION_KEYS: NegatableKeys = NegatableKeys::new("onion", "no-onion");
+
+fn expect_negation_true(key: &'static str, value: TomlValue) -> Result<(), ConfigErrorKind> {
+    assert!(key.starts_with("no-"));
+    assert!(key.len() > "no-".len());
+    if expect_bool(key, value)? {
+        Ok(())
+    } else {
+        Err(ConfigErrorKind::NegationNotTrue(key))
+    }
+}
+
+fn set_negatable<T: NegatableSetting>(
+    slot: &mut Option<Spanned<T>>,
+    keys: NegatableKeys,
+    key: &str,
+    value: T,
     line: usize,
 ) -> Result<(), ConfigErrorKind> {
-    match (slot.as_ref().map(|entry| &entry.value), setting) {
-        (None, setting) => {
-            *slot = Some(Spanned::new(setting, line));
+    assert!(line > 0);
+    assert!(line <= MAX_CONFIG_BYTES);
+    assert_eq!(keys.negative.strip_prefix("no-"), Some(keys.positive));
+    let polarity = value.key_polarity();
+    assert_eq!(key, keys.for_polarity(polarity));
+    match slot.as_ref() {
+        None => {
+            *slot = Some(Spanned::new(value, line));
             Ok(())
         }
-        (Some(RpcAuthSetting::Users(_)), RpcAuthSetting::Users(_)) => {
-            Err(ConfigErrorKind::DuplicateKey("rpc-auth"))
-        }
-        (Some(RpcAuthSetting::Disabled), RpcAuthSetting::Disabled) => {
-            Err(ConfigErrorKind::DuplicateKey("no-rpc-auth"))
-        }
-        (Some(RpcAuthSetting::Users(_)), RpcAuthSetting::Disabled)
-        | (Some(RpcAuthSetting::Disabled), RpcAuthSetting::Users(_)) => {
-            Err(ConfigErrorKind::ConflictingKeys("rpc-auth", "no-rpc-auth"))
-        }
+        Some(existing) => match (existing.value.key_polarity(), polarity) {
+            (KeyPolarity::Positive, KeyPolarity::Positive) => {
+                Err(ConfigErrorKind::DuplicateKey(keys.positive))
+            }
+            (KeyPolarity::Negative, KeyPolarity::Negative) => {
+                Err(ConfigErrorKind::DuplicateKey(keys.negative))
+            }
+            (KeyPolarity::Positive, KeyPolarity::Negative)
+            | (KeyPolarity::Negative, KeyPolarity::Positive) => Err(
+                ConfigErrorKind::ConflictingKeys(keys.positive, keys.negative),
+            ),
+        },
     }
 }
 
@@ -1644,41 +1737,6 @@ fn expect_proxy_address(
     }
 }
 
-fn expect_proxy_disabled(
-    key: &'static str,
-    value: TomlValue,
-) -> Result<ProxySetting, ConfigErrorKind> {
-    if expect_bool(key, value)? {
-        Ok(ProxySetting::Disabled)
-    } else {
-        Err(ConfigErrorKind::NegationNotTrue(key))
-    }
-}
-
-fn set_proxy(
-    slot: &mut Option<Spanned<ProxySetting>>,
-    [positive, negative]: [&'static str; 2],
-    setting: ProxySetting,
-    line: usize,
-) -> Result<(), ConfigErrorKind> {
-    match (slot.map(|entry| entry.value), setting) {
-        (None, _) => {
-            *slot = Some(Spanned::new(setting, line));
-            Ok(())
-        }
-        (Some(ProxySetting::Address(_)), ProxySetting::Address(_)) => {
-            Err(ConfigErrorKind::DuplicateKey(positive))
-        }
-        (Some(ProxySetting::Disabled), ProxySetting::Disabled) => {
-            Err(ConfigErrorKind::DuplicateKey(negative))
-        }
-        (Some(ProxySetting::Address(_)), ProxySetting::Disabled)
-        | (Some(ProxySetting::Disabled), ProxySetting::Address(_)) => {
-            Err(ConfigErrorKind::ConflictingKeys(positive, negative))
-        }
-    }
-}
-
 fn expect_address(
     key: &'static str,
     value: TomlValue,
@@ -1705,42 +1763,59 @@ fn expect_zmq_address(
     }
 }
 
-fn expect_zmq_disabled(
-    key: &'static str,
-    value: TomlValue,
-) -> Result<ZmqEndpointSetting, ConfigErrorKind> {
-    assert!(key.starts_with("no-zmqpub"));
-    if expect_bool(key, value)? {
-        Ok(ZmqEndpointSetting::Disabled)
-    } else {
-        Err(ConfigErrorKind::NegationNotTrue(key))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZmqTopic {
+    RawBlock,
+    HashBlock,
+    RawTx,
+    HashTx,
+    Sequence,
+}
+
+impl ZmqTopic {
+    const fn keys(self) -> NegatableKeys {
+        match self {
+            Self::RawBlock => const { NegatableKeys::new("zmqpubrawblock", "no-zmqpubrawblock") },
+            Self::HashBlock => {
+                const { NegatableKeys::new("zmqpubhashblock", "no-zmqpubhashblock") }
+            }
+            Self::RawTx => const { NegatableKeys::new("zmqpubrawtx", "no-zmqpubrawtx") },
+            Self::HashTx => const { NegatableKeys::new("zmqpubhashtx", "no-zmqpubhashtx") },
+            Self::Sequence => const { NegatableKeys::new("zmqpubsequence", "no-zmqpubsequence") },
+        }
+    }
+
+    fn slot(self, section: &mut Section) -> &mut Option<Spanned<ZmqEndpointSetting>> {
+        match self {
+            Self::RawBlock => &mut section.zmqpubrawblock,
+            Self::HashBlock => &mut section.zmqpubhashblock,
+            Self::RawTx => &mut section.zmqpubrawtx,
+            Self::HashTx => &mut section.zmqpubhashtx,
+            Self::Sequence => &mut section.zmqpubsequence,
+        }
     }
 }
 
-fn set_zmq_endpoint(
-    slot: &mut Option<Spanned<ZmqEndpointSetting>>,
-    [positive, negative]: [&'static str; 2],
-    setting: ZmqEndpointSetting,
+fn apply_zmq_key(
+    section: &mut Section,
+    key: &str,
+    topic: ZmqTopic,
+    polarity: KeyPolarity,
+    value: TomlValue,
     line: usize,
 ) -> Result<(), ConfigErrorKind> {
-    assert!(positive.starts_with("zmqpub"));
-    assert_eq!(negative.strip_prefix("no-"), Some(positive));
-    match (slot.map(|entry| entry.value), setting) {
-        (None, _) => {
-            *slot = Some(Spanned::new(setting, line));
-            Ok(())
+    let keys = topic.keys();
+    assert!(keys.positive.starts_with("zmqpub"));
+    assert_eq!(key, keys.for_polarity(polarity));
+    let setting = match polarity {
+        KeyPolarity::Positive => expect_zmq_address(keys.positive, value)?,
+        KeyPolarity::Negative => {
+            expect_negation_true(keys.negative, value)?;
+            ZmqEndpointSetting::Disabled
         }
-        (Some(ZmqEndpointSetting::Address(_)), ZmqEndpointSetting::Address(_)) => {
-            Err(ConfigErrorKind::DuplicateKey(positive))
-        }
-        (Some(ZmqEndpointSetting::Disabled), ZmqEndpointSetting::Disabled) => {
-            Err(ConfigErrorKind::DuplicateKey(negative))
-        }
-        (Some(ZmqEndpointSetting::Address(_)), ZmqEndpointSetting::Disabled)
-        | (Some(ZmqEndpointSetting::Disabled), ZmqEndpointSetting::Address(_)) => {
-            Err(ConfigErrorKind::ConflictingKeys(positive, negative))
-        }
-    }
+    };
+    assert_eq!(setting.key_polarity(), polarity);
+    set_negatable(topic.slot(section), keys, key, setting, line)
 }
 
 fn set_once<T>(
@@ -1829,11 +1904,17 @@ fn apply_key(
         }
         "rpc-auth" => {
             let setting = expect_rpc_auth(value)?;
-            set_rpc_auth(&mut section.rpc_auth, setting, line)
+            set_negatable(&mut section.rpc_auth, RPC_AUTH_KEYS, key, setting, line)
         }
         "no-rpc-auth" => {
-            let setting = expect_rpc_auth_disabled(value)?;
-            set_rpc_auth(&mut section.rpc_auth, setting, line)
+            expect_negation_true(RPC_AUTH_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.rpc_auth,
+                RPC_AUTH_KEYS,
+                key,
+                RpcAuthSetting::Disabled,
+                line,
+            )
         }
         "rpc-allowip" => {
             let subnets = expect_rpc_allowip(value)?;
@@ -1860,96 +1941,86 @@ fn apply_key(
             let address = expect_address("electrum", value)?;
             set_once(&mut section.electrum, "electrum", address, line)
         }
-        "zmqpubrawblock" => {
-            let setting = expect_zmq_address("zmqpubrawblock", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubrawblock,
-                ["zmqpubrawblock", "no-zmqpubrawblock"],
-                setting,
-                line,
-            )
-        }
-        "no-zmqpubrawblock" => {
-            let setting = expect_zmq_disabled("no-zmqpubrawblock", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubrawblock,
-                ["zmqpubrawblock", "no-zmqpubrawblock"],
-                setting,
-                line,
-            )
-        }
-        "zmqpubhashblock" => {
-            let setting = expect_zmq_address("zmqpubhashblock", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubhashblock,
-                ["zmqpubhashblock", "no-zmqpubhashblock"],
-                setting,
-                line,
-            )
-        }
-        "no-zmqpubhashblock" => {
-            let setting = expect_zmq_disabled("no-zmqpubhashblock", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubhashblock,
-                ["zmqpubhashblock", "no-zmqpubhashblock"],
-                setting,
-                line,
-            )
-        }
-        "zmqpubrawtx" => {
-            let setting = expect_zmq_address("zmqpubrawtx", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubrawtx,
-                ["zmqpubrawtx", "no-zmqpubrawtx"],
-                setting,
-                line,
-            )
-        }
-        "no-zmqpubrawtx" => {
-            let setting = expect_zmq_disabled("no-zmqpubrawtx", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubrawtx,
-                ["zmqpubrawtx", "no-zmqpubrawtx"],
-                setting,
-                line,
-            )
-        }
-        "zmqpubhashtx" => {
-            let setting = expect_zmq_address("zmqpubhashtx", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubhashtx,
-                ["zmqpubhashtx", "no-zmqpubhashtx"],
-                setting,
-                line,
-            )
-        }
-        "no-zmqpubhashtx" => {
-            let setting = expect_zmq_disabled("no-zmqpubhashtx", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubhashtx,
-                ["zmqpubhashtx", "no-zmqpubhashtx"],
-                setting,
-                line,
-            )
-        }
-        "zmqpubsequence" => {
-            let setting = expect_zmq_address("zmqpubsequence", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubsequence,
-                ["zmqpubsequence", "no-zmqpubsequence"],
-                setting,
-                line,
-            )
-        }
-        "no-zmqpubsequence" => {
-            let setting = expect_zmq_disabled("no-zmqpubsequence", value)?;
-            set_zmq_endpoint(
-                &mut section.zmqpubsequence,
-                ["zmqpubsequence", "no-zmqpubsequence"],
-                setting,
-                line,
-            )
-        }
+        "zmqpubrawblock" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::RawBlock,
+            KeyPolarity::Positive,
+            value,
+            line,
+        ),
+        "no-zmqpubrawblock" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::RawBlock,
+            KeyPolarity::Negative,
+            value,
+            line,
+        ),
+        "zmqpubhashblock" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::HashBlock,
+            KeyPolarity::Positive,
+            value,
+            line,
+        ),
+        "no-zmqpubhashblock" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::HashBlock,
+            KeyPolarity::Negative,
+            value,
+            line,
+        ),
+        "zmqpubrawtx" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::RawTx,
+            KeyPolarity::Positive,
+            value,
+            line,
+        ),
+        "no-zmqpubrawtx" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::RawTx,
+            KeyPolarity::Negative,
+            value,
+            line,
+        ),
+        "zmqpubhashtx" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::HashTx,
+            KeyPolarity::Positive,
+            value,
+            line,
+        ),
+        "no-zmqpubhashtx" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::HashTx,
+            KeyPolarity::Negative,
+            value,
+            line,
+        ),
+        "zmqpubsequence" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::Sequence,
+            KeyPolarity::Positive,
+            value,
+            line,
+        ),
+        "no-zmqpubsequence" => apply_zmq_key(
+            section,
+            key,
+            ZmqTopic::Sequence,
+            KeyPolarity::Negative,
+            value,
+            line,
+        ),
         "v1" => {
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
@@ -1994,55 +2065,50 @@ fn apply_key(
             set_once(&mut section.script_threads, "script-threads", threads, line)
         }
         "asmap" => {
-            let text = expect_path("asmap", value)?;
-            match section.asmap.as_ref().map(|entry| &entry.value) {
-                Some(AsmapConfig::File(_)) => Err(ConfigErrorKind::DuplicateKey("asmap")),
-                Some(AsmapConfig::Disabled | AsmapConfig::Embedded) => {
-                    Err(ConfigErrorKind::ConflictingKeys("asmap", "no-asmap"))
-                }
-                None => {
-                    section.asmap = Some(Spanned::new(AsmapConfig::File(text), line));
-                    Ok(())
-                }
-            }
+            let text = expect_path(ASMAP_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.asmap,
+                ASMAP_KEYS,
+                key,
+                AsmapConfig::File(text),
+                line,
+            )
         }
         "no-asmap" => {
-            let flag = expect_bool("no-asmap", value)?;
-            match section.asmap.as_ref().map(|entry| &entry.value) {
-                Some(AsmapConfig::Disabled | AsmapConfig::Embedded) => {
-                    Err(ConfigErrorKind::DuplicateKey("no-asmap"))
-                }
-                Some(AsmapConfig::File(_)) => {
-                    Err(ConfigErrorKind::ConflictingKeys("asmap", "no-asmap"))
-                }
-                None => {
-                    section.asmap = Some(Spanned::new(
-                        if flag {
-                            AsmapConfig::Disabled
-                        } else {
-                            AsmapConfig::Embedded
-                        },
-                        line,
-                    ));
-                    Ok(())
-                }
-            }
+            let setting = if expect_bool(ASMAP_KEYS.negative, value)? {
+                AsmapConfig::Disabled
+            } else {
+                AsmapConfig::Embedded
+            };
+            set_negatable(&mut section.asmap, ASMAP_KEYS, key, setting, line)
         }
         "proxy" => {
-            let setting = expect_proxy_address("proxy", value)?;
-            set_proxy(&mut section.proxy, ["proxy", "no-proxy"], setting, line)
+            let setting = expect_proxy_address(PROXY_KEYS.positive, value)?;
+            set_negatable(&mut section.proxy, PROXY_KEYS, key, setting, line)
         }
         "no-proxy" => {
-            let setting = expect_proxy_disabled("no-proxy", value)?;
-            set_proxy(&mut section.proxy, ["proxy", "no-proxy"], setting, line)
+            expect_negation_true(PROXY_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.proxy,
+                PROXY_KEYS,
+                key,
+                ProxySetting::Disabled,
+                line,
+            )
         }
         "onion" => {
-            let setting = expect_proxy_address("onion", value)?;
-            set_proxy(&mut section.onion, ["onion", "no-onion"], setting, line)
+            let setting = expect_proxy_address(ONION_KEYS.positive, value)?;
+            set_negatable(&mut section.onion, ONION_KEYS, key, setting, line)
         }
         "no-onion" => {
-            let setting = expect_proxy_disabled("no-onion", value)?;
-            set_proxy(&mut section.onion, ["onion", "no-onion"], setting, line)
+            expect_negation_true(ONION_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.onion,
+                ONION_KEYS,
+                key,
+                ProxySetting::Disabled,
+                line,
+            )
         }
         "onlynet" => set_onlynet(section, value, line),
         "peer" => set_peers(section, PeerKind::Peer, value, line),
@@ -3171,7 +3237,18 @@ mempool-bytes = 5_000_000
         assert_eq!(err.line, Some(2));
         assert_eq!(err.kind, ConfigErrorKind::DuplicateKey("no-asmap"));
 
+        let err = parse("no-asmap = false\nno-asmap = true\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(err.kind, ConfigErrorKind::DuplicateKey("no-asmap"));
+
         let err = parse("asmap = \"/a\"\nno-asmap = true\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::ConflictingKeys("asmap", "no-asmap")
+        );
+
+        let err = parse("asmap = \"/a\"\nno-asmap = false\n").unwrap_err();
         assert_eq!(err.line, Some(2));
         assert_eq!(
             err.kind,
@@ -3184,6 +3261,27 @@ mempool-bytes = 5_000_000
             err.kind,
             ConfigErrorKind::ConflictingKeys("asmap", "no-asmap")
         );
+
+        let err = parse("no-asmap = true\nasmap = \"/a\"\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::ConflictingKeys("asmap", "no-asmap")
+        );
+
+        for (positive, negative) in [
+            ("", "no-"),
+            ("proxy", "proxy"),
+            ("proxy", "no-prox"),
+            ("proxy", "no-onion"),
+            ("ab", "no-ac"),
+            ("ab", "no-cb"),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| super::NegatableKeys::new(positive, negative)).is_err(),
+                "expected invalid key pair ({positive:?}, {negative:?}) to panic"
+            );
+        }
     }
 
     #[test]
