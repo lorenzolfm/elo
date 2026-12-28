@@ -1,5 +1,6 @@
 pub use crate::chain_owner::{
     ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError, OpenEvent,
+    PRUNE_EVENTS_CAPACITY,
 };
 pub use crate::storage::{PRUNE_TARGET_MIN_MIB, PruneMode};
 
@@ -226,8 +227,48 @@ impl PruneTrigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PruneEvent {
     pub mode: PruneTrigger,
-    pub prune_height: u64,
+    pub prune_height: std::num::NonZeroU64,
     pub size_on_disk_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoPruneOutcome {
+    Unchanged,
+    SegmentsPrunedOnly,
+    Pruned(PruneEvent),
+}
+
+impl AutoPruneOutcome {
+    pub(crate) const fn event(self) -> Option<PruneEvent> {
+        match self {
+            AutoPruneOutcome::Pruned(event) => Some(event),
+            AutoPruneOutcome::Unchanged | AutoPruneOutcome::SegmentsPrunedOnly => None,
+        }
+    }
+}
+
+fn prune_event_on_advance(
+    mode: PruneTrigger,
+    before: crate::storage::PruneState,
+    after: crate::storage::PruneState,
+    size_on_disk_bytes: u64,
+) -> Option<PruneEvent> {
+    assert!(after.prune_height() >= before.prune_height());
+    assert!(after.blk_min_segment() >= before.blk_min_segment());
+    assert!(after.undo_min_segment() >= before.undo_min_segment());
+    if after.prune_height() > before.prune_height() {
+        assert_ne!(after, before);
+        let crate::storage::PruneState::Pruned(range) = after else {
+            unreachable!("advancing prune_height produces a pruned state");
+        };
+        Some(PruneEvent {
+            mode,
+            prune_height: range.prune_height(),
+            size_on_disk_bytes,
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3457,47 +3498,65 @@ impl ChainInner {
 
     pub(crate) fn maybe_auto_prune_without_publish(
         &mut self,
-    ) -> Result<Option<PruneEvent>, crate::storage::StorageError> {
+    ) -> Result<AutoPruneOutcome, crate::storage::StorageError> {
         let Some(target_bytes) = self.prune_mode.target_bytes() else {
-            return Ok(None);
+            return Ok(AutoPruneOutcome::Unchanged);
         };
+        let target_bytes =
+            std::num::NonZeroU64::new(target_bytes).expect("prune target bytes is non-zero");
         self.auto_prune_to_target_without_publish(target_bytes)
     }
 
     fn auto_prune_to_target_without_publish(
         &mut self,
-        target_bytes: u64,
-    ) -> Result<Option<PruneEvent>, crate::storage::StorageError> {
+        target_bytes: std::num::NonZeroU64,
+    ) -> Result<AutoPruneOutcome, crate::storage::StorageError> {
+        assert!(self.prune_mode.is_automatic());
+        #[cfg(not(test))]
+        assert!(target_bytes.get() >= crate::storage::PRUNE_TARGET_MIN_BYTES);
         let StoreState::Persistent(store) = &self.store else {
-            return Ok(None);
+            return Ok(AutoPruneOutcome::Unchanged);
         };
         let mut guard = lock_header_store(store);
         if guard.is_commit_in_flight() {
-            return Ok(None);
+            return Ok(AutoPruneOutcome::Unchanged);
         }
-        let before = guard.prune_state().prune_height();
+        let before = guard.prune_state();
         let floor = self.prune_index_floor(&guard);
-        let _ = guard.prune_blocks(floor, Some(target_bytes))?;
-        let after = guard.prune_state().prune_height();
-        if after > before {
-            Ok(Some(PruneEvent {
-                mode: PruneTrigger::Auto,
-                prune_height: after,
-                size_on_disk_bytes: store.size_on_disk(),
-            }))
+        let returned_height = guard.prune_blocks(floor, Some(target_bytes.get()))?;
+        let after = guard.prune_state();
+        assert_eq!(returned_height, after.prune_height());
+        if let Some(event) =
+            prune_event_on_advance(PruneTrigger::Auto, before, after, store.size_on_disk())
+        {
+            Ok(AutoPruneOutcome::Pruned(event))
+        } else if after != before {
+            Ok(AutoPruneOutcome::SegmentsPrunedOnly)
         } else {
-            Ok(None)
+            Ok(AutoPruneOutcome::Unchanged)
         }
+    }
+
+    fn auto_prune_to_target(
+        &mut self,
+        target_bytes: std::num::NonZeroU64,
+    ) -> Result<Option<PruneEvent>, crate::storage::StorageError> {
+        let outcome = self.auto_prune_to_target_without_publish(target_bytes)?;
+        if outcome != AutoPruneOutcome::Unchanged {
+            self.publish_snapshot();
+        }
+        Ok(outcome.event())
     }
 
     pub(crate) fn maybe_auto_prune(
         &mut self,
     ) -> Result<Option<PruneEvent>, crate::storage::StorageError> {
-        let event = self.maybe_auto_prune_without_publish()?;
-        if event.is_some() {
-            self.publish_snapshot();
-        }
-        Ok(event)
+        let Some(target_bytes) = self.prune_mode.target_bytes() else {
+            return Ok(None);
+        };
+        let target_bytes =
+            std::num::NonZeroU64::new(target_bytes).expect("prune target bytes is non-zero");
+        self.auto_prune_to_target(target_bytes)
     }
 
     #[cfg(test)]
@@ -3544,18 +3603,16 @@ impl ChainInner {
         };
         let (prune_height, event) = {
             let mut guard = lock_header_store(store);
-            let before = guard.prune_state().prune_height();
+            let before = guard.prune_state();
             let floor = self.prune_index_floor(&guard);
             let max_height = target_height.min(floor);
             let prune_height = guard
                 .prune_blocks(max_height, None)
                 .map_err(PruneBlockchainError::Storage)?;
-            let after = guard.prune_state().prune_height();
-            let event = (after > before).then(|| PruneEvent {
-                mode: PruneTrigger::Manual,
-                prune_height: after,
-                size_on_disk_bytes: store.size_on_disk(),
-            });
+            let after = guard.prune_state();
+            assert_eq!(prune_height, after.prune_height());
+            let event =
+                prune_event_on_advance(PruneTrigger::Manual, before, after, store.size_on_disk());
             (prune_height, event)
         };
         self.publish_snapshot();
@@ -21379,7 +21436,7 @@ mod tests {
             event,
             Some(super::PruneEvent {
                 mode: super::PruneTrigger::Manual,
-                prune_height: pruned_height,
+                prune_height: std::num::NonZeroU64::new(pruned_height).unwrap(),
                 size_on_disk_bytes: snapshot_after.size_on_disk(),
             })
         );
@@ -21397,28 +21454,97 @@ mod tests {
             .set_prune_mode(crate::storage::PruneMode::from_mib(550).unwrap());
         assert_eq!(auto.inner.borrow_mut().maybe_auto_prune(), Ok(None));
         let auto_size_before = auto.inner.borrow().snapshot().size_on_disk();
-        let auto_event = auto
+        let target_one = std::num::NonZeroU64::new(1).unwrap();
+        let auto_outcome = auto
             .inner
             .borrow_mut()
-            .auto_prune_to_target_without_publish(1)
+            .auto_prune_to_target_without_publish(target_one)
             .unwrap();
         let auto_snapshot = auto.inner.borrow().snapshot();
         let auto_height = auto_snapshot.prune_state().prune_height();
         assert!(auto_height > 0);
         assert!(auto_snapshot.size_on_disk() < auto_size_before);
         assert_eq!(
-            auto_event,
-            Some(super::PruneEvent {
+            auto_outcome,
+            super::AutoPruneOutcome::Pruned(super::PruneEvent {
                 mode: super::PruneTrigger::Auto,
-                prune_height: auto_height,
+                prune_height: std::num::NonZeroU64::new(auto_height).unwrap(),
                 size_on_disk_bytes: auto_snapshot.size_on_disk(),
             })
         );
         assert_eq!(
             auto.inner
                 .borrow_mut()
-                .auto_prune_to_target_without_publish(1),
-            Ok(None)
+                .auto_prune_to_target_without_publish(target_one),
+            Ok(super::AutoPruneOutcome::Unchanged)
         );
+
+        let undo_only_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 1;
+        let undo_only_headers: Vec<_> = blocks[..undo_only_blocks]
+            .iter()
+            .map(|block| block.header)
+            .collect();
+        let undo_only_clock = u64::from(undo_only_headers.last().unwrap().time);
+        let undo_only_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut undo_only =
+            super::Chain::open_with_storage(network, Box::new(undo_only_shared), undo_only_clock)
+                .unwrap();
+        undo_only.set_segment_sectors_max_for_test(1);
+        undo_only
+            .extend(
+                crate::fixtures::headers_batch(&undo_only_headers),
+                undo_only_clock,
+            )
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks[..undo_only_blocks]) {
+            let checked = decode_checked(&undo_only, height, block);
+            undo_only.connect_blocks(&checked, &[]).unwrap();
+        }
+        undo_only.inner.borrow_mut().checkpoint_utxo().unwrap();
+        undo_only
+            .inner
+            .borrow_mut()
+            .set_prune_mode(crate::storage::PruneMode::from_mib(550).unwrap());
+        let initial_snapshot = undo_only.inner.borrow().snapshot();
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial_snapshot);
+        undo_only
+            .inner
+            .borrow_mut()
+            .attach_snapshot_sender(snapshot_tx);
+
+        let size_initial = initial_snapshot.size_on_disk();
+        let target_blk0_only = std::num::NonZeroU64::new(size_initial - 1).unwrap();
+        let first_event = undo_only
+            .inner
+            .borrow_mut()
+            .auto_prune_to_target(target_blk0_only)
+            .unwrap();
+        let after_first = *snapshot_rx.borrow();
+        assert_eq!(after_first.prune_state().prune_height(), 1);
+        assert_eq!(after_first.prune_state().blk_min_segment(), 1);
+        assert_eq!(after_first.prune_state().undo_min_segment(), 0);
+        assert!(after_first.size_on_disk() < size_initial);
+        assert_eq!(
+            first_event,
+            Some(super::PruneEvent {
+                mode: super::PruneTrigger::Auto,
+                prune_height: std::num::NonZeroU64::new(1).unwrap(),
+                size_on_disk_bytes: after_first.size_on_disk(),
+            })
+        );
+
+        let second_event = undo_only
+            .inner
+            .borrow_mut()
+            .auto_prune_to_target(target_one)
+            .unwrap();
+        assert_eq!(second_event, None);
+        let after_second = *snapshot_rx.borrow();
+        assert_eq!(after_second.prune_state().prune_height(), 1);
+        assert_eq!(after_second.prune_state().blk_min_segment(), 1);
+        assert_eq!(after_second.prune_state().undo_min_segment(), 1);
+        assert!(after_second.size_on_disk() < after_first.size_on_disk());
     }
 }

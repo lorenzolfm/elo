@@ -2144,7 +2144,7 @@ mod tests {
     fn prune_events_format_auto_and_manual_at_info_within_limits() {
         let auto = line(super::Event::Prune(crate::chain::PruneEvent {
             mode: crate::chain::PruneTrigger::Auto,
-            prune_height: 288,
+            prune_height: std::num::NonZeroU64::new(288).unwrap(),
             size_on_disk_bytes: 576_716_800,
         }));
         assert_eq!(
@@ -2155,7 +2155,7 @@ mod tests {
 
         let manual = line(super::Event::Prune(crate::chain::PruneEvent {
             mode: crate::chain::PruneTrigger::Manual,
-            prune_height: 500,
+            prune_height: std::num::NonZeroU64::new(500).unwrap(),
             size_on_disk_bytes: 419_430_400,
         }));
         assert_eq!(
@@ -2166,7 +2166,7 @@ mod tests {
 
         let max = line(super::Event::Prune(crate::chain::PruneEvent {
             mode: crate::chain::PruneTrigger::Manual,
-            prune_height: u64::MAX,
+            prune_height: std::num::NonZeroU64::MAX,
             size_on_disk_bytes: u64::MAX,
         }));
         assert_eq!(

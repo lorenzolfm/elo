@@ -4,7 +4,7 @@ pub(crate) const CHAIN_COMMAND_CAPACITY: usize = 32;
 
 const DEFERRED_COMMANDS_MAX: usize = CHAIN_COMMAND_CAPACITY;
 
-const PRUNE_EVENTS_CAPACITY: usize = 16;
+pub const PRUNE_EVENTS_CAPACITY: usize = 16;
 
 const _: () = assert!(CHAIN_COMMAND_CAPACITY >= 1);
 const _: () = assert!(DEFERRED_COMMANDS_MAX >= 1);
@@ -3043,7 +3043,7 @@ impl Owner {
             } => {
                 let result = match inner.prune_blockchain_with_event(height_or_timestamp) {
                     Ok((height, Some(pruned))) => {
-                        let _ = self.prune_events.send(pruned);
+                        self.emit_prune(pruned);
                         Ok(height)
                     }
                     Ok((height, None)) => Ok(height),
@@ -3176,16 +3176,16 @@ impl Owner {
             }
             ChainCommand::PublishSnapshot { reply } => {
                 let prune_result = if self.running_job.is_none() {
-                    inner.maybe_auto_prune_without_publish()
+                    inner
+                        .maybe_auto_prune_without_publish()
+                        .map(crate::chain::AutoPruneOutcome::event)
                 } else {
                     self.auto_prune_pending = true;
                     Ok(None)
                 };
                 inner.publish_snapshot();
                 match prune_result {
-                    Ok(Some(pruned)) => {
-                        let _ = self.prune_events.send(pruned);
-                    }
+                    Ok(Some(pruned)) => self.emit_prune(pruned),
                     Ok(None) => {}
                     Err(error) => self.set_compaction(CompactionState::Failed(error)),
                 }
@@ -6757,7 +6757,7 @@ mod tests {
             rx.try_recv().unwrap(),
             crate::chain::PruneEvent {
                 mode: crate::chain::PruneTrigger::Manual,
-                prune_height: pruned_height,
+                prune_height: std::num::NonZeroU64::new(pruned_height).unwrap(),
                 size_on_disk_bytes: snapshot.size_on_disk(),
             }
         );
