@@ -81,7 +81,12 @@ fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
     flags
 }
 
-fn scrape_live_metrics_families() -> Vec<(String, String)> {
+struct LiveMetrics {
+    families: Vec<(String, String)>,
+    received_message_commands: Vec<String>,
+}
+
+fn scrape_live_metrics() -> LiveMetrics {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -151,16 +156,28 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
         .split_once("\r\n\r\n")
         .expect("HTTP response separator in metrics scrape");
     let mut families = Vec::new();
+    let mut received_message_commands = Vec::new();
     for line in payload.lines() {
         if let Some(rest) = line.strip_prefix("# TYPE ") {
             let mut parts = rest.split_whitespace();
             let name = parts.next().expect("metric name in # TYPE").to_owned();
             let kind = parts.next().expect("metric type in # TYPE").to_owned();
             families.push((name, kind));
+        } else if let Some(rest) = line.strip_prefix("elo_peer_received_messages_total{command=\"")
+            && let Some((command, _)) = rest.split_once("\"} ")
+        {
+            received_message_commands.push(command.to_owned());
         }
     }
     assert!(!families.is_empty(), "scraped zero metric families");
-    families
+    assert!(
+        !received_message_commands.is_empty(),
+        "scraped zero received message command labels"
+    );
+    LiveMetrics {
+        families,
+        received_message_commands,
+    }
 }
 
 fn markdown_section<'a>(markdown: &'a str, heading: &str) -> &'a str {
@@ -971,20 +988,20 @@ fn check_exact_backtick_names(
     let mut actual = std::collections::BTreeSet::new();
     for token in backtick_tokens(clause) {
         if !actual.insert(token) {
-            return Err(format!("{context} lists duplicate index name '{token}'"));
+            return Err(format!("{context} lists duplicate name '{token}'"));
         }
     }
     let expected: std::collections::BTreeSet<&str> = expected_names.iter().copied().collect();
     assert_eq!(expected.len(), expected_names.len());
     if actual != expected {
         return Err(format!(
-            "{context} drifted from expected index names:\nexpected: {expected:#?}\nactual: {actual:#?}"
+            "{context} drifted from expected names:\nexpected: {expected:#?}\nactual: {actual:#?}"
         ));
     }
     Ok(())
 }
 
-fn check_table_row_index_names(
+fn check_table_row_label_names(
     reference: &str,
     section_name: &str,
     row_key: &str,
@@ -1023,7 +1040,7 @@ fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
         ));
     }
     let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
-    check_table_row_index_names(reference, "Log", "index", "(`name` is ", ")", &index_names)?;
+    check_table_row_label_names(reference, "Log", "index", "(`name` is ", ")", &index_names)?;
     Ok(())
 }
 
@@ -1055,15 +1072,16 @@ fn parse_reference_metrics_table(reference: &str) -> Result<Vec<(String, String)
     Ok(metrics)
 }
 
-fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<(), String> {
+fn check_metrics_parity(reference: &str, live: &LiveMetrics) -> Result<(), String> {
     let documented = parse_reference_metrics_table(reference)?;
-    if documented != live {
+    if documented != live.families {
         return Err(format!(
-            "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
+            "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {:#?}\nactual: {documented:#?}",
+            live.families
         ));
     }
     let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
-    check_table_row_index_names(
+    check_table_row_label_names(
         reference,
         "Metrics",
         "elo_index_enabled",
@@ -1071,6 +1089,123 @@ fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<()
         ")",
         &index_names,
     )?;
+    let role_names = elo::peer_manager::PeerRole::ALL.map(elo::peer_manager::PeerRole::name);
+    check_table_row_label_names(
+        reference,
+        "Metrics",
+        "elo_peers_connected",
+        "by `role` (",
+        ")",
+        &role_names,
+    )?;
+    let command_names: Vec<&str> = live
+        .received_message_commands
+        .iter()
+        .map(String::as_str)
+        .collect();
+    check_table_row_label_names(
+        reference,
+        "Metrics",
+        "elo_peer_received_messages_total",
+        "The `command` label is ",
+        " for each other command",
+        &command_names,
+    )?;
+    Ok(())
+}
+
+fn format_grouped_usize(value: usize) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - index;
+        if index > 0 && remaining.is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped
+}
+
+fn check_electrum_parity(reference: &str) -> Result<(), String> {
+    assert_eq!(elo::electrum::REQUEST_LINE_BYTES_MAX, 1024 * 1024);
+    assert_eq!(elo::electrum::RESPONSE_BYTES_MAX, 4 * 1024 * 1024);
+    let section = markdown_section(reference, "Electrum");
+    for required in [
+        "`1.4`",
+        "`--electrum",
+        "`--electrumindex`",
+        "`--txindex`",
+        "`--datadir`",
+        "`server.*`",
+        "`blockchain.*`",
+        "`mempool.get_fee_histogram`",
+    ] {
+        if !section.contains(required) {
+            return Err(format!(
+                "docs/reference.md Electrum section missing '{required}'"
+            ));
+        }
+    }
+    let expected_limits = [
+        (
+            "Concurrent connections",
+            format!("`{}`", format_grouped_usize(elo::electrum::CONNECTIONS_MAX)),
+        ),
+        (
+            "Subscriptions per connection",
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::SUBSCRIPTIONS_PER_CONNECTION_MAX)
+            ),
+        ),
+        (
+            "Batch requests per JSON-RPC batch",
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::BATCH_REQUESTS_MAX)
+            ),
+        ),
+        (
+            "Request line cap",
+            format!(
+                "`{} MiB`",
+                elo::electrum::REQUEST_LINE_BYTES_MAX / (1024 * 1024)
+            ),
+        ),
+        (
+            "Response cap",
+            format!(
+                "`{} MiB`",
+                elo::electrum::RESPONSE_BYTES_MAX / (1024 * 1024)
+            ),
+        ),
+        (
+            "Headers per `blockchain.block.headers` call",
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::BLOCK_HEADERS_COUNT_MAX)
+            ),
+        ),
+        (
+            "Script hash candidates",
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::SCRIPT_HASH_CANDIDATES_MAX)
+            ),
+        ),
+        ("Unsubscribed idle timeout", "`30 s`".to_owned()),
+        ("Subscribed idle timeout", "`600 s`".to_owned()),
+        ("Write timeout", "`30 s`".to_owned()),
+    ];
+    for (label, value) in expected_limits {
+        let row = format!("| {label} | {value} |");
+        if !section.contains(&row) {
+            return Err(format!(
+                "docs/reference.md Electrum section missing limit row '{row}'"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1490,8 +1625,14 @@ fn reference_log_table_matches_logging() {
 #[test]
 fn reference_metrics_table_matches_metrics() {
     let reference = manifest_file("docs/reference.md");
-    let live = scrape_live_metrics_families();
+    let live = scrape_live_metrics();
     check_metrics_parity(&reference, &live).unwrap();
+}
+
+#[test]
+fn reference_electrum_limits_match_electrum() {
+    let reference = manifest_file("docs/reference.md");
+    check_electrum_parity(&reference).unwrap();
 }
 
 #[test]
@@ -1512,7 +1653,7 @@ fn drift_checks_detect_removed_interfaces() {
     let config_rs = manifest_file("src/config.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
-    let live = scrape_live_metrics_families();
+    let live = scrape_live_metrics();
     let live_rpc = scrape_live_rpc_methods();
 
     let broken_anchor = readme.replacen("(docs/reference.md#log)", "(docs/reference.md#logs)", 1);
@@ -1741,5 +1882,85 @@ fn drift_checks_detect_removed_interfaces() {
         let mutated = reference.replacen(getindexinfo_paragraph, &mutated_paragraph, 1);
         assert_ne!(mutated, reference);
         assert!(check_rpc_parity(&mutated, &live_rpc).is_err());
+    }
+
+    let peers_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_peers_connected` |"))
+        .expect("missing elo_peers_connected metric row in docs/reference.md");
+    for role in elo::peer_manager::PeerRole::ALL {
+        let token = format!("`{}`", role.name());
+        let mutated_row = peers_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, peers_metric_row);
+        let mutated = reference.replacen(peers_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+    for replacement in ["`inbound`, `stale`", "`inbound`, `inbound`"] {
+        let mutated_row = peers_metric_row.replacen("`inbound`", replacement, 1);
+        assert_ne!(mutated_row, peers_metric_row);
+        let mutated = reference.replacen(peers_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    let messages_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_peer_received_messages_total` |"))
+        .expect("missing elo_peer_received_messages_total metric row in docs/reference.md");
+    for command in ["sendcmpct", "cmpctblock", "getblocktxn", "blocktxn"] {
+        let token = format!("`{command}`");
+        let mutated_row = messages_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, messages_metric_row);
+        let mutated = reference.replacen(messages_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+    for replacement in ["`blocktxn`, `stale`", "`blocktxn`, `blocktxn`"] {
+        let mutated_row = messages_metric_row.replacen("`blocktxn`", replacement, 1);
+        assert_ne!(mutated_row, messages_metric_row);
+        let mutated = reference.replacen(messages_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    for (from, to) in [
+        (
+            "| Concurrent connections | `64` |",
+            "| Concurrent connections | `32` |",
+        ),
+        (
+            "| Subscriptions per connection | `4,096` |",
+            "| Subscriptions per connection | `2,048` |",
+        ),
+        (
+            "| Batch requests per JSON-RPC batch | `4,096` |",
+            "| Batch requests per JSON-RPC batch | `2,048` |",
+        ),
+        (
+            "| Request line cap | `1 MiB` |",
+            "| Request line cap | `2 MiB` |",
+        ),
+        ("| Response cap | `4 MiB` |", "| Response cap | `8 MiB` |"),
+        (
+            "| Headers per `blockchain.block.headers` call | `2,016` |",
+            "| Headers per `blockchain.block.headers` call | `1,008` |",
+        ),
+        (
+            "| Script hash candidates | `10,000` |",
+            "| Script hash candidates | `5,000` |",
+        ),
+        (
+            "| Unsubscribed idle timeout | `30 s` |",
+            "| Unsubscribed idle timeout | `15 s` |",
+        ),
+        (
+            "| Subscribed idle timeout | `600 s` |",
+            "| Subscribed idle timeout | `300 s` |",
+        ),
+        ("| Write timeout | `30 s` |", "| Write timeout | `15 s` |"),
+    ] {
+        let mutated = mutated(&reference, from, to);
+        assert!(check_electrum_parity(&mutated).is_err(), "{from}");
     }
 }
