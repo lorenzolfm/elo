@@ -508,7 +508,7 @@ level=info event=stop signal=SIGTERM
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
-| `electrum_saturated` | `warn` | `connections` `limit`: open Electrum client connections reached the cap, once per saturation episode |
+| `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |

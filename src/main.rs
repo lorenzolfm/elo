@@ -930,8 +930,7 @@ async fn run_opened(
             log(&event).map_err(RunFailure::Stdout)?;
         }
     }
-    let (electrum_shutdown_tx, electrum_shutdown_rx) = tokio::sync::watch::channel(false);
-    let electrum = match electrum_listener {
+    let mut electrum_runner = match electrum_listener {
         None => None,
         Some((listener, address)) => {
             log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::Stdout)?;
@@ -939,7 +938,7 @@ async fn run_opened(
                 log(&event).map_err(RunFailure::Stdout)?;
             }
             let server = elo::electrum::Server::new(chain.clone(), clock);
-            Some((server, listener))
+            Some(server.into_runner(listener))
         }
     };
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
@@ -1051,23 +1050,18 @@ async fn run_opened(
                 None => std::future::pending().await,
             }
         });
-        let has_electrum = electrum.is_some();
-        let mut electrum_serve = Box::pin(async {
-            match electrum {
-                Some((server, listener)) => {
-                    server
-                        .serve_with_telemetry(listener, electrum_shutdown_rx, &metrics, log)
-                        .await
-                }
+        let electrum_serve = async {
+            match &mut electrum_runner {
+                Some(runner) => runner.run(&metrics, log).await,
                 None => std::future::pending().await,
             }
-        });
+        };
         let done = beside(
             serve,
             beside(
                 stop_rpc,
                 either(
-                    electrum_serve.as_mut(),
+                    Box::pin(electrum_serve),
                     either(
                         Box::pin(zmq_and_prune_serve),
                         either(
@@ -1079,7 +1073,6 @@ async fn run_opened(
             ),
         )
         .await;
-        let _ = electrum_shutdown_tx.send(true);
         if let Either::Second(Either::Second(Either::Second(Either::Second(Err(signal))))) = &done {
             stopping.begin(Stopped::Signal(*signal), first_phase);
             if let Some(server) = &rpc_server {
@@ -1088,14 +1081,14 @@ async fn run_opened(
                 let _ = signals.during(stopping, finish).await;
             }
         }
-        if has_electrum && !matches!(&done, Either::First(_)) {
-            let _ = signals.during(stopping, electrum_serve).await;
+        if let Some(runner) = electrum_runner {
+            signals.during(stopping, runner.drain(&metrics)).await;
         }
         done
     };
     let mut outcome = match done {
-        Either::First(Ok(())) => unreachable!("electrum shutdown only fires after main loop"),
-        Either::Second(Either::First(Ok(never)))
+        Either::First(Ok(never))
+        | Either::Second(Either::First(Ok(never)))
         | Either::Second(Either::Second(Either::First(Ok(never)))) => match never {},
         Either::First(Err(error))
         | Either::Second(Either::First(Err(error)))
