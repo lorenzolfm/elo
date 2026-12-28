@@ -10,6 +10,7 @@ pub(crate) mod block_details;
 mod mempool;
 mod mining;
 mod peer_control;
+mod psbt;
 mod utxo;
 
 pub use auth::{
@@ -197,12 +198,22 @@ enum RpcMethod {
     GetPeerInfo,
     ListBanned,
     SetBan,
+    AnalyzePsbt,
+    CombinePsbt,
+    CombineRawTransaction,
+    ConvertToPsbt,
+    CreatePsbt,
+    CreateRawTransaction,
+    DecodePsbt,
     DecodeRawTransaction,
     DecodeScript,
+    FinalizePsbt,
     GetRawTransaction,
+    JoinPsbts,
     SendRawTransaction,
     SubmitPackage,
     TestMempoolAccept,
+    UtxoUpdatePsbt,
     EstimateSmartFee,
     ValidateAddress,
     GetZmqNotifications,
@@ -523,12 +534,22 @@ impl RpcMethod {
         RpcMethod::GetPeerInfo,
         RpcMethod::ListBanned,
         RpcMethod::SetBan,
+        RpcMethod::AnalyzePsbt,
+        RpcMethod::CombinePsbt,
+        RpcMethod::CombineRawTransaction,
+        RpcMethod::ConvertToPsbt,
+        RpcMethod::CreatePsbt,
+        RpcMethod::CreateRawTransaction,
+        RpcMethod::DecodePsbt,
         RpcMethod::DecodeRawTransaction,
         RpcMethod::DecodeScript,
+        RpcMethod::FinalizePsbt,
         RpcMethod::GetRawTransaction,
+        RpcMethod::JoinPsbts,
         RpcMethod::SendRawTransaction,
         RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
+        RpcMethod::UtxoUpdatePsbt,
         RpcMethod::EstimateSmartFee,
         RpcMethod::ValidateAddress,
         RpcMethod::GetZmqNotifications,
@@ -977,6 +998,16 @@ For verbose = true:
   ...
 ]",
             },
+            RpcMethod::AnalyzePsbt => psbt::ANALYZE_PSBT_HELP,
+            RpcMethod::CombinePsbt => psbt::COMBINE_PSBT_HELP,
+            RpcMethod::CombineRawTransaction => psbt::COMBINE_RAW_TRANSACTION_HELP,
+            RpcMethod::ConvertToPsbt => psbt::CONVERT_TO_PSBT_HELP,
+            RpcMethod::CreatePsbt => psbt::CREATE_PSBT_HELP,
+            RpcMethod::CreateRawTransaction => psbt::CREATE_RAW_TRANSACTION_HELP,
+            RpcMethod::DecodePsbt => psbt::DECODE_PSBT_HELP,
+            RpcMethod::FinalizePsbt => psbt::FINALIZE_PSBT_HELP,
+            RpcMethod::JoinPsbts => psbt::JOIN_PSBTS_HELP,
+            RpcMethod::UtxoUpdatePsbt => psbt::UTXO_UPDATE_PSBT_HELP,
             RpcMethod::DecodeRawTransaction => HelpEntry {
                 category: HelpCategory::Rawtransactions,
                 name: "decoderawtransaction",
@@ -2846,6 +2877,16 @@ impl Server {
                 require_no_params(params)?;
                 self.get_peer_info()
             }
+            RpcMethod::AnalyzePsbt => self.analyze_psbt(params).await?,
+            RpcMethod::CombinePsbt => self.combine_psbt(params).await?,
+            RpcMethod::CombineRawTransaction => self.combine_raw_transaction(params).await?,
+            RpcMethod::ConvertToPsbt => self.convert_to_psbt(params).await?,
+            RpcMethod::CreatePsbt => self.create_psbt(params).await?,
+            RpcMethod::CreateRawTransaction => self.create_raw_transaction(params).await?,
+            RpcMethod::DecodePsbt => self.decode_psbt(params).await?,
+            RpcMethod::FinalizePsbt => self.finalize_psbt(params).await?,
+            RpcMethod::JoinPsbts => self.join_psbts(params).await?,
+            RpcMethod::UtxoUpdatePsbt => self.utxo_update_psbt(params).await?,
             RpcMethod::GetRawTransaction => {
                 return self.get_raw_transaction(params, target).await;
             }
@@ -6155,6 +6196,36 @@ pub(crate) fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
     hex_lower(&reversed)
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        out.push(char::from(TABLE[usize::from(a >> 2)]));
+        out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+        out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
+        out.push(char::from(TABLE[usize::from(c & 0x3f)]));
+    }
+    match remainder {
+        [] => {}
+        [a] => {
+            out.push(char::from(TABLE[usize::from(a >> 2)]));
+            out.push(char::from(TABLE[usize::from((a & 0x03) << 4)]));
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            out.push(char::from(TABLE[usize::from(a >> 2)]));
+            out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+            out.push(char::from(TABLE[usize::from((b & 0x0f) << 2)]));
+            out.push('=');
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(out.len(), input.len().div_ceil(3) * 4);
+    out
+}
+
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
     if !remainder.is_empty() {
@@ -6575,35 +6646,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    pub(super) fn encode_base64(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        let (chunks, remainder) = input.as_chunks::<3>();
-        for &[a, b, c] in chunks {
-            out.push(char::from(TABLE[usize::from(a >> 2)]));
-            out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
-            out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
-            out.push(char::from(TABLE[usize::from(c & 0x3f)]));
-        }
-        match remainder {
-            [] => {}
-            [a] => {
-                out.push(char::from(TABLE[usize::from(a >> 2)]));
-                out.push(char::from(TABLE[usize::from((a & 0x03) << 4)]));
-                out.push('=');
-                out.push('=');
-            }
-            [a, b] => {
-                out.push(char::from(TABLE[usize::from(a >> 2)]));
-                out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
-                out.push(char::from(TABLE[usize::from((b & 0x0f) << 2)]));
-                out.push('=');
-            }
-            _ => unreachable!(),
-        }
-        out
-    }
+    pub(super) use super::encode_base64;
 
     pub(super) fn temp_cookie(tag: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
