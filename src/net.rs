@@ -2629,8 +2629,7 @@ pub(crate) enum ConnToOwner {
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
         addr_format: crate::addr_relay::AddrFormat,
-        tx_id_kind: crate::tx_relay::IdKind,
-        package_relay: bool,
+        tx_relay: crate::tx_relay::PeerProtocol,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
@@ -2882,6 +2881,7 @@ impl PeerSocket {
         send_packages: bool,
         sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     ) -> Result<(), std::io::Error> {
+        let sent_before = sent.len();
         for msg_type in [crate::protocol::WTXIDRELAY, crate::protocol::SENDADDRV2] {
             let len = self.send(msg_type, &[]).await?;
             sent.push((msg_type, len));
@@ -2894,6 +2894,8 @@ impl PeerSocket {
         }
         let len = self.send(crate::protocol::VERACK, &[]).await?;
         sent.push((crate::protocol::VERACK, len));
+        let expected_sent = if send_packages { 4 } else { 3 };
+        assert_eq!(sent.len() - sent_before, expected_sent);
         Ok(())
     }
 
@@ -3218,8 +3220,7 @@ struct HandshakeTraffic {
 struct HandshakeNegotiated {
     version: crate::protocol::Version,
     addr_format: crate::addr_relay::AddrFormat,
-    tx_id_kind: crate::tx_relay::IdKind,
-    package_relay: bool,
+    tx_relay: crate::tx_relay::PeerProtocol,
 }
 
 struct HandshakeOutcome {
@@ -3231,11 +3232,11 @@ struct HandshakeOutcome {
 async fn drive_handshake_machine(
     socket: &mut PeerSocket,
     mut machine: crate::net_processing::HandshakeMachine,
-    relay: crate::tx_relay::Relay,
     traffic: &mut HandshakeTraffic,
 ) -> Result<HandshakeNegotiated, HandshakeError> {
     assert!(traffic.sent.len() <= 1);
     assert!(traffic.received.is_empty());
+    let relay = machine.relay();
     for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
         let message = socket.receive().await?;
         traffic
@@ -3256,8 +3257,7 @@ async fn drive_handshake_machine(
             crate::net_processing::HandshakeMachineStep::Done {
                 version,
                 addr_format,
-                tx_id_kind,
-                package_relay,
+                tx_relay,
             } => {
                 assert_eq!(traffic.sent.len(), handshake_core_sent_count(relay));
                 assert!(traffic.received.len() >= 2);
@@ -3271,8 +3271,7 @@ async fn drive_handshake_machine(
                 return Ok(HandshakeNegotiated {
                     version,
                     addr_format,
-                    tx_id_kind,
-                    package_relay,
+                    tx_relay,
                 });
             }
         }
@@ -3328,7 +3327,7 @@ async fn run_connection_handshake(
             .send_handshake_outbound(&outbound, &mut traffic.sent)
             .await
             .map_err(HandshakeError::Io)?;
-        let negotiated = drive_handshake_machine(&mut socket, machine, relay, &mut traffic).await?;
+        let negotiated = drive_handshake_machine(&mut socket, machine, &mut traffic).await?;
         let mut payload = Vec::new();
         crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
         let len = socket
@@ -3383,7 +3382,7 @@ async fn exchange_inbound_handshake(
         local_services,
         start_height,
     );
-    let negotiated = drive_handshake_machine(&mut socket, machine, relay, traffic).await?;
+    let negotiated = drive_handshake_machine(&mut socket, machine, traffic).await?;
     Ok((socket, negotiated))
 }
 
@@ -3441,6 +3440,7 @@ async fn finish_connected_peer(
     receive_budget: ReceiveBudget,
 ) {
     assert!(peer.handshake.sent.len() >= HANDSHAKE_CORE_SENT_COUNT_MIN);
+    assert!(peer.handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT_MAX + 1);
     assert!(peer.handshake.received.len() >= 2);
     assert!(
         peer.handshake.received.len()
@@ -3479,8 +3479,7 @@ async fn finish_connected_peer(
             role,
             version: peer.negotiated.version,
             addr_format: peer.negotiated.addr_format,
-            tx_id_kind: peer.negotiated.tx_id_kind,
-            package_relay: peer.negotiated.package_relay,
+            tx_relay: peer.negotiated.tx_relay,
             session_id,
             handshake_sent: peer.handshake.sent,
             handshake_received: peer.handshake.received,
@@ -7980,8 +7979,7 @@ mod tests {
             matches!(
                 tx_event,
                 super::ConnToOwner::Connected {
-                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
-                    package_relay: true,
+                    tx_relay: crate::tx_relay::PeerProtocol::WtxidPackagesV1,
                     ..
                 }
             ),
@@ -8044,7 +8042,7 @@ mod tests {
             matches!(
                 block_event,
                 super::ConnToOwner::Connected {
-                    package_relay: false,
+                    tx_relay: crate::tx_relay::PeerProtocol::Wtxid,
                     ..
                 }
             ),

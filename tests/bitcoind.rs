@@ -901,12 +901,33 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
                 .unwrap_or(COMMANDS.len());
             expected[index] += bytes;
         }
-        for (command, bytes) in COMMANDS.iter().chain(&["other"]).zip(expected) {
+        for (command, &bytes) in COMMANDS.iter().zip(&expected[..COMMANDS.len()]) {
             let line =
                 format!("elo_peer_{direction}_bytes_total{{command=\"{command}\"}} {bytes}\n");
             assert!(metrics.contains(&line), "{line}: {metrics}");
         }
+        let actual_other: u64 = ["sendpackages", "ancpkginfo", "other"]
+            .into_iter()
+            .map(|command| {
+                metric_u64(
+                    &metrics,
+                    &format!("elo_peer_{direction}_bytes_total{{command=\"{command}\"}}"),
+                )
+            })
+            .sum();
+        assert_eq!(
+            actual_other,
+            expected[COMMANDS.len()],
+            "{direction}: {metrics}"
+        );
     }
+    assert!(
+        metric_u64(
+            &metrics,
+            "elo_peer_sent_bytes_total{command=\"sendpackages\"}"
+        ) > 0,
+        "{metrics}"
+    );
     for line in [
         "elo_block_height 2001\n",
         "elo_blocks_connected_total 2001\n",
@@ -915,6 +936,7 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
         "elo_peer_received_messages_total{command=\"verack\"} 1\n",
         "elo_peer_sent_messages_total{command=\"version\"} 1\n",
         "elo_peer_sent_messages_total{command=\"verack\"} 1\n",
+        "elo_peer_sent_messages_total{command=\"sendpackages\"} 1\n",
         "elo_peer_sent_messages_total{command=\"sendheaders\"} 1\n",
     ] {
         assert!(metrics.contains(line), "{line}: {metrics}");

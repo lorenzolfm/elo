@@ -4227,11 +4227,19 @@ pub(crate) mod fuzz {
         let mut relay = crate::tx_relay::TxRelay::new(now);
         let peer_a = crate::p2p_bounds::PeerId::new(1);
         let peer_b = crate::p2p_bounds::PeerId::new(2);
-        relay.add_peer(peer_a, crate::tx_relay::IdKind::Wtxid, true, now);
-        relay.add_peer(peer_b, crate::tx_relay::IdKind::Wtxid, false, now);
+        relay.add_peer(peer_a, crate::tx_relay::PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(peer_b, crate::tx_relay::PeerProtocol::Wtxid, now);
 
-        let _ = crate::protocol::SendPackages::from_bytes(data);
-        let _ = crate::protocol::AncPkgInfo::from_bytes(data);
+        if let Ok(msg) = crate::protocol::SendPackages::from_bytes(data) {
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            assert_eq!(encoded, data);
+        }
+        if let Ok(msg) = crate::protocol::AncPkgInfo::from_bytes(data) {
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            assert_eq!(encoded, data);
+        }
 
         let peer_addr = crate::net::RemoteAddr::Socket("127.0.0.1:8333".parse().unwrap());
         let (machine, _) = crate::net_processing::HandshakeMachine::begin(
@@ -4268,12 +4276,19 @@ pub(crate) mod fuzz {
                 machine.receive(&wtxid_msg)
             {
                 let sp_slice = &data[..data.len().min(16)];
+                let expected_package_relay = crate::protocol::SendPackages::from_bytes(sp_slice)
+                    .is_ok_and(|sp| sp.version >= crate::protocol::SENDPACKAGES_VERSION_1);
                 let sp_msg = decode_frame(crate::protocol::SENDPACKAGES, sp_slice);
                 if let Ok(crate::net_processing::HandshakeMachineStep::Wait(machine)) =
                     machine.receive(&sp_msg)
                 {
                     let verack_msg = decode_frame(crate::protocol::VERACK, &[]);
-                    let _ = machine.receive(&verack_msg);
+                    let Ok(crate::net_processing::HandshakeMachineStep::Done { tx_relay, .. }) =
+                        machine.receive(&verack_msg)
+                    else {
+                        panic!("verack completes handshake");
+                    };
+                    assert_eq!(tx_relay.supports_package_relay(), expected_package_relay);
                 }
             }
         }
@@ -12286,7 +12301,7 @@ mod tests {
         let second_flooder = crate::p2p_bounds::PeerId::new(3);
         let third_flooder = crate::p2p_bounds::PeerId::new(4);
         for peer in [honest, flooder, second_flooder, third_flooder] {
-            relay.add_peer(peer, crate::tx_relay::IdKind::Wtxid, false, now);
+            relay.add_peer(peer, crate::tx_relay::PeerProtocol::Wtxid, now);
         }
 
         let make_orphan = |seed: u32, vout: u32, script_len: usize| {

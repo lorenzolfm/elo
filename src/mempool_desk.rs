@@ -220,23 +220,22 @@ impl MempoolDesk {
     }
 
     fn announcement_of(&self, entry: &crate::mempool::Entry) -> crate::tx_relay::Announcement {
-        let mut single_parent: Option<Hash> = None;
+        let mut single_parent: Option<&crate::mempool::Entry> = None;
         for input in entry.transaction.checked().inputs() {
             let prev = input.previous_output().outpoint().txid;
-            if self.mempool.get(prev).is_some() {
+            if let Some(parent) = self.mempool.get(prev) {
                 match single_parent {
-                    None => single_parent = Some(prev),
-                    Some(existing) if existing == prev => {}
+                    None => single_parent = Some(parent),
+                    Some(existing) if existing.transaction.txid() == prev => {}
                     Some(_) => return crate::tx_relay::Announcement::of(entry),
                 }
             }
         }
-        let Some(parent_txid) = single_parent else {
+        let Some(parent_entry) = single_parent else {
             return crate::tx_relay::Announcement::of(entry);
         };
-        let Some(parent_entry) = self.mempool.get(parent_txid) else {
-            return crate::tx_relay::Announcement::of(entry);
-        };
+        assert_ne!(parent_entry.transaction.txid(), entry.transaction.txid());
+        assert!(parent_entry.virtual_size() > 0);
         let parent_has_mempool_parent = parent_entry.transaction.checked().inputs().any(|input| {
             self.mempool
                 .get(input.previous_output().outpoint().txid)
@@ -253,12 +252,12 @@ impl MempoolDesk {
         }
         crate::tx_relay::Announcement::with_package_parent(
             entry,
-            Some(crate::tx_relay::PackageParent {
+            crate::tx_relay::PackageParent {
                 txid: parent_entry.transaction.txid(),
                 wtxid: parent_entry.transaction.wtxid(),
                 fee_sats: parent_entry.fee.satoshis(),
                 virtual_size: parent_entry.virtual_size(),
-            }),
+            },
         )
     }
 
