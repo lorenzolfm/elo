@@ -28,14 +28,11 @@ const LAG_UNBROADCAST_COOLDOWN: std::time::Duration = std::time::Duration::from_
 
 const ORPHAN_LATENCY_INPUTS_DIVISOR: usize = 10;
 
-const PACKAGE_ACCEPT_QUEUE_MAX: usize = 64;
-
 const PACKAGE_1P1C_ATTEMPTS_MAX: usize = 8;
 
 const _: () = assert!(INV_COUNT_TARGET <= crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
 const _: () = assert!(LAG_UNBROADCAST_COOLDOWN.as_secs() < UNBROADCAST_INTERVAL.as_secs());
 const _: () = assert!(ORPHAN_LATENCY_INPUTS_DIVISOR >= 1);
-const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX >= 1);
 const _: () = assert!(PACKAGE_1P1C_ATTEMPTS_MAX >= 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,11 +48,60 @@ pub(crate) enum IdKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerProtocol {
+    Txid,
+    Wtxid,
+    WtxidPackagesV1,
+}
+
+impl PeerProtocol {
+    pub(crate) const fn id_kind(self) -> IdKind {
+        match self {
+            PeerProtocol::Txid => IdKind::Txid,
+            PeerProtocol::Wtxid | PeerProtocol::WtxidPackagesV1 => IdKind::Wtxid,
+        }
+    }
+
+    pub(crate) const fn supports_package_relay(self) -> bool {
+        matches!(self, PeerProtocol::WtxidPackagesV1)
+    }
+
+    pub(crate) const fn from_negotiated(id_kind: IdKind, package_relay: bool) -> Self {
+        match (id_kind, package_relay) {
+            (IdKind::Txid, _) => PeerProtocol::Txid,
+            (IdKind::Wtxid, false) => PeerProtocol::Wtxid,
+            (IdKind::Wtxid, true) => PeerProtocol::WtxidPackagesV1,
+        }
+    }
+}
+
+fn fee_pays(fee_sats: i64, virtual_size: usize, sat_per_kvb: u64) -> bool {
+    assert!(virtual_size > 0);
+    let fee = u64::try_from(fee_sats).unwrap_or(0);
+    fee >= crate::policy::fee_at_rate(sat_per_kvb, virtual_size)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackageParent {
+    pub(crate) txid: Hash,
+    pub(crate) wtxid: Hash,
+    pub(crate) fee_sats: i64,
+    pub(crate) virtual_size: usize,
+}
+
+impl PackageParent {
+    fn pays(self, sat_per_kvb: u64) -> bool {
+        fee_pays(self.fee_sats, self.virtual_size, sat_per_kvb)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Announcement {
     pub(crate) txid: Hash,
     pub(crate) wtxid: Hash,
     pub(crate) fee_sats: i64,
     pub(crate) virtual_size: usize,
+    pub(crate) package_parent: Option<PackageParent>,
 }
 
 impl Announcement {
@@ -65,6 +111,22 @@ impl Announcement {
             wtxid: entry.transaction.wtxid(),
             fee_sats: entry.fee.satoshis(),
             virtual_size: entry.virtual_size(),
+            package_parent: None,
+        }
+    }
+
+    pub(crate) fn with_package_parent(
+        entry: &crate::mempool::Entry,
+        package_parent: PackageParent,
+    ) -> Announcement {
+        assert_ne!(package_parent.txid, entry.transaction.txid());
+        assert!(package_parent.virtual_size > 0);
+        Announcement {
+            txid: entry.transaction.txid(),
+            wtxid: entry.transaction.wtxid(),
+            fee_sats: entry.fee.satoshis(),
+            virtual_size: entry.virtual_size(),
+            package_parent: Some(package_parent),
         }
     }
 
@@ -76,8 +138,15 @@ impl Announcement {
     }
 
     fn pays(self, sat_per_kvb: u64) -> bool {
-        let fee = u64::try_from(self.fee_sats).unwrap_or(0);
-        fee >= crate::policy::fee_at_rate(sat_per_kvb, self.virtual_size)
+        fee_pays(self.fee_sats, self.virtual_size, sat_per_kvb)
+    }
+
+    fn package_pays(self, parent: PackageParent, sat_per_kvb: u64) -> bool {
+        fee_pays(
+            parent.fee_sats.saturating_add(self.fee_sats),
+            parent.virtual_size.saturating_add(self.virtual_size),
+            sat_per_kvb,
+        )
     }
 }
 
@@ -206,6 +275,7 @@ pub(crate) enum Outbound {
     Tx(Vec<u8>),
     NotFound(crate::protocol::TxEntries),
     FeeFilter(u64),
+    AncPkgInfo(crate::protocol::AncPkgInfo),
 }
 
 impl Outbound {
@@ -231,6 +301,10 @@ impl Outbound {
             Outbound::FeeFilter(sat_per_kvb) => {
                 sat_per_kvb.encode(&mut payload);
                 crate::protocol::FEEFILTER
+            }
+            Outbound::AncPkgInfo(info) => {
+                info.encode(&mut payload);
+                crate::protocol::ANCPKGINFO
             }
         };
         (msg_type, payload)
@@ -322,6 +396,21 @@ impl Orphanage {
             crate::protocol::TxHash::Txid(txid) => orphan.received.txid == txid,
             crate::protocol::TxHash::Wtxid(wtxid) => orphan.received.wtxid == wtxid,
         })
+    }
+
+    fn missing_parent_txids(&self, wtxid: Hash) -> Option<std::collections::BTreeSet<Hash>> {
+        self.orphans
+            .iter()
+            .find(|orphan| orphan.received.wtxid == wtxid)
+            .map(|orphan| {
+                orphan
+                    .received
+                    .transaction
+                    .inputs()
+                    .iter()
+                    .map(|input| input.previous_output.txid)
+                    .collect()
+            })
     }
 
     fn peer_weight(&self, peer: PeerId) -> usize {
@@ -564,15 +653,16 @@ struct Offers {
 }
 
 impl Offers {
-    fn insert(&mut self, hash: crate::protocol::TxHash, ready_at: Instant) {
+    fn insert(&mut self, hash: crate::protocol::TxHash, ready_at: Instant) -> bool {
         if self.keys.len() >= crate::p2p_bounds::TX_OFFERS_MAX || self.keys.contains_key(&hash) {
-            return;
+            return false;
         }
         let key = (ready_at, self.next_sequence);
         self.next_sequence += 1;
         self.keys.insert(hash, key);
         self.by_time.insert(key, hash);
         assert_eq!(self.keys.len(), self.by_time.len());
+        true
     }
 
     fn remove(&mut self, hash: crate::protocol::TxHash) {
@@ -609,7 +699,7 @@ impl Offers {
 }
 
 struct Peer {
-    id_kind: IdKind,
+    protocol: PeerProtocol,
     offers: Offers,
     in_flight: std::collections::BTreeMap<crate::protocol::TxHash, Instant>,
     known: crate::rolling_set::RollingSet<
@@ -617,6 +707,7 @@ struct Peer {
         { crate::p2p_bounds::TX_KNOWN_MAX },
     >,
     announce_queue: std::collections::VecDeque<Announcement>,
+    package_info_requests: std::collections::VecDeque<(Hash, Instant)>,
     next_inv: Instant,
     fee_filter: u64,
     fee_filter_sent: Option<u64>,
@@ -700,13 +791,14 @@ impl TxRelay {
         self.next_unbroadcast = self.next_unbroadcast.min(earliest);
     }
 
-    pub(crate) fn add_peer(&mut self, id: PeerId, id_kind: IdKind, now: Instant) {
+    pub(crate) fn add_peer(&mut self, id: PeerId, protocol: PeerProtocol, now: Instant) {
         let peer = Peer {
-            id_kind,
+            protocol,
             offers: Offers::default(),
             in_flight: std::collections::BTreeMap::new(),
             known: crate::rolling_set::RollingSet::default(),
             announce_queue: std::collections::VecDeque::new(),
+            package_info_requests: std::collections::VecDeque::new(),
             next_inv: now,
             fee_filter: 0,
             fee_filter_sent: None,
@@ -767,6 +859,12 @@ impl TxRelay {
         self.peers.contains_key(&id)
     }
 
+    pub(crate) fn peer_supports_package_relay(&self, id: PeerId) -> bool {
+        self.peers
+            .get(&id)
+            .is_some_and(|peer| peer.protocol.supports_package_relay())
+    }
+
     pub(crate) fn tip_changed(&mut self) {
         self.rejects.clear();
         self.fee_rejects.clear();
@@ -781,12 +879,12 @@ impl TxRelay {
         let has_wtxid_peer = self
             .peers
             .values()
-            .any(|peer| peer.id_kind == IdKind::Wtxid);
+            .any(|peer| peer.protocol.id_kind() == IdKind::Wtxid);
         let Some(peer) = self.peers.get_mut(&from) else {
             return;
         };
         for entry in entries {
-            let ready_at = match (peer.id_kind, entry.hash()) {
+            let ready_at = match (peer.protocol.id_kind(), entry.hash()) {
                 (IdKind::Wtxid, crate::protocol::TxHash::Wtxid(_)) => now,
                 (IdKind::Txid, crate::protocol::TxHash::Txid(_)) if has_wtxid_peer => {
                     now + TXID_REQUEST_DELAY
@@ -815,9 +913,62 @@ impl TxRelay {
             let Some(peer) = self.peers.get_mut(&from) else {
                 return;
             };
+            if let crate::protocol::TxHash::Wtxid(wtxid) = entry.hash() {
+                peer.remove_package_info_request(wtxid);
+            }
             if peer.in_flight.remove(&entry.hash()).is_some() {
                 self.release(entry.hash(), now);
             }
+        }
+    }
+
+    pub(crate) fn receive_ancpkginfo(
+        &mut self,
+        from: PeerId,
+        info: crate::protocol::AncPkgInfo,
+        now: Instant,
+    ) {
+        let Some(peer) = self.peers.get_mut(&from) else {
+            return;
+        };
+        if !peer.protocol.supports_package_relay() {
+            return;
+        }
+        assert_eq!(peer.protocol.id_kind(), IdKind::Wtxid);
+        peer.expire_package_info_requests(now);
+        let hash = crate::protocol::TxHash::Wtxid(info.wtxid);
+        peer.known.insert(hash);
+        if self.rejects.contains(&hash)
+            || peer.in_flight.contains_key(&hash)
+            || peer.has_package_info_request(info.wtxid)
+            || peer.package_info_requests.len() >= crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX
+        {
+            return;
+        }
+        if let Some(parents) = self.orphanage.missing_parent_txids(info.wtxid) {
+            let mut queued_any = false;
+            for parent_txid in parents {
+                let parent_hash = crate::protocol::TxHash::Txid(parent_txid);
+                if !self.rejects.contains(&parent_hash)
+                    && !peer.in_flight.contains_key(&parent_hash)
+                    && peer.offers.insert(parent_hash, now)
+                {
+                    queued_any = true;
+                }
+            }
+            if queued_any {
+                peer.track_package_info_request(
+                    info.wtxid,
+                    now + crate::p2p_bounds::TX_REQUEST_TIMEOUT,
+                );
+            }
+            return;
+        }
+        if peer.offers.insert(hash, now) {
+            peer.track_package_info_request(
+                info.wtxid,
+                now + crate::p2p_bounds::TX_REQUEST_TIMEOUT,
+            );
         }
     }
 
@@ -853,6 +1004,7 @@ impl TxRelay {
             return;
         };
         let mut is_requested = false;
+        peer.remove_package_info_request(received.wtxid);
         for hash in hashes {
             is_requested |= peer.in_flight.remove(&hash).is_some();
             peer.known.insert(hash);
@@ -865,7 +1017,10 @@ impl TxRelay {
     pub(crate) fn announce(&mut self, announcement: Announcement) {
         self.forget(announcement.txid, announcement.wtxid);
         for peer in self.peers.values_mut() {
-            if peer.known.contains(&announcement.hash(peer.id_kind)) {
+            if peer
+                .known
+                .contains(&announcement.hash(peer.protocol.id_kind()))
+            {
                 continue;
             }
             peer.announce_queue.push_back(announcement);
@@ -876,15 +1031,19 @@ impl TxRelay {
     }
 
     fn forget(&mut self, txid: Hash, wtxid: Hash) {
-        for hash in [
+        let hashes = [
             crate::protocol::TxHash::Txid(txid),
             crate::protocol::TxHash::Wtxid(wtxid),
-        ] {
+        ];
+        for hash in hashes {
             self.requested.remove(&hash);
-            for peer in self.peers.values_mut() {
+        }
+        for peer in self.peers.values_mut() {
+            for hash in hashes {
                 peer.offers.remove(hash);
                 peer.in_flight.remove(&hash);
             }
+            peer.remove_package_info_request(wtxid);
         }
     }
 
@@ -953,6 +1112,7 @@ impl TxRelay {
                 }
                 is_kept
             });
+            peer.expire_package_info_requests(now);
         }
         self.orphanage.take_if(|orphan| orphan.expires <= now);
     }
@@ -970,6 +1130,9 @@ impl TxRelay {
                 && let Some(hash) = peer.offers.pop_ready(now)
             {
                 if conditions.is_initial_download || self.rejects.contains(&hash) {
+                    if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
+                        peer.remove_package_info_request(wtxid);
+                    }
                     continue;
                 }
                 if let Some(&deadline) = self.requested.get(&hash) {
@@ -1006,8 +1169,13 @@ impl TxRelay {
                     return Ok(Vec::new());
                 };
                 for hash in hashes {
-                    if !unknown.contains(&hash) && peer.in_flight.remove(&hash).is_some() {
-                        self.requested.remove(&hash);
+                    if !unknown.contains(&hash) {
+                        if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
+                            peer.remove_package_info_request(wtxid);
+                        }
+                        if peer.in_flight.remove(&hash).is_some() {
+                            self.requested.remove(&hash);
+                        }
                     }
                 }
                 let wanted: Vec<crate::protocol::TxHash> = unknown
@@ -1081,7 +1249,7 @@ impl TxRelay {
             Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => {}
             Err(Error::Reject(reject)) => {
                 if crate::mempool_accept::is_fee_reject(reject) {
-                    if self.accept_package_queue.len() < PACKAGE_ACCEPT_QUEUE_MAX
+                    if self.accept_package_queue.len() < crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX
                         && let Some(child) = self.orphanage.take_1p1c_child(
                             received.txid,
                             received.transaction.weight(),
@@ -1132,7 +1300,7 @@ impl TxRelay {
             }
         }
         if package.is_success() {
-            assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+            assert!(self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX);
             return Ok(());
         }
         let outcome_of = |wtxid: Hash| {
@@ -1171,7 +1339,7 @@ impl TxRelay {
             )
         );
         if parent_accepted {
-            assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+            assert!(self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX);
             return Ok(());
         }
         let parent_fee_only = match parent_outcome {
@@ -1183,7 +1351,7 @@ impl TxRelay {
         };
         if parent_fee_only {
             if attempts_remaining > 0
-                && self.accept_package_queue.len() < PACKAGE_ACCEPT_QUEUE_MAX
+                && self.accept_package_queue.len() < crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX
                 && let Some(next_child) = self.orphanage.take_1p1c_child(
                     parent.txid,
                     parent.transaction.weight(),
@@ -1195,14 +1363,16 @@ impl TxRelay {
                     child: Box::new(next_child.received),
                     attempts_remaining: attempts_remaining - 1,
                 });
-                assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+                assert!(
+                    self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX
+                );
                 return Ok(());
             }
             self.reject_fee(&parent);
         } else {
             self.reject(&parent);
         }
-        assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+        assert!(self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX);
         Ok(())
     }
 
@@ -1284,7 +1454,11 @@ impl TxRelay {
             }
             if now >= peer.next_inv && !peer.announce_queue.is_empty() {
                 peer.next_inv = now + delay(INV_INTERVAL_MEAN, random());
-                if let Some(inv) = peer.next_inv_entries() {
+                let (inv, package_infos) = peer.next_announcements();
+                for info in package_infos {
+                    outbounds.push((id, Outbound::AncPkgInfo(info)));
+                }
+                if let Some(inv) = inv {
                     outbounds.push((id, Outbound::Inv(inv)));
                 }
             }
@@ -1326,6 +1500,31 @@ impl TxRelay {
 }
 
 impl Peer {
+    fn expire_package_info_requests(&mut self, now: Instant) {
+        self.package_info_requests
+            .retain(|&(_, deadline)| deadline > now);
+        assert!(self.package_info_requests.len() <= crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX);
+    }
+
+    fn has_package_info_request(&self, wtxid: Hash) -> bool {
+        self.package_info_requests
+            .iter()
+            .any(|&(existing, _)| existing == wtxid)
+    }
+
+    fn track_package_info_request(&mut self, wtxid: Hash, deadline: Instant) {
+        assert!(!self.has_package_info_request(wtxid));
+        assert!(self.package_info_requests.len() < crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX);
+        self.package_info_requests.push_back((wtxid, deadline));
+        assert!(self.package_info_requests.len() <= crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX);
+    }
+
+    fn remove_package_info_request(&mut self, wtxid: Hash) {
+        self.package_info_requests
+            .retain(|&(existing, _)| existing != wtxid);
+        assert!(self.package_info_requests.len() <= crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX);
+    }
+
     fn is_queued(&self, hash: crate::protocol::TxHash) -> bool {
         self.announce_queue.iter().any(|announcement| {
             [
@@ -1336,26 +1535,83 @@ impl Peer {
         })
     }
 
-    fn next_inv_entries(&mut self) -> Option<crate::protocol::TxEntries> {
+    fn next_announcements(
+        &mut self,
+    ) -> (
+        Option<crate::protocol::TxEntries>,
+        Vec<crate::protocol::AncPkgInfo>,
+    ) {
         let count_max = (INV_COUNT_TARGET + self.announce_queue.len() / 1_000 * 5)
             .min(crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
         let mut hashes = Vec::new();
-        while hashes.len() < count_max
-            && let Some(announcement) = self.announce_queue.pop_front()
-        {
-            let hash = announcement.hash(self.id_kind);
+        let mut package_infos = Vec::new();
+        let mut package_parent_txids = std::collections::BTreeSet::new();
+        let mut package_parent_hashes = std::collections::BTreeSet::new();
+        let mut deferred_packages = Vec::new();
+        let parent_floor = self
+            .fee_filter
+            .max(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB);
+        let id_kind = self.protocol.id_kind();
+        let max_pops = self.announce_queue.len();
+        for _ in 0..max_pops {
+            if hashes.len() + package_infos.len() >= count_max {
+                break;
+            }
+            let announcement = self
+                .announce_queue
+                .pop_front()
+                .expect("announce_queue has max_pops entries");
+            if self.protocol.supports_package_relay()
+                && let Some(parent) = announcement.package_parent
+                && !parent.pays(parent_floor)
+                && announcement.package_pays(parent, parent_floor)
+            {
+                if package_infos.len() >= crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX {
+                    deferred_packages.push(announcement);
+                    continue;
+                }
+                assert_eq!(id_kind, IdKind::Wtxid);
+                if self
+                    .known
+                    .insert(crate::protocol::TxHash::Wtxid(announcement.wtxid))
+                {
+                    self.known
+                        .insert(crate::protocol::TxHash::Wtxid(parent.wtxid));
+                    package_infos.push(crate::protocol::AncPkgInfo::new(announcement.wtxid));
+                    package_parent_txids.insert(parent.txid);
+                    package_parent_hashes.insert(crate::protocol::TxHash::Wtxid(parent.wtxid));
+                    package_parent_hashes.insert(crate::protocol::TxHash::Txid(parent.txid));
+                }
+                continue;
+            }
+            let hash = announcement.hash(id_kind);
             if !announcement.pays(self.fee_filter) || !self.known.insert(hash) {
                 continue;
             }
             hashes.push(hash);
         }
-        (!hashes.is_empty()).then(|| crate::protocol::TxEntries::announce(hashes.into_iter()))
+        for deferred in deferred_packages.into_iter().rev() {
+            self.announce_queue.push_front(deferred);
+        }
+        if !package_parent_txids.is_empty() {
+            self.announce_queue
+                .retain(|entry| !package_parent_txids.contains(&entry.txid));
+            hashes.retain(|hash| !package_parent_hashes.contains(hash));
+        }
+        assert!(hashes.len() <= count_max);
+        assert!(package_infos.len() <= crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX);
+        assert!(self.announce_queue.len() <= crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX);
+        let inv =
+            (!hashes.is_empty()).then(|| crate::protocol::TxEntries::announce(hashes.into_iter()));
+        (inv, package_infos)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Announcement, Conditions, IdKind, Job, JobDone, Outbound, PeerId, TxRelay};
+    use super::{
+        Announcement, Conditions, IdKind, Job, JobDone, Outbound, PeerId, PeerProtocol, TxRelay,
+    };
     use crate::mempool_accept::{Error, Fault, Reject, Rule};
     use crate::protocol::{TxEncoding, TxEntries, TxEntry, TxHash};
 
@@ -1410,6 +1666,7 @@ mod tests {
             wtxid: hash(tag + 1_000_000),
             fee_sats: 1_000,
             virtual_size: 1_000,
+            package_parent: None,
         }
     }
 
@@ -1424,7 +1681,7 @@ mod tests {
     fn relay(kinds: &[(PeerId, IdKind)], now: Instant) -> TxRelay {
         let mut relay = TxRelay::new(now);
         for &(id, id_kind) in kinds {
-            relay.add_peer(id, id_kind, now);
+            relay.add_peer(id, PeerProtocol::from_negotiated(id_kind, false), now);
         }
         relay
     }
@@ -1643,6 +1900,7 @@ mod tests {
             wtxid: sent.wtxid(),
             fee_sats: 1_000,
             virtual_size: 100,
+            package_parent: None,
         };
         relay.announce(announcement);
         let inv = TxEntries::announce([entry.hash()].into_iter());
@@ -2029,6 +2287,7 @@ mod tests {
             wtxid: hash(tag),
             fee_sats: 1_000,
             virtual_size: 200,
+            package_parent: None,
         });
         let done = JobDone::FoundUnbroadcast(unbroadcast.to_vec());
         assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
@@ -2287,5 +2546,242 @@ mod tests {
             super::OrphanVerbosity::Txids,
         );
         assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn ancpkginfo_triggers_wtxid_fetch_and_1p1c_package_submission() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(B, PeerProtocol::Wtxid, now);
+
+        let parent = transaction(hash(100), 0);
+        let child = transaction(parent.txid(), 0);
+        let info = crate::protocol::AncPkgInfo::new(child.wtxid());
+
+        relay.receive_ancpkginfo(B, info, now);
+        assert_eq!(request(&mut relay, now), None);
+
+        relay.receive_ancpkginfo(A, info, now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![TxHash::Wtxid(child.wtxid())]))
+        );
+
+        deliver(
+            &mut relay,
+            A,
+            &child,
+            Err(Error::Reject(Reject::Rule(Rule::MissingInputs))),
+            now,
+        );
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![TxHash::Txid(parent.txid())]))
+        );
+
+        deliver(
+            &mut relay,
+            A,
+            &parent,
+            Err(Error::Reject(Reject::Detailed(
+                crate::mempool_accept::RejectDetail::BelowMinRelayFee {
+                    fee: crate::transaction::Amount::ZERO,
+                    fee_sats_min: 100,
+                },
+            ))),
+            now,
+        );
+        let Some(Job::AcceptPackage {
+            parent: queued_parent,
+            child: queued_child,
+            ..
+        }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected 1p1c AcceptPackage job from ancpkginfo flow");
+        };
+        assert_eq!(queued_parent.transaction, parent);
+        assert_eq!(queued_child.transaction, child);
+    }
+
+    #[test]
+    fn ancpkginfo_emitted_for_low_fee_parent_1p1c_to_negotiated_peers_only() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        relay.add_peer(B, PeerProtocol::Wtxid, now);
+        relay.receive_fee_filter(A, 1_000);
+        relay.receive_fee_filter(B, 1_000);
+
+        let parent_ann = Announcement {
+            txid: hash(10),
+            wtxid: hash(110),
+            fee_sats: 0,
+            virtual_size: 200,
+            package_parent: None,
+        };
+        let child_ann = Announcement {
+            txid: hash(20),
+            wtxid: hash(120),
+            fee_sats: 1_000,
+            virtual_size: 200,
+            package_parent: Some(super::PackageParent {
+                txid: parent_ann.txid,
+                wtxid: parent_ann.wtxid,
+                fee_sats: parent_ann.fee_sats,
+                virtual_size: parent_ann.virtual_size,
+            }),
+        };
+        relay.announce(parent_ann);
+        relay.announce(child_ann);
+
+        let outbounds = relay.tick(&conditions(now), || 0);
+        let expected_info = crate::protocol::AncPkgInfo::new(child_ann.wtxid);
+        assert!(outbounds.contains(&(A, Outbound::AncPkgInfo(expected_info))));
+        assert!(
+            !outbounds
+                .iter()
+                .any(|(peer, out)| { *peer == A && matches!(out, Outbound::Inv(_)) })
+        );
+        assert!(
+            !outbounds
+                .iter()
+                .any(|(peer, out)| { *peer == B && matches!(out, Outbound::AncPkgInfo(_)) })
+        );
+        assert!(outbounds.contains(&(
+            B,
+            Outbound::Inv(TxEntries::announce(
+                [TxHash::Wtxid(child_ann.wtxid)].into_iter()
+            ))
+        )));
+    }
+
+    #[test]
+    fn ancpkginfo_requests_are_bounded_per_peer() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+        let limit = u32::try_from(crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX).unwrap();
+        for tag in 0..(limit + 20) {
+            relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(hash(500 + tag)), now);
+        }
+        assert_eq!(
+            relay.peers.get(&A).unwrap().package_info_requests.len(),
+            crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX
+        );
+    }
+
+    #[test]
+    fn ancpkginfo_releases_quota_for_known_tx_and_deduplicates_in_flight_requests() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+
+        let known_wtxid = hash(700);
+        relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(known_wtxid), now);
+        relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(known_wtxid), now);
+        assert_eq!(relay.peers.get(&A).unwrap().package_info_requests.len(), 1);
+
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected FindUnknown job");
+        };
+        assert_eq!(peer, A);
+        assert_eq!(hashes, vec![TxHash::Wtxid(known_wtxid)]);
+
+        let outbounds = relay
+            .finish_job(
+                JobDone::FoundUnknown {
+                    peer,
+                    hashes,
+                    unknown: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(outbounds.is_empty());
+        assert!(
+            relay
+                .peers
+                .get(&A)
+                .unwrap()
+                .package_info_requests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ancpkginfo_defers_excess_packages_and_suppresses_parent_inv_at_zero_feefilter() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(A, PeerProtocol::WtxidPackagesV1, now);
+
+        let parent = Announcement {
+            txid: hash(900),
+            wtxid: hash(901),
+            fee_sats: 0,
+            virtual_size: 200,
+            package_parent: None,
+        };
+        let child = Announcement {
+            txid: hash(902),
+            wtxid: hash(903),
+            fee_sats: 1_000,
+            virtual_size: 200,
+            package_parent: Some(super::PackageParent {
+                txid: parent.txid,
+                wtxid: parent.wtxid,
+                fee_sats: parent.fee_sats,
+                virtual_size: parent.virtual_size,
+            }),
+        };
+        relay.announce(parent);
+        relay.announce(child);
+        let outbounds = relay.tick(&conditions(now), || 0);
+        assert!(outbounds.contains(&(
+            A,
+            Outbound::AncPkgInfo(crate::protocol::AncPkgInfo::new(child.wtxid))
+        )));
+        assert!(
+            !outbounds
+                .iter()
+                .any(|(peer, out)| *peer == A && matches!(out, Outbound::Inv(_)))
+        );
+
+        let cap = u32::try_from(crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX).unwrap();
+        let total = cap + 5;
+        for index in 0..total {
+            let p_txid = hash(1_000 + index * 2);
+            let p_wtxid = hash(2_000 + index * 2);
+            let c_txid = hash(1_001 + index * 2);
+            let c_wtxid = hash(2_001 + index * 2);
+            relay.announce(Announcement {
+                txid: c_txid,
+                wtxid: c_wtxid,
+                fee_sats: 1_000,
+                virtual_size: 200,
+                package_parent: Some(super::PackageParent {
+                    txid: p_txid,
+                    wtxid: p_wtxid,
+                    fee_sats: 0,
+                    virtual_size: 200,
+                }),
+            });
+        }
+        let first_tick_time = now + std::time::Duration::from_secs(60);
+        let first = relay.tick(&conditions(first_tick_time), || 0);
+        let first_count = first
+            .iter()
+            .filter(|(peer, out)| *peer == A && matches!(out, Outbound::AncPkgInfo(_)))
+            .count();
+        assert_eq!(first_count, crate::p2p_bounds::PACKAGE_ANNOUNCE_QUEUE_MAX);
+
+        let second_tick_time = first_tick_time + std::time::Duration::from_secs(60);
+        let second = relay.tick(&conditions(second_tick_time), || 0);
+        let second_count = second
+            .iter()
+            .filter(|(peer, out)| *peer == A && matches!(out, Outbound::AncPkgInfo(_)))
+            .count();
+        assert_eq!(second_count, 5);
     }
 }

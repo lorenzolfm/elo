@@ -3555,6 +3555,7 @@ mod tests {
                 wtxid: hash,
                 fee_sats: 1_000,
                 virtual_size: 200,
+                package_parent: None,
             };
             for _ in 0..4_096 {
                 assert!(sender.send(live).is_ok());

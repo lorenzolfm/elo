@@ -47,6 +47,12 @@ pub(crate) const ORPHAN_RESERVED_WEIGHT_PER_PEER: usize = 404_000;
 
 pub(crate) const ORPHAN_LATENCY_SCORE_MAX: usize = 3_000;
 
+pub(crate) const PACKAGE_ANNOUNCE_QUEUE_MAX: usize = 64;
+
+pub(crate) const PACKAGE_INFO_REQUESTS_MAX: usize = 64;
+
+pub(crate) const PACKAGE_ACCEPT_QUEUE_MAX: usize = 64;
+
 pub(crate) const COMPACT_BLOCK_SHORT_ID_BYTES: usize = 6;
 
 pub(crate) const COMPACT_BLOCK_TXN_MAX: usize = (u16::MAX as usize) + 1;
@@ -152,6 +158,14 @@ const _: () = assert!(
         .checked_mul(PEERS_COUNT_MAX)
         .is_some()
 );
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX == 64);
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX >= 1);
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX <= TX_ANNOUNCE_QUEUE_MAX);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX == 64);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX >= 1);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX <= TX_OFFERS_MAX);
+const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX == 64);
+const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX >= 1);
 
 const _: () = assert!(COMPACT_BLOCK_SHORT_ID_BYTES == 6);
 const _: () = assert!(COMPACT_BLOCK_TXN_MAX == (u16::MAX as usize) + 1);

@@ -92,6 +92,7 @@ message_types! {
     HEADERS = "headers",
     WTXIDRELAY = "wtxidrelay",
     SENDADDRV2 = "sendaddrv2",
+    SENDPACKAGES = "sendpackages",
     SENDHEADERS = "sendheaders",
     INV = "inv",
     GETDATA = "getdata",
@@ -100,6 +101,7 @@ message_types! {
     ADDRV2 = "addrv2",
     GETADDR = "getaddr",
     TX = "tx",
+    ANCPKGINFO = "ancpkginfo",
     NOTFOUND = "notfound",
     FEEFILTER = "feefilter",
     SENDCMPCT = "sendcmpct",
@@ -998,6 +1000,86 @@ impl Encode for SendCmpct {
         self.announce.encode(out);
         self.version.encode(out);
         assert_eq!(out.len() - start, SENDCMPCT_PAYLOAD_BYTES);
+    }
+}
+
+pub(crate) const SENDPACKAGES_VERSION_1: u64 = 1;
+
+const SENDPACKAGES_PAYLOAD_BYTES: usize = size_of::<u64>();
+
+const ANCPKGINFO_PAYLOAD_BYTES: usize = 32;
+
+const _: () = assert!(SENDPACKAGES_VERSION_1 == 1);
+const _: () = assert!(SENDPACKAGES_PAYLOAD_BYTES == 8);
+const _: () = assert!(ANCPKGINFO_PAYLOAD_BYTES == 32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendPackages {
+    pub(crate) version: u64,
+}
+
+impl SendPackages {
+    pub(crate) const V1: Self = Self {
+        version: SENDPACKAGES_VERSION_1,
+    };
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        let start = input.len();
+        let version = u64::decode(input)?;
+        assert_eq!(start - input.len(), SENDPACKAGES_PAYLOAD_BYTES);
+        Ok(Self { version })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, crate::serialize::Error> {
+        let mut input = bytes;
+        let message = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(crate::serialize::Error::UnexpectedEnd);
+        }
+        Ok(message)
+    }
+}
+
+impl Encode for SendPackages {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.version.encode(out);
+        assert_eq!(out.len() - start, SENDPACKAGES_PAYLOAD_BYTES);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AncPkgInfo {
+    pub(crate) wtxid: bitcoin_hashes::sha256d::Hash,
+}
+
+impl AncPkgInfo {
+    pub(crate) const fn new(wtxid: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self { wtxid }
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        let start = input.len();
+        let wtxid = bitcoin_hashes::sha256d::Hash::decode(input)?;
+        assert_eq!(start - input.len(), ANCPKGINFO_PAYLOAD_BYTES);
+        Ok(Self { wtxid })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, crate::serialize::Error> {
+        let mut input = bytes;
+        let message = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(crate::serialize::Error::UnexpectedEnd);
+        }
+        Ok(message)
+    }
+}
+
+impl Encode for AncPkgInfo {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.wtxid.encode(out);
+        assert_eq!(out.len() - start, ANCPKGINFO_PAYLOAD_BYTES);
     }
 }
 
@@ -3246,5 +3328,64 @@ mod tests {
         assert!(!compact.is_tx());
         assert_eq!(tx.block_kind(), None);
         assert!(tx.is_tx());
+    }
+
+    #[test]
+    fn sendpackages_round_trips_and_rejects_bad_lengths() {
+        assert_eq!(super::SENDPACKAGES.as_bytes(), b"sendpackages");
+        for version in [0_u64, super::SENDPACKAGES_VERSION_1, 2, u64::MAX] {
+            let msg = super::SendPackages { version };
+            let mut encoded = Vec::new();
+            msg.encode(&mut encoded);
+            assert_eq!(encoded, version.to_le_bytes());
+            assert_eq!(super::SendPackages::from_bytes(&encoded), Ok(msg));
+        }
+
+        let mut v1 = Vec::new();
+        super::SendPackages::V1.encode(&mut v1);
+        assert_eq!(v1, 1_u64.to_le_bytes());
+        assert_eq!(
+            super::SendPackages::from_bytes(&v1),
+            Ok(super::SendPackages::V1)
+        );
+
+        for truncated_len in 0..v1.len() {
+            assert_eq!(
+                super::SendPackages::from_bytes(&v1[..truncated_len]),
+                Err(crate::serialize::Error::UnexpectedEnd)
+            );
+        }
+
+        let mut trailing = v1;
+        trailing.push(0);
+        assert_eq!(
+            super::SendPackages::from_bytes(&trailing),
+            Err(crate::serialize::Error::UnexpectedEnd)
+        );
+    }
+
+    #[test]
+    fn ancpkginfo_round_trips_and_rejects_bad_lengths() {
+        assert_eq!(super::ANCPKGINFO.as_bytes(), b"ancpkginfo\0\0");
+        let wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+        let msg = super::AncPkgInfo::new(wtxid);
+        let mut encoded = Vec::new();
+        msg.encode(&mut encoded);
+        assert_eq!(encoded, [0x42; 32]);
+        assert_eq!(super::AncPkgInfo::from_bytes(&encoded), Ok(msg));
+
+        for truncated_len in [0, 1, 16, 31] {
+            assert_eq!(
+                super::AncPkgInfo::from_bytes(&encoded[..truncated_len]),
+                Err(crate::serialize::Error::UnexpectedEnd)
+            );
+        }
+
+        let mut trailing = encoded;
+        trailing.push(0x99);
+        assert_eq!(
+            super::AncPkgInfo::from_bytes(&trailing),
+            Err(crate::serialize::Error::UnexpectedEnd)
+        );
     }
 }
