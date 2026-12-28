@@ -615,31 +615,44 @@ enum LocalBlockPolicy {
     NonBlock { block_inv_needs_chain: bool },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CompactBlockV2Mode {
+    #[default]
+    Unsupported,
+    LowBandwidth,
+    HighBandwidth,
+}
+
 #[derive(Debug, Default)]
 struct PeerActivity {
     ping: PingState,
     unconnected_headers: u8,
     unsolicited_blocks: Option<(std::time::Instant, u8)>,
-    compact_block_v2: bool,
-    compact_block_announce: bool,
+    compact_block_v2: CompactBlockV2Mode,
 }
 
 impl PeerActivity {
     fn supports_compact_block_v2(&self) -> bool {
-        self.compact_block_v2
+        matches!(
+            self.compact_block_v2,
+            CompactBlockV2Mode::LowBandwidth | CompactBlockV2Mode::HighBandwidth
+        )
     }
 
     #[cfg(test)]
     fn wants_compact_block_announce(&self) -> bool {
-        self.compact_block_announce
+        self.compact_block_v2 == CompactBlockV2Mode::HighBandwidth
     }
 
     fn receive_sendcmpct(&mut self, payload: &[u8]) {
         if let Ok(send_cmpct) = crate::protocol::SendCmpct::from_bytes(payload)
             && send_cmpct.version == crate::protocol::COMPACT_BLOCK_VERSION_2
         {
-            self.compact_block_v2 = true;
-            self.compact_block_announce = send_cmpct.announce;
+            self.compact_block_v2 = if send_cmpct.announce {
+                CompactBlockV2Mode::HighBandwidth
+            } else {
+                CompactBlockV2Mode::LowBandwidth
+            };
         }
     }
 

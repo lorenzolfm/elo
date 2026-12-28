@@ -8613,16 +8613,13 @@ fn bitcoind_reconstructs_block_served_by_elo_via_cmpctblock_and_blocktxn() {
     pair.elo.process.signal("SIGTERM");
     assert_eq!(pair.elo.process.exit_code(), Some(0));
 
-    let p2p_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let elo_p2p = p2p_listener.local_addr().unwrap();
-    drop(p2p_listener);
     let elo = Elo::start_with(&[
         "--datadir",
         pair.elo_datadir.0.to_str().unwrap(),
         "--rpc",
         "127.0.0.1:0",
         "--bind",
-        &elo_p2p.to_string(),
+        "127.0.0.1:0",
         "--peer",
         &pair.bitcoind.peer.to_string(),
         "regtest",

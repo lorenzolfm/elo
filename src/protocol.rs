@@ -822,26 +822,36 @@ impl std::fmt::Display for NotFoundError {
 impl std::error::Error for NotFoundError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockInvKind {
+    Legacy,
+    Witness,
+    Compact,
+}
+
+impl BlockInvKind {
+    pub(crate) const fn inv_type(self) -> u32 {
+        match self {
+            Self::Legacy => INV_TYPE_BLOCK,
+            Self::Witness => INV_TYPE_WITNESS_BLOCK,
+            Self::Compact => INV_TYPE_CMPCT_BLOCK,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InvItem {
     pub(crate) inv_type: u32,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
 impl InvItem {
-    pub(crate) const fn is_legacy_block(self) -> bool {
-        self.inv_type == INV_TYPE_BLOCK
-    }
-
-    pub(crate) const fn is_witness_block(self) -> bool {
-        self.inv_type == INV_TYPE_WITNESS_BLOCK
-    }
-
-    pub(crate) const fn is_compact_block(self) -> bool {
-        self.inv_type == INV_TYPE_CMPCT_BLOCK
-    }
-
-    pub(crate) const fn is_block(self) -> bool {
-        self.is_legacy_block() || self.is_witness_block()
+    pub(crate) const fn block_kind(self) -> Option<BlockInvKind> {
+        match self.inv_type {
+            INV_TYPE_BLOCK => Some(BlockInvKind::Legacy),
+            INV_TYPE_WITNESS_BLOCK => Some(BlockInvKind::Witness),
+            INV_TYPE_CMPCT_BLOCK => Some(BlockInvKind::Compact),
+            _ => None,
+        }
     }
 
     pub(crate) const fn is_tx(self) -> bool {
@@ -1432,11 +1442,31 @@ impl std::error::Error for BlockTxnError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockTxn {
-    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
-    pub(crate) transactions: Vec<crate::transaction::Transaction>,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    transactions: Vec<crate::transaction::Transaction>,
 }
 
 impl BlockTxn {
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        transactions: Vec<crate::transaction::Transaction>,
+    ) -> Self {
+        assert!(transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        Self {
+            block_hash,
+            transactions,
+        }
+    }
+
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    pub(crate) fn transactions(&self) -> &[crate::transaction::Transaction] {
+        assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        &self.transactions
+    }
+
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockTxnError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockTxnError::Payload)?;
@@ -3207,13 +3237,14 @@ mod tests {
             hash,
         };
 
-        assert!(legacy.is_block());
-        assert!(!legacy.is_compact_block());
-        assert!(witness.is_block());
-        assert!(!witness.is_compact_block());
-        assert!(!compact.is_block());
-        assert!(compact.is_compact_block());
+        assert_eq!(legacy.block_kind(), Some(super::BlockInvKind::Legacy));
+        assert_eq!(super::BlockInvKind::Legacy.inv_type(), legacy.inv_type);
+        assert_eq!(witness.block_kind(), Some(super::BlockInvKind::Witness));
+        assert_eq!(super::BlockInvKind::Witness.inv_type(), witness.inv_type);
+        assert_eq!(compact.block_kind(), Some(super::BlockInvKind::Compact));
+        assert_eq!(super::BlockInvKind::Compact.inv_type(), compact.inv_type);
         assert!(!compact.is_tx());
-        assert!(!tx.is_compact_block());
+        assert_eq!(tx.block_kind(), None);
+        assert!(tx.is_tx());
     }
 }

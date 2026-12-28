@@ -3318,9 +3318,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let mut block_requests = Vec::with_capacity(GETDATA_BLOCKS_PER_MESSAGE_MAX);
             let mut not_found = Vec::new();
             for item in items {
-                if item.is_block() || item.is_compact_block() {
+                if let Some(request) = BlockRequest::from_inv_item(item) {
                     if block_requests.len() < GETDATA_BLOCKS_PER_MESSAGE_MAX {
-                        block_requests.push(item);
+                        block_requests.push(request);
                     } else {
                         not_found.push(item);
                     }
@@ -3329,10 +3329,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
             }
             assert!(block_requests.len() <= GETDATA_BLOCKS_PER_MESSAGE_MAX);
-            for item in block_requests {
+            for request in block_requests {
                 let plan = match self
                     .chain
-                    .block_read_plan(item.hash)
+                    .block_read_plan(request.hash)
                     .await
                     .map_err(|_| chain_closed_stop())?
                 {
@@ -3347,42 +3347,24 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         if !self.connected.contains_key(&peer_id) {
                             return Ok(());
                         }
-                        not_found.push(item);
+                        not_found.push(request.inv_item());
                         continue;
                     }
                 };
                 if !self.connected.contains_key(&peer_id) {
                     return Ok(());
                 }
-                let outbound = if item.is_compact_block() {
-                    let nonce = crate::net::nonce();
-                    let read = tokio::task::spawn_blocking(move || {
-                        read_compact_block_for_peer(plan, nonce)
-                    })
-                    .await
-                    .expect("compact block read task panicked");
-                    if !self.connected.contains_key(&peer_id) {
-                        return Ok(());
-                    }
-                    let Some(cmpct_block) = read else {
-                        not_found.push(item);
-                        continue;
-                    };
-                    crate::net_processing::PeerOutbound::CmpctBlock(Box::new(cmpct_block))
-                } else {
-                    let is_legacy = item.is_legacy_block();
-                    let read =
-                        tokio::task::spawn_blocking(move || read_block_for_peer(plan, is_legacy))
-                            .await
-                            .expect("block read task panicked");
-                    if !self.connected.contains_key(&peer_id) {
-                        return Ok(());
-                    }
-                    let Some(bytes) = read else {
-                        not_found.push(item);
-                        continue;
-                    };
-                    crate::net_processing::PeerOutbound::Block(bytes)
+                let kind = request.kind;
+                let read =
+                    tokio::task::spawn_blocking(move || read_block_outbound_for_peer(plan, kind))
+                        .await
+                        .expect("block read task panicked");
+                if !self.connected.contains_key(&peer_id) {
+                    return Ok(());
+                }
+                let Some(outbound) = read else {
+                    not_found.push(request.inv_item());
+                    continue;
                 };
                 if let Err(error) = self.send_to_peer(peer_id, outbound) {
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
@@ -3447,7 +3429,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 return Ok(());
             }
             match reply {
-                Ok(Some(block_txn)) => {
+                BlockTxnReadOutcome::Ready(block_txn) => {
                     if let Err(error) = self.send_to_peer(
                         peer_id,
                         crate::net_processing::PeerOutbound::BlockTxn(block_txn),
@@ -3456,11 +3438,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         return self.recover_after_peer_drop(on_log).await;
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    let run_error = crate::net::RunError::from(
-                        crate::net_processing::PeerError::GetBlockTxn(error),
-                    );
+                BlockTxnReadOutcome::Unavailable => {}
+                BlockTxnReadOutcome::InvalidIndex => {
+                    let run_error =
+                        crate::net::RunError::from(crate::net_processing::PeerError::GetBlockTxn(
+                            crate::protocol::GetBlockTxnError::InvalidDiffIndex,
+                        ));
                     self.record_run_misbehavior(peer_id, &run_error);
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                     return self.recover_after_peer_drop(on_log).await;
@@ -5320,39 +5303,83 @@ enum PeerMessageOutcome {
     Tip(crate::chain::Tip),
 }
 
-fn read_block_for_peer(plan: crate::chain::BlockReadPlan, is_legacy: bool) -> Option<Vec<u8>> {
-    let raw = plan.read_raw().ok()?;
-    if is_legacy {
-        let block = crate::block::Block::decode_exact(&raw)?;
-        let mut stripped = Vec::with_capacity(block.size_without_witness());
-        block.encode_without_witness(&mut stripped);
-        assert!(stripped.len() <= raw.len());
-        Some(stripped)
-    } else {
-        Some(raw)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockRequest {
+    kind: crate::protocol::BlockInvKind,
+    hash: bitcoin_hashes::sha256d::Hash,
+}
+
+impl BlockRequest {
+    fn from_inv_item(item: crate::protocol::InvItem) -> Option<Self> {
+        item.block_kind().map(|kind| Self {
+            kind,
+            hash: item.hash,
+        })
+    }
+
+    const fn inv_item(self) -> crate::protocol::InvItem {
+        crate::protocol::InvItem {
+            inv_type: self.kind.inv_type(),
+            hash: self.hash,
+        }
     }
 }
 
-fn read_compact_block_for_peer(
+enum BlockTxnReadOutcome {
+    Ready(crate::protocol::BlockTxn),
+    Unavailable,
+    InvalidIndex,
+}
+
+fn read_block_outbound_for_peer(
     plan: crate::chain::BlockReadPlan,
-    nonce: u64,
-) -> Option<crate::protocol::CmpctBlock> {
+    kind: crate::protocol::BlockInvKind,
+) -> Option<crate::net_processing::PeerOutbound> {
     let raw = plan.read_raw().ok()?;
-    let block = crate::block::Block::decode_exact(&raw)?;
-    crate::compact_block::build_compact_block(&block, nonce).ok()
+    match kind {
+        crate::protocol::BlockInvKind::Witness => {
+            Some(crate::net_processing::PeerOutbound::Block(raw))
+        }
+        crate::protocol::BlockInvKind::Legacy => {
+            let block = crate::block::Block::decode_exact(&raw)?;
+            assert_eq!(block.header.hash(), plan.info().hash);
+            let mut stripped = Vec::with_capacity(block.size_without_witness());
+            block.encode_without_witness(&mut stripped);
+            assert!(stripped.len() <= raw.len());
+            Some(crate::net_processing::PeerOutbound::Block(stripped))
+        }
+        crate::protocol::BlockInvKind::Compact => {
+            let block = crate::block::Block::decode_exact(&raw)?;
+            assert_eq!(block.header.hash(), plan.info().hash);
+            let nonce = crate::net::nonce();
+            let cmpct_block = crate::compact_block::build_compact_block(&block, nonce).ok()?;
+            assert_eq!(cmpct_block.header().hash(), plan.info().hash);
+            Some(crate::net_processing::PeerOutbound::CmpctBlock(Box::new(
+                cmpct_block,
+            )))
+        }
+    }
 }
 
 fn read_block_txn_for_peer(
     plan: crate::chain::BlockReadPlan,
     request: &crate::protocol::GetBlockTxn,
-) -> Result<Option<crate::protocol::BlockTxn>, crate::protocol::GetBlockTxnError> {
+) -> BlockTxnReadOutcome {
+    assert_eq!(plan.info().hash, request.block_hash());
     let Ok(raw) = plan.read_raw() else {
-        return Ok(None);
+        return BlockTxnReadOutcome::Unavailable;
     };
     let Some(block) = crate::block::Block::decode_exact(&raw) else {
-        return Ok(None);
+        return BlockTxnReadOutcome::Unavailable;
     };
-    crate::compact_block::build_block_txn(&block, request).map(Some)
+    assert_eq!(block.header.hash(), request.block_hash());
+    let Some(transactions) = block.transactions.as_ref() else {
+        return BlockTxnReadOutcome::Unavailable;
+    };
+    match crate::compact_block::build_block_txn(&block.header, transactions, request) {
+        Some(block_txn) => BlockTxnReadOutcome::Ready(block_txn),
+        None => BlockTxnReadOutcome::InvalidIndex,
+    }
 }
 
 enum OwnerLoopEvent {
@@ -17848,10 +17875,10 @@ mod tests {
                 }
             }
             assert_eq!(replies.len(), 1);
-            assert_eq!(replies[0].block_hash, block1_hash);
+            assert_eq!(replies[0].block_hash(), block1_hash);
             assert_eq!(
-                replies[0].transactions,
-                vec![block1.transactions.as_ref().unwrap().first.clone()]
+                replies[0].transactions(),
+                std::slice::from_ref(&block1.transactions.as_ref().unwrap().first)
             );
 
             let unknown_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0xcd; 32]);

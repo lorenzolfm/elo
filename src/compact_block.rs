@@ -40,50 +40,59 @@ pub(crate) fn build_compact_block(
         .as_ref()
         .ok_or(crate::protocol::CmpctBlockError::EmptyBlock)?;
     let total_txs = transactions.len();
+    assert!(total_txs >= 1);
     if crate::p2p_bounds::check_compact_block_txn_count(total_txs).is_err() {
         return Err(crate::protocol::CmpctBlockError::TooManyTransactions(
             total_txs,
         ));
     }
+    assert!(total_txs <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
     let keys = siphash_keys(&block.header, nonce);
     let mut short_ids = Vec::with_capacity(transactions.rest.len());
     for tx in &transactions.rest {
         short_ids.push(short_tx_id(keys, tx.wtxid()));
     }
+    assert_eq!(short_ids.len(), transactions.rest.len());
     let prefilled_txns = vec![crate::protocol::PrefilledTransaction::new(
         0,
         transactions.first.clone(),
     )];
-    crate::protocol::CmpctBlock::new(block.header, nonce, short_ids, prefilled_txns)
+    let cmpct_block =
+        crate::protocol::CmpctBlock::new(block.header, nonce, short_ids, prefilled_txns)
+            .expect("validated compact block invariants");
+    assert_eq!(cmpct_block.total_tx_count(), total_txs);
+    Ok(cmpct_block)
 }
 
 pub(crate) fn build_block_txn(
-    block: &crate::block::Block,
+    header: &crate::block::BlockHeader,
+    transactions: &crate::block::Transactions,
     request: &crate::protocol::GetBlockTxn,
-) -> Result<crate::protocol::BlockTxn, crate::protocol::GetBlockTxnError> {
-    assert_eq!(block.header.hash(), request.block_hash());
-    let transactions = block
-        .transactions
-        .as_ref()
-        .ok_or(crate::protocol::GetBlockTxnError::InvalidDiffIndex)?;
+) -> Option<crate::protocol::BlockTxn> {
+    assert_eq!(header.hash(), request.block_hash());
     let total_txs = transactions.len();
+    assert!(total_txs >= 1);
     let indexes = request.indexes();
+    assert!(!indexes.is_empty());
     assert!(indexes.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+    let &max_index = indexes.last().expect("getblocktxn has at least one index");
+    if max_index >= total_txs {
+        return None;
+    }
     let mut selected = Vec::with_capacity(indexes.len());
     for &index in indexes {
-        if index >= total_txs {
-            return Err(crate::protocol::GetBlockTxnError::InvalidDiffIndex);
-        }
+        assert!(index < total_txs);
         let tx = match index {
             0 => &transactions.first,
             other => &transactions.rest[other - 1],
         };
         selected.push(tx.clone());
     }
-    Ok(crate::protocol::BlockTxn {
-        block_hash: request.block_hash(),
-        transactions: selected,
-    })
+    assert_eq!(selected.len(), indexes.len());
+    Some(crate::protocol::BlockTxn::new(
+        request.block_hash(),
+        selected,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -515,7 +524,7 @@ impl CompactBlockManager {
         block_txn: &crate::protocol::BlockTxn,
     ) -> Result<FillOutcome, crate::protocol::BlockTxnError> {
         self.assert_invariants();
-        let key = (peer, block_txn.block_hash);
+        let key = (peer, block_txn.block_hash());
         let Some(mut partial) = self.partials.remove(&key) else {
             return Ok(FillOutcome::Unknown);
         };
@@ -525,10 +534,10 @@ impl CompactBlockManager {
             .expect("partial byte accounting matches entries");
         self.assert_invariants();
 
-        if block_txn.transactions.len() != partial.missing_indices.len() {
+        if block_txn.transactions().len() != partial.missing_indices.len() {
             return Err(crate::protocol::BlockTxnError::CountMismatch {
                 expected: partial.missing_indices.len(),
-                actual: block_txn.transactions.len(),
+                actual: block_txn.transactions().len(),
             });
         }
 
@@ -538,7 +547,7 @@ impl CompactBlockManager {
         for (&slot_index, tx) in partial
             .missing_indices
             .iter()
-            .zip(block_txn.transactions.iter())
+            .zip(block_txn.transactions().iter())
         {
             assert!(partial.txns[slot_index].is_none());
             let mut raw = Vec::new();
@@ -956,10 +965,7 @@ mod tests {
         assert_eq!(get_block_txn.indexes(), &[3]);
         assert_eq!(manager.partial_count(), 1);
 
-        let block_txn = crate::protocol::BlockTxn {
-            block_hash: header.hash(),
-            transactions: vec![tx_missing.clone()],
-        };
+        let block_txn = crate::protocol::BlockTxn::new(header.hash(), vec![tx_missing.clone()]);
         let super::FillOutcome::Complete(filled) =
             manager.fill_block_txn(peer, &block_txn).unwrap()
         else {
@@ -1097,10 +1103,7 @@ mod tests {
         );
         assert!(matches!(outcome, super::InitOutcome::NeedTransactions(_)));
 
-        let bad_txn = crate::protocol::BlockTxn {
-            block_hash: header.hash(),
-            transactions: Vec::new(),
-        };
+        let bad_txn = crate::protocol::BlockTxn::new(header.hash(), Vec::new());
         assert_eq!(
             manager.fill_block_txn(peer, &bad_txn),
             Err(crate::protocol::BlockTxnError::CountMismatch {
@@ -1249,10 +1252,7 @@ mod tests {
         fewer_short_ids.encode(&mut encoded);
         super::fuzz::compact_block(&encoded);
 
-        let block_txn = crate::protocol::BlockTxn {
-            block_hash: header.hash(),
-            transactions: vec![tx],
-        };
+        let block_txn = crate::protocol::BlockTxn::new(header.hash(), vec![tx]);
         encoded.clear();
         block_txn.encode(&mut encoded);
         super::fuzz::compact_block(&encoded);
@@ -1297,18 +1297,14 @@ mod tests {
             super::build_compact_block(&empty_block, 1),
             Err(crate::protocol::CmpctBlockError::EmptyBlock)
         );
-        let empty_req = crate::protocol::GetBlockTxn::new(header.hash(), vec![0]);
-        assert_eq!(
-            super::build_block_txn(&empty_block, &empty_req),
-            Err(crate::protocol::GetBlockTxnError::InvalidDiffIndex)
-        );
 
+        let transactions = crate::block::Transactions {
+            first: coinbase.clone(),
+            rest: vec![tx_known.clone(), tx_missing.clone()],
+        };
         let block = crate::block::Block {
             header,
-            transactions: Some(crate::block::Transactions {
-                first: coinbase.clone(),
-                rest: vec![tx_known.clone(), tx_missing.clone()],
-            }),
+            transactions: Some(transactions.clone()),
         };
         let nonce = 0x1234_5678_9abc_def0u64;
         let cmpct = super::build_compact_block(&block, nonce).unwrap();
@@ -1358,9 +1354,9 @@ mod tests {
         let decoded_req = crate::protocol::GetBlockTxn::from_bytes(&req_wire).unwrap();
         assert_eq!(decoded_req, get_block_txn);
 
-        let block_txn = super::build_block_txn(&block, &decoded_req).unwrap();
-        assert_eq!(block_txn.block_hash, header.hash());
-        assert_eq!(block_txn.transactions, vec![tx_missing.clone()]);
+        let block_txn = super::build_block_txn(&header, &transactions, &decoded_req).unwrap();
+        assert_eq!(block_txn.block_hash(), header.hash());
+        assert_eq!(block_txn.transactions(), std::slice::from_ref(&tx_missing));
 
         let mut resp_wire = Vec::new();
         block_txn.encode(&mut resp_wire);
@@ -1380,18 +1376,24 @@ mod tests {
         );
 
         let coinbase_and_missing = crate::protocol::GetBlockTxn::new(header.hash(), vec![0, 2]);
-        let subset = super::build_block_txn(&block, &coinbase_and_missing).unwrap();
-        assert_eq!(subset.transactions, vec![coinbase, tx_missing]);
+        let subset = super::build_block_txn(&header, &transactions, &coinbase_and_missing).unwrap();
+        assert_eq!(subset.transactions(), [coinbase, tx_missing].as_slice());
 
         let out_of_range_exact = crate::protocol::GetBlockTxn::new(header.hash(), vec![3]);
         assert_eq!(
-            super::build_block_txn(&block, &out_of_range_exact),
-            Err(crate::protocol::GetBlockTxnError::InvalidDiffIndex)
+            super::build_block_txn(&header, &transactions, &out_of_range_exact),
+            None
+        );
+        let out_of_range_trailing =
+            crate::protocol::GetBlockTxn::new(header.hash(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            super::build_block_txn(&header, &transactions, &out_of_range_trailing),
+            None
         );
         let out_of_range_high = crate::protocol::GetBlockTxn::new(header.hash(), vec![0, 10]);
         assert_eq!(
-            super::build_block_txn(&block, &out_of_range_high),
-            Err(crate::protocol::GetBlockTxnError::InvalidDiffIndex)
+            super::build_block_txn(&header, &transactions, &out_of_range_high),
+            None
         );
     }
 }
