@@ -4629,55 +4629,6 @@ fn should_split_compaction(
         && (source_count + dest_count > tables_max || total_bytes > compaction_bytes_max)
 }
 
-#[cfg(any(test, fuzzing))]
-fn plan_source_split(
-    entries: &[TableEntry],
-    dest_slice: &[std::sync::Arc<TableMeta>],
-    compaction_bytes_max: u64,
-    dest_tables_max: usize,
-) -> (usize, usize, u64) {
-    assert!(!entries.is_empty());
-    assert!(!dest_slice.is_empty());
-    assert!(dest_tables_max >= 1);
-    let max_dest_tables = dest_slice.len().min(dest_tables_max);
-    let mut chosen_dest_count = 1usize;
-    let mut prefix_dest_bytes = dest_slice[0].byte_size;
-    let mut entry_cursor =
-        entries.partition_point(|entry| entry.outpoint() <= dest_slice[0].max_key);
-    let mut left_bytes: u64 = entries[..entry_cursor].iter().fold(0u64, |acc, entry| {
-        acc.saturating_add(usize_to_u64(encoded_table_entry_size(entry)))
-    });
-    for count in 2..=max_dest_tables {
-        let candidate_dest = &dest_slice[count - 1];
-        let next_cursor =
-            entries.partition_point(|entry| entry.outpoint() <= candidate_dest.max_key);
-        let added_bytes: u64 = entries[entry_cursor..next_cursor]
-            .iter()
-            .fold(0u64, |acc, entry| {
-                acc.saturating_add(usize_to_u64(encoded_table_entry_size(entry)))
-            });
-        let next_left_bytes = left_bytes.saturating_add(added_bytes);
-        let candidate_dest_bytes = prefix_dest_bytes.saturating_add(candidate_dest.byte_size);
-        if next_left_bytes.saturating_add(candidate_dest_bytes) <= compaction_bytes_max {
-            chosen_dest_count = count;
-            prefix_dest_bytes = candidate_dest_bytes;
-            entry_cursor = next_cursor;
-            left_bytes = next_left_bytes;
-        } else {
-            break;
-        }
-    }
-    assert!(chosen_dest_count >= 1);
-    assert!(chosen_dest_count <= max_dest_tables);
-    assert!(entry_cursor >= 1);
-    assert!(entry_cursor <= entries.len());
-    (
-        chosen_dest_count,
-        entry_cursor,
-        left_bytes.saturating_add(prefix_dest_bytes),
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForestConfig {
     pub(crate) nursery_bytes_budget: usize,
@@ -4997,16 +4948,21 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         }
 
         let (effective_dest_range, remaining_source_table, merge_inputs_bytes) = if needs_split {
-            let single_source = source_tables.remove(0);
-            let (chosen_dest_count, entry_cursor, merge_bytes) = plan_source_split(
-                &single_source.entries,
+            let plan = plan_source_split_from_prepared(
+                &prepare_input_table(&source_slice[0])?,
                 dest_slice,
                 self.config.compaction_bytes_max,
                 COMPACTION_DEST_TABLES_MAX,
             );
-            let mut left_entries = single_source.entries;
+            let mut left_entries = source_tables.remove(0).entries;
+            let entry_cursor =
+                left_entries.partition_point(|entry| entry.outpoint() <= plan.max_key_limit);
             let right_entries = left_entries.split_off(entry_cursor);
             assert!(!left_entries.is_empty());
+            let merge_bytes = left_entries.iter().fold(
+                sum_table_bytes(&dest_slice[..plan.dest_count]),
+                |bytes, entry| bytes.saturating_add(usize_to_u64(encoded_table_entry_size(entry))),
+            );
             let left_table = Table::build(left_entries)?;
             let right_table = if right_entries.is_empty() {
                 None
@@ -5015,7 +4971,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
             };
             source_tables.push(left_table);
             (
-                dest_range.start..(dest_range.start + chosen_dest_count),
+                dest_range.start..(dest_range.start + plan.dest_count),
                 right_table,
                 merge_bytes,
             )
@@ -8775,7 +8731,7 @@ pub(crate) mod fuzz {
         }
     }
 
-    fn external_compaction(
+    pub(super) fn external_compaction(
         forest: &super::CoinForest<crate::grid::sim::SimStorage>,
         file: crate::storage::FileId,
         capacity: u64,
@@ -12745,6 +12701,52 @@ mod tests {
     }
 
     #[test]
+    fn single_block_split_budgets_the_whole_source_but_reports_only_the_merged_prefix() {
+        let file = crate::storage::FileId::Reorg;
+        let capacity = 64;
+        let coin = make_coin(100, vec![0x51], 1, false, 1);
+        let entry_bytes = super::encoded_coin_entry_size(&coin);
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 4096,
+            compaction_bytes_max: super::usize_to_u64(4 * entry_bytes),
+            target_table_bytes: entry_bytes,
+            l0_tables_max: 1,
+            l1_bytes_max: 10_000,
+            level_size_multiplier: 2,
+        };
+        let mut forest =
+            super::CoinForest::open(crate::grid::sim::SimStorage::new(), file, capacity, cfg)
+                .unwrap();
+        let mut keys = [1, 2, 3, 4, 5, 6].map(|tag| make_outpoint(tag, 0));
+        keys.sort();
+        let flush = |forest: &mut super::CoinForest<_>, indices: &[usize]| {
+            forest.apply_block(super::BlockChanges {
+                created: indices.iter().map(|&i| (keys[i], coin.clone())).collect(),
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            assert_eq!(forest.flush_step().unwrap().flushed_entries, indices.len());
+        };
+        flush(&mut forest, &[1, 2, 3]);
+        flush(&mut forest, &[0, 4]);
+        assert_eq!(forest.compact_step().unwrap().output_tables, 3);
+        flush(&mut forest, &[5]);
+
+        let (manifest, report) =
+            super::fuzz::external_compaction(&forest, file, capacity, cfg, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(report.input_tables, 3);
+        assert_eq!(report.input_bytes, super::usize_to_u64(3 * entry_bytes));
+        assert_eq!(forest.compact_step().unwrap(), report);
+        assert_eq!(forest.manifest(), &manifest);
+        for key in keys {
+            assert_eq!(forest.get(key).unwrap().as_ref(), Some(&coin));
+        }
+    }
+
+    #[test]
     fn compaction_splits_wide_source_table_under_byte_bound_and_rolls_back_on_error() {
         let file = crate::storage::FileId::Reorg;
         let capacity = 128u64;
@@ -13695,32 +13697,11 @@ mod tests {
         assert!(super::should_split_compaction(1, 2, 101, 100, 3));
         assert!(super::should_split_compaction(1, 3, 50, 100, 3));
 
-        let split_entries = vec![
-            super::TableEntry::new(ops[0], super::TableValue::Tombstone),
-            super::TableEntry::new(ops[2], super::TableValue::Tombstone),
-            super::TableEntry::new(ops[4], super::TableValue::Tombstone),
-        ];
         let dest_metas = vec![
             make_dummy_meta(10, ops[0], ops[1], 100),
             make_dummy_meta(11, ops[2], ops[3], 100),
             make_dummy_meta(12, ops[4], ops[5], 100),
         ];
-        assert_eq!(
-            super::plan_source_split(&split_entries, &dest_metas, 500, 1),
-            (1, 1, 137)
-        );
-        assert_eq!(
-            super::plan_source_split(&split_entries, &dest_metas, 274, 3),
-            (2, 2, 274)
-        );
-        assert_eq!(
-            super::plan_source_split(&split_entries, &dest_metas, 273, 3),
-            (1, 1, 137)
-        );
-        assert_eq!(
-            super::plan_source_split(&split_entries, &dest_metas, 500, 3),
-            (3, 3, 411)
-        );
         let source_key_sets: [&[usize]; 4] = [&[0, 2, 4], &[1], &[0, 1, 3], &[1, 3, 5, 6]];
         for key_set in source_key_sets {
             let source_entries: Vec<_> = key_set
