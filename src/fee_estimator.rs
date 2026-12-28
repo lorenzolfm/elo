@@ -491,6 +491,14 @@ fn build_bucket_ends() -> Vec<f64> {
     bucket_ends
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreOutcome {
+    Loaded(crate::fee_persist::ReloadReport),
+    Empty,
+    Stale,
+    Rollback,
+}
+
 impl FeeEstimator {
     pub(crate) fn new() -> FeeEstimator {
         let bucket_ends = build_bucket_ends();
@@ -534,13 +542,16 @@ impl FeeEstimator {
         )))
     }
 
-    pub(crate) fn from_saved(saved: SavedFeeEstimator, connected_height: usize) -> FeeEstimator {
+    pub(crate) fn from_saved(
+        saved: SavedFeeEstimator,
+        connected_height: usize,
+    ) -> (FeeEstimator, RestoreOutcome) {
         let SavedFeeEstimator::Populated(populated) = saved else {
-            return FeeEstimator::new();
+            return (FeeEstimator::new(), RestoreOutcome::Empty);
         };
         assert_eq!(populated.buckets_count(), BUCKETS_COUNT);
         let Ok(best_height) = usize::try_from(populated.heights.best_height()) else {
-            return FeeEstimator::new();
+            return (FeeEstimator::new(), RestoreOutcome::Rollback);
         };
         let first_height = match populated.heights {
             SavedHeights::Tracking { .. } => None,
@@ -552,10 +563,10 @@ impl FeeEstimator {
             }
         };
         let Some(gap) = connected_height.checked_sub(best_height) else {
-            return FeeEstimator::new();
+            return (FeeEstimator::new(), RestoreOutcome::Rollback);
         };
         if gap > STALE_GAP_MAX {
-            return FeeEstimator::new();
+            return (FeeEstimator::new(), RestoreOutcome::Stale);
         }
 
         let bucket_ends = build_bucket_ends();
@@ -576,7 +587,10 @@ impl FeeEstimator {
             }
         }
         assert_eq!(estimator.best_height, connected_height);
-        estimator
+        (
+            estimator,
+            RestoreOutcome::Loaded(crate::fee_persist::ReloadReport { best_height, gap }),
+        )
     }
 
     fn all(&mut self) -> [&mut Stats; 3] {
@@ -1021,7 +1035,14 @@ mod tests {
         let mut estimator = trained(200);
         estimator.connect_block(201, std::iter::empty());
         let saved = estimator.snapshot();
-        let mut restored = FeeEstimator::from_saved(saved, 201);
+        let (mut restored, outcome) = FeeEstimator::from_saved(saved, 201);
+        assert_eq!(
+            outcome,
+            super::RestoreOutcome::Loaded(crate::fee_persist::ReloadReport {
+                best_height: 201,
+                gap: 0,
+            })
+        );
         assert_eq!(restored.best_height, 201);
         assert_eq!(restored.first_height, estimator.first_height);
         assert!(restored.has_data);
@@ -1046,7 +1067,14 @@ mod tests {
         let estimator = trained(200);
         let saved = estimator.snapshot();
 
-        let mut forward = FeeEstimator::from_saved(saved.clone(), 210);
+        let (mut forward, forward_outcome) = FeeEstimator::from_saved(saved.clone(), 210);
+        assert_eq!(
+            forward_outcome,
+            super::RestoreOutcome::Loaded(crate::fee_persist::ReloadReport {
+                best_height: 200,
+                gap: 10,
+            })
+        );
         assert_eq!(forward.best_height, 210);
         assert!(forward.has_data);
         let expected_decay = super::SHORT.decay.powi(10);
@@ -1062,20 +1090,31 @@ mod tests {
         forward.connect_block(211, std::iter::empty());
         assert_eq!(forward.best_height, 211);
 
-        let mut at_limit = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX);
+        let (mut at_limit, at_limit_outcome) =
+            FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX);
+        assert_eq!(
+            at_limit_outcome,
+            super::RestoreOutcome::Loaded(crate::fee_persist::ReloadReport {
+                best_height: 200,
+                gap: super::STALE_GAP_MAX,
+            })
+        );
         assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX);
         assert!(at_limit.has_data);
         at_limit.connect_block(200 + super::STALE_GAP_MAX + 1, std::iter::empty());
         assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX + 1);
 
-        let mut stale = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX + 1);
+        let (mut stale, stale_outcome) =
+            FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX + 1);
+        assert_eq!(stale_outcome, super::RestoreOutcome::Stale);
         assert!(!stale.has_data);
         assert_eq!(stale.best_height, 0);
         assert_eq!(stale.estimate(6, Mode::Economical).sat_per_kvb, None);
         stale.connect_block(200 + super::STALE_GAP_MAX + 2, std::iter::empty());
         assert_eq!(stale.best_height, 200 + super::STALE_GAP_MAX + 2);
 
-        let mut rolled_back = FeeEstimator::from_saved(saved, 150);
+        let (mut rolled_back, rollback_outcome) = FeeEstimator::from_saved(saved, 150);
+        assert_eq!(rollback_outcome, super::RestoreOutcome::Rollback);
         assert!(!rolled_back.has_data);
         assert_eq!(rolled_back.best_height, 0);
         assert_eq!(rolled_back.estimate(6, Mode::Economical).sat_per_kvb, None);
@@ -1084,7 +1123,8 @@ mod tests {
 
         let empty_saved = FeeEstimator::new().snapshot();
         assert_eq!(empty_saved, super::SavedFeeEstimator::Empty);
-        let mut restored_empty = FeeEstimator::from_saved(empty_saved, 50);
+        let (mut restored_empty, empty_outcome) = FeeEstimator::from_saved(empty_saved, 50);
+        assert_eq!(empty_outcome, super::RestoreOutcome::Empty);
         assert!(!restored_empty.has_data);
         restored_empty.connect_block(51, std::iter::empty());
         assert_eq!(restored_empty.best_height, 51);
@@ -1102,7 +1142,14 @@ mod tests {
             super::SavedFeeEstimator::Populated(ref populated)
                 if matches!(populated.heights(), super::SavedHeights::Tracking { best_height: 5 })
         ));
-        let mut restored_tracking = FeeEstimator::from_saved(tracking_saved, 5);
+        let (mut restored_tracking, tracking_outcome) = FeeEstimator::from_saved(tracking_saved, 5);
+        assert_eq!(
+            tracking_outcome,
+            super::RestoreOutcome::Loaded(crate::fee_persist::ReloadReport {
+                best_height: 5,
+                gap: 0,
+            })
+        );
         assert!(restored_tracking.has_data);
         assert_eq!(restored_tracking.best_height, 5);
         assert_eq!(restored_tracking.first_height, None);

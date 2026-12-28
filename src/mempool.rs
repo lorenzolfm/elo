@@ -1226,8 +1226,11 @@ impl Mempool {
         &mut self,
         saved: crate::fee_estimator::SavedFeeEstimator,
         connected_height: usize,
-    ) {
-        self.estimator = crate::fee_estimator::FeeEstimator::from_saved(saved, connected_height);
+    ) -> crate::fee_estimator::RestoreOutcome {
+        let (estimator, outcome) =
+            crate::fee_estimator::FeeEstimator::from_saved(saved, connected_height);
+        self.estimator = estimator;
+        outcome
     }
 
     pub(crate) fn fee_estimator_snapshot(&self) -> crate::fee_estimator::SavedFeeEstimator {

@@ -52,31 +52,30 @@ const _: () = assert!(READ_BYTES_MAX > FILE_BYTES_MAX as u64);
 const _: () = assert!(usize::BITS >= u32::BITS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub best_height: usize,
+    pub gap: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
-    Loaded,
+    Loaded(ReloadReport),
+    Empty,
     Missing,
-    Corrupt,
+    Stale,
+    Rollback,
+    Corrupt(DecodeError),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LoadResult {
     Loaded(SavedFeeEstimator),
     Missing,
-    Corrupt,
-}
-
-impl LoadResult {
-    pub(crate) fn outcome(&self) -> LoadOutcome {
-        match self {
-            LoadResult::Loaded(_) => LoadOutcome::Loaded,
-            LoadResult::Missing => LoadOutcome::Missing,
-            LoadResult::Corrupt => LoadOutcome::Corrupt,
-        }
-    }
+    Corrupt(DecodeError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecodeError {
+pub enum DecodeError {
     TooShort,
     TooLarge,
     BadMagic,
@@ -88,6 +87,24 @@ enum DecodeError {
     NonFiniteFloat,
     NegativeFloat,
     TrailingBytes,
+}
+
+impl DecodeError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            DecodeError::TooShort => "too_short",
+            DecodeError::TooLarge => "too_large",
+            DecodeError::BadMagic => "bad_magic",
+            DecodeError::WrongNetwork => "wrong_network",
+            DecodeError::ChecksumMismatch => "checksum_mismatch",
+            DecodeError::InvalidState(_) => "invalid_state",
+            DecodeError::InvalidHeight => "invalid_height",
+            DecodeError::BucketCountMismatch(_) => "bucket_count_mismatch",
+            DecodeError::NonFiniteFloat => "non_finite_float",
+            DecodeError::NegativeFloat => "negative_float",
+            DecodeError::TrailingBytes => "trailing_bytes",
+        }
+    }
 }
 
 pub(crate) fn save(
@@ -113,7 +130,7 @@ pub(crate) fn load(
     };
     Ok(match decode(network, &bytes) {
         Ok(saved) => LoadResult::Loaded(saved),
-        Err(_) => LoadResult::Corrupt,
+        Err(error) => LoadResult::Corrupt(error),
     })
 }
 
@@ -371,7 +388,7 @@ pub(crate) mod fuzz {
                 best_height.saturating_add(1),
                 best_height.saturating_add(crate::fee_estimator::STALE_GAP_MAX + 1),
             ] {
-                let estimator =
+                let (estimator, _) =
                     crate::fee_estimator::FeeEstimator::from_saved(saved.clone(), connected_height);
                 let _ = estimator.estimate(6, crate::fee_estimator::Mode::Economical);
                 let _ = estimator.snapshot();
@@ -384,12 +401,13 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::{
-        DecodeError, EMPTY_FILE_BYTES, FILE_BYTES_MAX, LoadOutcome, LoadResult, STATE_CONFIRMED,
+        DecodeError, EMPTY_FILE_BYTES, FILE_BYTES_MAX, LoadResult, ReloadReport, STATE_CONFIRMED,
         STATE_EMPTY, STATE_TRACKING, TRACKING_FILE_BYTES,
     };
     use crate::fee_estimator::{
         BUCKETS_COUNT, ConfirmedHeights, FeeEstimator, LONG_PERIODS, MEDIUM_PERIODS, Mode,
-        SHORT_PERIODS, SavedFeeEstimator, SavedHeights, SavedHorizon, SavedPopulated,
+        RestoreOutcome, SHORT_PERIODS, SavedFeeEstimator, SavedHeights, SavedHorizon,
+        SavedPopulated,
     };
 
     fn sign(mut body: Vec<u8>) -> Vec<u8> {
@@ -476,7 +494,14 @@ mod tests {
         let decoded = super::decode(net, &encoded).unwrap();
         assert_eq!(decoded, saved);
 
-        let restored = FeeEstimator::from_saved(decoded, best_height);
+        let (restored, outcome) = FeeEstimator::from_saved(decoded, best_height);
+        assert_eq!(
+            outcome,
+            RestoreOutcome::Loaded(ReloadReport {
+                best_height,
+                gap: 0,
+            })
+        );
         for target in [2, 6, 12] {
             for mode in [Mode::Economical, Mode::Conservative] {
                 assert_eq!(
@@ -634,6 +659,32 @@ mod tests {
     }
 
     #[test]
+    fn decode_error_reasons_are_unique_and_stable() {
+        let cases = [
+            (DecodeError::TooShort, "too_short"),
+            (DecodeError::TooLarge, "too_large"),
+            (DecodeError::BadMagic, "bad_magic"),
+            (DecodeError::WrongNetwork, "wrong_network"),
+            (DecodeError::ChecksumMismatch, "checksum_mismatch"),
+            (DecodeError::InvalidState(3), "invalid_state"),
+            (DecodeError::InvalidHeight, "invalid_height"),
+            (
+                DecodeError::BucketCountMismatch(99),
+                "bucket_count_mismatch",
+            ),
+            (DecodeError::NonFiniteFloat, "non_finite_float"),
+            (DecodeError::NegativeFloat, "negative_float"),
+            (DecodeError::TrailingBytes, "trailing_bytes"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (error, expected) in cases {
+            assert_eq!(error.reason(), expected);
+            assert!(seen.insert(error.reason()), "duplicate reason: {expected}");
+        }
+        assert_eq!(seen.len(), 11);
+    }
+
+    #[test]
     fn save_and_load_handle_missing_valid_corrupt_and_directory_errors() {
         let dir = temp_dir("io");
         let net = crate::chainparams::Network::Regtest;
@@ -641,7 +692,6 @@ mod tests {
 
         let missing = super::load(&dir, net).unwrap();
         assert_eq!(missing, LoadResult::Missing);
-        assert_eq!(missing.outcome(), LoadOutcome::Missing);
 
         let saved = trained_estimator().snapshot();
         super::save(&dir, net, &saved).unwrap();
@@ -650,16 +700,25 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert!(!dir.join(super::FILENAME_TMP).exists());
         let loaded = super::load(&dir, net).unwrap();
-        assert_eq!(loaded.outcome(), LoadOutcome::Loaded);
         assert_eq!(loaded, LoadResult::Loaded(saved.clone()));
         assert!(path.exists());
 
         let wrong_net = super::load(&dir, crate::chainparams::Network::Mainnet).unwrap();
-        assert_eq!(wrong_net, LoadResult::Corrupt);
-        assert_eq!(wrong_net.outcome(), LoadOutcome::Corrupt);
+        assert_eq!(wrong_net, LoadResult::Corrupt(DecodeError::WrongNetwork));
 
         std::fs::write(&path, b"truncated").unwrap();
-        assert_eq!(super::load(&dir, net).unwrap(), LoadResult::Corrupt);
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            LoadResult::Corrupt(DecodeError::TooShort)
+        );
+
+        let mut bad_checksum = std::fs::read(&path).unwrap();
+        bad_checksum.resize(FILE_BYTES_MAX + 1, 0);
+        std::fs::write(&path, &bad_checksum).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            LoadResult::Corrupt(DecodeError::TooLarge)
+        );
 
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

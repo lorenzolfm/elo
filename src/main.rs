@@ -693,11 +693,35 @@ async fn run_opened(
             .map_err(RunFailure::Stdout)?;
         }
     }
-    if chain.fee_estimates_load_outcome() == elo::fee_persist::LoadOutcome::Corrupt {
-        log(&elo::logging::Event::PeerCache(
-            elo::logging::PeerCacheWarning::FeeEstimatesReset,
-        ))
-        .map_err(RunFailure::Stdout)?;
+    match chain.fee_estimates_load_outcome() {
+        elo::fee_persist::LoadOutcome::Loaded(report) => {
+            log(&elo::logging::Event::FeeEstimatesReload(report)).map_err(RunFailure::Stdout)?;
+        }
+        elo::fee_persist::LoadOutcome::Empty | elo::fee_persist::LoadOutcome::Missing => {}
+        elo::fee_persist::LoadOutcome::Stale => {
+            log(&elo::logging::Event::PeerCache(
+                elo::logging::PeerCacheWarning::FeeEstimatesReset(
+                    elo::logging::FeeEstimatesResetReason::Stale,
+                ),
+            ))
+            .map_err(RunFailure::Stdout)?;
+        }
+        elo::fee_persist::LoadOutcome::Rollback => {
+            log(&elo::logging::Event::PeerCache(
+                elo::logging::PeerCacheWarning::FeeEstimatesReset(
+                    elo::logging::FeeEstimatesResetReason::Rollback,
+                ),
+            ))
+            .map_err(RunFailure::Stdout)?;
+        }
+        elo::fee_persist::LoadOutcome::Corrupt(error) => {
+            log(&elo::logging::Event::PeerCache(
+                elo::logging::PeerCacheWarning::FeeEstimatesReset(
+                    elo::logging::FeeEstimatesResetReason::Corrupt(error),
+                ),
+            ))
+            .map_err(RunFailure::Stdout)?;
+        }
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
     let secret_key = elo::addrman::random_secret_key()

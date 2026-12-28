@@ -844,15 +844,71 @@ fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
     assert_dialed_nothing(&log);
     assert!(fee_path.exists());
     assert!(!fee_tmp.exists());
+    let trained_fee_bytes = std::fs::read(&fee_path).unwrap();
 
     let elo = Elo::start(&datadir, &[]);
     let after_restart = elo.result("estimatesmartfee", "[6]");
     assert_eq!(after_restart, trained_reply);
+    elo.generate(2, ADDRESSES[0].0);
     let log = elo.stop();
     assert_dialed_nothing(&log);
     assert!(
+        log.iter()
+            .any(|line| line == "level=info event=fee_estimates_reload best_height=145 gap=0"),
+        "{log:?}"
+    );
+    assert!(
         !log.iter()
             .any(|line| line.contains("file=fee_estimates.dat")),
+        "{log:?}"
+    );
+
+    std::fs::write(&fee_path, &trained_fee_bytes).unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let after_gap = elo.result("estimatesmartfee", "[6]");
+    assert!(after_gap.contains("\"feerate\":"), "{after_gap}");
+    assert!(!after_gap.contains("\"errors\":"), "{after_gap}");
+    elo.generate(1_000, ADDRESSES[0].0);
+    elo.generate(7, ADDRESSES[0].0);
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+    assert!(
+        log.iter()
+            .any(|line| line == "level=info event=fee_estimates_reload best_height=145 gap=2"),
+        "{log:?}"
+    );
+
+    std::fs::write(&fee_path, &trained_fee_bytes).unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let after_stale = elo.result("estimatesmartfee", "[6]");
+    assert!(after_stale.contains("\"errors\":"), "{after_stale}");
+    assert!(!after_stale.contains("\"feerate\":"), "{after_stale}");
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=stale"
+        }),
+        "{log:?}"
+    );
+
+    let rollback_dir = TempDir::new("fee-rollback");
+    let rollback_regtest = rollback_dir.0.join("regtest");
+    std::fs::create_dir_all(&rollback_regtest).unwrap();
+    std::fs::write(
+        rollback_regtest.join("fee_estimates.dat"),
+        &trained_fee_bytes,
+    )
+    .unwrap();
+    let elo = Elo::start(&rollback_dir, &[]);
+    let after_rollback = elo.result("estimatesmartfee", "[6]");
+    assert!(after_rollback.contains("\"errors\":"), "{after_rollback}");
+    assert!(!after_rollback.contains("\"feerate\":"), "{after_rollback}");
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line
+                == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=rollback"
+        }),
         "{log:?}"
     );
 
@@ -864,7 +920,8 @@ fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
     let log = elo.stop();
     assert!(
         log.iter().any(|line| {
-            line == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=corrupt"
+            line
+                == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=too_short"
         }),
         "{log:?}"
     );

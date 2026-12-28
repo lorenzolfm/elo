@@ -42,7 +42,7 @@ const ESCAPE_LENGTH_MAX: usize = 6;
 const FIELD_LENGTH_MAX: usize =
     1 + KEY_LENGTH_MAX + 1 + 2 + ESCAPE_LENGTH_MAX * VALUE_LENGTH_MAX + CUT_MARK.len();
 
-const PREFIX_LENGTH_MAX: usize = 32;
+const PREFIX_LENGTH_MAX: usize = 40;
 
 const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
 
@@ -69,13 +69,30 @@ pub enum AsmapSource<'a> {
     File(&'a std::path::Path),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeEstimatesResetReason {
+    Corrupt(crate::fee_persist::DecodeError),
+    Stale,
+    Rollback,
+}
+
+impl FeeEstimatesResetReason {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            FeeEstimatesResetReason::Corrupt(error) => error.reason(),
+            FeeEstimatesResetReason::Stale => "stale",
+            FeeEstimatesResetReason::Rollback => "rollback",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum PeerCacheWarning<'a> {
     AddrManSave(&'a std::io::Error),
     AddrManReset,
     AnchorsReset,
     MempoolReset(crate::mempool_persist::DecodeError),
-    FeeEstimatesReset,
+    FeeEstimatesReset(FeeEstimatesResetReason),
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +242,7 @@ pub enum Event<'a> {
         omitted: std::num::NonZeroU64,
         bytes: u64,
     },
+    FeeEstimatesReload(crate::fee_persist::ReloadReport),
     RelayLag {
         skipped: u64,
     },
@@ -315,6 +333,7 @@ impl Event<'_> {
             Event::MempoolError { .. } => "mempool_error",
             Event::MempoolReload(_) => "mempool_reload",
             Event::MempoolSave { .. } => "mempool_save",
+            Event::FeeEstimatesReload(_) => "fee_estimates_reload",
             Event::RelayLag { .. } => "relay_lag",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
@@ -342,6 +361,7 @@ impl Event<'_> {
             | Event::Electrum { .. }
             | Event::Index { .. }
             | Event::MempoolReload(_)
+            | Event::FeeEstimatesReload(_)
             | Event::Migrate(_)
             | Event::Stopping { .. } => Level::Info,
             Event::Bootstrap(_)
@@ -622,6 +642,10 @@ impl Event<'_> {
                 line.field("omitted", omitted);
                 line.field("bytes", bytes);
             }
+            Event::FeeEstimatesReload(report) => {
+                line.field("best_height", report.best_height);
+                line.field("gap", report.gap);
+            }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
@@ -691,16 +715,19 @@ impl Event<'_> {
                     PeerCacheWarning::AddrManReset => ("addrman.dat", "reset"),
                     PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset"),
                     PeerCacheWarning::MempoolReset(_) => ("mempool.dat", "reset"),
-                    PeerCacheWarning::FeeEstimatesReset => ("fee_estimates.dat", "reset"),
+                    PeerCacheWarning::FeeEstimatesReset(_) => ("fee_estimates.dat", "reset"),
                 };
                 line.field("file", file);
                 line.field("action", action);
                 match warning {
                     PeerCacheWarning::AddrManSave(error) => line.field("reason", error),
-                    PeerCacheWarning::AddrManReset
-                    | PeerCacheWarning::AnchorsReset
-                    | PeerCacheWarning::FeeEstimatesReset => line.field("reason", "corrupt"),
+                    PeerCacheWarning::AddrManReset | PeerCacheWarning::AnchorsReset => {
+                        line.field("reason", "corrupt")
+                    }
                     PeerCacheWarning::MempoolReset(error) => line.field("reason", error.reason()),
+                    PeerCacheWarning::FeeEstimatesReset(reason) => {
+                        line.field("reason", reason.reason())
+                    }
                 }
             }
             Event::End {
@@ -1370,14 +1397,37 @@ mod tests {
                 "level=warn event=mempool_save saved=100 omitted=5 bytes=299999000",
             ),
             (
+                super::Event::FeeEstimatesReload(crate::fee_persist::ReloadReport {
+                    best_height: 850_000,
+                    gap: 12,
+                }),
+                "level=info event=fee_estimates_reload best_height=850000 gap=12",
+            ),
+            (
                 super::Event::PeerCache(super::PeerCacheWarning::MempoolReset(
                     crate::mempool_persist::DecodeError::WrongNetwork,
                 )),
                 "level=warn event=peer_cache file=mempool.dat action=reset reason=wrong_network",
             ),
             (
-                super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset),
-                "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=corrupt",
+                super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset(
+                    super::FeeEstimatesResetReason::Corrupt(
+                        crate::fee_persist::DecodeError::ChecksumMismatch,
+                    ),
+                )),
+                "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=checksum_mismatch",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset(
+                    super::FeeEstimatesResetReason::Stale,
+                )),
+                "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=stale",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset(
+                    super::FeeEstimatesResetReason::Rollback,
+                )),
+                "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=rollback",
             ),
             (
                 super::Event::End {
@@ -1487,7 +1537,7 @@ mod tests {
     #[test]
     fn the_longest_line_is_the_maximum() {
         let value = "\u{1}".repeat(super::VALUE_LENGTH_MAX + 1);
-        let mut line = super::Line::new(super::Level::Error, "abcdefghijklmn");
+        let mut line = super::Line::new(super::Level::Error, "abcdefghijklmnopqrstuv");
         for _ in 2..super::FIELDS_COUNT_MAX {
             line.field("abcdefghijklmnop", &value);
         }
@@ -1499,7 +1549,10 @@ mod tests {
         let fields = vec![field; super::FIELDS_COUNT_MAX - 2];
         assert_eq!(
             line,
-            format!("level=error event=abcdefghijklmn {}\n", fields.join(" "))
+            format!(
+                "level=error event=abcdefghijklmnopqrstuv {}\n",
+                fields.join(" ")
+            )
         );
         assert_eq!(line.len(), super::LINE_LENGTH_MAX);
     }
@@ -1999,5 +2052,97 @@ mod tests {
         assert!(escaped.ends_with("...\"\n"));
         assert_eq!(escaped.matches('\n').count(), 1);
         assert!(escaped.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn fee_estimates_reload_and_reset_reasons_format_all_variants() {
+        let reloaded = line(super::Event::FeeEstimatesReload(
+            crate::fee_persist::ReloadReport {
+                best_height: 145,
+                gap: 0,
+            },
+        ));
+        assert_eq!(
+            reloaded,
+            "level=info event=fee_estimates_reload best_height=145 gap=0\n"
+        );
+        assert!(reloaded.len() <= super::LINE_LENGTH_MAX);
+
+        let reasons = [
+            (
+                super::FeeEstimatesResetReason::Corrupt(crate::fee_persist::DecodeError::TooShort),
+                "too_short",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(crate::fee_persist::DecodeError::TooLarge),
+                "too_large",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(crate::fee_persist::DecodeError::BadMagic),
+                "bad_magic",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::WrongNetwork,
+                ),
+                "wrong_network",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::ChecksumMismatch,
+                ),
+                "checksum_mismatch",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::InvalidState(7),
+                ),
+                "invalid_state",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::InvalidHeight,
+                ),
+                "invalid_height",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::BucketCountMismatch(12),
+                ),
+                "bucket_count_mismatch",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::NonFiniteFloat,
+                ),
+                "non_finite_float",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::NegativeFloat,
+                ),
+                "negative_float",
+            ),
+            (
+                super::FeeEstimatesResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::TrailingBytes,
+                ),
+                "trailing_bytes",
+            ),
+            (super::FeeEstimatesResetReason::Stale, "stale"),
+            (super::FeeEstimatesResetReason::Rollback, "rollback"),
+        ];
+        for (reason, expected) in reasons {
+            let formatted = line(super::Event::PeerCache(
+                super::PeerCacheWarning::FeeEstimatesReset(reason),
+            ));
+            assert_eq!(
+                formatted,
+                format!(
+                    "level=warn event=peer_cache file=fee_estimates.dat action=reset reason={expected}\n"
+                )
+            );
+            assert!(formatted.len() <= super::LINE_LENGTH_MAX);
+        }
     }
 }
