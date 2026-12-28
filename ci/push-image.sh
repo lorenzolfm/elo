@@ -17,7 +17,7 @@ retry() {
       return 0
     fi
     echo "exit code $status, next try in ${delay}s: $*" >&2
-    sleep "$delay"
+    sleep "$delay" || return $?
   done
   "$@"
 }
@@ -53,7 +53,18 @@ built_from() {
 }
 
 fetch_main() {
-  retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+  retry timeout --kill-after=30s 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+}
+
+main_tip() {
+  local commit
+  fetch_main >&2 || return $?
+  commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return $?
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "main_tip resolved to invalid commit: $commit" >&2
+    exit 1
+  fi
+  echo "$commit"
 }
 
 has_commit() {
@@ -74,8 +85,20 @@ has_commit() {
 }
 
 is_ancestor() {
-  local status=0
-  git merge-base --is-ancestor "$1" "$2" || status=$?
+  if (( $# != 2 )); then
+    echo "is_ancestor requires two commit hashes" >&2
+    exit 1
+  fi
+  local ancestor="$1" descendant="$2" status=0
+  if [[ ! $ancestor =~ ^[0-9a-f]{40}$ ]]; then
+    echo "is_ancestor requires a commit hash for ancestor: $ancestor" >&2
+    exit 1
+  fi
+  if [[ ! $descendant =~ ^[0-9a-f]{40}$ ]]; then
+    echo "is_ancestor requires a commit hash for descendant: $descendant" >&2
+    exit 1
+  fi
+  git merge-base --is-ancestor "$ancestor" "$descendant" || status=$?
   if (( status > 1 )); then
     exit "$status"
   fi
@@ -87,11 +110,12 @@ if [[ $built != "$sha" ]]; then
   echo "$BATCH_IMAGE_NAME was built from $built, not from $sha" >&2
   exit 1
 fi
-fetch_main
-if ! is_ancestor "$sha" FETCH_HEAD; then
+tip="$(main_tip)"
+if ! is_ancestor "$sha" "$tip"; then
   echo "$sha is not on main" >&2
   exit 1
 fi
+unset tip
 keep_build
 
 retry login
@@ -106,8 +130,8 @@ fi
 echo "pushed $repository:sha-$sha@$digest"
 
 published="$(built_from "docker://$repository:main")"
-fetch_main
-if ! is_ancestor "$sha" FETCH_HEAD; then
+tip="$(main_tip)"
+if ! is_ancestor "$sha" "$tip"; then
   echo "$sha is not on main" >&2
   exit 1
 fi
@@ -120,7 +144,7 @@ if is_ancestor "$published" "$sha"; then
   echo "$repository:main moved from $published to $sha"
 else
   if is_ancestor "$sha" "$published"; then
-    if is_ancestor "$published" FETCH_HEAD; then
+    if is_ancestor "$published" "$tip"; then
       echo "$repository:main keeps $published, which is newer than $sha"
     else
       echo "$repository:main points to $published, which is not on main" >&2
