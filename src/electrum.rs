@@ -30,6 +30,10 @@ const READ_BUFFER_BYTES_MAX: usize = REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYT
 
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+const IDLE_UNSUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const IDLE_SUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
 const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -66,6 +70,8 @@ const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX >= 1);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
+const _: () = assert!(!IDLE_UNSUBSCRIBED_TIMEOUT.is_zero());
+const _: () = assert!(IDLE_SUBSCRIBED_TIMEOUT.as_secs() >= IDLE_UNSUBSCRIBED_TIMEOUT.as_secs());
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
@@ -82,6 +88,7 @@ pub fn listen(
         std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     socket.set_reuseaddr(true)?;
+    socket.set_keepalive(true)?;
     socket.bind(address)?;
     let listener = socket.listen(LISTEN_BACKLOG)?;
     let bound = listener.local_addr()?;
@@ -230,13 +237,28 @@ impl ConnectionState {
     fn has_subscriptions(&self) -> bool {
         self.header_subscription.is_some() || !self.script_subscriptions.is_empty()
     }
+
+    fn idle_timeout(&self) -> std::time::Duration {
+        if self.has_subscriptions() {
+            IDLE_SUBSCRIBED_TIMEOUT
+        } else {
+            IDLE_UNSUBSCRIBED_TIMEOUT
+        }
+    }
 }
 
 enum ConnectionEvent {
     Readable,
+    IdleTimeout,
     SnapshotChanged,
     SnapshotClosed,
     MempoolDelta(Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>),
+}
+
+enum LineProcessOutcome {
+    Close,
+    Idle,
+    Processed,
 }
 
 async fn serve_connection(
@@ -255,6 +277,7 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
     let mut state = ConnectionState::default();
     let mut buffer = Vec::<u8>::new();
     let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut idle_deadline = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
 
     loop {
         let event = next_connection_event(
@@ -262,11 +285,12 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
             &mut snapshot_rx,
             deltas_rx.as_mut(),
             state.has_subscriptions(),
+            idle_deadline.as_mut(),
         )
         .await;
 
         match event {
-            ConnectionEvent::SnapshotClosed => break,
+            ConnectionEvent::SnapshotClosed | ConnectionEvent::IdleTimeout => break,
             ConnectionEvent::Readable => match stream.try_read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -274,7 +298,7 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
                     buffer.extend_from_slice(&chunk[..n]);
                     assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
-                    if !process_buffered_lines(
+                    match process_buffered_lines(
                         server,
                         &mut state,
                         &mut deltas_rx,
@@ -283,7 +307,13 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     )
                     .await
                     {
-                        break;
+                        LineProcessOutcome::Close => break,
+                        LineProcessOutcome::Idle => {}
+                        LineProcessOutcome::Processed => {
+                            idle_deadline
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + state.idle_timeout());
+                        }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -308,6 +338,7 @@ async fn next_connection_event(
     snapshot_rx: &mut tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     deltas_rx: Option<&mut tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     has_subscriptions: bool,
+    mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> ConnectionEvent {
     let wait_snapshot = snapshot_rx.changed();
     let mut wait_snapshot = std::pin::pin!(wait_snapshot);
@@ -316,6 +347,9 @@ async fn next_connection_event(
             let wait_delta = rx.recv();
             let mut wait_delta = std::pin::pin!(wait_delta);
             std::future::poll_fn(|context| {
+                if idle_deadline.as_mut().poll(context).is_ready() {
+                    return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
+                }
                 if stream.poll_read_ready(context).is_ready() {
                     return std::task::Poll::Ready(ConnectionEvent::Readable);
                 }
@@ -339,6 +373,9 @@ async fn next_connection_event(
         }
         None => {
             std::future::poll_fn(|context| {
+                if idle_deadline.as_mut().poll(context).is_ready() {
+                    return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
+                }
                 if stream.poll_read_ready(context).is_ready() {
                     return std::task::Poll::Ready(ConnectionEvent::Readable);
                 }
@@ -366,7 +403,8 @@ async fn process_buffered_lines(
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     stream: &mut tokio::net::TcpStream,
     buffer: &mut Vec<u8>,
-) -> bool {
+) -> LineProcessOutcome {
+    let mut processed = false;
     while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
         let mut line: Vec<u8> = buffer.drain(..=newline_pos).collect();
         line.pop();
@@ -381,15 +419,16 @@ async fn process_buffered_lines(
                 server.response_bytes_max,
             );
             let _ = write_line(stream, &error).await;
-            return false;
+            return LineProcessOutcome::Close;
         }
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
         let reply = handle_request_line(server, state, deltas_rx, &line).await;
         if write_line(stream, &reply).await.is_err() {
-            return false;
+            return LineProcessOutcome::Close;
         }
+        processed = true;
     }
     let incomplete_len = if buffer.last() == Some(&b'\r') {
         buffer.len() - 1
@@ -404,10 +443,14 @@ async fn process_buffered_lines(
             server.response_bytes_max,
         );
         let _ = write_line(stream, &error).await;
-        return false;
+        return LineProcessOutcome::Close;
     }
     assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
-    true
+    if processed {
+        LineProcessOutcome::Processed
+    } else {
+        LineProcessOutcome::Idle
+    }
 }
 
 async fn write_line(stream: &mut tokio::net::TcpStream, line: &str) -> std::io::Result<()> {
@@ -3043,5 +3086,364 @@ mod tests {
             "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"blockchain.transaction.broadcast_package\",\"params\":[[\"{valid_hex}\"],true]}}\n"
         );
         fuzz::electrum(valid_pkg.as_bytes());
+    }
+
+    #[test]
+    fn electrum_listen_enables_tcp_keepalive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let _client = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            let accepted = tokio::net::TcpSocket::from_std_stream(accepted.into_std().unwrap());
+            assert!(accepted.keepalive().unwrap());
+        });
+    }
+
+    #[test]
+    fn electrum_silent_unsubscribed_connection_times_out() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            let start = tokio::time::Instant::now();
+            tokio::time::pause();
+            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert!(start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
+            assert!(start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT * 2);
+
+            tokio::time::resume();
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_partial_and_whitespace_lines_do_not_extend_idle_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            let start = tokio::time::Instant::now();
+            tokio::time::pause();
+
+            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT / 3).await;
+            client.write_all(b"   \r\n").await.unwrap();
+            client.flush().await.unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+
+            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT / 3).await;
+            client.write_all(br#"{"jsonrpc":"2.0""#).await.unwrap();
+            client.flush().await.unwrap();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+
+            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert!(start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
+            assert!(
+                start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT + std::time::Duration::from_secs(5)
+            );
+
+            tokio::time::resume();
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_idle_connections_release_slots_for_next_client() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let mut idle_clients = Vec::with_capacity(CONNECTIONS_MAX);
+            for _ in 0..CONNECTIONS_MAX {
+                idle_clients.push(tokio::net::TcpStream::connect(bound).await.unwrap());
+            }
+            for _ in 0..256 {
+                tokio::task::yield_now().await;
+            }
+
+            let mut saturated = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let saturated_closed = match saturated.read(&mut [0u8; 1]).await {
+                Ok(0) => true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    true
+                }
+                other => panic!("expected 65th connection to be dropped, got {other:?}"),
+            };
+            assert!(saturated_closed);
+
+            tokio::time::pause();
+            for client in &mut idle_clients {
+                assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+            }
+            tokio::time::resume();
+            drop(idle_clients);
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+            let version = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.version","params":["verify","1.4"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&version, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from(PROTOCOL_VERSION)),
+                ])
+            );
+
+            drop(reader);
+            drop(writer);
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_subscribed_connection_uses_longer_timeout_and_resets_on_ping_and_unsubscribe() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let stream_a = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_a, mut writer_a) = stream_a.into_split();
+            let mut reader_a = tokio::io::BufReader::new(read_a);
+
+            let stream_b = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_b, mut writer_b) = stream_b.into_split();
+            let mut reader_b = tokio::io::BufReader::new(read_b);
+
+            let sh = "00".repeat(32);
+            let sub_a = send_rpc(
+                &mut reader_a,
+                &mut writer_a,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.scripthash.subscribe","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            assert!(field(&sub_a, "result").is_null());
+
+            let sub_b = send_rpc(
+                &mut reader_b,
+                &mut writer_b,
+                r#"{"jsonrpc":"2.0","id":1,"method":"blockchain.headers.subscribe","params":[]}"#,
+            )
+            .await;
+            assert!(matches!(field(&sub_b, "result"), Value::Object(_)));
+
+            tokio::time::pause();
+            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT + std::time::Duration::from_secs(10))
+                .await;
+            tokio::time::resume();
+
+            let ping_a = send_rpc(
+                &mut reader_a,
+                &mut writer_a,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping_a, "result").is_null());
+
+            let ping_b = send_rpc(
+                &mut reader_b,
+                &mut writer_b,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping_b, "result").is_null());
+
+            tokio::time::pause();
+            tokio::time::advance(IDLE_SUBSCRIBED_TIMEOUT - std::time::Duration::from_secs(10))
+                .await;
+            tokio::time::resume();
+
+            let ping_b2 = send_rpc(
+                &mut reader_b,
+                &mut writer_b,
+                r#"{"jsonrpc":"2.0","id":3,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping_b2, "result").is_null());
+
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(reader_a.read(&mut eof_buf).await.unwrap(), 0);
+            tokio::time::resume();
+
+            let ping_b3 = send_rpc(
+                &mut reader_b,
+                &mut writer_b,
+                r#"{"jsonrpc":"2.0","id":4,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping_b3, "result").is_null());
+
+            let stream_c = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_c, mut writer_c) = stream_c.into_split();
+            let mut reader_c = tokio::io::BufReader::new(read_c);
+            let sub_c = send_rpc(
+                &mut reader_c,
+                &mut writer_c,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.scripthash.subscribe","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            assert!(field(&sub_c, "result").is_null());
+            let unsub_c = send_rpc(
+                &mut reader_c,
+                &mut writer_c,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.scripthash.unsubscribe","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&unsub_c, "result"), &Value::Bool(true));
+
+            let unsub_start = tokio::time::Instant::now();
+            tokio::time::pause();
+            assert_eq!(reader_c.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert!(unsub_start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
+            assert!(unsub_start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT * 2);
+
+            tokio::time::resume();
+            drop(reader_a);
+            drop(writer_a);
+            drop(reader_b);
+            drop(writer_b);
+            drop(reader_c);
+            drop(writer_c);
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 }
