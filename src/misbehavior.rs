@@ -169,6 +169,9 @@ impl Violation {
                 | crate::protocol::CmpctBlockError::TooManyPrefilled(_)
                 | crate::protocol::CmpctBlockError::TooManyTransactions(_),
             )
+            | crate::net_processing::PeerError::GetBlockTxn(
+                crate::protocol::GetBlockTxnError::TooManyIndexes(_),
+            )
             | crate::net_processing::PeerError::BlockTxn(
                 crate::protocol::BlockTxnError::TooManyTransactions(_),
             ) => Some(Violation::OversizedCompactBlockMessage),
@@ -177,6 +180,12 @@ impl Violation {
                 | crate::protocol::CmpctBlockError::EmptyBlock
                 | crate::protocol::CmpctBlockError::InvalidDiffIndex
                 | crate::protocol::CmpctBlockError::TrailingBytes(_),
+            )
+            | crate::net_processing::PeerError::GetBlockTxn(
+                crate::protocol::GetBlockTxnError::Payload(_)
+                | crate::protocol::GetBlockTxnError::Empty
+                | crate::protocol::GetBlockTxnError::InvalidDiffIndex
+                | crate::protocol::GetBlockTxnError::TrailingBytes(_),
             )
             | crate::net_processing::PeerError::BlockTxn(
                 crate::protocol::BlockTxnError::Payload(_)
@@ -519,6 +528,40 @@ mod tests {
             (
                 crate::net_processing::PeerError::Inv(crate::protocol::InvError::TooMany(50_001)),
                 super::Violation::OversizedInvMessage,
+            ),
+            (
+                crate::net_processing::PeerError::GetBlockTxn(
+                    crate::protocol::GetBlockTxnError::TooManyIndexes(
+                        crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX + 1,
+                    ),
+                ),
+                super::Violation::OversizedCompactBlockMessage,
+            ),
+            (
+                crate::net_processing::PeerError::GetBlockTxn(
+                    crate::protocol::GetBlockTxnError::Empty,
+                ),
+                super::Violation::InvalidCompactBlock,
+            ),
+            (
+                crate::net_processing::PeerError::GetBlockTxn(
+                    crate::protocol::GetBlockTxnError::InvalidDiffIndex,
+                ),
+                super::Violation::InvalidCompactBlock,
+            ),
+            (
+                crate::net_processing::PeerError::GetBlockTxn(
+                    crate::protocol::GetBlockTxnError::Payload(
+                        crate::serialize::Error::UnexpectedEnd,
+                    ),
+                ),
+                super::Violation::InvalidCompactBlock,
+            ),
+            (
+                crate::net_processing::PeerError::GetBlockTxn(
+                    crate::protocol::GetBlockTxnError::TrailingBytes(1),
+                ),
+                super::Violation::InvalidCompactBlock,
             ),
         ] {
             assert_eq!(

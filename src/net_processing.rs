@@ -240,6 +240,7 @@ pub enum PeerError {
     BlockInvalid(crate::block::BlockError),
     BlockConnect(crate::utxo::ConnectError),
     CmpctBlock(crate::protocol::CmpctBlockError),
+    GetBlockTxn(crate::protocol::GetBlockTxnError),
     BlockTxn(crate::protocol::BlockTxnError),
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
@@ -297,6 +298,7 @@ impl std::fmt::Display for PeerError {
             PeerError::BlockInvalid(error) => write!(f, "invalid block: {error}"),
             PeerError::BlockConnect(error) => write!(f, "unconnectable block: {error}"),
             PeerError::CmpctBlock(error) => write!(f, "{error}"),
+            PeerError::GetBlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
@@ -523,8 +525,10 @@ pub(crate) enum PeerOutbound {
     Headers(crate::protocol::Headers),
     GetData(crate::protocol::GetData),
     Block(Vec<u8>),
+    CmpctBlock(Box<crate::protocol::CmpctBlock>),
     NotFound(crate::protocol::NotFound),
     GetBlockTxn(crate::protocol::GetBlockTxn),
+    BlockTxn(crate::protocol::BlockTxn),
     Relay(crate::tx_relay::Outbound),
 }
 
@@ -617,6 +621,7 @@ struct PeerActivity {
     unconnected_headers: u8,
     unsolicited_blocks: Option<(std::time::Instant, u8)>,
     compact_block_v2: bool,
+    compact_block_announce: bool,
 }
 
 impl PeerActivity {
@@ -624,11 +629,17 @@ impl PeerActivity {
         self.compact_block_v2
     }
 
+    #[cfg(test)]
+    fn wants_compact_block_announce(&self) -> bool {
+        self.compact_block_announce
+    }
+
     fn receive_sendcmpct(&mut self, payload: &[u8]) {
         if let Ok(send_cmpct) = crate::protocol::SendCmpct::from_bytes(payload)
             && send_cmpct.version == crate::protocol::COMPACT_BLOCK_VERSION_2
         {
             self.compact_block_v2 = true;
+            self.compact_block_announce = send_cmpct.announce;
         }
     }
 
@@ -10621,6 +10632,79 @@ mod tests {
             panic!("syncing should handle sendcmpct locally");
         };
         assert!(syncing.activity.supports_compact_block_v2());
+        assert!(!syncing.activity.wants_compact_block_announce());
+        let mut announce_v2_payload = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::protocol::SendCmpct {
+                announce: true,
+                version: crate::protocol::COMPACT_BLOCK_VERSION_2,
+            },
+            &mut announce_v2_payload,
+        );
+        let announce_v2 = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDCMPCT,
+            &announce_v2_payload,
+        ));
+        let super::LocalReceive::NoReply(syncing) =
+            syncing.receive_local(&announce_v2, start).unwrap()
+        else {
+            panic!("syncing should handle sendcmpct v2 announce=true locally");
+        };
+        assert!(syncing.activity.supports_compact_block_v2());
+        assert!(syncing.activity.wants_compact_block_announce());
+
+        let mut announce_v1_payload = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::protocol::SendCmpct {
+                announce: false,
+                version: 1,
+            },
+            &mut announce_v1_payload,
+        );
+        let announce_v1 = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDCMPCT,
+            &announce_v1_payload,
+        ));
+        let super::LocalReceive::NoReply(syncing) =
+            syncing.receive_local(&announce_v1, start).unwrap()
+        else {
+            panic!("syncing should ignore sendcmpct v1 locally");
+        };
+        assert!(syncing.activity.supports_compact_block_v2());
+        assert!(syncing.activity.wants_compact_block_announce());
+
+        let mut low_bw_v2_payload = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::protocol::SendCmpct::LOW_BANDWIDTH_V2,
+            &mut low_bw_v2_payload,
+        );
+        let low_bw_v2 = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDCMPCT,
+            &low_bw_v2_payload,
+        ));
+        let super::LocalReceive::NoReply(syncing) =
+            syncing.receive_local(&low_bw_v2, start).unwrap()
+        else {
+            panic!("syncing should update announce flag on subsequent sendcmpct v2");
+        };
+        assert!(syncing.activity.supports_compact_block_v2());
+        assert!(!syncing.activity.wants_compact_block_announce());
+
+        let mut v1_only = super::PeerActivity::default();
+        let mut v1_high_bw = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::protocol::SendCmpct {
+                announce: true,
+                version: 1,
+            },
+            &mut v1_high_bw,
+        );
+        v1_only.receive_sendcmpct(&v1_high_bw);
+        assert!(!v1_only.supports_compact_block_v2());
+        assert!(!v1_only.wants_compact_block_announce());
         let super::LocalReceive::NoReply(syncing) =
             syncing.receive_local(&unsolicited_block, start).unwrap()
         else {
