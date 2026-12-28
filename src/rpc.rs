@@ -2005,6 +2005,7 @@ impl Server {
 
     #[must_use]
     pub fn with_snapshot_dir(mut self, snapshot_dir: std::path::PathBuf) -> Self {
+        assert!(!snapshot_dir.as_os_str().is_empty());
         self.snapshot_dir = Some(snapshot_dir);
         self
     }

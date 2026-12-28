@@ -499,10 +499,128 @@ fn parse_tx_out_proof(
     })
 }
 
-fn resolve_snapshot_path(
+struct SnapshotPathRequest {
+    root: std::path::PathBuf,
+    raw: String,
+}
+
+struct SnapshotPath(std::path::PathBuf);
+
+impl SnapshotPath {
+    fn resolve(root: &std::path::Path, raw: &str) -> Result<SnapshotPath, super::RpcError> {
+        assert!(!root.as_os_str().is_empty());
+        assert!(!raw.is_empty());
+        assert!(!raw.contains('\0'));
+
+        let raw_path = std::path::Path::new(raw);
+        let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Snapshot directory is not accessible: {error}"),
+            )
+        })?;
+        let candidate = if raw_path.is_absolute() {
+            let relative = raw_path
+                .strip_prefix(root)
+                .or_else(|_| raw_path.strip_prefix(&canonical_root))
+                .map_err(|_| {
+                    super::RpcError::new(
+                        super::RPC_INVALID_PARAMETER,
+                        "Snapshot path must be within the node data directory",
+                    )
+                })?;
+            if relative.as_os_str().is_empty() {
+                return Err(super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    "path must refer to a file, not a directory",
+                ));
+            }
+            canonical_root.join(relative)
+        } else {
+            canonical_root.join(raw_path)
+        };
+        if candidate == canonical_root {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "path must refer to a file, not a directory",
+            ));
+        }
+        let Some(file_name) = candidate.file_name() else {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "path must refer to a file",
+            ));
+        };
+        let Some(parent) = candidate.parent() else {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Snapshot path must be within the node data directory",
+            ));
+        };
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Snapshot path parent is not accessible: {error}"),
+            )
+        })?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Snapshot path escapes the node data directory",
+            ));
+        }
+        let parent_metadata = std::fs::metadata(&canonical_parent).map_err(|error| {
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Snapshot path parent is not accessible: {error}"),
+            )
+        })?;
+        if !parent_metadata.file_type().is_dir() {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Snapshot path parent must be a directory",
+            ));
+        }
+        let resolved = canonical_parent.join(file_name);
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(super::RpcError::new(
+                        super::RPC_INVALID_PARAMETER,
+                        "Snapshot path must not be a symlink",
+                    ));
+                }
+                if metadata.file_type().is_dir() {
+                    return Err(super::RpcError::new(
+                        super::RPC_INVALID_PARAMETER,
+                        "Snapshot path must refer to a file, not a directory",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    format!("Snapshot path is not accessible: {error}"),
+                ));
+            }
+        }
+        assert!(resolved.is_absolute());
+        assert!(resolved.starts_with(&canonical_root));
+        assert_ne!(resolved, canonical_root);
+        assert!(resolved.file_name().is_some());
+        Ok(SnapshotPath(resolved))
+    }
+
+    fn into_path_buf(self) -> std::path::PathBuf {
+        self.0
+    }
+}
+
+fn parse_snapshot_path_request(
     snapshot_dir: Option<&std::path::Path>,
     value: Option<&crate::json::Value>,
-) -> Result<std::path::PathBuf, super::RpcError> {
+) -> Result<SnapshotPathRequest, super::RpcError> {
     let raw = value
         .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: path"))?
         .as_str()
@@ -536,16 +654,19 @@ fn resolve_snapshot_path(
             "UTXO snapshot RPCs require --datadir",
         ));
     };
-    let raw_path = std::path::Path::new(raw);
-    if raw_path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    if raw.split('/').any(|segment| segment == "..") {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
             "path must not contain '..' components",
         ));
     }
+    if raw.rsplit('/').next() == Some(".") {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "path must refer to a file",
+        ));
+    }
+    let raw_path = std::path::Path::new(raw);
     if !matches!(
         raw_path.components().next_back(),
         Some(std::path::Component::Normal(_))
@@ -555,101 +676,25 @@ fn resolve_snapshot_path(
             "path must refer to a file",
         ));
     }
-    let canonical_root = std::fs::canonicalize(root).map_err(|error| {
-        super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            format!("Snapshot directory is not accessible: {error}"),
-        )
-    })?;
-    let candidate = if raw_path.is_absolute() {
-        if let Ok(rel) = raw_path.strip_prefix(root) {
-            canonical_root.join(rel)
-        } else if raw_path.starts_with(&canonical_root) {
-            raw_path.to_path_buf()
-        } else {
-            return Err(super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                "Snapshot path must be within the node data directory",
-            ));
-        }
-    } else {
-        canonical_root.join(raw_path)
-    };
-    let Some(file_name) = candidate.file_name() else {
-        return Err(super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            "path must refer to a file",
-        ));
-    };
-    let Some(parent) = candidate.parent() else {
-        return Err(super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            "Snapshot path must be within the node data directory",
-        ));
-    };
-    let resolved = match std::fs::canonicalize(parent) {
-        Ok(canonical_parent) => {
-            if !canonical_parent.starts_with(&canonical_root) {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    "Snapshot path escapes the node data directory",
-                ));
-            }
-            let resolved = canonical_parent.join(file_name);
-            if let Ok(metadata) = std::fs::symlink_metadata(&resolved) {
-                if metadata.file_type().is_symlink() {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_PARAMETER,
-                        "Snapshot path must not be a symlink",
-                    ));
-                }
-                if metadata.file_type().is_dir() {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_PARAMETER,
-                        "Snapshot path must refer to a file, not a directory",
-                    ));
-                }
-            }
-            resolved
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut ancestor = parent;
-            while !ancestor.exists() {
-                let Some(next) = ancestor.parent() else {
-                    break;
-                };
-                ancestor = next;
-            }
-            let canonical_ancestor = std::fs::canonicalize(ancestor).map_err(|anc_error| {
-                super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    format!("Snapshot path parent is not accessible: {anc_error}"),
-                )
-            })?;
-            if !canonical_ancestor.starts_with(&canonical_root) {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    "Snapshot path escapes the node data directory",
-                ));
-            }
-            candidate
-        }
-        Err(error) => {
-            return Err(super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                format!("Snapshot path parent is not accessible: {error}"),
-            ));
-        }
-    };
-    Ok(resolved)
+    Ok(SnapshotPathRequest {
+        root: root.to_path_buf(),
+        raw: raw.to_owned(),
+    })
+}
+
+async fn resolve_snapshot_request(
+    parsed: Result<SnapshotPathRequest, super::RpcError>,
+) -> Result<SnapshotPath, super::RpcError> {
+    let request = parsed?;
+    super::run_blocking(move || SnapshotPath::resolve(&request.root, &request.raw)).await?
 }
 
 fn dump_tx_out_set_params(
     params: super::Params,
     snapshot_dir: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, super::RpcError> {
+) -> Result<SnapshotPathRequest, super::RpcError> {
     let [path, dump_type, options] = super::take_params(params, &DUMP_TX_OUT_SET_ARGS)?;
-    let path = resolve_snapshot_path(snapshot_dir, path.as_ref())?;
+    let path = parse_snapshot_path_request(snapshot_dir, path.as_ref())?;
     match super::optional_str_param(dump_type.as_ref())? {
         None | Some("latest") => {}
         Some("rollback") => {
@@ -685,9 +730,9 @@ fn dump_tx_out_set_params(
 fn load_tx_out_set_params(
     params: super::Params,
     snapshot_dir: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, super::RpcError> {
+) -> Result<SnapshotPathRequest, super::RpcError> {
     let [path] = super::take_params(params, &LOAD_TX_OUT_SET_ARGS)?;
-    resolve_snapshot_path(snapshot_dir, path.as_ref())
+    parse_snapshot_path_request(snapshot_dir, path.as_ref())
 }
 
 fn dump_info_json(info: &crate::utxo::DumpTxOutSetInfo) -> crate::json::Value {
@@ -1086,10 +1131,13 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
+        let parsed =
+            resolve_snapshot_request(dump_tx_out_set_params(params, self.snapshot_dir.as_deref()))
+                .await;
         self.answer_utxo_wait(
-            dump_tx_out_set_params(params, self.snapshot_dir.as_deref()),
+            parsed,
             reply,
-            |path| self.chain.dump_tx_out_set(path),
+            |path| self.chain.dump_tx_out_set(path.into_path_buf()),
             dump_info_json,
             dump_error,
         )
@@ -1101,10 +1149,13 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
+        let parsed =
+            resolve_snapshot_request(load_tx_out_set_params(params, self.snapshot_dir.as_deref()))
+                .await;
         self.answer_utxo_wait(
-            load_tx_out_set_params(params, self.snapshot_dir.as_deref()),
+            parsed,
             reply,
-            |path| self.chain.load_tx_out_set(path),
+            |path| self.chain.load_tx_out_set(path.into_path_buf()),
             load_info_json,
             load_error,
         )
@@ -2069,6 +2120,8 @@ mod tests {
         let outside_file = outside.join("outside.dat");
         std::fs::write(&outside_file, b"outside").unwrap();
         std::os::unix::fs::symlink(&outside, datadir.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing_dir"), datadir.join("dangling_dir"))
+            .unwrap();
         std::os::unix::fs::symlink(&outside_file, datadir.join("escape_file.dat")).unwrap();
         std::os::unix::fs::symlink(outside.join("dangling.dat"), datadir.join("dangling.dat"))
             .unwrap();
@@ -2119,15 +2172,23 @@ mod tests {
             }
 
             let outside_str = outside_file.to_str().unwrap();
+            let datadir_str = datadir.to_str().unwrap();
             let rejected_paths = [
                 outside_str,
+                datadir_str,
                 "../outside/outside.dat",
                 "sub/../../outside/outside.dat",
                 "escape_dir/new.dat",
+                "dangling_dir/new.dat",
+                "dangling_dir/nested/new.dat",
+                "missing_dir/new.dat",
                 "escape_file.dat",
                 "dangling.dat",
+                "inside.fifo/new.dat",
                 "sub",
                 "sub/",
+                "sub/.",
+                "missing/.",
                 ".",
             ];
             for method in ["dumptxoutset", "loadtxoutset"] {
@@ -2163,6 +2224,20 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+
+            for method in ["dumptxoutset", "loadtxoutset"] {
+                for bad_path in ["relative.dat/child.dat", "relative.dat/."] {
+                    let req = format!(
+                        r#"{{"jsonrpc":"2.0","id":3,"method":"{method}","params":["{bad_path}"]}}"#
+                    );
+                    let resp = ok_json(call_on(&confined_server, &confined_auth, &req).await);
+                    assert_eq!(
+                        field(field(&resp, "error"), "code").as_i64(),
+                        Some(-8),
+                        "{method} {bad_path}: {resp:?}"
+                    );
+                }
+            }
 
             let fifo_resp = ok_json(
                 call_on(

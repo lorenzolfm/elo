@@ -297,7 +297,7 @@ enum ChainCommand {
     },
     LoadTxOutSet {
         path: std::path::PathBuf,
-        file: std::fs::File,
+        file: crate::chain::SnapshotFile,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::chain::LoadTxOutSetInfo, crate::chain::LoadSnapshotError>,
         >,
@@ -1297,7 +1297,7 @@ impl ChainHandle {
         let _slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
         let open_path = path.clone();
         let file =
-            match tokio::task::spawn_blocking(move || crate::chain::open_snapshot_file(&open_path))
+            match tokio::task::spawn_blocking(move || crate::chain::SnapshotFile::open(&open_path))
                 .await
             {
                 Ok(Ok(file)) => file,
