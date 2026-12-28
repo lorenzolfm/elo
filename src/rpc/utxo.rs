@@ -56,7 +56,7 @@ const DUMP_TX_OUT_SET_ARGS: [super::HelpArg; 3] = [
         aliases: &[],
         arg_type: "string",
         requirement: super::Requirement::Required,
-        description: "Path to the output snapshot file",
+        description: "Path to the output snapshot file inside --datadir (relative or absolute, without '..' components or symlinks; refuses to overwrite existing files)",
     },
     super::HelpArg {
         name: "type",
@@ -81,7 +81,7 @@ const LOAD_TX_OUT_SET_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     aliases: &[],
     arg_type: "string",
     requirement: super::Requirement::Required,
-    description: "Path to the UTXO snapshot file to load",
+    description: "Path to the UTXO snapshot file inside --datadir (relative or absolute, without '..' components or symlinks)",
 }];
 
 pub(super) const GET_TX_OUT_HELP: super::HelpEntry = super::HelpEntry {
@@ -181,7 +181,7 @@ pub(super) const DUMP_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "dumptxoutset",
     synopsis: "dumptxoutset \"path\" ( \"type\" options )",
-    description: "Writes the serialized UTXO set to a file for use with loadtxoutset. Not available in a batch.",
+    description: "Writes the serialized UTXO set to a new file inside --datadir for use with loadtxoutset; never overwrites existing files. Requires --datadir. Not available in a batch.",
     args: &DUMP_TX_OUT_SET_ARGS,
     result: "\
 {
@@ -198,7 +198,7 @@ pub(super) const LOAD_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "loadtxoutset",
     synopsis: "loadtxoutset \"path\"",
-    description: "Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch.",
+    description: "Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch.",
     args: &LOAD_TX_OUT_SET_ARGS,
     result: "\
 {
@@ -907,7 +907,23 @@ fn dump_error(error: crate::chain_owner::DumpTxOutSetCallError) -> super::RpcErr
     }
 }
 
-fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
+fn snapshot_network_names(
+    expected: crate::chainparams::Network,
+    found: crate::chainparams::Network,
+) -> (&'static str, &'static str) {
+    let expected_name = expected.rpc_chain_name();
+    let found_name = found.rpc_chain_name();
+    if expected_name == found_name {
+        (expected.dir_name(), found.dir_name())
+    } else {
+        (expected_name, found_name)
+    }
+}
+
+fn load_error(
+    network: crate::chainparams::Network,
+    error: crate::chain::LoadSnapshotError,
+) -> super::RpcError {
     use crate::chain::LoadSnapshotError;
     match error {
         LoadSnapshotError::SnapshotAlreadyActive => super::RpcError::new(
@@ -925,10 +941,15 @@ fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
             super::RPC_DESERIALIZATION_ERROR,
             format!("Unable to parse UTXO snapshot: {error}"),
         ),
-        LoadSnapshotError::NetworkMismatch { expected, found } => super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            format!("Snapshot network magic mismatch: expected {expected:?}, found {found:?}"),
-        ),
+        LoadSnapshotError::NetworkMismatch { expected, found } => {
+            let (expected_name, found_name) = snapshot_network_names(expected, found);
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!(
+                    "Snapshot network magic mismatch: expected {expected_name}, found {found_name}"
+                ),
+            )
+        }
         LoadSnapshotError::BlockNotInHeaderChain(hash) => super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
             format!(
@@ -945,13 +966,25 @@ fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
                 "Snapshot height {snapshot_height} is not ahead of current chain tip height {connected_height}"
             ),
         ),
-        LoadSnapshotError::UnknownSnapshotBlock { height, hash } => super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            format!(
-                "Assumeutxo parameters are not known for snapshot block {} at height {height}",
-                crate::chain::hash_display(hash)
-            ),
-        ),
+        LoadSnapshotError::UnknownSnapshotBlock { height, hash } => {
+            let supported = network.assumeutxo_data();
+            let details = if supported.is_empty() {
+                String::from("No assumeutxo heights are supported on this network")
+            } else {
+                let heights: Vec<String> = supported
+                    .iter()
+                    .map(|entry| entry.height.to_string())
+                    .collect();
+                format!("Supported heights: {}", heights.join(", "))
+            };
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!(
+                    "Assumeutxo parameters are not known for snapshot block {} at height {height}. {details}",
+                    crate::chain::hash_display(hash)
+                ),
+            )
+        }
         LoadSnapshotError::CoinHeightExceedsSnapshot {
             coin_height,
             snapshot_height,
@@ -1180,12 +1213,13 @@ impl super::Server {
         let parsed =
             resolve_snapshot_request(load_tx_out_set_params(params, self.snapshot_dir.as_deref()))
                 .await;
+        let network = self.chain.network();
         self.answer_utxo_wait(
             parsed,
             reply,
             |path| self.chain.load_tx_out_set(path.into_path_buf()),
             load_info_json,
-            load_error,
+            move |error| load_error(network, error),
         )
         .await
     }
@@ -2325,5 +2359,93 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_rpc_help_documents_datadir_confinement_and_overwrite_rules() {
+        let rpc = Rpc::new();
+        let dump_help = rpc.result("help", r#"["dumptxoutset"]"#);
+        assert!(dump_help.contains("--datadir"), "{dump_help}");
+        assert!(dump_help.contains("inside --datadir"), "{dump_help}");
+        assert!(dump_help.contains("'..'"), "{dump_help}");
+        assert!(dump_help.contains("symlinks"), "{dump_help}");
+        assert!(dump_help.contains("overwrite"), "{dump_help}");
+
+        let load_help = rpc.result("help", r#"["loadtxoutset"]"#);
+        assert!(load_help.contains("--datadir"), "{load_help}");
+        assert!(load_help.contains("inside --datadir"), "{load_help}");
+        assert!(load_help.contains("'..'"), "{load_help}");
+        assert!(load_help.contains("symlinks"), "{load_help}");
+    }
+
+    #[test]
+    fn load_error_formats_network_mismatch_with_standard_chain_names_and_signet_disambiguation() {
+        use crate::chain::LoadSnapshotError;
+        use crate::chainparams::{Network, SignetConfig};
+
+        let custom_a = SignetConfig::from_hex("51").unwrap().into_network();
+        let custom_b = SignetConfig::from_hex("52").unwrap().into_network();
+        let custom_a_dir = custom_a.dir_name();
+        let custom_b_dir = custom_b.dir_name();
+        assert_ne!(custom_a_dir, "signet");
+        assert_ne!(custom_b_dir, "signet");
+        assert_ne!(custom_a_dir, custom_b_dir);
+
+        for (expected, found, expected_label, found_label) in [
+            (Network::Mainnet, Network::Signet, "main", "signet"),
+            (Network::Testnet4, Network::Regtest, "testnet4", "regtest"),
+            (Network::Mainnet, custom_a, "main", "signet"),
+            (Network::Signet, custom_a, "signet", custom_a_dir),
+            (custom_a, Network::Signet, custom_a_dir, "signet"),
+            (custom_a, custom_b, custom_a_dir, custom_b_dir),
+        ] {
+            let err = super::load_error(
+                expected,
+                LoadSnapshotError::NetworkMismatch { expected, found },
+            );
+            assert_eq!(err.code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(
+                err.message,
+                format!(
+                    "Snapshot network magic mismatch: expected {expected_label}, found {found_label}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn load_error_lists_supported_assumeutxo_heights_or_states_none() {
+        use crate::chain::LoadSnapshotError;
+        use crate::chainparams::{Network, SignetConfig};
+
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let display = crate::chain::hash_display(hash);
+        let custom_signet = SignetConfig::from_hex("53").unwrap().into_network();
+
+        for (network, expected_suffix) in [
+            (Network::Mainnet, "Supported heights: 840000"),
+            (Network::Signet, "Supported heights: 160000"),
+            (Network::Regtest, "Supported heights: 10, 110"),
+            (
+                Network::Testnet4,
+                "No assumeutxo heights are supported on this network",
+            ),
+            (
+                custom_signet,
+                "No assumeutxo heights are supported on this network",
+            ),
+        ] {
+            let err = super::load_error(
+                network,
+                LoadSnapshotError::UnknownSnapshotBlock { height: 42, hash },
+            );
+            assert_eq!(err.code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(
+                err.message,
+                format!(
+                    "Assumeutxo parameters are not known for snapshot block {display} at height 42. {expected_suffix}"
+                )
+            );
+        }
     }
 }
