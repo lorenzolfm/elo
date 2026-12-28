@@ -934,10 +934,7 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             check_params_range(params, 0, 0)?;
             Ok(Request::MempoolGetFeeHistogram)
         }
-        _ => Err(RpcError::new(
-            ERR_METHOD_NOT_FOUND,
-            format!("unknown method {method}"),
-        )),
+        _ => Err(RpcError::new(ERR_METHOD_NOT_FOUND, "unknown method")),
     }
 }
 
@@ -1082,9 +1079,19 @@ fn error_response(id: &Value, code: i64, message: &str, bytes_max: usize) -> Str
         Ok(encoded) => encoded.into_string(),
         Err(_) => {
             let fallback = build_error_envelope(&Value::Null, code, message);
-            crate::json::Encoded::from_value(&fallback, bytes_max)
-                .expect("null-id error response fits in minimum response budget")
-                .into_string()
+            match crate::json::Encoded::from_value(&fallback, bytes_max) {
+                Ok(encoded) => encoded.into_string(),
+                Err(_) => {
+                    let static_fallback = build_error_envelope(
+                        &Value::Null,
+                        code,
+                        "error response exceeds maximum size",
+                    );
+                    crate::json::Encoded::from_value(&static_fallback, bytes_max)
+                        .expect("static null-id error response fits in minimum response budget")
+                        .into_string()
+                }
+            }
         }
     }
 }
@@ -2298,6 +2305,81 @@ mod tests {
         assert!(encoded.len() <= 256, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
         assert!(field(&parsed, "id").is_null());
+    }
+
+    #[test]
+    fn error_response_bounds_oversized_messages() {
+        let huge_message = "m".repeat(512);
+        let encoded = error_response(&Value::integer(1), ERR_METHOD_NOT_FOUND, &huge_message, 128);
+        assert!(encoded.len() <= 128, "len={}", encoded.len());
+        let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
+        assert!(field(&parsed, "id").is_null());
+        assert_eq!(
+            field(field(&parsed, "error"), "code").as_i64(),
+            Some(ERR_METHOD_NOT_FOUND)
+        );
+        assert_eq!(
+            field(field(&parsed, "error"), "message").as_str(),
+            Some("error response exceeds maximum size")
+        );
+
+        let huge_id = Value::String("x".repeat(512));
+        let both_oversized = error_response(&huge_id, i64::MIN, &huge_message, 128);
+        assert!(both_oversized.len() <= 128, "len={}", both_oversized.len());
+        let parsed_both = crate::json::parse(both_oversized.as_bytes()).unwrap();
+        assert!(field(&parsed_both, "id").is_null());
+        assert_eq!(
+            field(field(&parsed_both, "error"), "code").as_i64(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            field(field(&parsed_both, "error"), "message").as_str(),
+            Some("error response exceeds maximum size")
+        );
+    }
+
+    #[test]
+    fn handle_request_line_bounds_oversized_unknown_method() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let server = Server::new(handle, test_clock);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+
+            let mut line = Vec::with_capacity(700_064);
+            line.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":""#);
+            line.resize(line.len() + 700_000, 0x7f);
+            line.extend_from_slice(br#"","params":[]}"#);
+
+            let encoded = handle_request_line(&server, &mut state, &mut deltas_rx, &line).await;
+            assert!(encoded.len() <= RESPONSE_BYTES_MAX, "len={}", encoded.len());
+            let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
+            assert_eq!(field(&parsed, "id").as_i64(), Some(1));
+            assert_eq!(
+                field(field(&parsed, "error"), "code").as_i64(),
+                Some(ERR_METHOD_NOT_FOUND)
+            );
+            assert_eq!(
+                field(field(&parsed, "error"), "message").as_str(),
+                Some("unknown method")
+            );
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 
     #[test]
