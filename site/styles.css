@@ -266,7 +266,7 @@ dd { margin: 0.9em 0 0; }
 .still .steps > * { min-width: 0; }
 .still .mark { display: grid; gap: 6px; }
 .still .tally { display: grid; gap: 28px; margin-top: auto; }
-.still #plug article:nth-child(2) { background: var(--black); padding: 5vh min(32px, var(--edge)); margin-left: calc(-1 * min(32px, var(--edge))); }
+.still #plug article:nth-child(2) { --bleed: min(32px, var(--edge)); background: var(--black); padding: 5vh var(--bleed); margin-left: calc(-1 * var(--bleed)); }
 .still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
 .still .threaded { display: block; position: absolute; left: 55%; top: -14.84%; width: 45%; }

@@ -1900,6 +1900,10 @@ const STILL_STACKED_MEDIA: &str = "@media (max-width: 1024px), (max-aspect-ratio
 const STILL_HERO_MEDIA: &str = "@media (max-width: 759px), (max-aspect-ratio: 86/100)";
 const STILL_COLUMN_MAX_WIDTH: &str = "min(50vw, 1100px)";
 const STILL_ARTWORK_WIDTH_CAP: &str = "min(40vw, 83.333vh) auto";
+const STILL_EDGE_INSET: &str = "clamp(20px, 4.2vw, 72px)";
+const STILL_STAGE_PADDING: &str = "clamp(84px, 13vh, 140px) var(--edge) clamp(20px, 3.4vh, 40px)";
+const STILL_HERO_STAGE_SELECTOR: &str = ".still .hero .stage";
+const STILL_PLUG_CARD_SELECTOR: &str = ".still #plug article:nth-child(2)";
 const HTML_SECTIONS_MAX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2016,6 +2020,16 @@ const STILL_SECTIONS: [StillSection; 8] = [
     },
 ];
 
+fn css_property_matches(actual: &str, expected: &str) -> bool {
+    assert!(!expected.is_empty());
+    assert_eq!(expected, expected.trim());
+    if expected.starts_with("--") {
+        actual == expected
+    } else {
+        actual.eq_ignore_ascii_case(expected)
+    }
+}
+
 fn css_block_property_bounded<'a>(
     mut css: &'a str,
     selector: &str,
@@ -2040,6 +2054,7 @@ fn css_block_property_bounded<'a>(
         assert!(body.len() < after_open.len());
         assert_eq!(after_open.as_bytes()[body.len()], b'}');
         css = &after_open[body.len() + 1..];
+        let selectors = selectors.rsplit(';').next().unwrap_or(selectors);
         if !selectors
             .split(',')
             .any(|candidate| candidate.trim() == selector)
@@ -2050,7 +2065,7 @@ fn css_block_property_bounded<'a>(
             let Some((name, candidate)) = declaration.split_once(':') else {
                 continue;
             };
-            if name.trim() == property {
+            if css_property_matches(name.trim(), property) {
                 value = Some(candidate.trim());
             }
         }
@@ -2167,6 +2182,121 @@ fn check_css_media_absent(
             ));
         }
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NestedRuleScope {
+    TopLevel,
+    AllowedAtRule,
+    DisallowedNested,
+}
+
+fn check_css_nested_rules_absent(
+    css: &str,
+    allowed_at_rules: &[&str],
+    forbidden: &[(&str, &str)],
+) -> Result<(), String> {
+    assert!(!css.is_empty());
+    assert!(!forbidden.is_empty());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+    const { assert!(CSS_NESTING_MAX > 0) };
+
+    for &allowed in allowed_at_rules {
+        assert!(!allowed.is_empty());
+        assert_eq!(allowed, allowed.trim());
+        assert!(allowed.starts_with('@'));
+    }
+    for &(selector, property) in forbidden {
+        assert!(!selector.is_empty());
+        assert_eq!(selector, selector.trim());
+        assert!(!property.is_empty());
+        assert_eq!(property, property.trim());
+    }
+
+    let mut stack = vec![(css, 0usize, NestedRuleScope::TopLevel)];
+    let mut blocks_checked = 0usize;
+
+    while let Some((mut remaining, depth, scope)) = stack.pop() {
+        assert!(depth <= CSS_NESTING_MAX);
+        while let Some((before_open, body, after_close)) = find_next_css_block(remaining)? {
+            blocks_checked += 1;
+            if blocks_checked > CSS_BLOCKS_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+                ));
+            }
+            remaining = after_close;
+
+            let prelude = before_open.rsplit(';').next().unwrap_or(before_open).trim();
+            if prelude.is_empty() {
+                continue;
+            }
+            if prelude.starts_with('@') {
+                if find_next_css_block(body)?.is_none() {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                if next_depth > CSS_NESTING_MAX {
+                    return Err(format!(
+                        "site/styles.css exceeds CSS nesting bound {CSS_NESTING_MAX}"
+                    ));
+                }
+                let next_scope = match scope {
+                    NestedRuleScope::TopLevel if allowed_at_rules.contains(&prelude) => {
+                        NestedRuleScope::AllowedAtRule
+                    }
+                    NestedRuleScope::TopLevel
+                    | NestedRuleScope::AllowedAtRule
+                    | NestedRuleScope::DisallowedNested => NestedRuleScope::DisallowedNested,
+                };
+                stack.push((body, next_depth, next_scope));
+                continue;
+            }
+
+            let has_nested_block = find_next_css_block(body)?.is_some();
+            let matches_forbidden_selector = prelude
+                .split(',')
+                .map(str::trim)
+                .any(|candidate| forbidden.iter().any(|&(selector, _)| candidate == selector));
+
+            if matches_forbidden_selector && has_nested_block {
+                return Err(format!(
+                    "site/styles.css '{prelude}' must not contain nested blocks"
+                ));
+            }
+
+            if scope == NestedRuleScope::DisallowedNested && matches_forbidden_selector {
+                for candidate in prelude.split(',').map(str::trim) {
+                    for declaration in body.split(';') {
+                        let Some((name, value)) = declaration.split_once(':') else {
+                            continue;
+                        };
+                        let name = name.trim();
+                        let value = value.trim();
+                        for &(selector, property) in forbidden {
+                            if candidate == selector && css_property_matches(name, property) {
+                                return Err(format!(
+                                    "site/styles.css nested rule {selector} must not declare '{property}', got '{value}'"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has_nested_block {
+                let next_depth = depth + 1;
+                if next_depth > CSS_NESTING_MAX {
+                    return Err(format!(
+                        "site/styles.css exceeds CSS nesting bound {CSS_NESTING_MAX}"
+                    ));
+                }
+                stack.push((body, next_depth, NestedRuleScope::DisallowedNested));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2288,9 +2418,15 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     check_css_base_declarations_bounded(
         css,
         &[
+            (":root", "--edge", STILL_EDGE_INSET),
+            (".stage", "padding", STILL_STAGE_PADDING),
             (".still .top nav", "background", "var(--orange)"),
             (".still .top nav", "box-shadow", "0 0 0 10px var(--orange)"),
-            (".still .hero .stage", "padding-top", "max(74px, 5.63vw)"),
+            (
+                STILL_HERO_STAGE_SELECTOR,
+                "padding-top",
+                "max(74px, 5.63vw)",
+            ),
             (".still .stage > *", "max-width", STILL_COLUMN_MAX_WIDTH),
             (".still .inside", "max-width", STILL_COLUMN_MAX_WIDTH),
             (
@@ -2306,20 +2442,52 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
             ),
             (".still .hero h1", "max-width", "none"),
             (
-                ".still #plug article:nth-child(2)",
-                "padding",
-                "5vh min(32px, var(--edge))",
+                STILL_PLUG_CARD_SELECTOR,
+                "--bleed",
+                "min(32px, var(--edge))",
             ),
+            (STILL_PLUG_CARD_SELECTOR, "padding", "5vh var(--bleed)"),
             (
-                ".still #plug article:nth-child(2)",
+                STILL_PLUG_CARD_SELECTOR,
                 "margin-left",
-                "calc(-1 * min(32px, var(--edge)))",
+                "calc(-1 * var(--bleed))",
             ),
             (".still .threaded", "left", "55%"),
             (".still .threaded", "width", "45%"),
         ],
     )?;
-    check_css_base_absent(css, &[(".still .top nav", "background-color")])?;
+    check_css_base_absent(
+        css,
+        &[
+            (".still .top nav", "background-color"),
+            (".still", "--edge"),
+            (".still .stage", "--edge"),
+            (".still #plug", "--edge"),
+            (STILL_PLUG_CARD_SELECTOR, "--edge"),
+            (".stage", "padding-left"),
+            (".stage", "padding-inline"),
+            (".stage", "padding-inline-start"),
+            (".still .stage", "padding"),
+            (".still .stage", "padding-left"),
+            (".still .stage", "padding-inline"),
+            (".still .stage", "padding-inline-start"),
+            (".still .pin .stage", "padding"),
+            (".still .pin .stage", "padding-left"),
+            (".still .pin .stage", "padding-inline"),
+            (".still .pin .stage", "padding-inline-start"),
+            (STILL_HERO_STAGE_SELECTOR, "padding"),
+            (STILL_HERO_STAGE_SELECTOR, "padding-block"),
+            (STILL_HERO_STAGE_SELECTOR, "padding-block-start"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-left"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-right"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline-start"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline-end"),
+            (STILL_PLUG_CARD_SELECTOR, "margin"),
+            (STILL_PLUG_CARD_SELECTOR, "margin-inline"),
+            (STILL_PLUG_CARD_SELECTOR, "margin-inline-start"),
+        ],
+    )?;
 
     check_still_section_backgrounds(css)?;
 
@@ -2344,9 +2512,6 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
             (".still .lede", "max-width"),
             (".still .top nav", "background"),
             (".still .top nav", "background-color"),
-            (".still .hero .stage", "padding-top"),
-            (".still #plug article:nth-child(2)", "padding"),
-            (".still #plug article:nth-child(2)", "margin-left"),
         ],
     )?;
 
@@ -2354,7 +2519,11 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         css,
         STILL_HERO_MEDIA,
         &[
-            (".still .hero .stage", "padding-top", "max(74px, 22.56vw)"),
+            (
+                STILL_HERO_STAGE_SELECTOR,
+                "padding-top",
+                "max(74px, 22.56vw)",
+            ),
             (".still .top nav", "box-shadow", "0 0 0 5px var(--orange)"),
             (".still .lede", "max-width", "64%"),
         ],
@@ -2368,8 +2537,49 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
             (".still .pin", "padding-top"),
             (".still .install", "padding-top"),
             (".still .stage > *", "max-width"),
-            (".still #plug article:nth-child(2)", "padding"),
-            (".still #plug article:nth-child(2)", "margin-left"),
+        ],
+    )?;
+
+    check_css_nested_rules_absent(
+        css,
+        &[STILL_HERO_MEDIA],
+        &[(STILL_HERO_STAGE_SELECTOR, "padding-top")],
+    )?;
+    check_css_nested_rules_absent(
+        css,
+        &[],
+        &[
+            (":root", "--edge"),
+            (".still", "--edge"),
+            (".still .stage", "--edge"),
+            (".still #plug", "--edge"),
+            (STILL_PLUG_CARD_SELECTOR, "--edge"),
+            (".stage", "padding"),
+            (".stage", "padding-left"),
+            (".stage", "padding-inline"),
+            (".stage", "padding-inline-start"),
+            (".still .stage", "padding"),
+            (".still .stage", "padding-left"),
+            (".still .stage", "padding-inline"),
+            (".still .stage", "padding-inline-start"),
+            (".still .pin .stage", "padding"),
+            (".still .pin .stage", "padding-left"),
+            (".still .pin .stage", "padding-inline"),
+            (".still .pin .stage", "padding-inline-start"),
+            (STILL_HERO_STAGE_SELECTOR, "padding"),
+            (STILL_HERO_STAGE_SELECTOR, "padding-block"),
+            (STILL_HERO_STAGE_SELECTOR, "padding-block-start"),
+            (STILL_PLUG_CARD_SELECTOR, "--bleed"),
+            (STILL_PLUG_CARD_SELECTOR, "padding"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-left"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-right"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline-start"),
+            (STILL_PLUG_CARD_SELECTOR, "padding-inline-end"),
+            (STILL_PLUG_CARD_SELECTOR, "margin"),
+            (STILL_PLUG_CARD_SELECTOR, "margin-left"),
+            (STILL_PLUG_CARD_SELECTOR, "margin-inline"),
+            (STILL_PLUG_CARD_SELECTOR, "margin-inline-start"),
         ],
     )
 }
@@ -2821,11 +3031,17 @@ fn site_still_contrast_layout_detects_drift() {
             "background-image: url(stills/headers.webp);",
         ),
         (".still .pin .stage > *,", ".still .stage > *,"),
+        ("--edge: clamp(20px, 4.2vw, 72px);", "--edge: 32px;"),
+        (
+            "padding: clamp(84px, 13vh, 140px) var(--edge) clamp(20px, 3.4vh, 40px);",
+            "padding: clamp(84px, 13vh, 140px) 12px clamp(20px, 3.4vh, 40px);",
+        ),
         ("padding-top: max(74px, 5.63vw);", "padding-top: 5.63vw;"),
         ("padding-top: max(74px, 22.56vw);", "padding-top: 22.56vw;"),
-        ("padding: 5vh min(32px, var(--edge));", "padding: 5vh 32px;"),
+        ("--bleed: min(32px, var(--edge));", "--bleed: 32px;"),
+        ("padding: 5vh var(--bleed);", "padding: 5vh 32px;"),
         (
-            "margin-left: calc(-1 * min(32px, var(--edge)));",
+            "margin-left: calc(-1 * var(--bleed));",
             "margin-left: -32px;",
         ),
     ] {
@@ -2848,12 +3064,34 @@ fn site_still_contrast_layout_detects_drift() {
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .pin { padding-top: 0; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #headers { background-size: cover; } }",
         ".still .hero .stage { padding-top: 5.63vw; }",
+        ".still .hero .stage { PADDING-TOP: 5.63vw; }",
+        ".still .hero .stage { padding: 5.63vw var(--edge) 12vh; }",
+        ".still .hero .stage { padding-block-start: 5.63vw; }",
+        ".still .hero .stage { @media (max-width: 345px) { padding-top: 5.63vw; } }",
+        ".still #plug article:nth-child(2) { --bleed: 32px; }",
+        ".still #plug article:nth-child(2) { --edge: 32px; }",
         ".still #plug article:nth-child(2) { padding: 5vh 32px; }",
+        ".still #plug article:nth-child(2) { padding-left: 32px; }",
+        ".still #plug article:nth-child(2) { padding-inline: 32px; }",
+        ".still #plug article:nth-child(2) { margin: 0 0 0 -32px; }",
         ".still #plug article:nth-child(2) { margin-left: -32px; }",
+        ".still #plug article:nth-child(2) { MARGIN-LEFT: -32px; }",
+        ".still #plug article:nth-child(2) { margin-inline-start: -32px; }",
+        ".still .stage { padding-left: 0; }",
+        ".still .pin .stage { padding: 7vh 0; }",
         "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still .hero .stage { padding-top: 5.63vw; } }",
+        "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still .pin .stage { padding: 7vh 0; } }",
+        "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still #plug article:nth-child(2) { padding: 5vh 32px; } }",
         "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still #plug article:nth-child(2) { margin-left: -32px; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .hero .stage { padding-top: 22.56vw; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .hero .stage { padding: 22.56vw var(--edge) 12vh; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { @supports (padding: 0) { .still .hero .stage { padding-top: 22.56vw; } } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #plug article:nth-child(2) { padding: 5vh 32px; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #plug article:nth-child(2) { margin-left: -32px; } }",
+        "@media (max-width: 345px) { .still .hero .stage { padding-top: 22.56vw; } }",
+        "@media (max-width: 345px) { .still #plug article:nth-child(2) { --bleed: 32px; } }",
+        "@media (max-width: 345px) { .still #plug article:nth-child(2) { margin-left: -32px; } }",
+        "@media (max-width: 345px) { :root { --edge: 10px; } }",
     ] {
         let overridden = format!("{css}\n{extra}");
         assert!(
@@ -2881,6 +3119,14 @@ fn site_still_contrast_layout_detects_drift() {
         ".unused { color: red; }\n".repeat(CSS_BLOCKS_MAX)
     );
     assert!(check_still_contrast_layout(&html, &too_many_blocks).is_err());
+
+    let deep_nesting = format!(
+        "{css}\n{}{}{}",
+        "@media all { ".repeat(CSS_NESTING_MAX + 1),
+        ".unused { color: red; }",
+        " }".repeat(CSS_NESTING_MAX + 1),
+    );
+    assert!(check_still_contrast_layout(&html, &deep_nesting).is_err());
 }
 
 #[test]
