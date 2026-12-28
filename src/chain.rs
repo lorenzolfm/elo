@@ -3890,11 +3890,13 @@ impl ChainInner {
             return Ok(None);
         };
         let connected_height = self.connected_height();
-        let connected_hash = self.header_at(connected_height).hash();
+        let expected_tip = crate::storage::IndexTipTarget {
+            height: connected_height,
+            block_hash: self.header_at(connected_height).hash(),
+        };
         ElectrumLookupPlan::new(
             &lock_header_store(store),
-            connected_height,
-            connected_hash,
+            expected_tip,
             target_script_hash,
             candidates_max,
         )
@@ -8288,31 +8290,27 @@ impl TxIndexLookupPlan {
 
 #[derive(Debug)]
 pub(crate) struct ElectrumLookupPlan {
-    plan: crate::storage::StoredTxIndexLookupPlan,
+    plan: Box<crate::storage::StoredTxIndexLookupPlan>,
     candidates_max: usize,
 }
 
 impl ElectrumLookupPlan {
     fn new(
         store: &crate::storage::HeaderStore,
-        connected_height: usize,
-        connected_hash: bitcoin_hashes::sha256d::Hash,
+        expected_tip: crate::storage::IndexTipTarget,
         target_script_hash: bitcoin_hashes::sha256::Hash,
         candidates_max: usize,
     ) -> Result<ElectrumLookupPlan, ReadIndexError> {
         assert!(candidates_max >= 1);
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
-        match store.electrum_lookup_plan_at(
-            prefix,
-            candidates_max,
-            connected_height,
-            connected_hash,
-        ) {
-            Ok(Some(plan)) => Ok(ElectrumLookupPlan {
+        match store.electrum_lookup_plan_at(prefix, candidates_max, expected_tip) {
+            Ok(crate::storage::StoredElectrumLookup::Ready(plan)) => Ok(ElectrumLookupPlan {
                 plan,
                 candidates_max,
             }),
-            Ok(None) => Err(ReadIndexError::ElectrumIndexSyncing),
+            Ok(crate::storage::StoredElectrumLookup::Syncing) => {
+                Err(ReadIndexError::ElectrumIndexSyncing)
+            }
             Err(crate::storage::CandidateLookupError::Io(error)) => Err(ReadIndexError::Index(
                 crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
             )),

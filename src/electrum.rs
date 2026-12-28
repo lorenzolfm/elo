@@ -241,6 +241,7 @@ async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ElectrumSnapshotState {
+    txpos_height: Option<usize>,
     electrum_height: Option<usize>,
     best_block_hash: bitcoin_hashes::sha256d::Hash,
 }
@@ -248,6 +249,7 @@ struct ElectrumSnapshotState {
 impl ElectrumSnapshotState {
     fn from_snapshot(snapshot: crate::chain::ChainSnapshot) -> Self {
         Self {
+            txpos_height: snapshot.indexes.txpos,
             electrum_height: snapshot.indexes.electrum,
             best_block_hash: snapshot.best_block_hash(),
         }
@@ -1987,6 +1989,7 @@ async fn handle_scripthash_subscribe(
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
 ) -> Result<Value, RpcError> {
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     if !state.script_subscriptions.contains_key(&script_hash)
         && state.script_subscriptions.len() >= server.subscriptions_max
     {
@@ -1995,11 +1998,21 @@ async fn handle_scripthash_subscribe(
             "subscription limit reached for connection",
         ));
     }
-    if deltas_rx.is_none() {
+    let installed_deltas = deltas_rx.is_none();
+    if installed_deltas {
         *deltas_rx = Some(server.chain.watch_mempool_deltas());
     }
     let snapshot_before = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
-    let combined = load_combined_script_hash(server, script_hash).await?;
+    let combined = match load_combined_script_hash(server, script_hash).await {
+        Ok(combined) => combined,
+        Err(error) => {
+            if installed_deltas {
+                *deltas_rx = None;
+            }
+            assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+            return Err(error);
+        }
+    };
     let status = script_hash_status(&combined);
     state.script_subscriptions.insert(script_hash, status);
     state.dirty_scripts.remove(&script_hash);
@@ -2007,6 +2020,7 @@ async fn handle_scripthash_subscribe(
         state.last_electrum_state = Some(snapshot_before);
     }
     assert!(state.script_subscriptions.len() <= server.subscriptions_max);
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     Ok(status_to_json(status))
 }
 
@@ -3799,6 +3813,51 @@ mod tests {
             merkle_branch_json(&[expected]),
             Value::Array(vec![Value::String(formatted_lower)])
         );
+    }
+
+    #[test]
+    fn failed_scripthash_subscribe_while_syncing_does_not_leak_mempool_delta_receiver() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let script_a = vec![0x51, 0x01, 0xaa];
+            let sh_a_hash = crate::txindex::script_hash(&script_a);
+            let (_, raw1) = mine_regtest_coinbase_block(genesis, 1, script_a, 1);
+
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            handle
+                .submit_block(raw1, u64::from(genesis.time) + 600)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let server = Server::new(handle, test_clock);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let error = handle_scripthash_subscribe(&server, &mut state, &mut deltas_rx, sh_a_hash)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ERR_INTERNAL);
+            assert_eq!(error.message, "electrum index is syncing");
+            assert!(state.script_subscriptions.is_empty());
+            assert!(deltas_rx.is_none());
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 
     #[test]

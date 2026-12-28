@@ -4900,10 +4900,22 @@ impl TxIndexHeightMeta {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexTipTarget {
+    pub(crate) height: usize,
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TxIndexTip {
     pub(crate) height: usize,
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) tx_count: u64,
+}
+
+impl TxIndexTip {
+    fn matches(self, target: IndexTipTarget) -> bool {
+        self.height == target.height && self.block_hash == target.block_hash
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10064,6 +10076,12 @@ fn candidate_lookup_to_read_block_error(error: CandidateLookupError) -> ReadBloc
 }
 
 #[derive(Debug)]
+pub(crate) enum StoredElectrumLookup {
+    Syncing,
+    Ready(Box<StoredTxIndexLookupPlan>),
+}
+
+#[derive(Debug)]
 pub(crate) struct StoredTxIndexLookupPlan {
     prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
     candidates_max: usize,
@@ -14728,6 +14746,46 @@ impl HeaderStore {
         self.read_tx_index_meta(I::KIND.meta_file(), height)
     }
 
+    fn build_key_index_lookup_plan<I: KeyIndexSpec>(
+        &self,
+        prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
+        candidates_max: usize,
+        txpos_tip: TxIndexTip,
+    ) -> Result<StoredTxIndexLookupPlan, CandidateLookupError> {
+        assert!(candidates_max >= 1);
+        assert!(!self.needs_recovery);
+        let state = I::state(self);
+        assert!(state.tip().is_some());
+        state.assert_buffer_invariants();
+        let mut buffered_txid_candidates = Vec::new();
+        state
+            .buffer
+            .find_prefix(prefix, candidates_max, &mut buffered_txid_candidates)?;
+        let reader = self.storage.index_sector_reader();
+        let txid_lsm = match state.persisted.lsm() {
+            Some(lsm) => {
+                assert!(!lsm.needs_recovery());
+                Some(lsm.read_plan(I::KIND.grid_reader(reader.clone())))
+            }
+            None => None,
+        };
+        Ok(StoredTxIndexLookupPlan {
+            prefix,
+            epoch: self.tx_index_read_epoch(),
+            txpos_tip_tx_count: txpos_tip.tx_count,
+            txpos: self.txpos,
+            network: self.network,
+            reader,
+            txpos_dir_sector_digests: std::sync::Arc::clone(&self.txpos_dir_sector_digests),
+            txpos_data_sector_digests: std::sync::Arc::clone(&self.txpos_data_sector_digests),
+            txpos_dir_tail: std::sync::Arc::clone(&self.txpos_dir_tail),
+            txpos_data_tail: std::sync::Arc::clone(&self.txpos_data_tail),
+            buffered_txid_candidates,
+            txid_lsm,
+            candidates_max,
+        })
+    }
+
     fn key_index_lookup_plan<I: KeyIndexSpec>(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
@@ -14744,34 +14802,8 @@ impl HeaderStore {
         if self.needs_recovery {
             return Err(CandidateLookupError::Io(StorageError::needs_recovery()));
         }
-        state.assert_buffer_invariants();
-        let mut buffered_txid_candidates = Vec::new();
-        state
-            .buffer
-            .find_prefix(prefix, candidates_max, &mut buffered_txid_candidates)?;
-        let reader = self.storage.index_sector_reader();
-        let txid_lsm = match state.persisted.lsm() {
-            Some(lsm) => {
-                assert!(!lsm.needs_recovery());
-                Some(lsm.read_plan(I::KIND.grid_reader(reader.clone())))
-            }
-            None => None,
-        };
-        Ok(Some(StoredTxIndexLookupPlan {
-            prefix,
-            epoch: self.tx_index_read_epoch(),
-            txpos_tip_tx_count: txpos_tip.tx_count,
-            txpos: self.txpos,
-            network: self.network,
-            reader,
-            txpos_dir_sector_digests: std::sync::Arc::clone(&self.txpos_dir_sector_digests),
-            txpos_data_sector_digests: std::sync::Arc::clone(&self.txpos_data_sector_digests),
-            txpos_dir_tail: std::sync::Arc::clone(&self.txpos_dir_tail),
-            txpos_data_tail: std::sync::Arc::clone(&self.txpos_data_tail),
-            buffered_txid_candidates,
-            txid_lsm,
-            candidates_max,
-        }))
+        self.build_key_index_lookup_plan::<I>(prefix, candidates_max, txpos_tip)
+            .map(Some)
     }
 
     fn find_key_index_candidates<I: KeyIndexSpec>(
@@ -15277,23 +15309,33 @@ impl HeaderStore {
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
         candidates_max: usize,
-        expected_height: usize,
-        expected_block_hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Option<StoredTxIndexLookupPlan>, CandidateLookupError> {
+        expected_tip: IndexTipTarget,
+    ) -> Result<StoredElectrumLookup, CandidateLookupError> {
+        assert!(candidates_max >= 1);
+        if self.needs_recovery {
+            return Err(CandidateLookupError::Io(StorageError::needs_recovery()));
+        }
         let Some(txpos_tip) = self.txpos_tip() else {
-            return Ok(None);
+            return Ok(StoredElectrumLookup::Syncing);
         };
         let Some(electrum_tip) = self.electrum_tip() else {
-            return Ok(None);
+            return Ok(StoredElectrumLookup::Syncing);
         };
-        if txpos_tip.height != expected_height
-            || txpos_tip.block_hash != expected_block_hash
-            || electrum_tip.height != expected_height
-            || electrum_tip.block_hash != expected_block_hash
-        {
-            return Ok(None);
+        if txpos_tip.matches(expected_tip) && electrum_tip.matches(expected_tip) {
+            assert!(txpos_tip.tx_count >= 1);
+            assert!(electrum_tip.tx_count >= 1);
+            if txpos_tip.tx_count != electrum_tip.tx_count {
+                return Err(CandidateLookupError::Corrupt);
+            }
+            let plan = self.build_key_index_lookup_plan::<ElectrumIndex>(
+                prefix,
+                candidates_max,
+                txpos_tip,
+            )?;
+            Ok(StoredElectrumLookup::Ready(Box::new(plan)))
+        } else {
+            Ok(StoredElectrumLookup::Syncing)
         }
-        self.key_index_lookup_plan::<ElectrumIndex>(prefix, candidates_max)
     }
 
     #[cfg(test)]
@@ -33583,7 +33625,8 @@ mod tests {
         let shared =
             super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
         let (mut store, _) =
-            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 64).unwrap();
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 64)
+                .unwrap();
         store
             .commit(
                 0,
@@ -33631,13 +33674,25 @@ mod tests {
         let hash0 = headers[0].hash();
         let hash1 = headers[1].hash();
         let alt_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]);
+        let target0 = super::IndexTipTarget {
+            height: 0,
+            block_hash: hash0,
+        };
+        let target1 = super::IndexTipTarget {
+            height: 1,
+            block_hash: hash1,
+        };
+        let target0_alt = super::IndexTipTarget {
+            height: 0,
+            block_hash: alt_hash,
+        };
 
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target0)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
 
         store
             .append_txpos(&[super::TxposBlockRecord {
@@ -33645,12 +33700,12 @@ mod tests {
                 positions: &[pos0],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target0)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
 
         store
             .append_electrum(&[super::ElectrumBlockRecord {
@@ -33659,24 +33714,24 @@ mod tests {
                 keys: &[key0],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target0)
+                .unwrap(),
+            super::StoredElectrumLookup::Ready(_)
+        ));
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, alt_hash)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target0_alt)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
 
         store
             .append_txpos(&[super::TxposBlockRecord {
@@ -33684,18 +33739,18 @@ mod tests {
                 positions: &[pos1],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 0, hash0)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target0)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
 
         store
             .append_electrum(&[super::ElectrumBlockRecord {
@@ -33704,12 +33759,25 @@ mod tests {
                 keys: &[key1],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
+
+        store.truncate_electrum_to(1).unwrap();
+        store
+            .append_electrum(&[super::ElectrumBlockRecord {
+                block_hash: *hash1.as_byte_array(),
+                tx_count: 2,
+                keys: &[key1],
+            }])
+            .unwrap();
+        assert!(matches!(
+            store.electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1),
+            Err(super::CandidateLookupError::Corrupt)
+        ));
 
         store.truncate_electrum_to(1).unwrap();
         store
@@ -33719,12 +33787,12 @@ mod tests {
                 keys: &[key1],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_some()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Ready(_)
+        ));
 
         store.truncate_txpos_to(1).unwrap();
         store
@@ -33733,20 +33801,37 @@ mod tests {
                 positions: &[pos1],
             }])
             .unwrap();
-        assert!(
+        assert!(matches!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_none()
-        );
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
 
         store.truncate_txpos_to(0).unwrap();
+        assert!(matches!(
+            store
+                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1)
+                .unwrap(),
+            super::StoredElectrumLookup::Syncing
+        ));
+
+        shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
         assert!(
             store
-                .electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, 1, hash1)
-                .unwrap()
-                .is_none()
+                .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+                .is_err()
         );
+        shared.disk().clear_fail();
+        assert!(store.needs_recovery());
+        assert!(matches!(
+            store.electrum_lookup_plan_at(key0.prefix(), CANDIDATES_MAX, target1),
+            Err(super::CandidateLookupError::Io(
+                super::StorageError::NeedsRecovery
+            ))
+        ));
     }
 
     #[test]
