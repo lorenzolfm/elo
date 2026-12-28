@@ -49,8 +49,6 @@ mod peer_file;
 pub mod peer_manager;
 mod policy;
 mod pow;
-#[cfg(test)]
-mod probes;
 mod protocol;
 mod rest;
 mod rolling_set;
