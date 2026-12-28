@@ -31,6 +31,21 @@ impl ProxySetting {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElectrumSetting {
+    Address(std::net::SocketAddr),
+    Disabled,
+}
+
+impl ElectrumSetting {
+    pub fn address(self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmqEndpointSetting {
     Address(std::net::SocketAddr),
     Disabled,
@@ -291,7 +306,7 @@ pub struct Section {
     pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
     pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
-    pub electrum: Option<Spanned<std::net::SocketAddr>>,
+    pub electrum: Option<Spanned<ElectrumSetting>>,
     pub zmqpubrawblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubhashblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubrawtx: Option<Spanned<ZmqEndpointSetting>>,
@@ -1546,6 +1561,15 @@ impl NegatableSetting for ProxySetting {
     }
 }
 
+impl NegatableSetting for ElectrumSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Address(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
 impl NegatableSetting for ZmqEndpointSetting {
     fn key_polarity(&self) -> KeyPolarity {
         match self {
@@ -1596,6 +1620,7 @@ impl NegatableKeys {
 }
 
 const RPC_AUTH_KEYS: NegatableKeys = NegatableKeys::new("rpc-auth", "no-rpc-auth");
+const ELECTRUM_KEYS: NegatableKeys = NegatableKeys::new("electrum", "no-electrum");
 const ASMAP_KEYS: NegatableKeys = NegatableKeys::new("asmap", "no-asmap");
 const PROXY_KEYS: NegatableKeys = NegatableKeys::new("proxy", "no-proxy");
 const ONION_KEYS: NegatableKeys = NegatableKeys::new("onion", "no-onion");
@@ -1938,8 +1963,24 @@ fn apply_key(
             set_once(&mut section.rest, "rest", flag, line)
         }
         "electrum" => {
-            let address = expect_address("electrum", value)?;
-            set_once(&mut section.electrum, "electrum", address, line)
+            let address = expect_address(ELECTRUM_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.electrum,
+                ELECTRUM_KEYS,
+                key,
+                ElectrumSetting::Address(address),
+                line,
+            )
+        }
+        "no-electrum" => {
+            expect_negation_true(ELECTRUM_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.electrum,
+                ELECTRUM_KEYS,
+                key,
+                ElectrumSetting::Disabled,
+                line,
+            )
         }
         "zmqpubrawblock" => apply_zmq_key(
             section,
@@ -2643,9 +2684,14 @@ pub(crate) mod fuzz {
             out.push('\n');
         }
         if let Some(electrum) = electrum {
-            out.push_str("electrum = ");
-            push_escaped_string(out, &electrum.value.to_string());
-            out.push('\n');
+            match electrum.value {
+                super::ElectrumSetting::Address(address) => {
+                    out.push_str("electrum = ");
+                    push_escaped_string(out, &address.to_string());
+                    out.push('\n');
+                }
+                super::ElectrumSetting::Disabled => out.push_str("no-electrum = true\n"),
+            }
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
             push_zmq_setting(out, "zmqpubrawblock", zmqpubrawblock.value);
@@ -2898,6 +2944,10 @@ pub(crate) mod fuzz {
                     );
                     assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
                     assert_eq!(
+                        resolved.electrum,
+                        specific.electrum.or(config.global.electrum)
+                    );
+                    assert_eq!(
                         resolved.zmqpubrawblock,
                         specific.zmqpubrawblock.or(config.global.zmqpubrawblock)
                     );
@@ -3021,8 +3071,9 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::{
-        AsmapConfig, Config, ConfigError, ConfigErrorKind, ErrorStyle, LoadError, MAX_CONFIG_BYTES,
-        PeerKind, ProxySetting, RpcAuthSetting, SettingError, Spanned, ZmqEndpointSetting,
+        AsmapConfig, Config, ConfigError, ConfigErrorKind, ElectrumSetting, ErrorStyle, LoadError,
+        MAX_CONFIG_BYTES, PeerKind, ProxySetting, RpcAuthSetting, SettingError, Spanned,
+        ZmqEndpointSetting,
     };
     use crate::chainparams::Network;
 
@@ -4682,22 +4733,92 @@ no-onion = true
 
     #[test]
     fn electrum_key_parses_and_overrides_per_network() {
-        let parsed =
-            parse("electrum = 50001\n\n[regtest]\nelectrum = 'localhost:60401'\n").unwrap();
+        let text = "electrum = 50001\n\n[regtest]\nelectrum = 'localhost:60401'\n\n[signet]\nno-electrum = true\n";
+        super::fuzz::config_toml(text.as_bytes());
+        let parsed = parse(text).unwrap();
         let main = parsed.for_network(Network::Mainnet);
         assert_eq!(
             main.electrum.map(|s| s.value),
+            Some(ElectrumSetting::Address("127.0.0.1:50001".parse().unwrap()))
+        );
+        assert_eq!(
+            main.electrum.and_then(|s| s.value.address()),
             Some("127.0.0.1:50001".parse().unwrap())
         );
         let regtest = parsed.for_network(Network::Regtest);
         assert_eq!(
             regtest.electrum.map(|s| s.value),
+            Some(ElectrumSetting::Address("127.0.0.1:60401".parse().unwrap()))
+        );
+        assert_eq!(
+            regtest.electrum.and_then(|s| s.value.address()),
             Some("127.0.0.1:60401".parse().unwrap())
+        );
+        let signet = parsed.for_network(Network::Signet);
+        assert_eq!(
+            signet.electrum.map(|s| s.value),
+            Some(ElectrumSetting::Disabled)
+        );
+        assert_eq!(signet.electrum.and_then(|s| s.value.address()), None);
+        let global_disabled = "no-electrum = true\n\n[main]\nelectrum = 50001\n";
+        super::fuzz::config_toml(global_disabled.as_bytes());
+        let parsed_disabled = parse(global_disabled).unwrap();
+        assert_eq!(
+            parsed_disabled
+                .for_network(Network::Mainnet)
+                .electrum
+                .map(|s| s.value),
+            Some(ElectrumSetting::Address("127.0.0.1:50001".parse().unwrap()))
+        );
+        assert_eq!(
+            parsed_disabled
+                .for_network(Network::Regtest)
+                .electrum
+                .map(|s| s.value),
+            Some(ElectrumSetting::Disabled)
         );
         let dup = parse("electrum = 50001\nelectrum = 50002\n").unwrap_err();
         assert_eq!(
             (dup.line, dup.kind),
             (Some(2), ConfigErrorKind::DuplicateKey("electrum"))
+        );
+        let dup_neg = parse("no-electrum = true\nno-electrum = true\n").unwrap_err();
+        assert_eq!(
+            (dup_neg.line, dup_neg.kind),
+            (Some(2), ConfigErrorKind::DuplicateKey("no-electrum"))
+        );
+        let conflict = parse("electrum = 50001\nno-electrum = true\n").unwrap_err();
+        assert_eq!(
+            (conflict.line, conflict.kind),
+            (
+                Some(2),
+                ConfigErrorKind::ConflictingKeys("electrum", "no-electrum")
+            )
+        );
+        let reverse_conflict =
+            parse("no-electrum = true\nelectrum = '127.0.0.1:50001'\n").unwrap_err();
+        assert_eq!(
+            (reverse_conflict.line, reverse_conflict.kind),
+            (
+                Some(2),
+                ConfigErrorKind::ConflictingKeys("electrum", "no-electrum")
+            )
+        );
+        let not_true = parse("no-electrum = false\n").unwrap_err();
+        assert_eq!(
+            (not_true.line, not_true.kind),
+            (Some(1), ConfigErrorKind::NegationNotTrue("no-electrum"))
+        );
+        let wrong_type = parse("no-electrum = 'true'\n").unwrap_err();
+        assert_eq!(
+            (wrong_type.line, wrong_type.kind),
+            (
+                Some(1),
+                ConfigErrorKind::InvalidType {
+                    key: "no-electrum",
+                    expected: "boolean",
+                }
+            )
         );
     }
 
