@@ -6127,7 +6127,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
+pub(crate) fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
     let mut reversed = *bytes;
     reversed.reverse();
     hex_lower(&reversed)
