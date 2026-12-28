@@ -299,12 +299,166 @@ fn extract_markdown_links(markdown: &str) -> Vec<String> {
     links
 }
 
+fn extract_readme_status_callout(readme: &str) -> Result<String, String> {
+    let mut lines = Vec::new();
+    let mut in_status = false;
+    for line in readme.lines() {
+        let trimmed = line.trim();
+        if !in_status {
+            if let Some(rest) = trimmed.strip_prefix("> **Status:**") {
+                in_status = true;
+                lines.push(format!("**Status:**{rest}"));
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            lines.push(rest.trim().to_owned());
+        } else {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return Err("README.md has no '> **Status:**' callout".to_owned());
+    }
+    let joined = lines.join(" ");
+    Ok(joined
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn check_readme_status_parity(
+    readme: &str,
+    main_rs: &str,
+    help: &str,
+    rpc_methods: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let callout = extract_readme_status_callout(readme)?;
+    let mut built_sentences = Vec::new();
+    let mut unbuilt_sentences = Vec::new();
+    for sentence in callout.split(". ") {
+        let lower = sentence.to_ascii_lowercase();
+        if lower.contains("not built") || lower.contains("unbuilt") {
+            unbuilt_sentences.push(sentence);
+        } else {
+            built_sentences.push(sentence);
+        }
+    }
+    let built = built_sentences.join(". ");
+    let unbuilt_lower = unbuilt_sentences.join(". ").to_ascii_lowercase();
+    let flags = extract_main_parse_flags(main_rs);
+    for (feature, flag) in [
+        ("inbound P2P", "--listen"),
+        ("pruning", "--prune"),
+        ("Electrum 1.4", "--electrum"),
+        ("Electrum 1.4", "--electrumindex"),
+        ("ZMQ", "--zmqpubrawblock"),
+        ("JSON-RPC", "--rpc"),
+        ("Prometheus metrics", "--metrics"),
+    ] {
+        if !built.contains(feature) {
+            return Err(format!(
+                "README.md status callout does not list shipped feature '{feature}'"
+            ));
+        }
+        if !flags.contains(flag) || !help.contains(flag) {
+            return Err(format!(
+                "elo has no '{flag}', but README.md status callout lists '{feature}'"
+            ));
+        }
+        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
+            return Err(format!(
+                "README.md status callout marks shipped feature '{feature}' as not built"
+            ));
+        }
+    }
+    for (feature, rpc) in [
+        ("block templates", "getblocktemplate"),
+        ("AssumeUTXO", "loadtxoutset"),
+    ] {
+        if !built.contains(feature) {
+            return Err(format!(
+                "README.md status callout does not list shipped feature '{feature}'"
+            ));
+        }
+        if !rpc_methods.contains(rpc) {
+            return Err(format!(
+                "elo has no '{rpc}' RPC, but README.md status callout lists '{feature}'"
+            ));
+        }
+        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
+            return Err(format!(
+                "README.md status callout marks shipped feature '{feature}' as not built"
+            ));
+        }
+    }
+    for wired in [
+        "inbound p2p",
+        "incoming peers",
+        "block templates",
+        "electrum",
+        "zmq",
+        "pruning",
+        "assumeutxo",
+    ] {
+        if unbuilt_lower.contains(wired) {
+            return Err(format!(
+                "README.md status callout marks shipped feature '{wired}' as not built"
+            ));
+        }
+    }
+
+    let architecture = markdown_section(readme, "Architecture at a glance");
+    for (doc_token, flag) in [
+        ("`--listen`", "--listen"),
+        ("`--bind`", "--bind"),
+        ("`--port`", "--port"),
+        ("`--maxconnections`", "--maxconnections"),
+        ("`--prune`", "--prune"),
+        ("`--blockfilterindex`", "--blockfilterindex"),
+        ("`--txindex`", "--txindex"),
+        ("`--electrumindex`", "--electrumindex"),
+        ("`--electrum`", "--electrum"),
+        ("`--zmqpub*`", "--zmqpubrawblock"),
+    ] {
+        if !architecture.contains(doc_token) {
+            return Err(format!(
+                "README.md Architecture table is missing '{doc_token}'"
+            ));
+        }
+        if !flags.contains(flag) || !help.contains(flag) {
+            return Err(format!(
+                "elo has no '{flag}', but README.md Architecture table lists '{doc_token}'"
+            ));
+        }
+    }
+    for rpc in ["loadtxoutset", "dumptxoutset", "getblocktemplate"] {
+        let token = format!("`{rpc}`");
+        if !architecture.contains(&token) {
+            return Err(format!("README.md Architecture table is missing '{token}'"));
+        }
+        if !rpc_methods.contains(rpc) {
+            return Err(format!(
+                "elo has no '{rpc}' RPC, but README.md Architecture table lists '{token}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct ReadmeSources<'a> {
+    cargo_toml: &'a str,
+    lib_rs: &'a str,
+    chainparams_rs: &'a str,
+    main_rs: &'a str,
+    help: &'a str,
+    rpc_methods: &'a std::collections::BTreeSet<String>,
+}
+
 fn check_readme_parity(
     readme: &str,
     reference: &str,
-    cargo_toml: &str,
-    lib_rs: &str,
-    chainparams_rs: &str,
+    sources: &ReadmeSources<'_>,
 ) -> Result<(), String> {
     let heading_slugs = extract_reference_heading_slugs(reference)?;
     let readme_links = extract_markdown_links(readme);
@@ -364,20 +518,20 @@ fn check_readme_parity(
         return Err("docs/reference.md does not link back to ../README.md".to_owned());
     }
 
-    if !lib_rs.contains("#![forbid(unsafe_code)]") {
+    if !sources.lib_rs.contains("#![forbid(unsafe_code)]") {
         return Err("src/lib.rs is missing #![forbid(unsafe_code)]".to_owned());
     }
     if !readme.contains("`#![forbid(unsafe_code)]`") {
         return Err("README.md does not document #![forbid(unsafe_code)]".to_owned());
     }
-    for dep in extract_direct_dependencies(cargo_toml) {
+    for dep in extract_direct_dependencies(sources.cargo_toml) {
         if !readme.contains(&format!("`{dep}`")) {
             return Err(format!(
                 "README.md does not list Cargo.toml direct dependency '{dep}'"
             ));
         }
     }
-    for network in extract_networks(chainparams_rs) {
+    for network in extract_networks(sources.chainparams_rs) {
         if !readme.contains(&format!("`{network}`")) {
             return Err(format!(
                 "README.md does not list supported network '{network}'"
@@ -392,7 +546,8 @@ fn check_readme_parity(
             return Err(format!("README.md does not mention '{source_path}'"));
         }
     }
-    check_linux_notices(readme, reference, lib_rs)
+    check_readme_status_parity(readme, sources.main_rs, sources.help, sources.rpc_methods)?;
+    check_linux_notices(readme, reference, sources.lib_rs)
 }
 
 fn check_linux_notices(readme: &str, reference: &str, lib_rs: &str) -> Result<(), String> {
@@ -1368,71 +1523,11 @@ fn check_electrum_parity(reference: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_json_result_string(payload: &str) -> String {
-    let marker = "\"result\":\"";
-    let start = payload
-        .find(marker)
-        .map(|index| index + marker.len())
-        .unwrap_or_else(|| panic!("missing JSON string result in RPC response: {payload}"));
-    let mut chars = payload[start..].chars();
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return out,
-            '\\' => match chars.next().expect("incomplete JSON escape") {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => panic!("unexpected JSON escape \\{other} in RPC help"),
-            },
-            other => out.push(other),
-        }
-    }
-    panic!("unterminated JSON string result in RPC response: {payload}");
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct RpcRow {
     category: String,
     synopsis: String,
     summary: String,
-}
-
-async fn rpc_help(bound: std::net::SocketAddr, auth: &str, params: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    const RESPONSE_BYTES_MAX: u64 = 32 * 1024;
-    let rpc_body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"help","params":{params}}}"#);
-    let request = format!(
-        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
-        rpc_body.len()
-    );
-    let mut stream = tokio::net::TcpStream::connect(bound)
-        .await
-        .expect("connect rpc");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write rpc request");
-    let mut response = Vec::new();
-    stream
-        .take(RESPONSE_BYTES_MAX + 1)
-        .read_to_end(&mut response)
-        .await
-        .expect("read rpc response");
-    assert!(response.len() as u64 <= RESPONSE_BYTES_MAX);
-    let body = String::from_utf8(response).expect("UTF-8 rpc response");
-    let (head, payload) = body
-        .split_once("\r\n\r\n")
-        .expect("HTTP response separator in rpc help scrape");
-    assert!(
-        head.starts_with("HTTP/1.1 200 "),
-        "unexpected rpc help status: {head}"
-    );
-    parse_json_result_string(payload)
 }
 
 async fn rpc_rows(bound: std::net::SocketAddr, auth: &str) -> Vec<RpcRow> {
@@ -1468,68 +1563,7 @@ async fn rpc_rows(bound: std::net::SocketAddr, auth: &str) -> Vec<RpcRow> {
 }
 
 fn scrape_live_rpc_methods() -> Vec<RpcRow> {
-    static COOKIE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .expect("tokio runtime");
-    let cookie_path = std::env::temp_dir().join(format!(
-        "elo-readme-rpc-{}-{}.cookie",
-        std::process::id(),
-        COOKIE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    runtime.block_on(async {
-        let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
-            elo::chainparams::Network::Regtest,
-            elo::chain::DEFAULT_MEMPOOL_BYTES,
-            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-                .unwrap(),
-        )
-        .expect("spawn chain owner");
-        let server = elo::rpc::Server::start_with_handle(
-            chain.clone(),
-            cookie_path.clone(),
-            std::time::Instant::now(),
-            Vec::new,
-            || false,
-        )
-        .expect("start rpc server");
-        let credentials = std::fs::read_to_string(&cookie_path).expect("read rpc cookie");
-        let auth = rpc_auth::base64_encode(credentials.as_bytes());
-        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        let listener = elo::rpc::Server::listen(addr).expect("bind rpc listener");
-        let bound = listener.local_addr().expect("local_addr");
-
-        let client = rpc_rows(bound, &auth);
-        let serve = server.serve(
-            listener,
-            |_| Ok::<(), std::convert::Infallible>(()),
-            |_| Ok(()),
-        );
-        let mut serve = std::pin::pin!(serve);
-        let mut client = std::pin::pin!(client);
-        let scrape = std::future::poll_fn(|context| {
-            if let std::task::Poll::Ready(output) = client.as_mut().poll(context) {
-                return std::task::Poll::Ready(output);
-            }
-            match serve.as_mut().poll(context) {
-                std::task::Poll::Ready(result) => {
-                    panic!("rpc server stopped before answering help: {result:?}")
-                }
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-        });
-        let rows = tokio::time::timeout(std::time::Duration::from_secs(5), scrape)
-            .await
-            .expect("RPC help scrape timed out");
-        owner
-            .shutdown_without_flush()
-            .await
-            .expect("shutdown chain owner");
-        rows
-    })
+    with_live_rpc_server(|bound, auth| async move { rpc_rows(bound, &auth).await })
 }
 
 fn parse_reference_rpc_table(reference: &str) -> Result<Vec<RpcRow>, String> {
@@ -1628,7 +1662,18 @@ fn readme_links_and_claims_match_repo() {
     let cargo_toml = manifest_file("Cargo.toml");
     let lib_rs = manifest_file("src/lib.rs");
     let chainparams_rs = manifest_file("src/chainparams.rs");
-    check_readme_parity(&readme, &reference, &cargo_toml, &lib_rs, &chainparams_rs).unwrap();
+    let main_rs = manifest_file("src/main.rs");
+    let help = run_help();
+    let rpc_methods = scrape_live_rpc_method_names();
+    let sources = ReadmeSources {
+        cargo_toml: &cargo_toml,
+        lib_rs: &lib_rs,
+        chainparams_rs: &chainparams_rs,
+        main_rs: &main_rs,
+        help: &help,
+        rpc_methods: &rpc_methods,
+    };
+    check_readme_parity(&readme, &reference, &sources).unwrap();
 }
 
 #[test]
@@ -1814,19 +1859,29 @@ fn drift_checks_detect_removed_interfaces() {
     let help = run_help();
     let live = scrape_live_metrics();
     let live_rpc = scrape_live_rpc_methods();
+    let rpc_methods: std::collections::BTreeSet<String> = live_rpc
+        .iter()
+        .map(|row| {
+            row.synopsis
+                .split_whitespace()
+                .next()
+                .expect("RPC method name")
+                .to_owned()
+        })
+        .collect();
+
+    let sources = ReadmeSources {
+        cargo_toml: &cargo_toml,
+        lib_rs: &lib_rs,
+        chainparams_rs: &chainparams_rs,
+        main_rs: &main_rs,
+        help: &help,
+        rpc_methods: &rpc_methods,
+    };
 
     let broken_anchor = readme.replacen("(docs/reference.md#log)", "(docs/reference.md#logs)", 1);
     assert_ne!(broken_anchor, readme);
-    assert!(
-        check_readme_parity(
-            &broken_anchor,
-            &reference,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&broken_anchor, &reference, &sources).is_err());
 
     let missing_section_link = readme.replacen(
         "- [Reproducibility](docs/reference.md#reproducibility)",
@@ -1834,67 +1889,91 @@ fn drift_checks_detect_removed_interfaces() {
         1,
     );
     assert_ne!(missing_section_link, readme);
-    assert!(
-        check_readme_parity(
-            &missing_section_link,
-            &reference,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&missing_section_link, &reference, &sources).is_err());
 
     let broken_backlink = reference.replacen("[elo](../README.md)", "[elo](../MISSING.md)", 1);
     assert_ne!(broken_backlink, reference);
-    assert!(
-        check_readme_parity(
-            &readme,
-            &broken_backlink,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&readme, &broken_backlink, &sources).is_err());
 
     let duplicate_heading = format!("{reference}\n## Log\n");
-    assert!(
-        check_readme_parity(
-            &readme,
-            &duplicate_heading,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&readme, &duplicate_heading, &sources).is_err());
 
     let missing_dep = readme.replacen("`tokio`", "`runtime`", 1);
     assert_ne!(missing_dep, readme);
-    assert!(
-        check_readme_parity(
-            &missing_dep,
-            &reference,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&missing_dep, &reference, &sources).is_err());
 
     let missing_network = readme.replacen("`signet`", "`testnet`", 1);
     assert_ne!(missing_network, readme);
-    assert!(
-        check_readme_parity(
-            &missing_network,
-            &reference,
-            &cargo_toml,
-            &lib_rs,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
+    assert!(check_readme_parity(&missing_network, &reference, &sources).is_err());
+
+    for (from, to) in [
+        ("> **Status:**", "> **Note:**"),
+        ("pruning and AssumeUTXO snapshots", "archival storage"),
+        ("accepts inbound P2P connections", "dials outbound peers"),
+        ("serves mining block templates", "serves headers"),
+        ("Electrum 1.4, ZMQ", "custom protocol"),
+        ("Wallet support is", "Inbound P2P and wallet support are"),
+        ("Wallet support is", "Incoming peers and wallet support are"),
+        (
+            "Wallet support is",
+            "Block templates and wallet support are",
+        ),
+        ("Wallet support is", "Electrum and wallet support are"),
+        ("Wallet support is", "ZMQ and wallet support are"),
+        ("Wallet support is", "Pruning and wallet support are"),
+        ("Wallet support is", "AssumeUTXO and wallet support are"),
+        ("`--listen`", "`--other`"),
+        ("`--bind`", "`--other`"),
+        ("`--port`", "`--other`"),
+        ("`--maxconnections`", "`--other`"),
+        ("`--electrumindex`", "`--other`"),
+        ("`--electrum`", "`--other`"),
+        ("`--zmqpub*`", "`--other`"),
+        ("`loadtxoutset`", "`other`"),
+        ("`dumptxoutset`", "`other`"),
+        ("`getblocktemplate`", "`other`"),
+    ] {
+        let stale = mutated(&readme, from, to);
+        assert!(
+            check_readme_parity(&stale, &reference, &sources).is_err(),
+            "{to}"
+        );
+    }
+
+    for flag in [
+        "--listen",
+        "--bind",
+        "--port",
+        "--maxconnections",
+        "--prune",
+        "--electrum",
+        "--electrumindex",
+        "--zmqpubrawblock",
+    ] {
+        let unlisted = help.replace(flag, "--other");
+        assert_ne!(unlisted, help);
+        let stale_sources = ReadmeSources {
+            help: &unlisted,
+            ..sources
+        };
+        assert!(
+            check_readme_parity(&readme, &reference, &stale_sources).is_err(),
+            "{flag}"
+        );
+    }
+
+    for rpc in ["getblocktemplate", "loadtxoutset", "dumptxoutset"] {
+        let mut missing_rpc = rpc_methods.clone();
+        assert!(missing_rpc.remove(rpc));
+        let stale_sources = ReadmeSources {
+            rpc_methods: &missing_rpc,
+            ..sources
+        };
+        assert!(
+            check_readme_parity(&readme, &reference, &stale_sources).is_err(),
+            "{rpc}"
+        );
+    }
 
     let missing_flag = reference.replacen("[--v1 | --no-v1] ", "", 1);
     assert_ne!(missing_flag, reference);

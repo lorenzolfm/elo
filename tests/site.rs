@@ -1,4 +1,5 @@
 mod parity;
+mod rpc_auth;
 
 use parity::*;
 
@@ -266,7 +267,12 @@ fn check_limits_parity(html: &str, sources: &Sources) -> Result<(), String> {
     Ok(())
 }
 
-fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String> {
+fn check_transport_and_status_parity(
+    html: &str,
+    main_rs: &str,
+    help: &str,
+    rpc_methods: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!main_rs.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
@@ -278,11 +284,17 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> R
 
     let built = extract_tag_inner(html, "<h2>What it does</h2>", "</div>")?;
     let unbuilt = extract_tag_inner(html, "<h2>What it doesn’t do yet</h2>", "</div>")?;
+    let unbuilt_lower = unbuilt.to_ascii_lowercase();
     require(built, "Encrypted connections")?;
     let features = [
+        ("inbound P2P connections", "--listen"),
         ("Tor", "--onion"),
+        ("pruning", "--prune"),
         ("block filters", "--blockfilterindex"),
         ("a transaction index", "--txindex"),
+        ("Electrum 1.4", "--electrum"),
+        ("Electrum 1.4", "--electrumindex"),
+        ("ZMQ notifications", "--zmqpubrawblock"),
         ("JSON-RPC", "--rpc"),
         ("Prometheus metrics", "--metrics"),
     ];
@@ -294,14 +306,44 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> R
                 "elo has no '{flag}', but the site lists '{feature}'"
             ));
         }
-        if unbuilt.contains(feature) {
+        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
             return Err(format!(
                 "the site lists wired feature '{feature}' as not built"
             ));
         }
     }
-    for wired in ["BIP324", "Encrypted", "UTXO Coin Forest", "BIP158", "ASMap"] {
-        if unbuilt.contains(wired) {
+    let rpc_features = [
+        ("mining block templates", "getblocktemplate"),
+        ("AssumeUTXO snapshots", "loadtxoutset"),
+    ];
+    for (feature, rpc) in rpc_features {
+        require(built, feature)?;
+        if !rpc_methods.contains(rpc) {
+            return Err(format!(
+                "elo has no '{rpc}' RPC, but the site lists '{feature}'"
+            ));
+        }
+        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
+            return Err(format!(
+                "the site lists wired feature '{feature}' as not built"
+            ));
+        }
+    }
+    for wired in [
+        "bip324",
+        "encrypted",
+        "utxo coin forest",
+        "bip158",
+        "asmap",
+        "incoming peers",
+        "inbound p2p",
+        "block templates",
+        "electrum",
+        "zmq",
+        "pruning",
+        "assumeutxo",
+    ] {
+        if unbuilt_lower.contains(wired) {
             return Err(format!(
                 "the site lists wired feature '{wired}' as not built"
             ));
@@ -2897,7 +2939,8 @@ fn site_fuzz_schedule_matches_ci() {
 fn site_transport_and_status_match_main() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
-    check_transport_and_status_parity(&html, &main_rs, &run_help()).unwrap();
+    let rpc_methods = scrape_live_rpc_method_names();
+    check_transport_and_status_parity(&html, &main_rs, &run_help(), &rpc_methods).unwrap();
 }
 
 #[test]
@@ -3649,6 +3692,7 @@ fn site_status_checks_detect_stale_claims() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
     let help = run_help();
+    let rpc_methods = scrape_live_rpc_method_names();
     for (from, to) in [
         (
             "elo::net::Transport::V2FallbackV1",
@@ -3660,20 +3704,53 @@ fn site_status_checks_detect_stale_claims() {
         ),
     ] {
         let stale = mutated(&main_rs, from, to);
-        assert!(check_transport_and_status_parity(&html, &stale, &help).is_err());
+        assert!(check_transport_and_status_parity(&html, &stale, &help, &rpc_methods).is_err());
     }
-    let unlisted = help.replace("--txindex", "--other");
-    assert_ne!(unlisted, help);
-    assert!(check_transport_and_status_parity(&html, &main_rs, &unlisted).is_err());
+    for flag in [
+        "--txindex",
+        "--listen",
+        "--electrum",
+        "--electrumindex",
+        "--prune",
+        "--zmqpubrawblock",
+    ] {
+        let unlisted = help.replace(flag, "--other");
+        assert_ne!(unlisted, help);
+        assert!(
+            check_transport_and_status_parity(&html, &main_rs, &unlisted, &rpc_methods).is_err(),
+            "{flag}"
+        );
+    }
+    for rpc in ["getblocktemplate", "loadtxoutset"] {
+        let mut missing_rpc = rpc_methods.clone();
+        assert!(missing_rpc.remove(rpc));
+        assert!(
+            check_transport_and_status_parity(&html, &main_rs, &help, &missing_rpc).is_err(),
+            "{rpc}"
+        );
+    }
     for (from, to) in [
         ("Encrypted connections", "Plain connections"),
+        ("inbound P2P connections", "outbound-only peers"),
+        ("pruning", "archival storage"),
+        ("AssumeUTXO snapshots", "full sync only"),
+        ("mining block templates", "header relay"),
+        ("Electrum 1.4", "custom index"),
+        ("ZMQ notifications", "webhooks"),
         ("JSON-RPC", "REST"),
-        ("No wallet,", "No wallet, no UTXO Coin Forest,"),
-        ("No wallet,", "No wallet, no Tor,"),
+        ("No wallet yet.", "No wallet yet, no UTXO Coin Forest."),
+        ("No wallet yet.", "No wallet yet, no Tor."),
+        ("No wallet yet.", "No wallet yet, no incoming peers."),
+        ("No wallet yet.", "No wallet yet, no inbound P2P."),
+        ("No wallet yet.", "No wallet yet, no block templates."),
+        ("No wallet yet.", "No wallet yet, no Electrum."),
+        ("No wallet yet.", "No wallet yet, no ZMQ."),
+        ("No wallet yet.", "No wallet yet, no pruning."),
+        ("No wallet yet.", "No wallet yet, no AssumeUTXO."),
     ] {
         let stale = mutated(&html, from, to);
         assert!(
-            check_transport_and_status_parity(&stale, &main_rs, &help).is_err(),
+            check_transport_and_status_parity(&stale, &main_rs, &help, &rpc_methods).is_err(),
             "{to}"
         );
     }
