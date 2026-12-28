@@ -30,9 +30,9 @@ const READ_BUFFER_BYTES_MAX: usize = REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYT
 
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-const IDLE_UNSUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(30);
 
-const IDLE_SUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
 
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -70,8 +70,8 @@ const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX >= 1);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
-const _: () = assert!(!IDLE_UNSUBSCRIBED_TIMEOUT.is_zero());
-const _: () = assert!(IDLE_SUBSCRIBED_TIMEOUT.as_secs() >= IDLE_UNSUBSCRIBED_TIMEOUT.as_secs());
+const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
+const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.as_nanos() > IDLE_TIMEOUT_UNSUBSCRIBED.as_nanos());
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
@@ -92,6 +92,7 @@ pub fn listen(
     socket.bind(address)?;
     let listener = socket.listen(LISTEN_BACKLOG)?;
     let bound = listener.local_addr()?;
+    assert_ne!(bound.port(), 0);
     Ok((listener, bound))
 }
 
@@ -240,9 +241,9 @@ impl ConnectionState {
 
     fn idle_timeout(&self) -> std::time::Duration {
         if self.has_subscriptions() {
-            IDLE_SUBSCRIBED_TIMEOUT
+            IDLE_TIMEOUT_SUBSCRIBED
         } else {
-            IDLE_UNSUBSCRIBED_TIMEOUT
+            IDLE_TIMEOUT_UNSUBSCRIBED
         }
     }
 }
@@ -257,7 +258,7 @@ enum ConnectionEvent {
 
 enum LineProcessOutcome {
     Close,
-    Idle,
+    NoRequest,
     Processed,
 }
 
@@ -298,6 +299,7 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
                     buffer.extend_from_slice(&chunk[..n]);
                     assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
+                    let was_subscribed = state.has_subscriptions();
                     match process_buffered_lines(
                         server,
                         &mut state,
@@ -308,11 +310,15 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     .await
                     {
                         LineProcessOutcome::Close => break,
-                        LineProcessOutcome::Idle => {}
+                        LineProcessOutcome::NoRequest => {
+                            assert_eq!(state.has_subscriptions(), was_subscribed);
+                        }
                         LineProcessOutcome::Processed => {
+                            let timeout = state.idle_timeout();
+                            assert!(!timeout.is_zero());
                             idle_deadline
                                 .as_mut()
-                                .reset(tokio::time::Instant::now() + state.idle_timeout());
+                                .reset(tokio::time::Instant::now() + timeout);
                         }
                     }
                 }
@@ -340,61 +346,36 @@ async fn next_connection_event(
     has_subscriptions: bool,
     mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> ConnectionEvent {
-    let wait_snapshot = snapshot_rx.changed();
-    let mut wait_snapshot = std::pin::pin!(wait_snapshot);
-    match deltas_rx {
-        Some(rx) => {
-            let wait_delta = rx.recv();
-            let mut wait_delta = std::pin::pin!(wait_delta);
-            std::future::poll_fn(|context| {
-                if idle_deadline.as_mut().poll(context).is_ready() {
-                    return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
-                }
-                if stream.poll_read_ready(context).is_ready() {
-                    return std::task::Poll::Ready(ConnectionEvent::Readable);
-                }
-                if has_subscriptions {
-                    match wait_snapshot.as_mut().poll(context) {
-                        std::task::Poll::Ready(Ok(())) => {
-                            return std::task::Poll::Ready(ConnectionEvent::SnapshotChanged);
-                        }
-                        std::task::Poll::Ready(Err(_)) => {
-                            return std::task::Poll::Ready(ConnectionEvent::SnapshotClosed);
-                        }
-                        std::task::Poll::Pending => {}
-                    }
-                }
-                if let std::task::Poll::Ready(result) = wait_delta.as_mut().poll(context) {
-                    return std::task::Poll::Ready(ConnectionEvent::MempoolDelta(result));
-                }
-                std::task::Poll::Pending
-            })
-            .await
+    let has_deltas = deltas_rx.is_some();
+    let mut wait_snapshot = std::pin::pin!(snapshot_rx.changed());
+    let mut wait_delta = std::pin::pin!(async move {
+        let rx = deltas_rx.expect("wait_delta polled only when deltas_rx is Some");
+        rx.recv().await
+    });
+    std::future::poll_fn(|context| {
+        if idle_deadline.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
         }
-        None => {
-            std::future::poll_fn(|context| {
-                if idle_deadline.as_mut().poll(context).is_ready() {
-                    return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
-                }
-                if stream.poll_read_ready(context).is_ready() {
-                    return std::task::Poll::Ready(ConnectionEvent::Readable);
-                }
-                if has_subscriptions {
-                    match wait_snapshot.as_mut().poll(context) {
-                        std::task::Poll::Ready(Ok(())) => {
-                            return std::task::Poll::Ready(ConnectionEvent::SnapshotChanged);
-                        }
-                        std::task::Poll::Ready(Err(_)) => {
-                            return std::task::Poll::Ready(ConnectionEvent::SnapshotClosed);
-                        }
-                        std::task::Poll::Pending => {}
-                    }
-                }
-                std::task::Poll::Pending
-            })
-            .await
+        if stream.poll_read_ready(context).is_ready() {
+            return std::task::Poll::Ready(ConnectionEvent::Readable);
         }
-    }
+        if has_subscriptions {
+            match wait_snapshot.as_mut().poll(context) {
+                std::task::Poll::Ready(Ok(())) => {
+                    return std::task::Poll::Ready(ConnectionEvent::SnapshotChanged);
+                }
+                std::task::Poll::Ready(Err(_)) => {
+                    return std::task::Poll::Ready(ConnectionEvent::SnapshotClosed);
+                }
+                std::task::Poll::Pending => {}
+            }
+        }
+        if has_deltas && let std::task::Poll::Ready(result) = wait_delta.as_mut().poll(context) {
+            return std::task::Poll::Ready(ConnectionEvent::MempoolDelta(result));
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 async fn process_buffered_lines(
@@ -404,6 +385,7 @@ async fn process_buffered_lines(
     stream: &mut tokio::net::TcpStream,
     buffer: &mut Vec<u8>,
 ) -> LineProcessOutcome {
+    assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
     let mut processed = false;
     while let Some(newline_pos) = buffer.iter().position(|&byte| byte == b'\n') {
         let mut line: Vec<u8> = buffer.drain(..=newline_pos).collect();
@@ -449,7 +431,7 @@ async fn process_buffered_lines(
     if processed {
         LineProcessOutcome::Processed
     } else {
-        LineProcessOutcome::Idle
+        LineProcessOutcome::NoRequest
     }
 }
 
@@ -3130,15 +3112,15 @@ mod tests {
             let server = Server::new(handle.clone(), test_clock);
             let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
 
+            let start = tokio::time::Instant::now();
             let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
             for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
-            let start = tokio::time::Instant::now();
             tokio::time::pause();
             assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
-            assert!(start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
-            assert!(start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT * 2);
+            assert!(start.elapsed() >= IDLE_TIMEOUT_UNSUBSCRIBED);
+            assert!(start.elapsed() < IDLE_TIMEOUT_UNSUBSCRIBED * 2);
 
             tokio::time::resume();
             let _ = shutdown_tx.send(true);
@@ -3176,34 +3158,42 @@ mod tests {
             let server = Server::new(handle.clone(), test_clock);
             let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
 
-            let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
             let start = tokio::time::Instant::now();
+            let ping = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping, "result").is_null());
             tokio::time::pause();
 
-            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT / 3).await;
-            client.write_all(b"   \r\n").await.unwrap();
-            client.flush().await.unwrap();
+            tokio::time::advance(IDLE_TIMEOUT_UNSUBSCRIBED / 3).await;
+            writer.write_all(b"   \r\n").await.unwrap();
+            writer.flush().await.unwrap();
             for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
 
-            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT / 3).await;
-            client.write_all(br#"{"jsonrpc":"2.0""#).await.unwrap();
-            client.flush().await.unwrap();
+            tokio::time::advance(IDLE_TIMEOUT_UNSUBSCRIBED / 3).await;
+            writer.write_all(br#"{"jsonrpc":"2.0""#).await.unwrap();
+            writer.flush().await.unwrap();
             for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
 
-            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
-            assert!(start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
+            assert_eq!(reader.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert!(start.elapsed() >= IDLE_TIMEOUT_UNSUBSCRIBED);
             assert!(
-                start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT + std::time::Duration::from_secs(5)
+                start.elapsed() < IDLE_TIMEOUT_UNSUBSCRIBED + std::time::Duration::from_secs(5)
             );
 
             tokio::time::resume();
+            drop(reader);
+            drop(writer);
             let _ = shutdown_tx.send(true);
             tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
                 .await
@@ -3248,7 +3238,13 @@ mod tests {
             }
 
             let mut saturated = tokio::net::TcpStream::connect(bound).await.unwrap();
-            let saturated_closed = match saturated.read(&mut [0u8; 1]).await {
+            let saturated_closed = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                saturated.read(&mut [0u8; 1]),
+            )
+            .await
+            .expect("saturated connection drop timed out")
+            {
                 Ok(0) => true,
                 Err(error)
                     if matches!(
@@ -3356,7 +3352,7 @@ mod tests {
             assert!(matches!(field(&sub_b, "result"), Value::Object(_)));
 
             tokio::time::pause();
-            tokio::time::advance(IDLE_UNSUBSCRIBED_TIMEOUT + std::time::Duration::from_secs(10))
+            tokio::time::advance(IDLE_TIMEOUT_UNSUBSCRIBED + std::time::Duration::from_secs(10))
                 .await;
             tokio::time::resume();
 
@@ -3377,7 +3373,7 @@ mod tests {
             assert!(field(&ping_b, "result").is_null());
 
             tokio::time::pause();
-            tokio::time::advance(IDLE_SUBSCRIBED_TIMEOUT - std::time::Duration::from_secs(10))
+            tokio::time::advance(IDLE_TIMEOUT_SUBSCRIBED - std::time::Duration::from_secs(10))
                 .await;
             tokio::time::resume();
 
@@ -3391,9 +3387,15 @@ mod tests {
 
             tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(30)).await;
-            let mut eof_buf = [0u8; 1];
-            assert_eq!(reader_a.read(&mut eof_buf).await.unwrap(), 0);
             tokio::time::resume();
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), reader_a.read(&mut eof_buf))
+                    .await
+                    .expect("idle subscribed connection EOF timed out")
+                    .unwrap(),
+                0
+            );
 
             let ping_b3 = send_rpc(
                 &mut reader_b,
@@ -3415,6 +3417,7 @@ mod tests {
             )
             .await;
             assert!(field(&sub_c, "result").is_null());
+            let unsub_start = tokio::time::Instant::now();
             let unsub_c = send_rpc(
                 &mut reader_c,
                 &mut writer_c,
@@ -3425,11 +3428,10 @@ mod tests {
             .await;
             assert_eq!(field(&unsub_c, "result"), &Value::Bool(true));
 
-            let unsub_start = tokio::time::Instant::now();
             tokio::time::pause();
             assert_eq!(reader_c.read(&mut [0u8; 1]).await.unwrap(), 0);
-            assert!(unsub_start.elapsed() >= IDLE_UNSUBSCRIBED_TIMEOUT);
-            assert!(unsub_start.elapsed() < IDLE_UNSUBSCRIBED_TIMEOUT * 2);
+            assert!(unsub_start.elapsed() >= IDLE_TIMEOUT_UNSUBSCRIBED);
+            assert!(unsub_start.elapsed() < IDLE_TIMEOUT_UNSUBSCRIBED * 2);
 
             tokio::time::resume();
             drop(reader_a);
