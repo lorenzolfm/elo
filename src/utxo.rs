@@ -1075,7 +1075,10 @@ impl UtxoSet {
 
     #[cfg(any(test, fuzzing))]
     fn spent_bitset_mut(&mut self) -> Option<&mut crate::swiftsync::SpentBitset> {
-        self.spent_bitset.as_mut()
+        let bitset = self.spent_bitset.as_mut()?;
+        assert_eq!(bitset.len(), self.next_out_num);
+        assert_eq!(bitset.unspent_count(), self.coins_count);
+        Some(bitset)
     }
 
     #[cfg(test)]
@@ -1085,12 +1088,8 @@ impl UtxoSet {
     ) -> Result<crate::swiftsync::SpentBitset, crate::storage::StorageError> {
         let forest = match &self.backend {
             CoinBackend::NurseryOnly { .. } => {
-                return Ok(match &self.spent_bitset {
-                    Some(bitset) => {
-                        assert_eq!(bitset.len(), self.next_out_num);
-                        assert_eq!(bitset.unspent_count(), self.coins_count);
-                        bitset.clone()
-                    }
+                return Ok(match self.spent_bitset() {
+                    Some(bitset) => bitset.clone(),
                     None => self.rebuild_nursery_spent_bitset(),
                 });
             }
@@ -1142,27 +1141,27 @@ impl UtxoSet {
     pub(crate) fn nursery(&self) -> &crate::utxo_forest::Nursery {
         match &self.backend {
             CoinBackend::NurseryOnly { nursery, .. } => nursery,
-            CoinBackend::Forest { forest, .. } => forest.nursery(),
+            CoinBackend::Forest { forest } => forest.nursery(),
         }
     }
 
     pub(crate) fn forest(&self) -> Option<&crate::utxo_forest::ExternalCoinForest> {
         match &self.backend {
             CoinBackend::NurseryOnly { .. } => None,
-            CoinBackend::Forest { forest, .. } => Some(forest),
+            CoinBackend::Forest { forest } => Some(forest),
         }
     }
 
     pub(crate) fn forest_mut(&mut self) -> Option<&mut crate::utxo_forest::ExternalCoinForest> {
         match &mut self.backend {
             CoinBackend::NurseryOnly { .. } => None,
-            CoinBackend::Forest { forest, .. } => Some(forest),
+            CoinBackend::Forest { forest } => Some(forest),
         }
     }
 
     pub(crate) fn clear_forest_nursery(&mut self) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
-        if let CoinBackend::Forest { forest, .. } = &mut self.backend {
+        if let CoinBackend::Forest { forest } = &mut self.backend {
             let budget = forest.nursery().bytes_budget();
             *forest.nursery_mut() = crate::utxo_forest::Nursery::new(budget);
         }
@@ -1172,7 +1171,7 @@ impl UtxoSet {
     pub(crate) fn needs_flush(&self) -> bool {
         match &self.backend {
             CoinBackend::NurseryOnly { .. } => false,
-            CoinBackend::Forest { forest, .. } => forest.needs_flush(),
+            CoinBackend::Forest { forest } => forest.needs_flush(),
         }
     }
 
@@ -1217,14 +1216,14 @@ impl UtxoSet {
         match bitset_reorg {
             BitsetReorg::ResetToGenesis => {
                 assert_eq!(height, 0);
-                if self.spent_bitset.is_some() {
+                if self.spent_bitset().is_some() {
                     self.spent_bitset = Some(crate::swiftsync::SpentBitset::new());
                 }
             }
             BitsetReorg::Disconnect(steps) => {
                 assert!(height >= 1);
                 assert_eq!(steps.len(), self.height - height);
-                let Some(bitset) = &mut self.spent_bitset else {
+                let Some(bitset) = self.spent_bitset_mut() else {
                     panic!("bitset disconnects provided for untracked bitset");
                 };
                 for step in steps {
@@ -1271,7 +1270,7 @@ impl UtxoSet {
         if let Some(coin) = self.nursery_coin(outpoint) {
             return Ok(Some(coin.clone()));
         }
-        let CoinBackend::Forest { forest, .. } = &self.backend else {
+        let CoinBackend::Forest { forest } = &self.backend else {
             return Ok(None);
         };
         let found = forest
@@ -1315,7 +1314,7 @@ impl UtxoSet {
     #[cfg(test)]
     pub(crate) fn forest_prefetch_calls(&self) -> u64 {
         match &self.backend {
-            CoinBackend::Forest { forest, .. } => forest.prefetch_calls(),
+            CoinBackend::Forest { forest } => forest.prefetch_calls(),
             CoinBackend::NurseryOnly { .. } => 0,
         }
     }
@@ -1323,7 +1322,7 @@ impl UtxoSet {
     #[cfg(test)]
     pub(crate) fn last_forest_prefetch_in_flight_max(&self) -> usize {
         match &self.backend {
-            CoinBackend::Forest { forest, .. } => forest.last_prefetch_in_flight_max(),
+            CoinBackend::Forest { forest } => forest.last_prefetch_in_flight_max(),
             CoinBackend::NurseryOnly { .. } => 0,
         }
     }
@@ -1442,7 +1441,7 @@ impl UtxoSet {
             CoinBackend::NurseryOnly { nursery, .. } => {
                 crate::utxo_forest::CoinScan::from_nursery_entries(nursery.sorted_entries())
             }
-            CoinBackend::Forest { forest, .. } => {
+            CoinBackend::Forest { forest } => {
                 let reader = reader.map(|reader| {
                     let stop = std::sync::Arc::clone(stop);
                     std::sync::Arc::new(StoppableReader { reader, stop })
@@ -1475,7 +1474,7 @@ impl UtxoSet {
                     }
                 }
             }
-            CoinBackend::Forest { forest, .. } => {
+            CoinBackend::Forest { forest } => {
                 forest
                     .for_each_coin(storage.ok_or_else(missing_storage)?, |outpoint, coin| {
                         tally.visit(outpoint, coin);
@@ -1541,7 +1540,7 @@ impl UtxoSet {
             expected_prev = position.hash();
         }
         match (&self.backend, source) {
-            (CoinBackend::Forest { forest, .. }, Some(source)) => {
+            (CoinBackend::Forest { forest }, Some(source)) => {
                 let (blocks_count, keys) = plan_prefetch_block_batch(blocks, forest);
                 let coins = forest
                     .prefetch_nursery_misses(
@@ -1652,7 +1651,7 @@ impl UtxoSet {
 
         let base = match (&self.backend, coins) {
             (CoinBackend::NurseryOnly { nursery, .. }, None) => OverlayBase::NurseryOnly(nursery),
-            (CoinBackend::Forest { forest, .. }, Some(prefetched)) => {
+            (CoinBackend::Forest { forest }, Some(prefetched)) => {
                 OverlayBase::Forest { forest, prefetched }
             }
             _ => unreachable!("prefetched state matches backend"),
@@ -1886,15 +1885,12 @@ impl UtxoSet {
         assert_eq!(out_range.end_out_num(), next_out_num);
 
         #[cfg(any(test, fuzzing))]
-        let bitset_disconnect = if self.spent_bitset().is_some() {
+        let bitset_disconnect = if let Some(bitset) = self.spent_bitset_mut() {
             let restored_out_nums: Vec<crate::utxo_forest::OutNum> = spent
                 .iter()
                 .chain(&overwritten)
                 .map(|(_, coin)| coin.out_num())
                 .collect();
-            let bitset = self
-                .spent_bitset_mut()
-                .expect("checked spent bitset is present");
             bitset.connect_block(
                 out_range,
                 created_pairs.iter().map(|(_, coin)| coin.out_num()).chain(
@@ -1919,7 +1915,7 @@ impl UtxoSet {
             overwritten: overwritten_changes,
         };
         let nursery_undo = match &mut self.backend {
-            CoinBackend::NurseryOnly { nursery, undo, .. } => {
+            CoinBackend::NurseryOnly { nursery, undo } => {
                 let created_keys = block_changes
                     .created
                     .iter()
@@ -1938,7 +1934,7 @@ impl UtxoSet {
                 });
                 nursery_undo
             }
-            CoinBackend::Forest { forest, .. } => forest.nursery_mut().apply_block(block_changes),
+            CoinBackend::Forest { forest } => forest.nursery_mut().apply_block(block_changes),
         };
 
         self.height = height.get();
@@ -2011,6 +2007,10 @@ impl UtxoSet {
         }
         #[cfg(any(test, fuzzing))]
         {
+            assert_eq!(
+                self.spent_bitset().is_some(),
+                checkpoint.spent_bitset.is_some()
+            );
             self.spent_bitset = checkpoint.spent_bitset;
         }
         self.height = checkpoint.height;
@@ -2038,7 +2038,7 @@ impl UtxoSet {
             }
         }
         #[cfg(any(test, fuzzing))]
-        match (&mut self.spent_bitset, rollback.bitset_disconnect) {
+        match (self.spent_bitset_mut(), rollback.bitset_disconnect) {
             (Some(bitset), Some(disconnect)) => {
                 assert_eq!(
                     disconnect.out_range.first_out_num(),
@@ -2098,7 +2098,7 @@ impl UtxoSet {
         };
         let nursery = match &mut self.backend {
             CoinBackend::NurseryOnly { nursery, .. } => nursery,
-            CoinBackend::Forest { forest, .. } => forest.nursery_mut(),
+            CoinBackend::Forest { forest } => forest.nursery_mut(),
         };
         rollback_nursery(nursery);
         #[cfg(any(test, fuzzing))]
