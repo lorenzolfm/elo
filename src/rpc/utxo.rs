@@ -460,6 +460,33 @@ fn build_tx_out_proof(
     Ok(crate::json::hex_lower(&encoded))
 }
 
+enum TxOutProofTarget {
+    Block(bitcoin_hashes::sha256d::Hash),
+    IndexedTransaction(bitcoin_hashes::sha256d::Hash),
+}
+
+fn tx_out_proof_target(
+    blockhash_value: Option<&crate::json::Value>,
+    requested: &RequestedTxids,
+    txindex_enabled: bool,
+) -> Result<TxOutProofTarget, super::RpcError> {
+    assert!(!requested.set.is_empty());
+    assert!(requested.set.contains(&requested.first));
+    if let Some(hash) = super::optional_str_param(blockhash_value)?
+        .map(super::parse_display_hash)
+        .transpose()?
+    {
+        return Ok(TxOutProofTarget::Block(hash));
+    }
+    if txindex_enabled {
+        return Ok(TxOutProofTarget::IndexedTransaction(requested.first));
+    }
+    Err(super::RpcError::new(
+        super::RPC_INVALID_ADDRESS_OR_KEY,
+        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash.",
+    ))
+}
+
 enum ParsedTxOutProof {
     Invalid,
     Verified {
@@ -954,26 +981,21 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [txids_value, blockhash_value] = super::take_params(params, &GET_TX_OUT_PROOF_ARGS)?;
         let requested = txids_param(txids_value.as_ref())?;
-        let blockhash = super::optional_str_param(blockhash_value.as_ref())?
-            .map(super::parse_display_hash)
-            .transpose()?;
+        let target =
+            tx_out_proof_target(blockhash_value.as_ref(), &requested, self.indexes.txindex)?;
         let read_slot = self.block_read_slot().await;
-        let plan = match blockhash {
-            Some(hash) => self
+        let plan = match target {
+            TxOutProofTarget::Block(hash) => self
                 .chain
                 .block_read_plan(hash)
                 .await
                 .map_err(super::chain_unavailable)?
                 .map_err(super::read_stored_block_error)?,
-            None => {
-                if !self.indexes.txindex {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_ADDRESS_OR_KEY,
-                        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash.",
-                    ));
-                }
+            TxOutProofTarget::IndexedTransaction(txid) => {
+                assert!(self.indexes.txindex);
+                assert_eq!(txid, requested.first);
                 self.chain
-                    .indexed_block_read_plan(requested.first, std::sync::Arc::clone(&read_slot))
+                    .indexed_block_read_plan(txid, std::sync::Arc::clone(&read_slot))
                     .await
                     .map_err(super::chain_unavailable)?
                     .map_err(|error| match error {
@@ -990,6 +1012,8 @@ impl super::Server {
             build_tx_out_proof(&plan, &requested)
         })
         .await??;
+        assert!(hex.len() > crate::block::BLOCK_HEADER_SIZE * 2);
+        assert!(hex.len().is_multiple_of(2));
         Ok(crate::json::Value::String(hex))
     }
 
@@ -1650,19 +1674,42 @@ mod tests {
             format!(r#"["{coinbase_txid}","{spend1_txid}"]"#)
         );
 
-        assert_eq!(
-            err(&call(
-                &plain,
-                "gettxoutproof",
-                &format!(r#"[["{spend0_txid}"]]"#)
-            )),
-            (
-                -5,
-                String::from(
-                    "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash."
-                )
-            )
-        );
+        for params in [
+            format!(r#"[["{spend0_txid}"]]"#),
+            format!(r#"[["{spend0_txid}"],null]"#),
+        ] {
+            let slots = plain
+                .block_reads
+                .try_acquire_many(u32::try_from(super::super::BLOCK_READ_CONCURRENCY_MAX).unwrap())
+                .unwrap();
+            assert_eq!(plain.block_reads.available_permits(), 0);
+            let auth = basic_auth(&plain);
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"gettxoutproof","params":{params}}}"#);
+            let mut answer = std::pin::pin!(plain.answer(crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: body.as_bytes(),
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(crate::http::Answer::Reply(reply)) =
+                answer.as_mut().poll(&mut context)
+            else {
+                panic!("missing --txindex error must not wait for a block read slot");
+            };
+            drop(slots);
+            assert_eq!(
+                err(&ok_json(reply)),
+                (
+                    -5,
+                    String::from(
+                        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash."
+                    )
+                ),
+                "{params}"
+            );
+        }
         assert_eq!(
             err(&call(
                 &indexed,
@@ -1695,14 +1742,17 @@ mod tests {
         );
 
         let with_trailing = format!("{multi_proof_explicit}00");
-        assert_eq!(
-            err(&call(
-                &plain,
-                "verifytxoutproof",
-                &format!(r#"["{with_trailing}"]"#)
-            )),
-            (-22, String::from("MerkleBlock decode failed"))
-        );
+        for bad_proof in ["", "00", with_trailing.as_str()] {
+            assert_eq!(
+                err(&call(
+                    &plain,
+                    "verifytxoutproof",
+                    &format!(r#"["{bad_proof}"]"#)
+                )),
+                (-22, String::from("MerkleBlock decode failed")),
+                "{bad_proof}"
+            );
+        }
         assert_eq!(
             err(&call(&plain, "verifytxoutproof", r#"["zz"]"#)),
             (
