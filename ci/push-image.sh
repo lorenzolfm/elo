@@ -17,7 +17,7 @@ retry() {
       return 0
     fi
     echo "exit code $status, next try in ${delay}s: $*" >&2
-    sleep "$delay"
+    sleep "$delay" || return $?
   done
   "$@"
 }
@@ -58,7 +58,7 @@ fetch_main() {
 
 main_tip() {
   local commit
-  fetch_main || return $?
+  fetch_main >&2 || return $?
   commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return $?
   if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
     echo "main_tip resolved to invalid commit: $commit" >&2
@@ -85,8 +85,20 @@ has_commit() {
 }
 
 is_ancestor() {
-  local status=0
-  git merge-base --is-ancestor "$1" "$2" || status=$?
+  if (( $# != 2 )); then
+    echo "is_ancestor requires two commit hashes" >&2
+    exit 1
+  fi
+  local ancestor="$1" descendant="$2" status=0
+  if [[ ! $ancestor =~ ^[0-9a-f]{40}$ ]]; then
+    echo "is_ancestor requires a commit hash for ancestor: $ancestor" >&2
+    exit 1
+  fi
+  if [[ ! $descendant =~ ^[0-9a-f]{40}$ ]]; then
+    echo "is_ancestor requires a commit hash for descendant: $descendant" >&2
+    exit 1
+  fi
+  git merge-base --is-ancestor "$ancestor" "$descendant" || status=$?
   if (( status > 1 )); then
     exit "$status"
   fi
@@ -103,6 +115,7 @@ if ! is_ancestor "$sha" "$tip"; then
   echo "$sha is not on main" >&2
   exit 1
 fi
+unset tip
 keep_build
 
 retry login
