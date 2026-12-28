@@ -7,6 +7,7 @@ use crate::serialize::Decode;
 
 mod auth;
 pub(crate) mod block_details;
+mod block_stats;
 mod mempool;
 mod mining;
 mod peer_control;
@@ -159,6 +160,7 @@ enum RpcMethod {
     GetBlockFilter,
     GetBlockHash,
     GetBlockHeader,
+    GetBlockStats,
     GetChainStates,
     GetChainTips,
     GetDifficulty,
@@ -492,6 +494,7 @@ impl RpcMethod {
         RpcMethod::GetBlockFilter,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
+        RpcMethod::GetBlockStats,
         RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
@@ -777,6 +780,7 @@ For verbose = true:
 }",
                 ),
             },
+            RpcMethod::GetBlockStats => block_stats::GET_BLOCK_STATS_HELP,
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getchaintips",
@@ -2799,6 +2803,7 @@ impl Server {
             RpcMethod::GetBlockFilter => return self.get_block_filter(params, target).await,
             RpcMethod::GetBlockHash => self.get_block_hash(params).await?,
             RpcMethod::GetBlockHeader => self.get_block_header(params).await?,
+            RpcMethod::GetBlockStats => return self.get_block_stats(params, target).await,
             RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 self.get_blockchain_info()
