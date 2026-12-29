@@ -8376,6 +8376,65 @@ impl FilterCheckpointsReadPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CandidateLookupErrorMode {
+    Txid,
+    Electrum { candidates_max: usize },
+}
+
+fn map_candidate_lookup_error(
+    error: crate::storage::CandidateLookupError,
+    mode: CandidateLookupErrorMode,
+) -> crate::index::IndexError {
+    match (error, mode) {
+        (crate::storage::CandidateLookupError::Io(error), _) => {
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error))
+        }
+        (
+            crate::storage::CandidateLookupError::Corrupt
+            | crate::storage::CandidateLookupError::TooMany,
+            CandidateLookupErrorMode::Txid,
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        (
+            crate::storage::CandidateLookupError::Corrupt,
+            CandidateLookupErrorMode::Electrum { .. },
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+        (
+            crate::storage::CandidateLookupError::TooMany,
+            CandidateLookupErrorMode::Electrum { candidates_max },
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+            candidates_max,
+        }),
+    }
+}
+
+fn map_tx_candidate_lookup_error(
+    error: crate::storage::TxCandidateLookupError,
+    mode: CandidateLookupErrorMode,
+) -> crate::index::IndexError {
+    match error {
+        crate::storage::TxCandidateLookupError::Candidates(error) => {
+            map_candidate_lookup_error(error, mode)
+        }
+        crate::storage::TxCandidateLookupError::Txpos {
+            error: crate::storage::ReadBlockError::Io(error),
+            ..
+        } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
+        crate::storage::TxCandidateLookupError::Txpos {
+            tx_num,
+            error: crate::storage::ReadBlockError::Corrupt,
+        } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos { tx_num }),
+    }
+}
+
+fn find_lookup_candidates(
+    plan: &crate::storage::StoredTxIndexLookupPlan,
+    mode: CandidateLookupErrorMode,
+) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
+    plan.find_candidate_positions()
+        .map_err(|error| map_tx_candidate_lookup_error(error, mode))
+}
+
 #[derive(Debug)]
 pub(crate) struct TxIndexLookupPlan {
     plan: crate::storage::StoredTxIndexLookupPlan,
@@ -8408,27 +8467,7 @@ impl TxIndexLookupPlan {
     pub(crate) fn find_candidates(
         &self,
     ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
-        self.plan
-            .find_candidate_positions()
-            .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Io(error),
-                )
-                | crate::storage::TxCandidateLookupError::Txpos {
-                    error: crate::storage::ReadBlockError::Io(error),
-                    ..
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Corrupt
-                    | crate::storage::CandidateLookupError::TooMany,
-                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
-                crate::storage::TxCandidateLookupError::Txpos {
-                    tx_num,
-                    error: crate::storage::ReadBlockError::Corrupt,
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                    tx_num,
-                }),
-            })
+        find_lookup_candidates(&self.plan, CandidateLookupErrorMode::Txid)
     }
 }
 
@@ -8455,17 +8494,10 @@ impl ElectrumLookupPlan {
             Ok(crate::storage::StoredElectrumLookup::Syncing) => {
                 Err(ReadIndexError::ElectrumIndexSyncing)
             }
-            Err(crate::storage::CandidateLookupError::Io(error)) => Err(ReadIndexError::Index(
-                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-            )),
-            Err(crate::storage::CandidateLookupError::Corrupt) => Err(ReadIndexError::Index(
-                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
-            )),
-            Err(crate::storage::CandidateLookupError::TooMany) => {
-                Err(ReadIndexError::Index(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max },
-                )))
-            }
+            Err(error) => Err(ReadIndexError::Index(map_candidate_lookup_error(
+                error,
+                CandidateLookupErrorMode::Electrum { candidates_max },
+            ))),
         }
     }
 
@@ -8476,33 +8508,12 @@ impl ElectrumLookupPlan {
     pub(crate) fn find_candidates(
         &self,
     ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
-        self.plan
-            .find_candidate_positions()
-            .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Io(error),
-                )
-                | crate::storage::TxCandidateLookupError::Txpos {
-                    error: crate::storage::ReadBlockError::Io(error),
-                    ..
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Corrupt,
-                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::TooMany,
-                ) => crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::ScriptHistoryTooLong {
-                        candidates_max: self.candidates_max,
-                    },
-                ),
-                crate::storage::TxCandidateLookupError::Txpos {
-                    tx_num,
-                    error: crate::storage::ReadBlockError::Corrupt,
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                    tx_num,
-                }),
-            })
+        find_lookup_candidates(
+            &self.plan,
+            CandidateLookupErrorMode::Electrum {
+                candidates_max: self.candidates_max,
+            },
+        )
     }
 }
 
@@ -21546,5 +21557,123 @@ mod tests {
         assert_eq!(after_second.prune_state().blk_min_segment(), 1);
         assert_eq!(after_second.prune_state().undo_min_segment(), 1);
         assert!(after_second.size_on_disk() < after_first.size_on_disk());
+    }
+
+    #[test]
+    fn candidate_lookup_error_mapping_covers_txid_and_electrum_modes() {
+        let storage_error = crate::storage::StorageError::needs_recovery();
+        let txid_mode = super::CandidateLookupErrorMode::Txid;
+        let electrum_mode = super::CandidateLookupErrorMode::Electrum { candidates_max: 42 };
+
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Io(storage_error),
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Corrupt,
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        );
+
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Io(storage_error),
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Corrupt,
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: 42,
+            }),
+        );
+
+        for (mode, expected_corrupt, expected_too_many) in [
+            (
+                txid_mode,
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+            ),
+            (
+                electrum_mode,
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                    candidates_max: 42,
+                }),
+            ),
+        ] {
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::Io(storage_error),
+                    ),
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::Corrupt,
+                    ),
+                    mode,
+                ),
+                expected_corrupt,
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::TooMany,
+                    ),
+                    mode,
+                ),
+                expected_too_many,
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Txpos {
+                        tx_num: 17,
+                        error: crate::storage::ReadBlockError::Io(storage_error),
+                    },
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Txpos {
+                        tx_num: 17,
+                        error: crate::storage::ReadBlockError::Corrupt,
+                    },
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
+                    tx_num: 17,
+                }),
+            );
+        }
     }
 }
