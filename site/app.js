@@ -22,6 +22,7 @@ const LINK_REACH = BEND + WIRE;
 const STATUS_GAP = 12;
 const STATUS_R_MIN = 0.022;
 const STATUS_PARK_MARGIN = 0.25;
+const BLOCKS_GAP = 16;
 const KEYLINE_PORTRAIT = 2.4;
 const KEYLINE_WIDE = 4;
 const FOCUS_GAP = 40;
@@ -54,9 +55,9 @@ const wide = {
     { at: 1, x: 0.6, y: 0, r: 0.075, tilt: 8, roll: 14, twist: 230, pull: 44 },
   ],
   blocks: [
-    { at: 0, x: -0.62, y: 0, r: 0.15, tilt: 14, roll: -14, twist: 300, pull: 52 },
-    { at: 0.5, x: -0.6, y: 0, r: 0.16, tilt: 6, roll: -8, twist: 372, pull: 62 },
-    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73 },
+    { at: 0, x: -0.62, y: 0, r: 0.15, tilt: 14, roll: -14, twist: 300, pull: 52, clearRight: 1 },
+    { at: 0.5, x: -0.6, y: 0, r: 0.16, tilt: 6, roll: -8, twist: 372, pull: 62, clearRight: 1 },
+    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73, clearRight: 1 },
   ],
   broken: [
     { at: 0, x: 0.6, y: 0.1, r: 0.084, tilt: 0, roll: 12, twist: 470, pull: 82 },
@@ -529,6 +530,9 @@ const statusBand = () => {
   };
 };
 
+const blocksTextLeft = () =>
+  Math.min(...[...document.querySelectorAll("#blocks .steps > *, #blocks .tally")].map((element) => element.getBoundingClientRect().left));
+
 const measure = () => {
   const height = innerHeight;
   const portrait = innerWidth < height * 0.86 || innerWidth < 760;
@@ -549,8 +553,19 @@ const measure = () => {
   const availFrac = availHalf > 0 ? availHalf / canvasHeight : 0;
   const maxReach = availFrac > 0 ? (availFrac * CAMERA) / Math.hypot(CAMERA, availFrac) : 0;
   const maxStatusR = maxReach > swell ? (maxReach - swell) / LINK_REACH : 0;
+  const textLeft = portrait ? 0 : blocksTextLeft();
   for (const key of keys) {
     if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
+    if (key.clearRight && !portrait) {
+      const roll = Math.abs(key.roll) * RADIANS;
+      const tilt = Math.abs(key.tilt) * RADIANS;
+      const availH = (textLeft - BLOCKS_GAP - ((key.x + 1) / 2) * innerWidth) / canvasHeight;
+      const radialAvail = availH - 0.5 * Math.tan(roll);
+      const wMin = CAMERA / (1 + (0.5 * Math.tan(tilt)) / Math.cos(roll));
+      const maxBlockReach = radialAvail > 0 ? (radialAvail * wMin) / Math.hypot(CAMERA, availH) : 0;
+      const maxBlockR = maxBlockReach > swell ? (maxBlockReach - swell) / LINK_REACH : 0;
+      key.r = Math.min(key.r, Math.max(STATUS_R_MIN, maxBlockR));
+    }
     if (key.between) {
       if (!band.overflows && maxStatusR >= STATUS_R_MIN) {
         key.r = Math.min(key.r, maxStatusR);
