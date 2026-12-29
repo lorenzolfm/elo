@@ -53,6 +53,7 @@
       ../docs
       ../fuzz/Cargo.toml
       ../garimpo.toml
+      ../site/app.js
       ../site/index.html
       ../site/styles.css
     ];

@@ -309,6 +309,7 @@ dd { margin: 0.9em 0 0; }
 
 @media (max-height: 719px) and (max-width: 759px) {
   .live .stage { padding-top: 64px; }
+  .live #status .stage { padding-top: 64px; }
   .live .steps { margin-top: 27svh; }
   .live .mark span { padding-bottom: 0.6em; }
 }

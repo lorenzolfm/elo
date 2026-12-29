@@ -8,6 +8,7 @@ const topBar = document.querySelector(".top");
 const counters = [...document.querySelectorAll(".count")];
 const countsWritten = counters.map((number) => number.textContent);
 const sections = [...document.querySelectorAll("[data-field]")];
+const stages = [...document.querySelectorAll(".stage")];
 
 const WIRE = 1;
 const BEND = 2.18;
@@ -428,9 +429,42 @@ const noteSection = () => {
   here = scrollY > 0 ? sections.find((element) => element.getBoundingClientRect().bottom > innerHeight / 2) : null;
 };
 
+const stageLabel = (stage) => {
+  const heading = stage.querySelector(".steps > .now h2") || stage.querySelector("h1, h2");
+  return heading ? heading.textContent.trim().replace(/\s+/g, " ") : "";
+};
+
+const clearStage = (stage) => {
+  stage.removeAttribute("tabindex");
+  stage.removeAttribute("role");
+  stage.removeAttribute("aria-label");
+};
+
+const syncStage = (stage, keep = document.activeElement === stage) => {
+  if (!root.classList.contains("live")) {
+    clearStage(stage);
+    return;
+  }
+  const overflows = stage.scrollHeight > stage.clientHeight + 1;
+  if (overflows || keep) {
+    stage.setAttribute("tabindex", "0");
+    stage.setAttribute("role", "region");
+    const label = stageLabel(stage);
+    if (label) stage.setAttribute("aria-label", label);
+    else stage.removeAttribute("aria-label");
+  } else {
+    clearStage(stage);
+  }
+};
+
+const syncStages = () => stages.forEach((stage) => syncStage(stage));
+
 const wear = (look) => {
   root.className = look;
-  if (look === "still") counters.forEach((number, i) => (number.textContent = countsWritten[i]));
+  if (look === "still") {
+    stages.forEach(clearStage);
+    counters.forEach((number, i) => (number.textContent = countsWritten[i]));
+  }
   here?.scrollIntoView({ block: "start", behavior: "instant" });
 };
 
@@ -540,6 +574,7 @@ const measure = () => {
     canvas.height = h;
     paintMark(forge, wordmark.getBoundingClientRect().width * density);
   }
+  syncStages();
 };
 
 const around = (list, scroll) => {
@@ -738,7 +773,10 @@ const setSteps = (scroll) => {
         step.classList.toggle("now", i === current);
         step.classList.toggle("past", i < current);
       });
-      if (changed && group.classList.contains("steps")) rewindStage(group, steps[current]);
+      if (changed && group.classList.contains("steps")) {
+        rewindStage(group, steps[current]);
+        syncStage(group.parentElement);
+      }
     }
   }
 };
@@ -875,7 +913,7 @@ const begin = () => {
   document.fonts.ready.then(remeasure);
   if (typeof ResizeObserver === "function") {
     observer = new ResizeObserver(remeasure);
-    document.querySelectorAll("#status .stage, #status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
+    document.querySelectorAll(".stage, #status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
   }
   canvas.addEventListener("webglcontextlost", goStill);
 };
@@ -883,16 +921,37 @@ const begin = () => {
 stillness.addEventListener("change", () => location.reload());
 
 document.addEventListener("focusin", ({ target }) => {
+  if (!layout) return;
   const step = target.closest(".live .steps > *");
-  if (!step) return;
-  const section = step.closest("section");
-  if (step.classList.contains("now") && !section.classList.contains("off")) return;
+  if (step) {
+    const section = step.closest("section");
+    if (step.classList.contains("now") && !section.classList.contains("off")) return;
+    requestAnimationFrame(() => {
+      if (!root.classList.contains("live") || !layout) return;
+      const { top, length } = layout.spans.find(({ element }) => element === section);
+      const from = Number(step.dataset.step);
+      const to = Number(step.nextElementSibling?.dataset.step ?? 1);
+      scrollTo({ top: top + (from + (to - from) * 0.4) * length, behavior: "instant" });
+    });
+    return;
+  }
+  const stage = target.matches?.(".live .stage") ? target : null;
+  if (!stage) return;
+  const section = stage.closest("section");
+  const span = layout.spans.find(({ element }) => element === section);
+  if (!span) return;
+  if (!section.classList.contains("off") && scrollY >= span.top && scrollY <= span.top + span.length) return;
   requestAnimationFrame(() => {
-    const { top, length } = layout.spans.find(({ element }) => element === section);
-    const from = Number(step.dataset.step);
-    const to = Number(step.nextElementSibling?.dataset.step ?? 1);
-    scrollTo({ top: top + (from + (to - from) * 0.4) * length, behavior: "instant" });
+    if (!root.classList.contains("live") || !layout) return;
+    const current = layout.spans.find(({ element }) => element === section);
+    if (!current) return;
+    scrollTo({ top: current.top, behavior: "instant" });
+    request();
   });
+});
+
+document.addEventListener("focusout", ({ target, relatedTarget }) => {
+  if (target.matches?.(".live .stage") && target !== relatedTarget) syncStage(target, false);
 });
 
 const said = document.querySelector(".said");

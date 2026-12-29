@@ -2916,6 +2916,127 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_live_stage_focusability(js: &str) -> Result<(), String> {
+    assert!(!js.is_empty());
+
+    for (needle, message) in [
+        (
+            "document.querySelectorAll(\".stage\")",
+            "site/app.js must collect all .stage containers",
+        ),
+        (
+            "stage.querySelector(\".steps > .now h2\")",
+            "site/app.js must derive stage labels from the active step heading",
+        ),
+        (
+            "stage.querySelector(\"h1, h2\")",
+            "site/app.js must fall back to the primary section heading for stage labels",
+        ),
+        (
+            "syncStages();",
+            "site/app.js must sync stage focusability during layout measurement",
+        ),
+        (
+            "syncStage(group.parentElement);",
+            "site/app.js must sync stage focusability when active steps change",
+        ),
+        (
+            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
+            "site/app.js must observe all .stage containers in ResizeObserver",
+        ),
+    ] {
+        if !js.contains(needle) {
+            return Err(format!("{message}: missing '{needle}'"));
+        }
+    }
+
+    let clear_start = js
+        .find("const clearStage =")
+        .ok_or("site/app.js is missing clearStage()")?;
+    let sync_start = js
+        .find("const syncStage =")
+        .ok_or("site/app.js is missing syncStage()")?;
+    if clear_start >= sync_start {
+        return Err("site/app.js clearStage() must precede syncStage()".to_owned());
+    }
+    let clear_body = &js[clear_start..sync_start];
+    for needle in [
+        "stage.removeAttribute(\"tabindex\")",
+        "stage.removeAttribute(\"role\")",
+        "stage.removeAttribute(\"aria-label\")",
+    ] {
+        if !clear_body.contains(needle) {
+            return Err(format!("site/app.js clearStage() is missing '{needle}'"));
+        }
+    }
+
+    let sync_stages_start = js
+        .find("const syncStages =")
+        .ok_or("site/app.js is missing syncStages()")?;
+    if sync_start >= sync_stages_start {
+        return Err("site/app.js syncStage() must precede syncStages()".to_owned());
+    }
+    let sync_body = &js[sync_start..sync_stages_start];
+    for needle in [
+        "document.activeElement === stage",
+        "stage.scrollHeight > stage.clientHeight + 1",
+        "stage.setAttribute(\"tabindex\", \"0\")",
+        "stage.setAttribute(\"role\", \"region\")",
+        "stage.setAttribute(\"aria-label\", label)",
+        "clearStage(stage)",
+    ] {
+        if !sync_body.contains(needle) {
+            return Err(format!("site/app.js syncStage() is missing '{needle}'"));
+        }
+    }
+
+    let wear_start = js
+        .find("const wear =")
+        .ok_or("site/app.js is missing wear()")?;
+    let go_still_start = js
+        .find("const goStill =")
+        .ok_or("site/app.js is missing goStill()")?;
+    if wear_start >= go_still_start {
+        return Err("site/app.js wear() must precede goStill()".to_owned());
+    }
+    let wear_body = &js[wear_start..go_still_start];
+    if !wear_body.contains("look === \"still\"")
+        || !wear_body.contains("stages.forEach(clearStage)")
+    {
+        return Err("site/app.js wear(\"still\") must clear stage focusability".to_owned());
+    }
+
+    let focusin_start = js
+        .find("document.addEventListener(\"focusin\"")
+        .ok_or("site/app.js is missing focusin listener")?;
+    let focusout_start = js
+        .find("document.addEventListener(\"focusout\"")
+        .ok_or("site/app.js is missing focusout listener")?;
+    if focusin_start >= focusout_start {
+        return Err("site/app.js focusin listener must precede focusout listener".to_owned());
+    }
+    let focusin_body = &js[focusin_start..focusout_start];
+    for needle in [
+        "target.matches?.(\".live .stage\")",
+        "layout.spans.find(",
+        "section.classList.contains(\"off\")",
+        "scrollTo({ top: current.top, behavior: \"instant\" });",
+    ] {
+        if !focusin_body.contains(needle) {
+            return Err(format!(
+                "site/app.js focusin listener is missing '{needle}'"
+            ));
+        }
+    }
+
+    let focusout_tail = &js[focusout_start..];
+    if !focusout_tail.contains("syncStage(target, false)") {
+        return Err("site/app.js focusout listener must re-sync stage focusability".to_owned());
+    }
+
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -3886,6 +4007,58 @@ fn site_accessibility_checks_detect_drift() {
             check_code_blocks_and_links_accessibility(&accepted),
             Ok(()),
             "rejected {accepted_link}"
+        );
+    }
+}
+
+#[test]
+fn site_live_stages_are_focusable_on_overflow() {
+    let js = manifest_file("site/app.js");
+    check_live_stage_focusability(&js).unwrap();
+}
+
+#[test]
+fn site_live_stage_focusability_detects_drift() {
+    let js = manifest_file("site/app.js");
+    check_live_stage_focusability(&js).unwrap();
+
+    for (from, to) in [
+        (
+            "document.querySelectorAll(\".stage\")",
+            "document.querySelectorAll(\"#status .stage\")",
+        ),
+        ("stage.scrollHeight > stage.clientHeight + 1", "false"),
+        ("stage.querySelector(\".steps > .now h2\")", "null"),
+        ("stage.querySelector(\"h1, h2\")", "null"),
+        ("document.activeElement === stage", "false"),
+        ("stage.setAttribute(\"tabindex\", \"0\")", ""),
+        ("stage.setAttribute(\"role\", \"region\")", ""),
+        ("stage.setAttribute(\"aria-label\", label)", ""),
+        ("stage.removeAttribute(\"tabindex\")", ""),
+        ("stage.removeAttribute(\"role\")", ""),
+        ("stage.removeAttribute(\"aria-label\")", ""),
+        ("stages.forEach(clearStage)", ""),
+        ("syncStages();", ""),
+        ("syncStage(group.parentElement);", ""),
+        (
+            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
+            "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps\")",
+        ),
+        ("target.matches?.(\".live .stage\")", "false"),
+        (
+            "document.addEventListener(\"focusout\"",
+            "document.addEventListener(\"blur\"",
+        ),
+        ("syncStage(target, false)", ""),
+        (
+            "scrollTo({ top: current.top, behavior: \"instant\" });",
+            "scrollTo({ top: current.top, behavior: \"smooth\" });",
+        ),
+    ] {
+        let drifted = mutated(&js, from, to);
+        assert!(
+            check_live_stage_focusability(&drifted).is_err(),
+            "'{from}' to '{to}'"
         );
     }
 }
