@@ -502,7 +502,7 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat`, `mempool.dat` or `fee_estimates.dat` at a start or its write at a stop hits an I/O fault, or the
+of `addrman.dat`, `banlist.json`, `mempool.dat` or `fee_estimates.dat` at a start or its write at a stop hits an I/O fault, or the
 read or delete of `anchors.dat` at a start or its write at a stop fails. elo
 also exits with 1 when the peer that you name is on a different network
 (wrong magic), has a protocol version that is too old, or does not serve
@@ -569,9 +569,9 @@ level=info event=stop signal=SIGTERM
 | `fee_estimates_reload` | `info` | `best_height` `gap`: summary of fee estimation history reloaded from `fee_estimates.dat` at startup (`best_height` is the saved tip height and `gap` is the number of blocks decayed to the connected tip) |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset an unusable `addrman.dat`, `anchors.dat`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat` and `anchors.dat`, the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`, and either the specific decode failure, `stale`, or `rollback` for `fee_estimates.dat`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write or an interactive `banlist.json` write failed (`action=save`) or elo reset an unusable `addrman.dat`, `anchors.dat`, `banlist.json`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat`, `anchors.dat` and `banlist.json`, the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`, and either the specific decode failure, `stale`, or `rollback` for `fee_estimates.dat`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `banlist.json`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -903,7 +903,7 @@ progress continue. Send the request again later.
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
-| `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
+| `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. With --datadir, bans persist in banlist.json across restarts. |
 | `Rawtransactions` | `analyzepsbt "psbt"` | Analyzes and provides information about the current status of a PSBT and its inputs. |
 | `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
 | `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |
@@ -1083,7 +1083,8 @@ manual peer again after 5 s, so use `addnode` with `remove` first to keep it awa
 `203.0.113.0/255.255.255.0`, or an onion address. A ban lasts 24 h unless `bantime` says otherwise.
 It disconnects the peers in the subnet and stops the dials to it, also to manual peers, which
 Bitcoin Core still dials. elo cannot see the address behind a name that a SOCKS5 proxy looks up, so
-such a peer gets no ban. The list holds up to 1,024 bans in memory, and a restart clears it.
+such a peer gets no ban. The list holds up to 1,024 bans; with `--datadir`, elo persists them in
+`<path>/<network>/banlist.json` across restarts, and without `--datadir` a restart clears them.
 
 `setban` with `remove` also ends the [discouragement](#protocol) of each address in the subnet, and
 `clearbanned` ends all of it. `listbanned` shows only the bans. These errors are different from

@@ -97,6 +97,8 @@ pub enum PeerCacheWarning<'a> {
     AddrManSave(&'a std::io::Error),
     AddrManReset,
     AnchorsReset,
+    BanListSave(&'a std::io::Error),
+    BanListReset,
     MempoolReset(crate::mempool_persist::DecodeError),
     FeeEstimatesReset(crate::fee_persist::ResetReason),
 }
@@ -896,16 +898,20 @@ impl Event<'_> {
                     PeerCacheWarning::AddrManSave(_) => ("addrman.dat", "save"),
                     PeerCacheWarning::AddrManReset => ("addrman.dat", "reset"),
                     PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset"),
+                    PeerCacheWarning::BanListSave(_) => ("banlist.json", "save"),
+                    PeerCacheWarning::BanListReset => ("banlist.json", "reset"),
                     PeerCacheWarning::MempoolReset(_) => ("mempool.dat", "reset"),
                     PeerCacheWarning::FeeEstimatesReset(_) => ("fee_estimates.dat", "reset"),
                 };
                 line.field("file", file);
                 line.field("action", action);
                 match warning {
-                    PeerCacheWarning::AddrManSave(error) => line.field("reason", error),
-                    PeerCacheWarning::AddrManReset | PeerCacheWarning::AnchorsReset => {
-                        line.field("reason", "corrupt")
+                    PeerCacheWarning::AddrManSave(error) | PeerCacheWarning::BanListSave(error) => {
+                        line.field("reason", error)
                     }
+                    PeerCacheWarning::AddrManReset
+                    | PeerCacheWarning::AnchorsReset
+                    | PeerCacheWarning::BanListReset => line.field("reason", "corrupt"),
                     PeerCacheWarning::MempoolReset(error) => line.field("reason", error.reason()),
                     PeerCacheWarning::FeeEstimatesReset(reason) => {
                         line.field("reason", reason.reason())
@@ -1669,6 +1675,16 @@ mod tests {
             (
                 super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
                 "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::BanListSave(
+                    &std::io::Error::other("read-only"),
+                )),
+                "level=warn event=peer_cache file=banlist.json action=save reason=read-only",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::BanListReset),
+                "level=warn event=peer_cache file=banlist.json action=reset reason=corrupt",
             ),
             (
                 super::Event::MempoolReload(crate::mempool_persist::ReloadReport {

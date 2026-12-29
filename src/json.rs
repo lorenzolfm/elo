@@ -400,6 +400,19 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Number(number) => {
+                let text = number.as_str();
+                if text.contains(['.', 'e', 'E']) {
+                    return None;
+                }
+                text.parse().ok()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(text) => Some(text.as_str()),
