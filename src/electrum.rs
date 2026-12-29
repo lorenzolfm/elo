@@ -54,9 +54,13 @@ const FEE_HISTOGRAM_BIN_VSIZE: usize = 50_000;
 
 const SERVER_VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
 
-pub const PROTOCOL_VERSION: &str = "1.4";
+pub const PROTOCOL_VERSION_MIN: &str = "1.4";
 
-const PROTOCOL_VERSION_TUPLE: (u32, u32, u32) = (1, 4, 0);
+pub const PROTOCOL_VERSION_MAX: &str = "1.6";
+
+const PROTOCOL_VERSION_MIN_TUPLE: (u32, u32, u32) = (1, 4, 0);
+
+const PROTOCOL_VERSION_MAX_TUPLE: (u32, u32, u32) = (1, 6, 0);
 
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -116,6 +120,7 @@ const _: () = assert!(EVENTS_PER_POLL_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
+const _: () = assert!(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -591,8 +596,9 @@ impl ElectrumSnapshotState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ConnectionState {
+    protocol_version: (u32, u32, u32),
     header_subscription: Option<(usize, bitcoin_hashes::sha256d::Hash)>,
     last_electrum_state: Option<ElectrumSnapshotState>,
     script_subscriptions: std::collections::BTreeMap<
@@ -600,6 +606,18 @@ struct ConnectionState {
         Option<bitcoin_hashes::sha256::Hash>,
     >,
     dirty_scripts: std::collections::BTreeSet<crate::mempool::ScriptHash>,
+}
+
+impl Default for ConnectionState {
+    fn default() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_MIN_TUPLE,
+            header_subscription: None,
+            last_electrum_state: None,
+            script_subscriptions: std::collections::BTreeMap::new(),
+            dirty_scripts: std::collections::BTreeSet::new(),
+        }
+    }
 }
 
 impl ConnectionState {
@@ -1048,7 +1066,9 @@ impl TransactionPackage {
 
 #[derive(Debug)]
 enum Request {
-    ServerVersion,
+    ServerVersion {
+        protocol_version: (u32, u32, u32),
+    },
     ServerBanner,
     ServerDonationAddress,
     ServerPeersSubscribe,
@@ -1090,9 +1110,11 @@ enum Request {
     },
     EstimateFee {
         target: usize,
+        mode: crate::fee_estimator::Mode,
     },
     RelayFee,
     MempoolGetFeeHistogram,
+    MempoolGetInfo,
 }
 
 fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> {
@@ -1170,10 +1192,11 @@ pub enum Method {
     BlockchainEstimateFee,
     BlockchainRelayFee,
     MempoolGetFeeHistogram,
+    MempoolGetInfo,
 }
 
 impl Method {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ServerVersion,
         Self::ServerBanner,
         Self::ServerDonationAddress,
@@ -1197,6 +1220,7 @@ impl Method {
         Self::BlockchainEstimateFee,
         Self::BlockchainRelayFee,
         Self::MempoolGetFeeHistogram,
+        Self::MempoolGetInfo,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1226,6 +1250,7 @@ impl Method {
             Self::BlockchainEstimateFee => "blockchain.estimatefee",
             Self::BlockchainRelayFee => "blockchain.relayfee",
             Self::MempoolGetFeeHistogram => "mempool.get_fee_histogram",
+            Self::MempoolGetInfo => "mempool.get_info",
         }
     }
 
@@ -1256,6 +1281,7 @@ impl Method {
             "blockchain.estimatefee" => Some(Self::BlockchainEstimateFee),
             "blockchain.relayfee" => Some(Self::BlockchainRelayFee),
             "mempool.get_fee_histogram" => Some(Self::MempoolGetFeeHistogram),
+            "mempool.get_info" => Some(Self::MempoolGetInfo),
             _ => None,
         }
     }
@@ -1280,7 +1306,6 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
     };
     match method {
         Method::ServerVersion => {
-            check_params_range(params, 0, 2)?;
             if let Some(client) = params.first()
                 && client.as_str().is_none()
             {
@@ -1289,15 +1314,16 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                     "client_name must be a string",
                 ));
             }
-            if let Some(version) = params.get(1)
-                && !protocol_supports_1_4(version)
-            {
-                return Err(RpcError::new(
-                    ERR_ELECTRUM,
-                    "unsupported protocol version; only 1.4 is supported",
-                ));
-            }
-            Ok(Request::ServerVersion)
+            let protocol_version = match params.get(1) {
+                Some(version) => negotiate_protocol_version(version).ok_or_else(|| {
+                    RpcError::new(
+                        ERR_ELECTRUM,
+                        "unsupported protocol version; supported range is 1.4 to 1.6",
+                    )
+                })?,
+                None => PROTOCOL_VERSION_MIN_TUPLE,
+            };
+            Ok(Request::ServerVersion { protocol_version })
         }
         Method::ServerBanner => {
             check_params_range(params, 0, 0)?;
@@ -1440,9 +1466,13 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             Ok(Request::TransactionBroadcastPackage { package, verbose })
         }
         Method::BlockchainEstimateFee => {
-            check_params_range(params, 1, 1)?;
+            check_params_range(params, 1, 2)?;
             let target = parse_usize_param(&params[0], "number")?;
-            Ok(Request::EstimateFee { target })
+            let mode = match params.get(1) {
+                Some(value) => parse_estimate_mode(value)?,
+                None => crate::fee_estimator::Mode::Economical,
+            };
+            Ok(Request::EstimateFee { target, mode })
         }
         Method::BlockchainRelayFee => {
             check_params_range(params, 0, 0)?;
@@ -1451,6 +1481,10 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         Method::MempoolGetFeeHistogram => {
             check_params_range(params, 0, 0)?;
             Ok(Request::MempoolGetFeeHistogram)
+        }
+        Method::MempoolGetInfo => {
+            check_params_range(params, 0, 0)?;
+            Ok(Request::MempoolGetInfo)
         }
     }
 }
@@ -1632,10 +1666,13 @@ async fn execute_request(
     request: Request,
 ) -> Result<Value, RpcError> {
     match request {
-        Request::ServerVersion => Ok(Value::Array(vec![
-            Value::String(String::from(SERVER_VERSION)),
-            Value::String(String::from(PROTOCOL_VERSION)),
-        ])),
+        Request::ServerVersion { protocol_version } => {
+            state.protocol_version = protocol_version;
+            Ok(Value::Array(vec![
+                Value::String(String::from(SERVER_VERSION)),
+                Value::String(format_protocol_version(protocol_version)),
+            ]))
+        }
         Request::ServerBanner => Ok(Value::String(format!("Welcome to {SERVER_VERSION}"))),
         Request::ServerDonationAddress => Ok(Value::String(String::new())),
         Request::ServerPeersSubscribe => Ok(Value::Array(Vec::new())),
@@ -1649,7 +1686,16 @@ async fn execute_request(
             start_height,
             count,
             checkpoint,
-        } => handle_block_headers(server, start_height, count, checkpoint).await,
+        } => {
+            handle_block_headers(
+                server,
+                state.protocol_version,
+                start_height,
+                count,
+                checkpoint,
+            )
+            .await
+        }
         Request::ScriptHashGetHistory(script_hash) => {
             handle_scripthash_get_history(server, script_hash).await
         }
@@ -1685,12 +1731,10 @@ async fn execute_request(
         Request::TransactionBroadcastPackage { package, verbose } => {
             handle_transaction_broadcast_package(server, package, verbose).await
         }
-        Request::EstimateFee { target } => handle_estimatefee(server, target).await,
-        Request::RelayFee => Ok(Value::btc_amount(
-            i64::try_from(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
-                .expect("min relay fee fits in i64"),
-        )),
+        Request::EstimateFee { target, mode } => handle_estimatefee(server, target, mode).await,
+        Request::RelayFee => Ok(sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)),
         Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await,
+        Request::MempoolGetInfo => handle_mempool_get_info(server).await,
     }
 }
 
@@ -1734,20 +1778,48 @@ fn parse_version_tuple(value: &Value) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-fn protocol_supports_1_4(value: &Value) -> bool {
-    let target = PROTOCOL_VERSION_TUPLE;
+fn negotiate_protocol_version(value: &Value) -> Option<(u32, u32, u32)> {
     match value {
         Value::Array(range) if range.len() == 2 => {
-            let Some(min) = parse_version_tuple(&range[0]) else {
-                return false;
-            };
-            let Some(max) = parse_version_tuple(&range[1]) else {
-                return false;
-            };
-            min <= target && target <= max
+            let min = parse_version_tuple(&range[0])?;
+            let max = parse_version_tuple(&range[1])?;
+            if min > max {
+                return None;
+            }
+            let low = min.max(PROTOCOL_VERSION_MIN_TUPLE);
+            let high = max.min(PROTOCOL_VERSION_MAX_TUPLE);
+            (low <= high).then_some(high)
         }
-        other => parse_version_tuple(other).is_some_and(|version| version == target),
+        other => {
+            let version = parse_version_tuple(other)?;
+            (PROTOCOL_VERSION_MIN_TUPLE <= version && version <= PROTOCOL_VERSION_MAX_TUPLE)
+                .then_some(version)
+        }
     }
+}
+
+fn format_protocol_version(version: (u32, u32, u32)) -> String {
+    let (major, minor, patch) = version;
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
+}
+
+fn parse_estimate_mode(value: &Value) -> Result<crate::fee_estimator::Mode, RpcError> {
+    match value.as_str() {
+        Some("ECONOMICAL") => Ok(crate::fee_estimator::Mode::Economical),
+        Some("CONSERVATIVE") => Ok(crate::fee_estimator::Mode::Conservative),
+        _ => Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            "mode must be \"ECONOMICAL\" or \"CONSERVATIVE\"",
+        )),
+    }
+}
+
+fn sat_per_kvb_value(sat_per_kvb: u64) -> Value {
+    Value::btc_amount(i64::try_from(sat_per_kvb).unwrap_or(i64::MAX))
 }
 
 fn handle_scripthash_unsubscribe(
@@ -1775,11 +1847,11 @@ fn server_features_json(server: &Server) -> Value {
         (String::from("hosts"), Value::Object(Vec::new())),
         (
             String::from("protocol_max"),
-            Value::String(String::from(PROTOCOL_VERSION)),
+            Value::String(String::from(PROTOCOL_VERSION_MAX)),
         ),
         (
             String::from("protocol_min"),
-            Value::String(String::from(PROTOCOL_VERSION)),
+            Value::String(String::from(PROTOCOL_VERSION_MIN)),
         ),
         (String::from("pruning"), Value::Null),
         (
@@ -1992,6 +2064,7 @@ async fn handle_block_header(
 
 async fn handle_block_headers(
     server: &Server,
+    protocol_version: (u32, u32, u32),
     start_height: usize,
     count: usize,
     checkpoint: Option<std::num::NonZeroUsize>,
@@ -2010,17 +2083,27 @@ async fn handle_block_headers(
     };
     let actual_count = fetched.headers.len();
     assert!(actual_count <= BLOCK_HEADERS_COUNT_MAX);
-    let mut raw = Vec::with_capacity(actual_count * crate::block::BLOCK_HEADER_SIZE);
-    for header in &fetched.headers {
-        header.encode(&mut raw);
-    }
-    let hex = hex_lower(&raw);
+    let hex_value = if protocol_version >= PROTOCOL_VERSION_MAX_TUPLE {
+        Value::Array(
+            fetched
+                .headers
+                .iter()
+                .map(|header| Value::String(encode_header_hex(header)))
+                .collect(),
+        )
+    } else {
+        let mut raw = Vec::with_capacity(actual_count * crate::block::BLOCK_HEADER_SIZE);
+        for header in &fetched.headers {
+            header.encode(&mut raw);
+        }
+        Value::String(hex_lower(&raw))
+    };
     let mut fields = vec![
         (
             String::from("count"),
             Value::unsigned(usize_to_u64(actual_count)),
         ),
-        (String::from("hex"), Value::String(hex)),
+        (String::from("hex"), hex_value),
         (
             String::from("max"),
             Value::unsigned(usize_to_u64(BLOCK_HEADERS_COUNT_MAX)),
@@ -2608,18 +2691,22 @@ fn map_send_error(error: crate::mempool_accept::SendError) -> RpcError {
     }
 }
 
-async fn handle_estimatefee(server: &Server, target: usize) -> Result<Value, RpcError> {
+async fn handle_estimatefee(
+    server: &Server,
+    target: usize,
+    mode: crate::fee_estimator::Mode,
+) -> Result<Value, RpcError> {
     if target == 0 || target > crate::fee_estimator::TARGET_MAX {
         return Ok(Value::integer(-1));
     }
     let now = (server.clock)();
     let estimate = server
         .chain
-        .estimate_fee(target, crate::fee_estimator::Mode::Economical, now)
+        .estimate_fee(target, mode, now)
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
     Ok(match estimate.sat_per_kvb {
-        Some(rate) => Value::btc_amount(i64::try_from(rate.get()).unwrap_or(i64::MAX)),
+        Some(rate) => sat_per_kvb_value(rate.get()),
         None => Value::integer(-1),
     })
 }
@@ -2687,6 +2774,29 @@ async fn handle_mempool_fee_histogram(server: &Server) -> Result<Value, RpcError
     ))
 }
 
+async fn handle_mempool_get_info(server: &Server) -> Result<Value, RpcError> {
+    let now = (server.clock)();
+    let info = server
+        .chain
+        .mempool_info(now)
+        .await
+        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+    Ok(Value::Object(vec![
+        (
+            String::from("mempoolminfee"),
+            sat_per_kvb_value(info.min_sat_per_kvb),
+        ),
+        (
+            String::from("minrelaytxfee"),
+            sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+        ),
+        (
+            String::from("incrementalrelayfee"),
+            sat_per_kvb_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB),
+        ),
+    ]))
+}
+
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub mod fuzz {
@@ -2732,9 +2842,9 @@ pub mod fuzz {
         match parse_request(value) {
             Ok((id, request)) => {
                 let preview = match request {
-                    Request::ServerVersion => Value::Array(vec![
+                    Request::ServerVersion { protocol_version } => Value::Array(vec![
                         Value::String(String::from(SERVER_VERSION)),
-                        Value::String(String::from(PROTOCOL_VERSION)),
+                        Value::String(format_protocol_version(protocol_version)),
                     ]),
                     Request::ScriptHashGetHistory(hash)
                     | Request::ScriptHashGetBalance(hash)
@@ -2812,34 +2922,212 @@ mod tests {
 
     #[test]
     fn protocol_version_negotiation_handles_strings_patches_and_ranges() {
-        assert!(protocol_supports_1_4(&Value::String(String::from("1.4"))));
-        assert!(protocol_supports_1_4(&Value::String(String::from("1.4.0"))));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.2")),
-            Value::String(String::from("1.4")),
-        ])));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4")),
-            Value::String(String::from("1.4.2")),
-        ])));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4")),
-            Value::String(String::from("1.6")),
-        ])));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("1.3"))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from(
-            "1.4.2"
-        ))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("+1.4"))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("1.5"))));
-        assert!(!protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.5")),
-            Value::String(String::from("1.6")),
-        ])));
-        assert!(!protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4.2")),
-            Value::String(String::from("1.2")),
-        ])));
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.4"))),
+            Some((1, 4, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.4.0"))),
+            Some((1, 4, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.4.2"))),
+            Some((1, 4, 2))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.5"))),
+            Some((1, 5, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.6"))),
+            Some((1, 6, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.4")),
+            ])),
+            Some((1, 4, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.4")),
+                Value::String(String::from("1.4.2")),
+            ])),
+            Some((1, 4, 2))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.4")),
+                Value::String(String::from("1.6")),
+            ])),
+            Some((1, 6, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.5")),
+                Value::String(String::from("1.9")),
+            ])),
+            Some((1, 6, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.9")),
+            ])),
+            Some((1, 6, 0))
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.3"))),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.6.1"))),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("1.9"))),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::String(String::from("+1.4"))),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.7")),
+                Value::String(String::from("1.9")),
+            ])),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.3.9")),
+            ])),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![
+                Value::String(String::from("1.4.2")),
+                Value::String(String::from("1.2")),
+            ])),
+            None
+        );
+        assert_eq!(
+            negotiate_protocol_version(&Value::Array(vec![Value::String(String::from("1.4"))])),
+            None
+        );
+
+        assert_eq!(format_protocol_version((1, 4, 0)), "1.4");
+        assert_eq!(format_protocol_version((1, 4, 2)), "1.4.2");
+        assert_eq!(format_protocol_version((1, 6, 0)), "1.6");
+
+        assert!(matches!(
+            parse_method_request("server.version", &[]),
+            Ok(Request::ServerVersion {
+                protocol_version: (1, 4, 0)
+            })
+        ));
+        assert!(matches!(
+            parse_method_request("server.version", &[Value::String(String::from("wallet"))]),
+            Ok(Request::ServerVersion {
+                protocol_version: (1, 4, 0)
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "server.version",
+                &[
+                    Value::String(String::from("wallet")),
+                    Value::Array(vec![
+                        Value::String(String::from("1.4")),
+                        Value::String(String::from("1.6")),
+                    ]),
+                    Value::String(String::from("extra")),
+                    Value::integer(7),
+                ]
+            ),
+            Ok(Request::ServerVersion {
+                protocol_version: (1, 6, 0)
+            })
+        ));
+        assert_eq!(
+            parse_method_request("server.version", &[Value::integer(1)])
+                .unwrap_err()
+                .code,
+            ERR_INVALID_PARAMS
+        );
+
+        assert!(matches!(
+            parse_method_request("blockchain.estimatefee", &[Value::integer(6)]),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::String(String::from("ECONOMICAL"))]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[
+                    Value::integer(6),
+                    Value::String(String::from("CONSERVATIVE"))
+                ]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Conservative,
+            })
+        ));
+        assert_eq!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::String(String::from("INVALID"))]
+            )
+            .unwrap_err()
+            .code,
+            ERR_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_method_request("blockchain.estimatefee", &[Value::integer(6), Value::Null])
+                .unwrap_err()
+                .code,
+            ERR_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[
+                    Value::integer(6),
+                    Value::String(String::from("ECONOMICAL")),
+                    Value::String(String::from("extra")),
+                ]
+            )
+            .unwrap_err()
+            .code,
+            ERR_INVALID_PARAMS
+        );
+
+        assert!(matches!(
+            parse_method_request("mempool.get_info", &[]),
+            Ok(Request::MempoolGetInfo)
+        ));
+        assert_eq!(
+            parse_method_request("mempool.get_info", &[Value::integer(1)])
+                .unwrap_err()
+                .code,
+            ERR_INVALID_PARAMS
+        );
     }
 
     #[test]
@@ -3037,7 +3325,7 @@ mod tests {
                 field(&version, "result"),
                 &Value::Array(vec![
                     Value::String(String::from(SERVER_VERSION)),
-                    Value::String(String::from("1.4")),
+                    Value::String(String::from("1.4.2")),
                 ])
             );
 
@@ -3072,7 +3360,7 @@ mod tests {
                 Some("sha256")
             );
             assert_eq!(field(features_result, "protocol_min").as_str(), Some("1.4"));
-            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.4"));
+            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.6"));
 
             let sub_headers = send_rpc(
                 &mut reader,
@@ -3931,7 +4219,7 @@ mod tests {
                 field(&version, "result"),
                 &Value::Array(vec![
                     Value::String(String::from(SERVER_VERSION)),
-                    Value::String(String::from(PROTOCOL_VERSION)),
+                    Value::String(String::from(PROTOCOL_VERSION_MIN)),
                 ])
             );
 
@@ -5074,6 +5362,219 @@ mod tests {
                 "{text}"
             );
             drop(clients);
+        });
+    }
+
+    #[test]
+    fn electrum_protocol_1_6_negotiation_headers_estimatefee_and_mempool_info() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let script = vec![0x51];
+            let (block1, raw1) = mine_regtest_coinbase_block(genesis, 1, script.clone(), 1);
+            let (_, raw2) = mine_regtest_coinbase_block(block1.header, 2, script, 2);
+            let submit_clock = u64::from(genesis.time) + 600;
+            handle
+                .submit_block(raw1, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+            handle
+                .submit_block(raw2, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let stream_v14 = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_v14, mut writer_v14) = stream_v14.into_split();
+            let mut reader_v14 = tokio::io::BufReader::new(read_v14);
+
+            let pre_handshake_headers = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":1,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            let pre_result = field(&pre_handshake_headers, "result");
+            assert_eq!(field(pre_result, "count").as_i64(), Some(3));
+            let concat_hex = field(pre_result, "hex").as_str().unwrap().to_owned();
+            assert_eq!(concat_hex.len(), 3 * crate::block::BLOCK_HEADER_SIZE * 2);
+
+            let v14 = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.version","params":["legacy","1.4"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&v14, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from("1.4")),
+                ])
+            );
+
+            let v14_headers = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":3,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&v14_headers, "result"), "hex").as_str(),
+                Some(concat_hex.as_str())
+            );
+
+            let v14_empty = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.headers","params":[10,3]}"#,
+            )
+            .await;
+            assert_eq!(field(field(&v14_empty, "result"), "count").as_i64(), Some(0));
+            assert_eq!(field(field(&v14_empty, "result"), "hex").as_str(), Some(""));
+
+            let stream_v16 = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_v16, mut writer_v16) = stream_v16.into_split();
+            let mut reader_v16 = tokio::io::BufReader::new(read_v16);
+
+            let v16 = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.version","params":["electrum-4.9",["1.4","1.6"],"extra",123]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&v16, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from("1.6")),
+                ])
+            );
+
+            let bad_v = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.version","params":["electrum-4.9","1.9"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&bad_v, "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+
+            let v16_headers = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":3,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            let v16_result = field(&v16_headers, "result");
+            assert_eq!(field(v16_result, "count").as_i64(), Some(3));
+            let Value::Array(header_items) = field(v16_result, "hex") else {
+                panic!("expected hex array for protocol 1.6");
+            };
+            assert_eq!(header_items.len(), 3);
+            let joined: String = header_items
+                .iter()
+                .map(|item| {
+                    let s = item.as_str().unwrap();
+                    assert_eq!(s.len(), crate::block::BLOCK_HEADER_SIZE * 2);
+                    s
+                })
+                .collect();
+            assert_eq!(joined, concat_hex);
+
+            let v16_empty = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.headers","params":[10,3]}"#,
+            )
+            .await;
+            assert_eq!(field(field(&v16_empty, "result"), "count").as_i64(), Some(0));
+            assert_eq!(
+                field(field(&v16_empty, "result"), "hex"),
+                &Value::Array(Vec::new())
+            );
+
+            let mempool_info = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":5,"method":"mempool.get_info","params":[]}"#,
+            )
+            .await;
+            let info_result = field(&mempool_info, "result");
+            assert_eq!(
+                field(info_result, "mempoolminfee"),
+                &sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
+            );
+            assert_eq!(
+                field(info_result, "minrelaytxfee"),
+                &sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
+            );
+            assert_eq!(
+                field(info_result, "incrementalrelayfee"),
+                &sat_per_kvb_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB)
+            );
+
+            let est_econ = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":6,"method":"blockchain.estimatefee","params":[6,"ECONOMICAL"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_econ, "result").as_i64(), Some(-1));
+
+            let est_cons = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":7,"method":"blockchain.estimatefee","params":[6,"CONSERVATIVE"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_cons, "result").as_i64(), Some(-1));
+
+            let est_bad = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":8,"method":"blockchain.estimatefee","params":[6,"FAST"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&est_bad, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+
+            drop(reader_v14);
+            drop(writer_v14);
+            drop(reader_v16);
+            drop(writer_v16);
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
         });
     }
 }
