@@ -185,6 +185,12 @@ pub(crate) enum MempoolCommand {
     Snapshot {
         reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
     },
+    Import {
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        clock: u64,
+        options: crate::mempool_accept::ImportOptions,
+        reply: Reply<Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>>,
+    },
     ScriptHash {
         script_hash: crate::mempool::ScriptHash,
         reply: Reply<Vec<crate::mempool::ScriptHashTx>>,
@@ -542,6 +548,26 @@ impl MempoolDesk {
             }
             MempoolCommand::Snapshot { reply } => {
                 let _ = reply.send(self.mempool.snapshot_for_persist());
+            }
+            MempoolCommand::Import {
+                entries,
+                clock,
+                options,
+                reply,
+            } => {
+                let result = self.mempool.import(chain, entries, clock, options);
+                if let Ok(imported) = &result {
+                    for &txid in &imported.accepted_txids {
+                        if let Some(entry) = self.mempool.get(txid) {
+                            if options.broadcast_transactions {
+                                self.announce_entry(entry);
+                            }
+                            chain.publish_zmq_transaction(&entry.transaction);
+                        }
+                    }
+                }
+                self.publish_zmq_sequence_events(chain);
+                let _ = reply.send(result.map(|imported| imported.report));
             }
             MempoolCommand::ScriptHash { script_hash, reply } => {
                 let _ = reply.send(self.mempool.script_hash_txs(script_hash));

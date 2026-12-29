@@ -1,6 +1,6 @@
 use crate::serialize::Encode;
 
-const FILENAME: &str = "mempool.dat";
+pub(crate) const FILENAME: &str = "mempool.dat";
 const FILENAME_TMP: &str = "mempool.dat.tmp";
 
 const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOMEMP1";
@@ -123,7 +123,14 @@ pub(crate) fn load(
     network: crate::chainparams::Network,
 ) -> std::io::Result<LoadResult> {
     let path = dir.join(FILENAME);
-    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+    load_path(&path, network)
+}
+
+pub(crate) fn load_path(
+    path: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> std::io::Result<LoadResult> {
+    let bytes = match crate::peer_file::read_bounded(path, FILE_BYTES_MAX)? {
         crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
         crate::peer_file::BoundedRead::Missing => {
             return Ok(LoadResult::Missing);
@@ -747,5 +754,42 @@ mod tests {
             assert!(seen.insert(reason), "duplicate reason: {reason}");
         }
         assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn load_path_reads_explicit_file_and_reports_missing_or_corrupt() {
+        let dir = temp_dir("load_path");
+        let net = crate::chainparams::Network::Regtest;
+        let explicit = dir.join("custom_mempool.dat");
+
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Missing
+        );
+
+        let entries = vec![super::SavedEntry {
+            transaction: legacy_tx(1, 50_000),
+            time: 1_700_000_000,
+            unbroadcast: true,
+        }];
+        let (encoded, _) = super::encode(net, &entries);
+        std::fs::write(&explicit, &encoded).unwrap();
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Loaded(entries.clone())
+        );
+
+        assert_eq!(
+            super::load_path(&explicit, crate::chainparams::Network::Mainnet).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::WrongNetwork)
+        );
+
+        std::fs::write(&explicit, b"not-a-mempool").unwrap();
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TooShort)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

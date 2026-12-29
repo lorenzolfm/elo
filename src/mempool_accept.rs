@@ -1477,6 +1477,29 @@ fn resolve<'a>(
     resolved
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImportOptions {
+    pub(crate) use_current_time: bool,
+    pub(crate) apply_unbroadcast_set: bool,
+    pub(crate) broadcast_transactions: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> ImportOptions {
+        ImportOptions {
+            use_current_time: true,
+            apply_unbroadcast_set: false,
+            broadcast_transactions: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportResult {
+    pub(crate) report: crate::mempool_persist::ReloadReport,
+    pub(crate) accepted_txids: Vec<crate::mempool::Hash>,
+}
+
 impl crate::mempool::Mempool {
     pub(crate) fn accept(
         &mut self,
@@ -1515,6 +1538,62 @@ impl crate::mempool::Mempool {
             return Err(Rule::MempoolFull.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn import(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        now: u64,
+        options: ImportOptions,
+    ) -> Result<ImportResult, crate::storage::StorageError> {
+        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
+        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
+        let mut report = crate::mempool_persist::ReloadReport::default();
+        let mut accepted_txids = Vec::new();
+        for saved in entries {
+            let entry_time = if options.use_current_time {
+                now
+            } else {
+                if saved.time < cutoff {
+                    report.expired += 1;
+                    continue;
+                }
+                saved.time
+            };
+            let txid = saved.transaction.txid();
+            match self.check_and_add(chain, saved.transaction, entry_time, now, Origin::Single) {
+                Ok(()) => {
+                    if options.apply_unbroadcast_set && saved.unbroadcast {
+                        self.mark_unbroadcast(txid);
+                    }
+                    accepted_txids.push(txid);
+                    report.loaded += 1;
+                }
+                Err(Error::Reject(_)) => {
+                    report.rejected += 1;
+                }
+                Err(Error::Fault(Fault::Mempool(_))) => {
+                    self.count_accept_error();
+                    report.errors += 1;
+                }
+                Err(Error::Fault(Fault::Storage(error))) => {
+                    return Err(error);
+                }
+            }
+        }
+        assert_eq!(
+            report.loaded + report.expired + report.rejected + report.errors,
+            total
+        );
+        assert_eq!(
+            u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+            report.loaded
+        );
+        Ok(ImportResult {
+            report,
+            accepted_txids,
+        })
     }
 
     pub(crate) fn reload<E>(

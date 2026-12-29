@@ -563,12 +563,12 @@ fn parse_tx_out_proof(
     })
 }
 
-struct SnapshotPathRequest {
+pub(super) struct SnapshotPathRequest {
     root: std::path::PathBuf,
     raw: String,
 }
 
-struct SnapshotPath(std::path::PathBuf);
+pub(super) struct SnapshotPath(std::path::PathBuf);
 
 impl SnapshotPath {
     fn resolve(root: &std::path::Path, raw: &str) -> Result<SnapshotPath, super::RpcError> {
@@ -676,17 +676,24 @@ impl SnapshotPath {
         Ok(SnapshotPath(resolved))
     }
 
-    fn into_path_buf(self) -> std::path::PathBuf {
+    pub(super) fn into_path_buf(self) -> std::path::PathBuf {
         self.0
     }
 }
 
-fn parse_snapshot_path_request(
+pub(super) fn parse_datadir_path_request(
     snapshot_dir: Option<&std::path::Path>,
     value: Option<&crate::json::Value>,
+    param_name: &str,
+    missing_datadir_message: &str,
 ) -> Result<SnapshotPathRequest, super::RpcError> {
     let raw = value
-        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: path"))?
+        .ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                format!("Missing parameter: {param_name}"),
+            )
+        })?
         .as_str()
         .ok_or_else(|| {
             super::RpcError::new(
@@ -697,37 +704,37 @@ fn parse_snapshot_path_request(
     if raw.is_empty() {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must not be empty",
+            format!("{param_name} must not be empty"),
         ));
     }
     if raw.contains('\0') {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must not contain NUL bytes",
+            format!("{param_name} must not contain NUL bytes"),
         ));
     }
     if raw.ends_with('/') {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must refer to a file, not a directory",
+            format!("{param_name} must refer to a file, not a directory"),
         ));
     }
     let Some(root) = snapshot_dir else {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "UTXO snapshot RPCs require --datadir",
+            missing_datadir_message,
         ));
     };
     if raw.split('/').any(|segment| segment == "..") {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must not contain '..' components",
+            format!("{param_name} must not contain '..' components"),
         ));
     }
     if raw.rsplit('/').next() == Some(".") {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must refer to a file",
+            format!("{param_name} must refer to a file"),
         ));
     }
     let raw_path = std::path::Path::new(raw);
@@ -737,7 +744,7 @@ fn parse_snapshot_path_request(
     ) {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            "path must refer to a file",
+            format!("{param_name} must refer to a file"),
         ));
     }
     Ok(SnapshotPathRequest {
@@ -746,7 +753,19 @@ fn parse_snapshot_path_request(
     })
 }
 
-async fn resolve_snapshot_request(
+fn parse_snapshot_path_request(
+    snapshot_dir: Option<&std::path::Path>,
+    value: Option<&crate::json::Value>,
+) -> Result<SnapshotPathRequest, super::RpcError> {
+    parse_datadir_path_request(
+        snapshot_dir,
+        value,
+        "path",
+        "UTXO snapshot RPCs require --datadir",
+    )
+}
+
+pub(super) async fn resolve_snapshot_request(
     parsed: Result<SnapshotPathRequest, super::RpcError>,
 ) -> Result<SnapshotPath, super::RpcError> {
     let request = parsed?;

@@ -875,14 +875,16 @@ progress continue. Send the request again later.
 | `Blockchain` | `getmempoolfeeratediagram` | Returns the cumulative weight and fee points of the mempool chunks in mining order. |
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
 | `Blockchain` | `getorphantxs ( verbosity )` | Returns transactions waiting in the orphanage for missing parents. |
-| `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
+| `Blockchain` | `getrawmempool ( verbose mempool_sequence )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
 | `Blockchain` | `gettxoutproof ["txid",...] ( "blockhash" )` | Returns a hex-encoded proof that "txid" was included in a block. Omitting blockhash requires --txindex. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
 | `Blockchain` | `getutreexoroots ( height )` | Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge. |
+| `Blockchain` | `importmempool "filepath" ( options )` | Imports a mempool file from inside --datadir into the live mempool. Requires --datadir. |
 | `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
+| `Blockchain` | `savemempool` | Dumps the mempool to disk under --datadir. Requires --datadir. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
@@ -1116,7 +1118,7 @@ has dust is allowed when a later transaction in the list spends the dust and pay
 both. Bitcoin Core refuses that parent with `min relay fee not met`. `sendrawtransaction` refuses it
 too.
 
-`getrawmempool` has no `mempool_sequence` parameter. `getmempoolancestors`, `getmempooldescendants`
+`getrawmempool` supports `mempool_sequence` when `verbose` is `false`, returning `{"txids": [...], "mempool_sequence": n}` so ZMQ `sequence` subscribers can reconcile snapshots; setting both `verbose` and `mempool_sequence` to `true` returns error `-8`. `savemempool` writes elo's checksummed `ELOMEMP1` `mempool.dat` under `--datadir` and returns `{"filename": "..."}`. `importmempool` loads an `ELOMEMP1` mempool file confined to `--datadir` with `use_current_time`, `apply_unbroadcast_set`, and `broadcast_transactions` options; it rejects `apply_fee_delta_priority: true` and unknown option keys with error `-8`. `getmempoolancestors`, `getmempooldescendants`
 and `getmempoolcluster` return error `-5` when the transaction is not in the mempool, and
 `getmempoolancestors` and `getmempooldescendants` omit the queried transaction itself.
 `getmempoolfeeratediagram` starts at `(0, 0)` with cumulative weight and fee in BTC.

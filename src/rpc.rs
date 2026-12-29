@@ -179,8 +179,10 @@ enum RpcMethod {
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
     GetUtreexoRoots,
+    ImportMempool,
     LoadTxOutSet,
     PruneBlockchain,
+    SaveMempool,
     VerifyTxOutProof,
     Help,
     Stop,
@@ -525,8 +527,10 @@ impl RpcMethod {
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
         RpcMethod::GetUtreexoRoots,
+        RpcMethod::ImportMempool,
         RpcMethod::LoadTxOutSet,
         RpcMethod::PruneBlockchain,
+        RpcMethod::SaveMempool,
         RpcMethod::VerifyTxOutProof,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
@@ -835,6 +839,8 @@ For verbose = true:
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
+            RpcMethod::ImportMempool => mempool::IMPORT_MEMPOOL_HELP,
+            RpcMethod::SaveMempool => mempool::SAVE_MEMPOOL_HELP,
             RpcMethod::DumpSwiftSyncHints => utxo::DUMP_SWIFT_SYNC_HINTS_HELP,
             RpcMethod::DumpTxOutSet => utxo::DUMP_TX_OUT_SET_HELP,
             RpcMethod::GetChainStates => utxo::GET_CHAIN_STATES_HELP,
@@ -2934,6 +2940,11 @@ impl Server {
             }
             RpcMethod::GetOrphanTxs => self.get_orphan_txs(params).await?,
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
+            RpcMethod::ImportMempool => self.import_mempool(params).await?,
+            RpcMethod::SaveMempool => {
+                require_no_params(params)?;
+                self.save_mempool().await?
+            }
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
             RpcMethod::GetTxOutProof => self.get_tx_out_proof(params).await?,
             RpcMethod::GetTxSpendingPrevout => self.get_tx_spending_prevout(params).await?,
