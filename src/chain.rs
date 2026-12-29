@@ -3819,6 +3819,37 @@ impl ChainInner {
         Some(height)
     }
 
+    fn lock_active_filter_store(
+        &self,
+        stop_height: usize,
+    ) -> Option<(
+        std::sync::MutexGuard<'_, crate::storage::HeaderStore>,
+        crate::storage::FilterReadEpoch,
+    )> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let store = lock_header_store(store);
+        let filter_height = self.active_filter_height(&store)?;
+        if stop_height > filter_height {
+            return None;
+        }
+        let epoch = store.filter_read_epoch();
+        Some((store, epoch))
+    }
+
+    fn filter_meta_read_plan(
+        &self,
+        store: &crate::storage::HeaderStore,
+        height: usize,
+    ) -> FilterMetaReadPlan {
+        FilterMetaReadPlan {
+            height,
+            expected_hash: self.header_at(height).hash(),
+            plan: store.filter_meta_read_plan(height),
+        }
+    }
+
     fn resolve_filter_range(
         &self,
         start_height: u32,
@@ -3863,17 +3894,9 @@ impl ChainInner {
         else {
             return Ok(None);
         };
-        let StoreState::Persistent(store) = &self.store else {
+        let Some((store, epoch)) = self.lock_active_filter_store(stop_height) else {
             return Ok(None);
         };
-        let store = lock_header_store(store);
-        let Some(filter_height) = self.active_filter_height(&store) else {
-            return Ok(None);
-        };
-        if stop_height > filter_height {
-            return Ok(None);
-        }
-        let epoch = store.filter_read_epoch();
         let count = (stop_height - start) + 1;
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfilters_count(count).is_ok());
@@ -3903,35 +3926,16 @@ impl ChainInner {
         else {
             return Ok(None);
         };
-        let StoreState::Persistent(store) = &self.store else {
+        let Some((store, epoch)) = self.lock_active_filter_store(stop_height) else {
             return Ok(None);
         };
-        let store = lock_header_store(store);
-        let Some(filter_height) = self.active_filter_height(&store) else {
-            return Ok(None);
-        };
-        if stop_height > filter_height {
-            return Ok(None);
-        }
-        let epoch = store.filter_read_epoch();
-        let prev_plan = (start > 0).then(|| {
-            let prev_height = start - 1;
-            FilterMetaReadPlan {
-                height: prev_height,
-                expected_hash: self.header_at(prev_height).hash(),
-                plan: store.filter_meta_read_plan(prev_height),
-            }
-        });
+        let prev_plan = (start > 0).then(|| self.filter_meta_read_plan(&store, start - 1));
         let count = (stop_height - start) + 1;
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfheaders_count(count).is_ok());
         let mut plans = Vec::with_capacity(count);
         for height in start..=stop_height {
-            plans.push(FilterMetaReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                plan: store.filter_meta_read_plan(height),
-            });
+            plans.push(self.filter_meta_read_plan(&store, height));
         }
         assert_eq!(plans.len(), count);
         Ok(Some(FilterHeadersReadPlan {
@@ -3949,15 +3953,7 @@ impl ChainInner {
         if stop_height > self.connected_height() {
             return None;
         }
-        let StoreState::Persistent(store) = &self.store else {
-            return None;
-        };
-        let store = lock_header_store(store);
-        let filter_height = self.active_filter_height(&store)?;
-        if stop_height > filter_height {
-            return None;
-        }
-        let epoch = store.filter_read_epoch();
+        let (store, epoch) = self.lock_active_filter_store(stop_height)?;
         let count = stop_height / crate::p2p_bounds::CFCHECKPT_INTERVAL;
         assert!(count * crate::p2p_bounds::CFCHECKPT_INTERVAL <= stop_height);
         assert!(
@@ -3971,11 +3967,7 @@ impl ChainInner {
         for index in 1..=count {
             let height = index * crate::p2p_bounds::CFCHECKPT_INTERVAL;
             assert!(height <= stop_height);
-            plans.push(FilterMetaReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                plan: store.filter_meta_read_plan(height),
-            });
+            plans.push(self.filter_meta_read_plan(&store, height));
         }
         assert_eq!(plans.len(), count);
         Some(FilterCheckpointsReadPlan { epoch, plans })
