@@ -47,7 +47,7 @@ On `git commit`, `.githooks/pre-commit` runs:
 7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/`, `ci/*.sh`, and `fuzz/*.sh` (with `--exclude=SC2329` for `fuzz/garimpo-job-run.sh`, matching `flake.nix`)
 8. `nix build --no-link .#elo-garimpo` for staged additions, copies, modifications, or renames to `ci.toml`, `garimpo.toml` or `fuzz/Cargo.toml` (skipped with a stderr warning if `nix` is not on `PATH`)
 
-Steps 7 and 8 read a temporary checkout of the Git index so partial commits check the staged contents.
+Steps 5 through 8 read a temporary checkout of the Git index so partial commits check the staged contents.
 
 ## Verification
 
