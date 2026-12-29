@@ -104,6 +104,13 @@ impl<'a> DecodedTransaction<'a> {
     }
 }
 
+pub(super) struct RawBlockScan<'a> {
+    pub(super) first: crate::transaction::IdentifiedRawTransaction<'a>,
+    pub(super) rest: Vec<crate::transaction::IdentifiedRawTransaction<'a>>,
+    pub(super) intra_block_spent: std::collections::HashSet<crate::transaction::OutPoint>,
+    pub(super) count: usize,
+}
+
 struct ScannedBlock<'a> {
     fields: Vec<(String, Value)>,
     first: DecodedTransaction<'a>,
@@ -426,10 +433,12 @@ fn scan_coinbase_span<'a>(
     Ok(span)
 }
 
-fn scan_block<'a>(
+pub(super) fn scan_raw_block<'a>(
     raw: &'a [u8],
     info: crate::chain::HeaderInfo,
-) -> Result<ScannedBlock<'a>, &'static str> {
+    max_tx_count: Option<usize>,
+    mut visit_span: impl FnMut(crate::transaction::RawTransactionSpan<'a>),
+) -> Result<RawBlockScan<'a>, &'static str> {
     let mut input = raw;
     let header = <crate::block::BlockHeader as crate::serialize::Decode>::decode(&mut input)
         .map_err(|_| "Block data could not be decoded")?;
@@ -444,19 +453,21 @@ fn scan_block<'a>(
         }
         return Err("Block data has no transactions");
     }
-    let mut size_without_witness = raw.len() - input.len();
-    let mut witness_bytes = 0_usize;
+    if let Some(max_tx_count) = max_tx_count
+        && count > max_tx_count
+    {
+        return Err("Block data has too many transactions");
+    }
     let capacity = count.min(
         input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
     );
     let first_span =
         crate::transaction::scan_raw(&mut input).map_err(|_| "Block data could not be decoded")?;
-    size_without_witness += first_span.size_without_witness();
-    witness_bytes += first_span.witness_bytes();
-    let first_identified = first_span.identify();
+    visit_span(first_span);
+    let first = first_span.identify();
     let mut rest = Vec::with_capacity(capacity.saturating_sub(1));
     let mut seen_txids = std::collections::HashSet::with_capacity(capacity);
-    seen_txids.insert(first_identified.txid());
+    seen_txids.insert(first.txid());
     let mut intra_block_spent = std::collections::HashSet::new();
     for _ in 1..count {
         let span = crate::transaction::scan_raw_with_inputs_and_outputs(
@@ -469,8 +480,7 @@ fn scan_block<'a>(
             |_| {},
         )
         .map_err(|_| "Block data could not be decoded")?;
-        size_without_witness += span.size_without_witness();
-        witness_bytes += span.witness_bytes();
+        visit_span(span);
         let identified = span.identify();
         seen_txids.insert(identified.txid());
         rest.push(identified);
@@ -479,26 +489,46 @@ fn scan_block<'a>(
         return Err("Block data could not be decoded");
     }
     assert_eq!(rest.len() + 1, count);
-    assert_eq!(size_without_witness + witness_bytes, raw.len());
-    assert!(size_without_witness > crate::block::BLOCK_HEADER_SIZE);
-    assert!(matches!(witness_bytes, 0 | 4..));
     if header.hash() != info.hash {
         return Err("Block data hash mismatch");
     }
-    let first = DecodedTransaction::from_identified(first_identified);
+    Ok(RawBlockScan {
+        first,
+        rest,
+        intra_block_spent,
+        count,
+    })
+}
+
+fn scan_block<'a>(
+    raw: &'a [u8],
+    info: crate::chain::HeaderInfo,
+) -> Result<ScannedBlock<'a>, &'static str> {
+    let mut size_without_witness = 0_usize;
+    let mut witness_bytes = 0_usize;
+    let scanned = scan_raw_block(raw, info, None, |span| {
+        size_without_witness += span.size_without_witness();
+        witness_bytes += span.witness_bytes();
+    })?;
+    size_without_witness +=
+        crate::block::BLOCK_HEADER_SIZE + crate::serialize::compact_size_length(scanned.count);
+    assert_eq!(size_without_witness + witness_bytes, raw.len());
+    assert!(size_without_witness > crate::block::BLOCK_HEADER_SIZE);
+    assert!(matches!(witness_bytes, 0 | 4..));
+    let first = DecodedTransaction::from_identified(scanned.first);
     let coinbase_in = first
         .hashed
         .transaction()
         .coinbase_input()
         .ok_or("Block data has no coinbase input")?;
-    check_tx_count(info.status, count)?;
+    check_tx_count(info.status, scanned.count)?;
     let sizes = super::BlockSizes::from_base_and_witness(size_without_witness, witness_bytes);
     let fields = super::block_summary_fields(info, sizes, first.hashed.transaction(), coinbase_in);
     Ok(ScannedBlock {
         fields,
         first,
-        rest,
-        intra_block_spent,
+        rest: scanned.rest,
+        intra_block_spent: scanned.intra_block_spent,
     })
 }
 
@@ -1332,6 +1362,19 @@ mod tests {
             }
             .transaction_json(target, TransactionSource::Explicit),
             Err("Block data has no transactions")
+        );
+
+        assert_eq!(
+            super::scan_raw_block(&empty_block, wrong_hash_info, None, |_| {}).err(),
+            Some("Block data hash mismatch")
+        );
+        let tx_count = super::scan_raw_block(&block.raw, block.info, None, |_| {})
+            .unwrap()
+            .count;
+        assert!(super::scan_raw_block(&block.raw, block.info, Some(tx_count), |_| {}).is_ok());
+        assert_eq!(
+            super::scan_raw_block(&block.raw, block.info, Some(tx_count - 1), |_| {}).err(),
+            Some("Block data has too many transactions")
         );
 
         let mut empty_with_trailing = empty_block;

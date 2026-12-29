@@ -670,66 +670,23 @@ fn scan_block_transactions<'a>(
     raw: &'a [u8],
     info: crate::chain::HeaderInfo,
 ) -> Result<ScannedBlockTransactions<'a>, &'static str> {
-    let mut input = raw;
-    let header = <crate::block::BlockHeader as crate::serialize::Decode>::decode(&mut input)
-        .map_err(|_| "Block data could not be decoded")?;
-    let count = crate::serialize::read_compact_size(&mut input)
-        .map_err(|_| "Block data could not be decoded")?;
-    if count == 0 {
-        if !input.is_empty() {
-            return Err("Block data could not be decoded");
-        }
-        if header.hash() != info.hash {
-            return Err("Block data hash mismatch");
-        }
-        return Err("Block data has no transactions");
-    }
-    if count > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX {
-        return Err("Block data has too many transactions");
-    }
-    let capacity = count.min(
-        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
-    );
-    let first_span =
-        crate::transaction::scan_raw(&mut input).map_err(|_| "Block data could not be decoded")?;
-    let first_identified = first_span.identify();
-    let mut rest = Vec::with_capacity(capacity.saturating_sub(1));
-    let mut seen_txids = std::collections::HashSet::with_capacity(capacity);
-    seen_txids.insert(first_identified.txid());
-    let mut intra_block_spent = std::collections::HashSet::new();
-    for _ in 1..count {
-        let span = crate::transaction::scan_raw_with_inputs_and_outputs(
-            &mut input,
-            |outpoint| {
-                if seen_txids.contains(&outpoint.txid) {
-                    intra_block_spent.insert(outpoint);
-                }
-            },
-            |_| {},
-        )
-        .map_err(|_| "Block data could not be decoded")?;
-        let identified = span.identify();
-        seen_txids.insert(identified.txid());
-        rest.push(identified);
-    }
-    if !input.is_empty() {
-        return Err("Block data could not be decoded");
-    }
-    assert_eq!(rest.len() + 1, count);
-    if header.hash() != info.hash {
-        return Err("Block data hash mismatch");
-    }
-    super::block_details::check_tx_count(info.status, count)?;
+    let scanned = super::block_details::scan_raw_block(
+        raw,
+        info,
+        Some(crate::block::BLOCK_TRANSACTIONS_COUNT_MAX),
+        |_| {},
+    )?;
+    super::block_details::check_tx_count(info.status, scanned.count)?;
 
-    let first = first_identified.decode();
-    assert_eq!(first.txid(), first_identified.txid());
+    let first = scanned.first.decode();
+    assert_eq!(first.txid(), scanned.first.txid());
     if first.transaction().coinbase_input().is_none() {
         return Err("Block data has no coinbase input");
     }
     Ok(ScannedBlockTransactions {
         first,
-        rest,
-        intra_block_spent,
+        rest: scanned.rest,
+        intra_block_spent: scanned.intra_block_spent,
     })
 }
 
@@ -1505,6 +1462,16 @@ mod tests {
         let header = network.genesis();
         let raw = build_raw_block(header, &[coinbase.clone(), tx]);
         let info = header_info(header, 1, header.time, 2);
+
+        let mut too_many_raw = header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(
+            &mut too_many_raw,
+            crate::block::BLOCK_TRANSACTIONS_COUNT_MAX + 1,
+        );
+        assert_eq!(
+            super::compute_block_stats(&too_many_raw, Vec::new(), info, network),
+            Err("Block data has too many transactions")
+        );
 
         assert_eq!(
             super::compute_block_stats(&raw, Vec::new(), info, network),
