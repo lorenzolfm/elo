@@ -1720,6 +1720,11 @@ const FORBIDDEN_METHOD_SUFFIX: &str = " not allowed\n";
 
 const FORBIDDEN_WHITELIST_DEFAULT_BODY: &str = "forbidden: user has no rpc-whitelist rule\n";
 
+const REST_DISABLED_BODY: &str = "REST interface is disabled; start elo with --rest to enable it\n";
+
+const _: () = assert!(!REST_DISABLED_BODY.is_empty());
+const _: () = assert!(REST_DISABLED_BODY.as_bytes()[REST_DISABLED_BODY.len() - 1] == b'\n');
+
 const _: () = assert!(!DENIAL_LOG_WINDOW.is_zero());
 const _: () = assert!(DENIED_METHOD_LENGTH_MAX > 0);
 const _: () = assert!(
@@ -1908,6 +1913,7 @@ impl Route<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteRejection {
     NotFound,
+    RestDisabled,
     MethodNotAllowed { allow: &'static str },
     Unauthorized,
 }
@@ -1916,6 +1922,10 @@ impl RouteRejection {
     fn into_response(self) -> crate::http::Response {
         match self {
             RouteRejection::NotFound => crate::http::Response::NotFound,
+            RouteRejection::RestDisabled => crate::http::Response::TextError {
+                status: crate::http::ErrorStatus::NotFound,
+                body: String::from(REST_DISABLED_BODY),
+            },
             RouteRejection::MethodNotAllowed { allow } => {
                 crate::http::Response::MethodNotAllowed { allow }
             }
@@ -2226,9 +2236,9 @@ impl Server {
                         on_denial(Denial::Auth { peer: head.peer })?;
                         rejection.into_response()
                     }
-                    RouteRejection::NotFound | RouteRejection::MethodNotAllowed { .. } => {
-                        rejection.into_response()
-                    }
+                    RouteRejection::NotFound
+                    | RouteRejection::RestDisabled
+                    | RouteRejection::MethodNotAllowed { .. } => rejection.into_response(),
                 };
                 Ok(crate::http::HeadDecision::Respond(response))
             }
@@ -2236,7 +2246,10 @@ impl Server {
     }
 
     fn route(&self, head: RouteHead<'_>) -> Result<Route<'_>, RouteRejection> {
-        if self.rest && head.target.starts_with(crate::rest::PREFIX) {
+        if head.target.starts_with(crate::rest::PREFIX) {
+            if !self.rest {
+                return Err(RouteRejection::RestDisabled);
+            }
             if head.method != "GET" {
                 return Err(RouteRejection::MethodNotAllowed { allow: "GET" });
             }
@@ -2345,7 +2358,11 @@ impl Server {
         };
 
         if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
-            return Ok(crate::http::Response::PayloadTooLarge.into());
+            return Ok(crate::http::Response::payload_too_large(format!(
+                "payload too large: request body exceeds {BODY_LENGTH_MAX} bytes (1 MiB); \
+                 only submitblock and generateblock allow up to {BLOCK_BODY_LENGTH_MAX} bytes\n"
+            ))
+            .into());
         }
 
         match &mut value {
@@ -2623,7 +2640,10 @@ impl Server {
     ) -> Result<crate::http::Response, E> {
         if items.len() > BATCH_REQUESTS_MAX {
             return Ok(legacy_error_response(
-                RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
+                RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("Too many requests in batch (maximum {BATCH_REQUESTS_MAX})"),
+                ),
                 crate::json::Value::Null,
             ));
         }
@@ -2642,7 +2662,10 @@ impl Server {
         let stop = std::cell::Cell::new(false);
         let Ok(batch) = self.collect_batch(parsed, response_bytes_max, &stop).await else {
             return Ok(legacy_error_response(
-                RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
+                RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("Batch response too large (maximum {response_bytes_max} bytes)"),
+                ),
                 crate::json::Value::Null,
             ));
         };
@@ -7125,12 +7148,37 @@ mod tests {
         let (chain, block_1) = chain_with_connected_block();
         let hash = crate::chain::hash_display(block_1.header.hash()).to_string();
         let closed = start_server(&chain, temp_cookie("rest-off")).unwrap();
+        let expected_rest_disabled = crate::http::Response::TextError {
+            status: crate::http::ErrorStatus::NotFound,
+            body: String::from(super::REST_DISABLED_BODY),
+        };
         for method in ["GET", "POST"] {
             assert_eq!(
                 block_on_answer(&closed, request(method, "/rest/chaininfo.json")),
-                crate::http::Response::NotFound
+                expected_rest_disabled
+            );
+            assert_eq!(
+                closed.check_head(
+                    crate::http::RequestHead {
+                        peer: "127.0.0.1:40000".parse().unwrap(),
+                        method,
+                        target: "/rest/chaininfo.json",
+                        authorization: None,
+                    },
+                    &|_| Ok::<(), std::convert::Infallible>(()),
+                ),
+                Ok(crate::http::HeadDecision::Respond(
+                    crate::http::Response::TextError {
+                        status: crate::http::ErrorStatus::NotFound,
+                        body: String::from(super::REST_DISABLED_BODY),
+                    }
+                ))
             );
         }
+        assert_eq!(
+            block_on_answer(&closed, request("GET", "/other")),
+            crate::http::Response::NotFound
+        );
 
         let server = start_server(&chain, temp_cookie("rest-on"))
             .unwrap()
@@ -8069,7 +8117,13 @@ mod tests {
                 );
                 assert_eq!(
                     field(field(&val, "error"), "message").as_str(),
-                    Some("Too many requests in batch")
+                    Some(
+                        format!(
+                            "Too many requests in batch (maximum {})",
+                            super::BATCH_REQUESTS_MAX
+                        )
+                        .as_str()
+                    )
                 );
             }
             other => panic!("unexpected: {other:?}"),
@@ -9694,7 +9748,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                exact_len - 1
+                            )
+                            .as_str()
+                        )
                     );
                     assert!(field(&parsed, "id").is_null());
                 }
@@ -9906,7 +9966,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                super::BATCH_RESPONSE_BYTES_MAX
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -13581,7 +13647,13 @@ mod tests {
                     let parsed = crate::json::parse(body.as_bytes()).unwrap();
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                expected_batch.len() - 1
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -13672,8 +13744,9 @@ mod tests {
                     .await,
                 crate::http::Response::JsonError {
                     status: crate::http::ErrorStatus::BadRequest,
-                    body: String::from(
-                        "{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Batch response too large\"},\"id\":null}\n"
+                    body: format!(
+                        "{{\"result\":null,\"error\":{{\"code\":-32600,\"message\":\"Batch response too large (maximum {} bytes)\"}},\"id\":null}}\n",
+                        max_limit_body.len() - 1
                     ),
                 }
             );
@@ -13957,7 +14030,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                baseline_body.len() - 1
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -14286,6 +14365,12 @@ mod tests {
             format!(r#"{head}{padding}"]}}"#)
         };
         let over = super::BODY_LENGTH_MAX + 1;
+        let expected_payload_too_large = crate::http::Response::payload_too_large(format!(
+            "payload too large: request body exceeds {} bytes (1 MiB); \
+             only submitblock and generateblock allow up to {} bytes\n",
+            super::BODY_LENGTH_MAX,
+            super::BLOCK_BODY_LENGTH_MAX
+        ));
         for method in ["submitblock", "generateblock"] {
             let body = request(method, over);
             assert_eq!(body.len(), over);
@@ -14293,13 +14378,13 @@ mod tests {
             assert!(has_field(&reply, "error"));
             assert_eq!(
                 post(&server, Some(&auth), &format!("[{body}]")),
-                crate::http::Response::PayloadTooLarge
+                expected_payload_too_large
             );
         }
         for method in ["getblockhash", "generatetoaddress", "unknown"] {
             assert_eq!(
                 post(&server, Some(&auth), &request(method, over)),
-                crate::http::Response::PayloadTooLarge
+                expected_payload_too_large
             );
             let reply = ok_json(post(
                 &server,

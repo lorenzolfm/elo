@@ -32,6 +32,10 @@ pub(crate) const FORBIDDEN_BODY_LENGTH_MAX: usize = 128;
 
 pub(crate) const FORBIDDEN_ALLOWIP_BODY: &str = "forbidden: client IP not allowed\n";
 
+pub(crate) const PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX: usize = 256;
+
+pub(crate) const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 1;
+
 const LISTEN_BACKLOG: u32 = 4;
 
 pub(crate) const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -58,6 +62,8 @@ const _: () = assert!(FORBIDDEN_BODY_LENGTH_MAX > 0);
 const _: () = assert!(!FORBIDDEN_ALLOWIP_BODY.is_empty());
 const _: () = assert!(FORBIDDEN_ALLOWIP_BODY.as_bytes()[FORBIDDEN_ALLOWIP_BODY.len() - 1] == b'\n');
 const _: () = assert!(FORBIDDEN_ALLOWIP_BODY.len() <= FORBIDDEN_BODY_LENGTH_MAX);
+const _: () = assert!(PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX > 0);
+const _: () = assert!(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowPolicy {
@@ -148,7 +154,7 @@ pub(crate) enum Response {
     MethodNotAllowed {
         allow: &'static str,
     },
-    PayloadTooLarge,
+    PayloadTooLarge(PayloadTooLargeBody),
     RequestHeaderFieldsTooLarge,
     NotImplemented,
     ServiceUnavailable,
@@ -203,6 +209,31 @@ impl ForbiddenBody {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PayloadTooLargeBody(std::borrow::Cow<'static, str>);
+
+impl PayloadTooLargeBody {
+    fn new(body: impl Into<std::borrow::Cow<'static, str>>) -> PayloadTooLargeBody {
+        let body = body.into();
+        Self::assert_valid(&body);
+        PayloadTooLargeBody(body)
+    }
+
+    fn assert_valid(body: &str) {
+        assert!(body.len() <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+        let Some(text) = body.strip_suffix('\n') else {
+            panic!("payload too large body ends with newline");
+        };
+        assert!(!text.is_empty());
+        assert!(!text.chars().any(char::is_control));
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        Self::assert_valid(&self.0);
+        self.0.as_bytes()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerDenial {
     Refused { peer: std::net::SocketAddr },
@@ -231,6 +262,7 @@ enum BodyError {
     Closed,
     Malformed,
     TooLarge,
+    TooManyChunks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -834,7 +866,12 @@ async fn exchange_once_async<'a, E>(
                             }
                         }
                         Err(BodyError::Malformed) => Response::BadRequest,
-                        Err(BodyError::TooLarge) => Response::PayloadTooLarge,
+                        Err(BodyError::TooLarge) => {
+                            Response::payload_too_large(payload_too_large_body(body_length_max))
+                        }
+                        Err(BodyError::TooManyChunks) => {
+                            Response::payload_too_large(too_many_chunks_body())
+                        }
                         Err(BodyError::Closed) => {
                             return Ok(Exchanged::Replied(Connection::Close));
                         }
@@ -1060,8 +1097,11 @@ async fn read_chunked_body(
         if length == 0 {
             break;
         }
-        if length > body_length_max - body.len() || chunks_count == CHUNKS_COUNT_MAX {
+        if length > body_length_max - body.len() {
             return Err(BodyError::TooLarge);
+        }
+        if chunks_count == CHUNKS_COUNT_MAX {
+            return Err(BodyError::TooManyChunks);
         }
         chunks_count += 1;
         reader.append(&mut body, length).await?;
@@ -1214,9 +1254,21 @@ fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
+fn payload_too_large_body(body_length_max: usize) -> String {
+    format!("payload too large: request body exceeds maximum size of {body_length_max} bytes\n")
+}
+
+fn too_many_chunks_body() -> String {
+    format!("payload too large: chunked request exceeds maximum of {CHUNKS_COUNT_MAX} chunks\n")
+}
+
 impl Response {
     pub(crate) fn forbidden(body: impl Into<std::borrow::Cow<'static, str>>) -> Response {
         Response::Forbidden(ForbiddenBody::new(body))
+    }
+
+    pub(crate) fn payload_too_large(body: impl Into<std::borrow::Cow<'static, str>>) -> Response {
+        Response::PayloadTooLarge(PayloadTooLargeBody::new(body))
     }
 
     fn is_error(&self) -> bool {
@@ -1297,10 +1349,10 @@ impl Response {
                     b"".as_slice(),
                 )
             }
-            Response::PayloadTooLarge => (
+            Response::PayloadTooLarge(body) => (
                 "413 Payload Too Large",
                 String::from("Content-Type: text/plain\r\n"),
-                b"payload too large\n".as_slice(),
+                body.as_bytes(),
             ),
             Response::RequestHeaderFieldsTooLarge => (
                 "431 Request Header Fields Too Large",
@@ -1314,7 +1366,9 @@ impl Response {
             ),
             Response::ServiceUnavailable => (
                 "503 Service Unavailable",
-                String::from("Content-Type: text/plain\r\n"),
+                format!(
+                    "Content-Type: text/plain\r\nRetry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n"
+                ),
                 b"too many connections\n".as_slice(),
             ),
             Response::JsonError { status, body } => (
@@ -1662,13 +1716,44 @@ mod tests {
                 let (body, _) = chunked_body(sent.as_bytes(), 0, 8).await;
                 assert!(expected(&body), "{sent:?}: {body:?}");
             }
+            let is_too_many_chunks = |result: &Result<Vec<u8>, super::BodyError>| {
+                matches!(result, Err(super::BodyError::TooManyChunks))
+            };
             for (count, expected) in [
                 (super::CHUNKS_COUNT_MAX, &is_ok as &dyn Fn(&_) -> bool),
-                (super::CHUNKS_COUNT_MAX + 1, &is_too_large),
+                (super::CHUNKS_COUNT_MAX + 1, &is_too_many_chunks),
             ] {
                 let (body, _) = chunked_body(chunks(count).as_bytes(), 0, usize::MAX).await;
                 assert!(expected(&body), "{count}");
             }
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let too_many_chunks_config = super::Config {
+                body_length_max: super::CHUNKS_COUNT_MAX + 1,
+                ..default_config()
+            };
+            let sent = format!(
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+                chunks(super::CHUNKS_COUNT_MAX + 1)
+            );
+            let received = exchange_with(
+                &listener,
+                too_many_chunks_config,
+                |_| super::Response::NoContent,
+                sent.as_bytes(),
+            )
+            .await;
+            let expected_chunks_body = format!(
+                "payload too large: chunked request exceeds maximum of {} chunks\n",
+                super::CHUNKS_COUNT_MAX
+            );
+            assert!(
+                received.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                "{received}"
+            );
+            assert!(
+                received.ends_with(&format!("\r\n\r\n{expected_chunks_body}")),
+                "{received}"
+            );
         });
     }
 
@@ -1801,11 +1886,12 @@ mod tests {
                  Connection: close\r\n\r\n",
             ),
             (
-                super::Response::PayloadTooLarge,
+                super::Response::payload_too_large(super::payload_too_large_body(1024)),
                 super::Connection::KeepAlive,
                 false,
                 "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\n\
-                 Content-Length: 18\r\nConnection: close\r\n\r\npayload too large\n",
+                 Content-Length: 67\r\nConnection: close\r\n\r\n\
+                 payload too large: request body exceeds maximum size of 1024 bytes\n",
             ),
             (
                 super::Response::RequestHeaderFieldsTooLarge,
@@ -1826,7 +1912,8 @@ mod tests {
                 super::Connection::KeepAlive,
                 false,
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\
-                 Content-Length: 21\r\nConnection: close\r\n\r\ntoo many connections\n",
+                 Retry-After: 1\r\nContent-Length: 21\r\nConnection: close\r\n\r\n\
+                 too many connections\n",
             ),
             (
                 super::Response::JsonError {
@@ -1902,6 +1989,31 @@ mod tests {
             super::Response::BadRequest.bytes(super::Connection::KeepAlive)
         });
         assert!(bad_keep_alive.is_err());
+        let exact_max = format!(
+            "{}\n",
+            "a".repeat(super::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX - 1)
+        );
+        assert_eq!(exact_max.len(), super::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+        let exact_response = super::Response::payload_too_large(exact_max.clone());
+        assert!(
+            String::from_utf8(exact_response.bytes(super::Connection::Close))
+                .unwrap()
+                .ends_with(&format!("\r\n\r\n{exact_max}"))
+        );
+        let over_max = format!("{}\n", "a".repeat(super::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX));
+        for invalid in [
+            "",
+            "\n",
+            "payload too large",
+            "bad\rbody\n",
+            "bad\nbody\n",
+            over_max.as_str(),
+        ] {
+            let built = std::panic::catch_unwind(|| {
+                super::Response::payload_too_large(String::from(invalid))
+            });
+            assert!(built.is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -2118,6 +2230,13 @@ mod tests {
         client.read_to_string(&mut received).await.unwrap();
         assert!(
             received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{received}"
+        );
+        assert!(
+            received.contains(&format!(
+                "Retry-After: {}\r\n",
+                super::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS
+            )),
             "{received}"
         );
         assert!(
@@ -2698,7 +2817,9 @@ mod tests {
                 "{too_large}"
             );
             assert!(
-                too_large.ends_with("\r\n\r\npayload too large\n"),
+                too_large.ends_with(
+                    "\r\n\r\npayload too large: request body exceeds maximum size of 8 bytes\n"
+                ),
                 "{too_large}"
             );
 
@@ -3665,11 +3786,11 @@ mod tests {
             for (sent, expected) in [
                 (
                     "POST / HTTP/1.1\r\nContent-Length: 524288\r\n\r\n",
-                    super::Response::PayloadTooLarge,
+                    super::Response::payload_too_large(super::payload_too_large_body(0)),
                 ),
                 (
                     "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n80000\r\n",
-                    super::Response::PayloadTooLarge,
+                    super::Response::payload_too_large(super::payload_too_large_body(0)),
                 ),
                 (
                     "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
