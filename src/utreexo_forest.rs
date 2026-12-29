@@ -221,7 +221,10 @@ pub(crate) fn block_forest_update(
         });
     }
 
-    let total_inputs: usize = transactions.rest.iter().map(|tx| tx.inputs().len()).sum();
+    let total_inputs: usize = transactions
+        .rest
+        .iter()
+        .fold(0usize, |acc, tx| acc.saturating_add(tx.inputs().len()));
     if total_inputs > crate::transaction::TX_INPUTS_COUNT_MAX {
         return Err(BlockUpdateError::TooManyInputs {
             count: total_inputs,
@@ -230,8 +233,7 @@ pub(crate) fn block_forest_update(
     }
     let total_outputs: usize = std::iter::once(&transactions.first)
         .chain(&transactions.rest)
-        .map(|tx| tx.outputs().len())
-        .sum();
+        .fold(0usize, |acc, tx| acc.saturating_add(tx.outputs().len()));
     if total_outputs > crate::transaction::TX_OUTPUTS_COUNT_MAX {
         return Err(BlockUpdateError::TooManyOutputs {
             count: total_outputs,
@@ -241,6 +243,7 @@ pub(crate) fn block_forest_update(
 
     let spends = crate::undo::BlockSpends::from_block(height, block)?;
     let decoded_undo = crate::undo::decode_undo(&spends, undo)?;
+    assert_eq!(decoded_undo.block_hash(), block_hash);
 
     let mut overwritten_keys =
         std::collections::HashSet::with_capacity(decoded_undo.overwritten.len());
@@ -376,6 +379,9 @@ pub(crate) fn block_forest_update(
         adds.push(leaf_hash);
     }
     assert_eq!(adds.len(), expected_adds_len);
+    assert!(deletions.len() <= total_inputs);
+    assert!(deletions.len() <= crate::utreexo::PROOF_TARGETS_MAX);
+    assert!(adds.len() <= total_outputs);
 
     Ok(BlockForestUpdate {
         block_hash,
@@ -1462,7 +1468,7 @@ pub(crate) mod fuzz {
         assert_eq!(assembled, *block_proof);
     }
 
-    const FUZZ_GRID_CAPACITY: u64 = 256;
+    const FUZZ_GRID_CAPACITY: u64 = 4096;
 
     const FUZZ_GRID_CONFIG: crate::utreexo::GridForestConfig = crate::utreexo::GridForestConfig {
         slots_per_chunk: 4,
@@ -4350,5 +4356,30 @@ mod tests {
         assert_eq!(gf.roots().unwrap(), live.roots());
         assert_eq!(gf.num_leaves(), 1);
         assert_eq!(gf.live_leaves_count(), 1);
+    }
+
+    #[test]
+    fn fuzz_utreexo_forest_handles_max_leaf_48_step_input_without_no_space() {
+        let mut data = Vec::with_capacity(2048);
+        data.push(0);
+        data.push(2);
+        data.extend_from_slice(&[0, 1, 2]);
+        data.push(0);
+        data.extend_from_slice(&1u32.to_le_bytes());
+        for step in 2u32..=48 {
+            data.push(0);
+            data.push(2);
+            data.extend_from_slice(&[0, 1, 2]);
+            data.push(3);
+            for _ in 0..3 {
+                data.push(0);
+                data.push(0);
+                data.push(0);
+                data.push(2);
+                data.extend_from_slice(&[0, 1, 2]);
+            }
+            data.extend_from_slice(&step.to_le_bytes());
+        }
+        super::fuzz::utreexo_forest(&data);
     }
 }
