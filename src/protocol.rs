@@ -2177,11 +2177,16 @@ pub(crate) fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
     bitmap
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactScriptBytes(Vec<u8>);
 
-#[cfg(any(test, fuzzing))]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof encoding in follow-up slices of #123"
+    )
+)]
 impl CompactScriptBytes {
     pub(crate) fn new(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         if script.len() > crate::script::SCRIPT_SIZE_MAX {
@@ -2199,7 +2204,6 @@ impl CompactScriptBytes {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompactScriptPubKey {
     Other(CompactScriptBytes),
@@ -2209,7 +2213,13 @@ pub(crate) enum CompactScriptPubKey {
     WitnessV0ScriptHash,
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof encoding in follow-up slices of #123"
+    )
+)]
 impl CompactScriptPubKey {
     pub(crate) fn other(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         CompactScriptBytes::new(script).map(Self::Other)
@@ -2276,7 +2286,6 @@ impl CompactScriptPubKey {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactLeafData {
     header_code: u32,
@@ -2284,7 +2293,13 @@ pub(crate) struct CompactLeafData {
     script_pubkey: CompactScriptPubKey,
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof encoding in follow-up slices of #123"
+    )
+)]
 impl CompactLeafData {
     pub(crate) fn new(
         height: u32,
@@ -2532,7 +2547,13 @@ fn read_limited_bitmap(
     Ok(bytes.to_vec())
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof encoding in follow-up slices of #123"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UtreexoProofError {
     Payload(crate::serialize::Error),
@@ -2546,7 +2567,6 @@ pub(crate) enum UtreexoProofError {
     TrailingBytes(usize),
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for UtreexoProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2579,7 +2599,6 @@ impl std::fmt::Display for UtreexoProofError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for UtreexoProofError {}
 
 #[cfg(any(test, fuzzing))]

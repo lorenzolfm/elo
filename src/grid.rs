@@ -17,34 +17,27 @@ const DIGEST_SIZE: usize = 32;
 
 const BLOCK_MAGIC: [u8; 4] = *b"ELOB";
 
-#[cfg(any(test, fuzzing))]
 const GRID_SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOG";
 
 const FORMAT_VERSION: u32 = 1;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_SLOTS_COUNT: usize = 2;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_MIRRORS_COUNT: usize = 2;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_COPIES_COUNT: usize = 4;
 
 const GRID_DATA_START_SECTOR: u64 = BLOCK_SECTORS as u64;
 
 pub(crate) const BLOCK_POINTER_SIZE: usize = 8 + DIGEST_SIZE;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_FIXED_SIZE: usize = 80;
 
 pub(crate) const FREE_SET_POINTERS_MAX: usize = 64;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_USED_SIZE: usize =
     SUPERBLOCK_FIXED_SIZE + FREE_SET_POINTERS_MAX * BLOCK_POINTER_SIZE;
 
-#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_BODY_SIZE: usize = crate::storage::SECTOR_SIZE - DIGEST_SIZE;
 
 const FREE_SET_CHUNK_HEADER_SIZE: usize = 24;
@@ -72,13 +65,9 @@ const _: () =
 const _: () = assert!(BLOCK_SIZE.is_power_of_two());
 const _: () = assert!(BLOCK_HEADER_SIZE < BLOCK_SIZE);
 const _: () = assert!(BLOCK_HEADER_SIZE + BLOCK_PAYLOAD_MAX == BLOCK_SIZE);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_COPIES_COUNT == SUPERBLOCK_SLOTS_COUNT * SUPERBLOCK_MIRRORS_COUNT);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_COPIES_COUNT as u64 <= GRID_DATA_START_SECTOR);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_USED_SIZE == 2640);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 const _: () = assert!(FREE_SET_CHUNK_HEADER_SIZE + FREE_SET_CHUNK_BYTES_MAX == BLOCK_PAYLOAD_MAX);
 const _: () = assert!(GRID_BLOCKS_MIN >= 3);
@@ -199,7 +188,6 @@ pub(crate) struct BlockHeader {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridCorruptReason {
-    #[cfg(any(test, fuzzing))]
     Superblock,
     CapacityMismatch,
     AddressOutOfBounds,
@@ -215,7 +203,6 @@ pub(crate) enum GridCorruptReason {
 impl std::fmt::Display for GridCorruptReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(any(test, fuzzing))]
             GridCorruptReason::Superblock => write!(f, "no valid grid superblock copy"),
             GridCorruptReason::CapacityMismatch => {
                 write!(f, "grid capacity does not match superblock")
@@ -318,7 +305,6 @@ fn read_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     out
 }
 
-#[cfg(any(test, fuzzing))]
 fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
@@ -438,7 +424,6 @@ fn verify_block_bytes(
     })
 }
 
-#[cfg(any(test, fuzzing))]
 pub(crate) fn verify_block_sectors(
     block: &crate::storage::AlignedSectorBuf,
     expected_pointer: BlockPointer,
@@ -464,7 +449,6 @@ fn verified_user_payload(
     Ok(block_payload_slice(block, payload_len))
 }
 
-#[cfg(any(test, fuzzing))]
 fn extract_block_payload(block: &crate::storage::AlignedSectorBuf, payload_len: usize) -> Vec<u8> {
     block_payload_slice(block.as_bytes(), payload_len).to_vec()
 }
@@ -883,20 +867,17 @@ impl FreeSet {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GridSuperblock {
     sequence: u64,
     checkpoint: GridCheckpoint,
 }
 
-#[cfg(any(test, fuzzing))]
 fn superblock_slot_for_sequence(sequence: u64) -> usize {
     assert!(sequence >= 1);
     (sequence % SUPERBLOCK_SLOTS_COUNT as u64) as usize
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate::storage::Sector {
     assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
     assert!(superblock.sequence >= 1);
@@ -927,7 +908,6 @@ fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate
     sector
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_grid_superblock(
     expected_copy_index: u32,
     sector: &crate::storage::Sector,
@@ -970,7 +950,6 @@ fn decode_grid_superblock(
     })
 }
 
-#[cfg(any(test, fuzzing))]
 fn write_grid_superblock_copy<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
@@ -983,7 +962,6 @@ fn write_grid_superblock_copy<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(any(test, fuzzing))]
 fn write_grid_superblock_slot<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
@@ -997,7 +975,6 @@ fn write_grid_superblock_slot<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(any(test, fuzzing))]
 fn read_grid_superblock_copy<S: crate::storage::Storage>(
     storage: &S,
     file: crate::storage::FileId,
@@ -1100,7 +1077,6 @@ fn read_block_run_with_storage<S: crate::storage::Storage + ?Sized>(
         .collect()
 }
 
-#[cfg(any(test, fuzzing))]
 fn read_block_with_storage<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     file: crate::storage::FileId,
@@ -1138,7 +1114,6 @@ fn read_user_block_with_storage<S: crate::storage::Storage + ?Sized>(
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn read_block_sectors<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     file: crate::storage::FileId,
@@ -1362,7 +1337,6 @@ fn write_free_set<S: crate::storage::Storage + ?Sized>(
 
 #[derive(Clone, Debug)]
 struct GridInner {
-    #[cfg(any(test, fuzzing))]
     sequence: u64,
     user_root: Option<BlockPointer>,
     free_set: FreeSet,
@@ -1476,14 +1450,12 @@ impl GridInner {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 enum GridState {
     Ready(GridInner),
     NeedsRecovery,
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Debug)]
 pub(crate) struct Grid<S: crate::storage::Storage> {
     storage: S,
@@ -1492,7 +1464,13 @@ pub(crate) struct Grid<S: crate::storage::Storage> {
     state: GridState,
 }
 
-#[cfg(any(test, fuzzing))]
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge forest storage in follow-up slices of #123"
+    )
+)]
 impl<S: crate::storage::Storage> Grid<S> {
     pub(crate) fn open(
         mut storage: S,
@@ -1754,6 +1732,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn read_user_block(
         &self,
         pointer: BlockPointer,
@@ -1761,6 +1740,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         read_user_block_with_storage(&self.storage, self.file, self.block_count_max, pointer)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn verify_block(
         &self,
         pointer: BlockPointer,
@@ -2121,7 +2101,6 @@ impl ExternalGrid {
             file,
             block_count_max,
             inner: GridInner {
-                #[cfg(any(test, fuzzing))]
                 sequence: 0,
                 user_root: None,
                 free_set: FreeSet::new(block_count_max),
@@ -2193,7 +2172,6 @@ impl ExternalGrid {
             file,
             block_count_max,
             inner: GridInner {
-                #[cfg(any(test, fuzzing))]
                 sequence: 0,
                 user_root: checkpoint.user_root,
                 free_set,

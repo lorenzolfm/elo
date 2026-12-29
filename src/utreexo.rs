@@ -124,6 +124,13 @@ const SHA512_K: [u64; SHA512_ROUNDS] = [
     0x6c44_198c_4a47_5817,
 ];
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof and TTL codecs in follow-up slices of #123"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     UnsortedOrDuplicateTarget,
@@ -599,6 +606,13 @@ fn walk_proof_tree<V: ProofTreeVisitor>(
     Ok(())
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof handling in follow-up slices of #123"
+    )
+)]
 pub(crate) fn expected_proof_hashes(
     num_leaves: u64,
     sorted_targets: &[u64],
@@ -647,6 +661,13 @@ pub(crate) struct Proof {
     hashes: Vec<Hash>,
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof encoding in follow-up slices of #123"
+    )
+)]
 impl Proof {
     pub(crate) fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
         if targets.len() > PROOF_TARGETS_MAX {
@@ -1023,6 +1044,13 @@ pub(crate) struct ForestUndo {
     slot_changes: Vec<SlotChange>,
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge undo inspection in follow-up slices of #123"
+    )
+)]
 impl ForestUndo {
     pub(crate) fn prev_num_leaves(&self) -> u64 {
         self.prev_num_leaves
@@ -1676,7 +1704,7 @@ pub(crate) enum LeafTtl {
     not(test),
     expect(
         dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
+        reason = "wired to bridge TTL segments in follow-up slices of #123"
     )
 )]
 impl LeafTtl {
@@ -1708,6 +1736,13 @@ impl LeafTtl {
     }
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge TTL segments in follow-up slices of #123"
+    )
+)]
 fn validate_ttl_for_height(create_height: u32, ttl: LeafTtl) -> Result<(), Error> {
     if let LeafTtl::SpentAfter(delta) = ttl
         && create_height.checked_add(delta.get()).is_none()
@@ -1720,12 +1755,26 @@ fn validate_ttl_for_height(create_height: u32, ttl: LeafTtl) -> Result<(), Error
     Ok(())
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge TTL segments in follow-up slices of #123"
+    )
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockTtlRecord {
     height: u32,
     ttls: Vec<LeafTtl>,
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge TTL segments in follow-up slices of #123"
+    )
+)]
 impl BlockTtlRecord {
     pub(crate) fn new(height: u32, ttls: Vec<LeafTtl>) -> Result<Self, Error> {
         if ttls.len() > BLOCK_TTLS_MAX {
@@ -1798,135 +1847,99 @@ impl BlockTtlRecord {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 const GRID_MANIFEST_MAGIC: [u8; 4] = *b"ELOU";
-#[cfg(any(test, fuzzing))]
 const GRID_FOREST_FORMAT_VERSION: u32 = 1;
-#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_MAGIC: [u8; 4] = *b"ELFC";
-#[cfg(any(test, fuzzing))]
 const FOREST_PTR_NODE_MAGIC: [u8; 4] = *b"ELFP";
-#[cfg(any(test, fuzzing))]
 const UNDO_INLINE_MAGIC: [u8; 4] = *b"ELUI";
-#[cfg(any(test, fuzzing))]
 const UNDO_INDIRECT_ROOT_MAGIC: [u8; 4] = *b"ELUR";
-#[cfg(test)]
 const UNDO_INDIRECT_CHUNK_MAGIC: [u8; 4] = *b"ELUC";
-#[cfg(any(test, fuzzing))]
 const LSM_DATA_MAGIC: [u8; 4] = *b"ELLD";
-#[cfg(any(test, fuzzing))]
 const LSM_INDEX_MAGIC: [u8; 4] = *b"ELLI";
 
-#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_HEADER_SIZE: usize = 16;
-#[cfg(any(test, fuzzing))]
 pub(crate) const FOREST_SLOTS_PER_CHUNK_MAX: usize = 2032;
-#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_BITMAP_MAX: usize = 254;
 
-#[cfg(any(test, fuzzing))]
 const PTR_NODE_HEADER_SIZE: usize = 16;
-#[cfg(any(test, fuzzing))]
 const GRID_BLOCK_POINTER_SIZE: usize = 40;
-#[cfg(any(test, fuzzing))]
 pub(crate) const PTR_NODE_FANOUT_MAX: usize = 1024;
-#[cfg(test)]
 const PTR_TREE_HEIGHT_MAX: u8 = 64;
 
-#[cfg(any(test, fuzzing))]
-const UNDO_NODE_HEADER_SIZE: usize = 56;
-#[cfg(any(test, fuzzing))]
+pub(crate) const UNDO_HISTORY_MAX: usize = 288;
+const UNDO_NODE_HEADER_SIZE: usize = 16;
 const UNDO_CHUNK_HEADER_SIZE: usize = 16;
-#[cfg(any(test, fuzzing))]
-const UNDO_BLOB_INLINE_MAX: usize = 65_416;
-#[cfg(any(test, fuzzing))]
+const UNDO_BLOB_INLINE_MAX: usize = 65_456;
 const UNDO_BLOB_CHUNK_MAX: usize = 65_456;
-#[cfg(any(test, fuzzing))]
-const UNDO_BLOB_INDIRECT_CHUNKS_MAX: usize = 1635;
-#[cfg(any(test, fuzzing))]
-const UNDO_BLOB_BYTES_MAX: usize = 107_020_560;
-#[cfg(any(test, fuzzing))]
+const UNDO_BLOB_INDIRECT_CHUNKS_MAX: usize = 1636;
+const UNDO_BLOB_BYTES_MAX: usize = 107_086_016;
 const UNDO_SLOT_CHANGES_MAX: usize = 1_048_576;
 
-#[cfg(any(test, fuzzing))]
+const MANIFEST_FIXED_SIZE: usize = 56;
+
 const LSM_LEVELS_MAX: usize = 8;
-#[cfg(test)]
 const LSM_LEVEL_RATIO: usize = 4;
-#[cfg(any(test, fuzzing))]
 const LSM_DATA_HEADER_SIZE: usize = 16;
-#[cfg(any(test, fuzzing))]
 const LSM_DATA_ENTRY_SIZE: usize = 41;
-#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_DATA_ENTRIES_MAX: usize = 1596;
-#[cfg(any(test, fuzzing))]
 const LSM_INDEX_HEADER_SIZE: usize = 16;
-#[cfg(any(test, fuzzing))]
 const LSM_INDEX_ENTRY_SIZE: usize = 72;
-#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_INDEX_FANOUT_MAX: usize = 909;
-#[cfg(test)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge consumer in follow-up slices of #123"
+    )
+)]
 pub(crate) const LSM_L0_ENTRIES_DEFAULT: usize = 1024;
-#[cfg(any(test, fuzzing))]
 const LSM_L0_ENTRIES_MAX_LIMIT: usize = 1_048_576;
-#[cfg(any(test, fuzzing))]
 const LSM_TREE_HEIGHT_MAX: u8 = 8;
 
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(u32::BITS <= usize::BITS);
-#[cfg(any(test, fuzzing))]
+const _: () = assert!(UNDO_HISTORY_MAX >= 288);
 const _: () = assert!(FOREST_SLOTS_PER_CHUNK_MAX.is_multiple_of(8));
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(FOREST_CHUNK_BITMAP_MAX * 8 == FOREST_SLOTS_PER_CHUNK_MAX);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     FOREST_CHUNK_HEADER_SIZE + FOREST_CHUNK_BITMAP_MAX + FOREST_SLOTS_PER_CHUNK_MAX * 32
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     PTR_NODE_HEADER_SIZE + PTR_NODE_FANOUT_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
-#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INLINE_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
-#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_CHUNK_HEADER_SIZE + UNDO_BLOB_CHUNK_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INDIRECT_CHUNKS_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_INDIRECT_CHUNKS_MAX * UNDO_BLOB_CHUNK_MAX == UNDO_BLOB_BYTES_MAX);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_BYTES_MAX <= u32::MAX as usize);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_DATA_HEADER_SIZE + LSM_DATA_ENTRIES_MAX * LSM_DATA_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(LSM_INDEX_ENTRY_SIZE == 32 + GRID_BLOCK_POINTER_SIZE);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_INDEX_HEADER_SIZE + LSM_INDEX_FANOUT_MAX * LSM_INDEX_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
-    104 + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE + LSM_LEVELS_MAX * 114
+    MANIFEST_FIXED_SIZE
+        + UNDO_HISTORY_MAX * GRID_BLOCK_POINTER_SIZE
+        + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE
+        + LSM_LEVELS_MAX * 114
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
 
-#[cfg(test)]
 fn usize_to_u64(value: usize) -> u64 {
     const { assert!(usize::BITS <= u64::BITS) };
     value as u64
 }
 
-#[cfg(any(test, fuzzing))]
 fn u32_to_usize(value: u32) -> usize {
     const { assert!(u32::BITS <= usize::BITS) };
     value as usize
@@ -1939,12 +1952,10 @@ fn row_count_for_leaves(num_leaves: u64) -> u8 {
     row_count
 }
 
-#[cfg(test)]
 fn coord_to_stable_pos(row: u8, col: u64) -> u64 {
     row_col_to_pos(row, col, FOREST_ROWS_MAX)
 }
 
-#[cfg(any(test, fuzzing))]
 fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     if stable_pos >= max_position_count(FOREST_ROWS_MAX) {
         return None;
@@ -1954,7 +1965,6 @@ fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     Some((row, col))
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestCorruptReason {
     Manifest,
@@ -1964,61 +1974,42 @@ pub(crate) enum GridForestCorruptReason {
     UndoRecord,
     LsmDataBlock,
     LsmIndexBlock,
-    #[cfg(test)]
     InvariantViolation,
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestError {
-    #[cfg(test)]
     Utreexo(Error),
-    #[cfg(test)]
     Grid(crate::grid::GridError),
-    #[cfg(test)]
     Write(crate::grid::GridWriteError),
-    #[cfg(test)]
     Checkpoint(crate::grid::GridCheckpointError),
     Corrupt(GridForestCorruptReason),
-    #[cfg(test)]
-    HeightMismatch {
-        expected: u32,
-        got: u32,
-    },
-    #[cfg(test)]
+    HeightMismatch { expected: u32, got: u32 },
     HeightOverflow,
-    #[cfg(test)]
     DuplicateLeafHash,
-    #[cfg(test)]
+    MissingLeaf(Hash),
+    BlockUpdate(crate::utreexo_forest::BlockUpdateError),
+    Bridge(crate::utreexo_bridge::BridgeError),
     NoBlockToRollback,
-    UndoTooLarge {
-        size: usize,
-        max: usize,
-    },
+    UndoTooLarge { size: usize, max: usize },
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GridForestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(test)]
             GridForestError::Utreexo(error) => write!(f, "{error}"),
-            #[cfg(test)]
             GridForestError::Grid(error) => write!(f, "{error}"),
-            #[cfg(test)]
             GridForestError::Write(error) => write!(f, "{error}"),
-            #[cfg(test)]
             GridForestError::Checkpoint(error) => write!(f, "{error}"),
             GridForestError::Corrupt(reason) => write!(f, "corrupt utreexo grid: {reason:?}"),
-            #[cfg(test)]
             GridForestError::HeightMismatch { expected, got } => {
                 write!(f, "expected block height {expected}, got {got}")
             }
-            #[cfg(test)]
             GridForestError::HeightOverflow => write!(f, "block height exceeds u32::MAX"),
-            #[cfg(test)]
             GridForestError::DuplicateLeafHash => write!(f, "leaf hash is already live in forest"),
-            #[cfg(test)]
+            GridForestError::MissingLeaf(_) => write!(f, "leaf hash is not live in the forest"),
+            GridForestError::BlockUpdate(error) => write!(f, "{error}"),
+            GridForestError::Bridge(error) => write!(f, "{error}"),
             GridForestError::NoBlockToRollback => write!(f, "no block available to roll back"),
             GridForestError::UndoTooLarge { size, max } => {
                 write!(f, "encoded forest undo size {size} exceeds {max}")
@@ -2027,38 +2018,44 @@ impl std::fmt::Display for GridForestError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for GridForestError {}
 
-#[cfg(test)]
 impl From<Error> for GridForestError {
     fn from(error: Error) -> GridForestError {
         GridForestError::Utreexo(error)
     }
 }
 
-#[cfg(test)]
 impl From<crate::grid::GridError> for GridForestError {
     fn from(error: crate::grid::GridError) -> GridForestError {
         GridForestError::Grid(error)
     }
 }
 
-#[cfg(test)]
 impl From<crate::grid::GridWriteError> for GridForestError {
     fn from(error: crate::grid::GridWriteError) -> GridForestError {
         GridForestError::Write(error)
     }
 }
 
-#[cfg(test)]
 impl From<crate::grid::GridCheckpointError> for GridForestError {
     fn from(error: crate::grid::GridCheckpointError) -> GridForestError {
         GridForestError::Checkpoint(error)
     }
 }
 
-#[cfg(any(test, fuzzing))]
+impl From<crate::utreexo_forest::BlockUpdateError> for GridForestError {
+    fn from(error: crate::utreexo_forest::BlockUpdateError) -> GridForestError {
+        GridForestError::BlockUpdate(error)
+    }
+}
+
+impl From<crate::utreexo_bridge::BridgeError> for GridForestError {
+    fn from(error: crate::utreexo_bridge::BridgeError) -> GridForestError {
+        GridForestError::Bridge(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GridForestConfig {
     pub(crate) slots_per_chunk: usize,
@@ -2068,9 +2065,14 @@ pub(crate) struct GridForestConfig {
     pub(crate) lsm_l0_entries_max: usize,
 }
 
-#[cfg(any(test, fuzzing))]
 impl GridForestConfig {
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge consumer in follow-up slices of #123"
+        )
+    )]
     pub(crate) const DEFAULT: GridForestConfig = GridForestConfig {
         slots_per_chunk: FOREST_SLOTS_PER_CHUNK_MAX,
         ptr_fanout: PTR_NODE_FANOUT_MAX,
@@ -2092,7 +2094,6 @@ impl GridForestConfig {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn take_bytes<'a, const N: usize>(
     input: &mut &'a [u8],
     reason: GridForestCorruptReason,
@@ -2104,7 +2105,6 @@ fn take_bytes<'a, const N: usize>(
     Ok(head)
 }
 
-#[cfg(any(test, fuzzing))]
 fn take_slice<'a>(
     input: &mut &'a [u8],
     len: usize,
@@ -2117,13 +2117,11 @@ fn take_slice<'a>(
     Ok(head)
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_block_pointer(out: &mut Vec<u8>, pointer: crate::grid::BlockPointer) {
     out.extend_from_slice(&pointer.address.get().to_le_bytes());
     out.extend_from_slice(&pointer.checksum);
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_block_pointer(
     input: &mut &[u8],
     reason: GridForestCorruptReason,
@@ -2136,34 +2134,6 @@ fn decode_block_pointer(
     Ok(crate::grid::BlockPointer { address, checksum })
 }
 
-#[cfg(any(test, fuzzing))]
-fn encode_opt_block_pointer(out: &mut Vec<u8>, pointer: Option<crate::grid::BlockPointer>) {
-    match pointer {
-        Some(ptr) => encode_block_pointer(out, ptr),
-        None => out.extend_from_slice(&[0u8; GRID_BLOCK_POINTER_SIZE]),
-    }
-}
-
-#[cfg(any(test, fuzzing))]
-fn decode_opt_block_pointer(
-    input: &mut &[u8],
-    reason: GridForestCorruptReason,
-) -> Result<Option<crate::grid::BlockPointer>, GridForestError> {
-    let raw_address = u64::from_le_bytes(*take_bytes::<8>(input, reason)?);
-    let checksum = *take_bytes::<32>(input, reason)?;
-    if raw_address == 0 {
-        if checksum != [0u8; 32] {
-            return Err(GridForestError::Corrupt(reason));
-        }
-        return Ok(None);
-    }
-    let Some(address) = crate::grid::BlockAddress::new(raw_address) else {
-        return Err(GridForestError::Corrupt(reason));
-    };
-    Ok(Some(crate::grid::BlockPointer { address, checksum }))
-}
-
-#[cfg(any(test, fuzzing))]
 fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     let Ok(roots_len) = u8::try_from(undo.post_roots.len()) else {
         return Err(GridForestError::Corrupt(
@@ -2206,7 +2176,6 @@ fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     let reason = GridForestCorruptReason::UndoRecord;
     let mut input = bytes;
@@ -2276,7 +2245,6 @@ fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     })
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_hash_chunk(
     row: u8,
     chunk_index: u64,
@@ -2313,7 +2281,6 @@ fn encode_hash_chunk(
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_hash_chunk(
     bytes: &[u8],
     expected_row: u8,
@@ -2366,7 +2333,6 @@ fn decode_hash_chunk(
     Ok(slots)
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_pointer_node(
     magic: [u8; 4],
     height: u8,
@@ -2398,7 +2364,6 @@ fn encode_pointer_node(
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_pointer_node(
     bytes: &[u8],
     expected_magic: [u8; 4],
@@ -2433,7 +2398,6 @@ fn decode_pointer_node(
     Ok(children)
 }
 
-#[cfg(test)]
 fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     assert!(leaf_count >= 1);
     assert!(fanout >= 2);
@@ -2449,7 +2413,6 @@ fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     height
 }
 
-#[cfg(test)]
 fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     let mut result: u128 = 1;
     let base = u128::from(usize_to_u64(fanout));
@@ -2459,7 +2422,6 @@ fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     result
 }
 
-#[cfg(test)]
 fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: usize) -> usize {
     assert!(height >= 1);
     let fanout_u128 = u128::from(usize_to_u64(fanout));
@@ -2475,7 +2437,6 @@ fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: 
     usize::try_from(capped).unwrap_or(fanout)
 }
 
-#[cfg(test)]
 fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) -> usize {
     let spc_u64 = usize_to_u64(slots_per_chunk);
     let start = chunk_index.saturating_mul(spc_u64);
@@ -2485,7 +2446,6 @@ fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) ->
     usize::try_from(count).unwrap_or(slots_per_chunk)
 }
 
-#[cfg(test)]
 fn read_forest_chunk<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     row_root: crate::grid::BlockPointer,
@@ -2538,7 +2498,6 @@ fn read_forest_chunk<S: crate::storage::Storage>(
     decode_hash_chunk(&chunk_payload, row, chunk_index, expected_slots)
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestTreeSpec {
     row: u8,
@@ -2546,7 +2505,6 @@ struct ForestTreeSpec {
     config: GridForestConfig,
 }
 
-#[cfg(test)]
 fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2582,7 +2540,6 @@ fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(test)]
 fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2599,7 +2556,6 @@ fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(test)]
 struct ForestRowUpdateCtx<'a> {
     row: u8,
     old_len: u64,
@@ -2611,7 +2567,6 @@ struct ForestRowUpdateCtx<'a> {
     touched_chunks: &'a std::collections::BTreeSet<u64>,
 }
 
-#[cfg(test)]
 fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, end: u128) -> bool {
     let Ok(start_u64) = u64::try_from(start) else {
         return false;
@@ -2626,7 +2581,6 @@ fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, 
         .is_some()
 }
 
-#[cfg(test)]
 fn update_forest_subtree<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_ptr: Option<crate::grid::BlockPointer>,
@@ -2759,7 +2713,6 @@ fn update_forest_subtree<S: crate::storage::Storage>(
     Ok(new_ptr)
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestRowResize {
     row: u8,
@@ -2768,7 +2721,6 @@ struct ForestRowResize {
     config: GridForestConfig,
 }
 
-#[cfg(test)]
 fn update_forest_row<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_root: Option<crate::grid::BlockPointer>,
@@ -2898,7 +2850,6 @@ fn update_forest_row<S: crate::storage::Storage>(
     Ok(Some(updated_root))
 }
 
-#[cfg(any(test, fuzzing))]
 enum UndoNodeBody<'a> {
     Inline(&'a [u8]),
     Indirect {
@@ -2907,35 +2858,24 @@ enum UndoNodeBody<'a> {
     },
 }
 
-#[cfg(any(test, fuzzing))]
-struct DecodedUndoNode<'a> {
-    prev_undo: Option<crate::grid::BlockPointer>,
-    body: UndoNodeBody<'a>,
-}
-
-#[cfg(any(test, fuzzing))]
 fn decode_undo_node<'a>(
     payload: &'a [u8],
     expected_height: u32,
-) -> Result<DecodedUndoNode<'a>, GridForestError> {
+) -> Result<UndoNodeBody<'a>, GridForestError> {
     let reason = GridForestCorruptReason::UndoBlob;
     let mut input = payload;
     let magic = *take_bytes::<4>(&mut input, reason)?;
     let height = u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?);
     let total_len = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
     let chunk_count = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
-    let prev_undo = decode_opt_block_pointer(&mut input, reason)?;
-    if height != expected_height || (height == 0) != prev_undo.is_none() {
+    if height != expected_height {
         return Err(GridForestError::Corrupt(reason));
     }
     if magic == UNDO_INLINE_MAGIC {
         if chunk_count != 0 || total_len > UNDO_BLOB_INLINE_MAX || input.len() != total_len {
             return Err(GridForestError::Corrupt(reason));
         }
-        return Ok(DecodedUndoNode {
-            prev_undo,
-            body: UndoNodeBody::Inline(input),
-        });
+        return Ok(UndoNodeBody::Inline(input));
     }
     if magic == UNDO_INDIRECT_ROOT_MAGIC {
         if total_len > UNDO_BLOB_BYTES_MAX {
@@ -2956,35 +2896,24 @@ fn decode_undo_node<'a>(
         if !input.is_empty() {
             return Err(GridForestError::Corrupt(reason));
         }
-        return Ok(DecodedUndoNode {
-            prev_undo,
-            body: UndoNodeBody::Indirect {
-                total_len,
-                chunk_ptrs,
-            },
+        return Ok(UndoNodeBody::Indirect {
+            total_len,
+            chunk_ptrs,
         });
     }
     Err(GridForestError::Corrupt(reason))
 }
 
-#[cfg(test)]
 fn write_undo_node<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
-    prev_undo: Option<crate::grid::BlockPointer>,
     undo: &ForestUndo,
 ) -> Result<crate::grid::BlockPointer, GridForestError> {
     let raw = encode_forest_undo(undo)?;
-    write_undo_node_raw(grid, height, prev_undo, &raw, UNDO_BLOB_BYTES_MAX)
+    write_undo_node_raw(grid, height, &raw, UNDO_BLOB_BYTES_MAX)
 }
 
-#[cfg(any(test, fuzzing))]
-fn encode_undo_node(
-    height: u32,
-    prev_undo: Option<crate::grid::BlockPointer>,
-    body: &UndoNodeBody<'_>,
-) -> Vec<u8> {
-    assert_eq!(height == 0, prev_undo.is_none());
+fn encode_undo_node(height: u32, body: &UndoNodeBody<'_>) -> Vec<u8> {
     match body {
         UndoNodeBody::Inline(raw) => {
             assert!(raw.len() <= UNDO_BLOB_INLINE_MAX);
@@ -2994,7 +2923,6 @@ fn encode_undo_node(
             payload.extend_from_slice(&height.to_le_bytes());
             payload.extend_from_slice(&total_len_u32.to_le_bytes());
             payload.extend_from_slice(&0u32.to_le_bytes());
-            encode_opt_block_pointer(&mut payload, prev_undo);
             payload.extend_from_slice(raw);
             assert_eq!(payload.len(), UNDO_NODE_HEADER_SIZE + raw.len());
             payload
@@ -3017,7 +2945,6 @@ fn encode_undo_node(
             payload.extend_from_slice(&height.to_le_bytes());
             payload.extend_from_slice(&total_len_u32.to_le_bytes());
             payload.extend_from_slice(&chunk_count_u32.to_le_bytes());
-            encode_opt_block_pointer(&mut payload, prev_undo);
             for &ptr in chunk_ptrs {
                 encode_block_pointer(&mut payload, ptr);
             }
@@ -3030,15 +2957,12 @@ fn encode_undo_node(
     }
 }
 
-#[cfg(test)]
 fn write_undo_node_raw<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
-    prev_undo: Option<crate::grid::BlockPointer>,
     raw: &[u8],
     max_bytes: usize,
 ) -> Result<crate::grid::BlockPointer, GridForestError> {
-    assert_eq!(height == 0, prev_undo.is_none());
     assert!(max_bytes <= UNDO_BLOB_BYTES_MAX);
     if raw.len() > max_bytes {
         return Err(GridForestError::UndoTooLarge {
@@ -3047,7 +2971,7 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
         });
     }
     if raw.len() <= UNDO_BLOB_INLINE_MAX {
-        let payload = encode_undo_node(height, prev_undo, &UndoNodeBody::Inline(raw));
+        let payload = encode_undo_node(height, &UndoNodeBody::Inline(raw));
         let ptr = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
         return Ok(ptr);
     }
@@ -3072,7 +2996,6 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
     }
     let root_payload = encode_undo_node(
         height,
-        prev_undo,
         &UndoNodeBody::Indirect {
             total_len: raw.len(),
             chunk_ptrs,
@@ -3082,17 +3005,16 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
     Ok(root_ptr)
 }
 
-#[cfg(test)]
 fn read_undo_node<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
     expected_height: u32,
-) -> Result<(Option<crate::grid::BlockPointer>, ForestUndo), GridForestError> {
+) -> Result<ForestUndo, GridForestError> {
     let reason = GridForestCorruptReason::UndoBlob;
     let payload = grid.read_block(ptr, crate::grid::UserBlockKind::TableData)?;
-    let decoded = decode_undo_node(&payload, expected_height)?;
-    let undo = match decoded.body {
-        UndoNodeBody::Inline(bytes) => decode_forest_undo(bytes)?,
+    let body = decode_undo_node(&payload, expected_height)?;
+    match body {
+        UndoNodeBody::Inline(bytes) => decode_forest_undo(bytes),
         UndoNodeBody::Indirect {
             total_len,
             chunk_ptrs,
@@ -3121,68 +3043,94 @@ fn read_undo_node<S: crate::storage::Storage>(
                 }
                 assembled.extend_from_slice(chunk_in);
             }
-            decode_forest_undo(&assembled)?
+            decode_forest_undo(&assembled)
         }
-    };
-    Ok((decoded.prev_undo, undo))
+    }
 }
 
-#[cfg(test)]
 fn collect_undo_node_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
     expected_height: u32,
     out: &mut Vec<crate::grid::BlockPointer>,
-) -> Result<Option<crate::grid::BlockPointer>, GridForestError> {
+) -> Result<(), GridForestError> {
     out.push(ptr);
     let payload = grid.read_block(ptr, crate::grid::UserBlockKind::TableData)?;
-    let decoded = decode_undo_node(&payload, expected_height)?;
-    if let UndoNodeBody::Indirect { chunk_ptrs, .. } = decoded.body {
+    let body = decode_undo_node(&payload, expected_height)?;
+    if let UndoNodeBody::Indirect { chunk_ptrs, .. } = body {
         out.extend(chunk_ptrs);
     }
-    Ok(decoded.prev_undo)
+    Ok(())
 }
 
-#[cfg(test)]
+fn undo_oldest_height(tip_height: Option<u32>, undo_count: usize) -> Result<u64, GridForestError> {
+    let count_u64 = usize_to_u64(undo_count);
+    if count_u64 == 0 {
+        return Ok(0);
+    }
+    let Some(tip) = tip_height else {
+        return Err(GridForestError::Corrupt(
+            GridForestCorruptReason::InvariantViolation,
+        ));
+    };
+    let tip_plus_one = u64::from(tip) + 1;
+    if count_u64 > tip_plus_one {
+        return Err(GridForestError::Corrupt(
+            GridForestCorruptReason::InvariantViolation,
+        ));
+    }
+    Ok(tip_plus_one - count_u64)
+}
+
+struct UndoStackUpdate<'a> {
+    committed_tip: Option<u32>,
+    committed_ptrs: &'a [crate::grid::BlockPointer],
+    retained_start: usize,
+    retained_end: usize,
+    working_tip: Option<u32>,
+    pending_undos: &'a std::collections::VecDeque<ForestUndo>,
+}
+
 fn update_undo_stack<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
-    old_head: Option<crate::grid::BlockPointer>,
-    old_count: u64,
-    retained_count: u64,
-    pending_undos: &[ForestUndo],
+    update: UndoStackUpdate<'_>,
     to_release: &mut Vec<crate::grid::BlockAddress>,
-) -> Result<(Option<crate::grid::BlockPointer>, u64), GridForestError> {
-    assert!(retained_count <= old_count);
-    let mut cur_head = old_head;
-    let mut cur_count = old_count;
-    while cur_count > retained_count {
-        let Some(head_ptr) = cur_head else {
-            return Err(GridForestError::Corrupt(
-                GridForestCorruptReason::InvariantViolation,
-            ));
-        };
-        let Ok(h_u32) = u32::try_from(cur_count - 1) else {
+) -> Result<Vec<crate::grid::BlockPointer>, GridForestError> {
+    assert!(update.retained_start <= update.retained_end);
+    assert!(update.retained_end <= update.committed_ptrs.len());
+    let committed_oldest = undo_oldest_height(update.committed_tip, update.committed_ptrs.len())?;
+    let dropped_indices =
+        (0..update.retained_start).chain(update.retained_end..update.committed_ptrs.len());
+    for idx in dropped_indices {
+        let ptr = update.committed_ptrs[idx];
+        let Ok(h_u32) = u32::try_from(committed_oldest + usize_to_u64(idx)) else {
             return Err(GridForestError::Corrupt(GridForestCorruptReason::UndoBlob));
         };
         let mut ptrs = Vec::new();
-        cur_head = collect_undo_node_pointers(grid, head_ptr, h_u32, &mut ptrs)?;
+        collect_undo_node_pointers(grid, ptr, h_u32, &mut ptrs)?;
         for p in ptrs {
             to_release.push(p.address);
         }
-        cur_count -= 1;
     }
-    for undo in pending_undos {
-        let Ok(h_u32) = u32::try_from(cur_count) else {
-            return Err(GridForestError::HeightOverflow);
-        };
-        let new_ptr = write_undo_node(grid, h_u32, cur_head, undo)?;
-        cur_head = Some(new_ptr);
-        cur_count += 1;
+    let retained_len = update.retained_end - update.retained_start;
+    let total_len = retained_len + update.pending_undos.len();
+    assert!(total_len <= UNDO_HISTORY_MAX);
+    let mut next_ptrs = Vec::with_capacity(total_len);
+    next_ptrs.extend_from_slice(&update.committed_ptrs[update.retained_start..update.retained_end]);
+    if !update.pending_undos.is_empty() {
+        let pending_first_h = undo_oldest_height(update.working_tip, update.pending_undos.len())?;
+        for (idx, undo) in update.pending_undos.iter().enumerate() {
+            let Ok(h_u32) = u32::try_from(pending_first_h + usize_to_u64(idx)) else {
+                return Err(GridForestError::HeightOverflow);
+            };
+            let new_ptr = write_undo_node(grid, h_u32, undo)?;
+            next_ptrs.push(new_ptr);
+        }
     }
-    Ok((cur_head, cur_count))
+    assert_eq!(next_ptrs.len(), total_len);
+    Ok(next_ptrs)
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LsmLevelMeta {
     root: crate::grid::BlockPointer,
@@ -3192,7 +3140,6 @@ struct LsmLevelMeta {
     max_key: Hash,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LsmLookup {
     NotFound,
@@ -3200,7 +3147,6 @@ enum LsmLookup {
     Live(u64),
 }
 
-#[cfg(test)]
 fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     let mut cap = l0_entries_max;
     for _ in 0..level_idx {
@@ -3209,7 +3155,6 @@ fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     cap
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, GridForestError> {
     if entries.is_empty() || entries.len() > LSM_DATA_ENTRIES_MAX {
         return Err(GridForestError::Corrupt(
@@ -3243,7 +3188,6 @@ fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, Gri
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_lsm_data_block(
     bytes: &[u8],
     max_entries: usize,
@@ -3293,7 +3237,6 @@ fn decode_lsm_data_block(
     Ok(entries)
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_lsm_index_block(
     height: u8,
     children: &[(Hash, crate::grid::BlockPointer)],
@@ -3327,7 +3270,6 @@ fn encode_lsm_index_block(
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_lsm_index_block(
     bytes: &[u8],
     expected_height: u8,
@@ -3369,7 +3311,6 @@ fn decode_lsm_index_block(
     Ok(children)
 }
 
-#[cfg(test)]
 fn write_lsm_table<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     entries: &[(Hash, Option<u64>)],
@@ -3422,7 +3363,6 @@ fn write_lsm_table<S: crate::storage::Storage>(
     })
 }
 
-#[cfg(test)]
 fn lookup_lsm_table<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3453,7 +3393,6 @@ fn lookup_lsm_table<S: crate::storage::Storage>(
     }
 }
 
-#[cfg(test)]
 fn lookup_lsm_levels<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3470,7 +3409,6 @@ fn lookup_lsm_levels<S: crate::storage::Storage>(
     Ok(None)
 }
 
-#[cfg(test)]
 fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3492,7 +3430,6 @@ fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(test)]
 fn read_lsm_table_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3509,7 +3446,6 @@ fn read_lsm_table_entries<S: crate::storage::Storage>(
     Ok(entries)
 }
 
-#[cfg(test)]
 fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3529,7 +3465,6 @@ fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg(test)]
 fn merge_lsm_entries(
     newer: Vec<(Hash, Option<u64>)>,
     older: Vec<(Hash, Option<u64>)>,
@@ -3562,7 +3497,6 @@ fn merge_lsm_entries(
     merged
 }
 
-#[cfg(test)]
 fn flush_lsm_updates<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     committed_levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3607,36 +3541,31 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     Ok(levels)
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForestManifest {
     config: GridForestConfig,
     tip_height: Option<u32>,
-    undo_count: u64,
     num_leaves: u64,
     live_leaves_count: u64,
-    undo_head: Option<crate::grid::BlockPointer>,
+    undo_ptrs: Vec<crate::grid::BlockPointer>,
     row_roots: Vec<crate::grid::BlockPointer>,
     lsm_levels: [Option<LsmLevelMeta>; LSM_LEVELS_MAX],
 }
 
-#[cfg(test)]
 impl ForestManifest {
     fn empty(config: GridForestConfig) -> ForestManifest {
         ForestManifest {
             config,
             tip_height: None,
-            undo_count: 0,
             num_leaves: 0,
             live_leaves_count: 0,
-            undo_head: None,
+            undo_ptrs: Vec::new(),
             row_roots: Vec::new(),
             lsm_levels: [None; LSM_LEVELS_MAX],
         }
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError> {
     manifest.config.validate()?;
     let Ok(slots_per_chunk) = u32::try_from(manifest.config.slots_per_chunk) else {
@@ -3657,8 +3586,14 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     let Ok(row_count) = u8::try_from(manifest.row_roots.len()) else {
         return Err(GridForestError::Corrupt(GridForestCorruptReason::Manifest));
     };
+    let Ok(undo_count) = u32::try_from(manifest.undo_ptrs.len()) else {
+        return Err(GridForestError::Corrupt(GridForestCorruptReason::Manifest));
+    };
     let mut out = Vec::with_capacity(
-        104 + manifest.row_roots.len() * GRID_BLOCK_POINTER_SIZE + LSM_LEVELS_MAX * 114,
+        MANIFEST_FIXED_SIZE
+            + manifest.undo_ptrs.len() * GRID_BLOCK_POINTER_SIZE
+            + manifest.row_roots.len() * GRID_BLOCK_POINTER_SIZE
+            + LSM_LEVELS_MAX * 114,
     );
     out.extend_from_slice(&GRID_MANIFEST_MAGIC);
     out.extend_from_slice(&GRID_FOREST_FORMAT_VERSION.to_le_bytes());
@@ -3675,11 +3610,13 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     out.push(row_count);
     out.extend_from_slice(&[0u8; 2]);
     out.extend_from_slice(&tip_height_raw.to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]);
-    out.extend_from_slice(&manifest.undo_count.to_le_bytes());
+    out.extend_from_slice(&undo_count.to_le_bytes());
     out.extend_from_slice(&manifest.num_leaves.to_le_bytes());
     out.extend_from_slice(&manifest.live_leaves_count.to_le_bytes());
-    encode_opt_block_pointer(&mut out, manifest.undo_head);
+    assert_eq!(out.len(), MANIFEST_FIXED_SIZE);
+    for &undo_ptr in &manifest.undo_ptrs {
+        encode_block_pointer(&mut out, undo_ptr);
+    }
     for &row_root in &manifest.row_roots {
         encode_block_pointer(&mut out, row_root);
     }
@@ -3699,7 +3636,6 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     let reason = GridForestCorruptReason::Manifest;
     let mut input = bytes;
@@ -3724,13 +3660,11 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     let row_count = take_bytes::<1>(&mut input, reason)?[0];
     let reserved1 = *take_bytes::<2>(&mut input, reason)?;
     let tip_height_raw = u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?);
-    let reserved2 = *take_bytes::<4>(&mut input, reason)?;
-    let undo_count = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
+    let undo_count = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
     let num_leaves = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
     let live_leaves_count = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
-    let undo_head = decode_opt_block_pointer(&mut input, reason)?;
     if reserved1 != [0u8; 2]
-        || reserved2 != [0u8; 4]
+        || undo_count > UNDO_HISTORY_MAX
         || num_leaves > LEAVES_MAX
         || live_leaves_count > num_leaves
         || row_count != row_count_for_leaves(num_leaves)
@@ -3745,15 +3679,16 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
             None
         }
         1 => {
-            if undo_count != u64::from(tip_height_raw) + 1 {
+            if usize_to_u64(undo_count) > u64::from(tip_height_raw) + 1 {
                 return Err(GridForestError::Corrupt(reason));
             }
             Some(tip_height_raw)
         }
         _ => return Err(GridForestError::Corrupt(reason)),
     };
-    if (undo_count == 0) != undo_head.is_none() {
-        return Err(GridForestError::Corrupt(reason));
+    let mut undo_ptrs = Vec::with_capacity(undo_count);
+    for _ in 0..undo_count {
+        undo_ptrs.push(decode_block_pointer(&mut input, reason)?);
     }
     let mut row_roots = Vec::with_capacity(usize::from(row_count));
     for _ in 0..row_count {
@@ -3790,16 +3725,14 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     Ok(ForestManifest {
         config,
         tip_height,
-        undo_count,
         num_leaves,
         live_leaves_count,
-        undo_head,
+        undo_ptrs,
         row_roots,
         lsm_levels,
     })
 }
 
-#[cfg(test)]
 struct StagedApply<'a, S: crate::storage::Storage> {
     forest: &'a GridForest<S>,
     num_leaves: u64,
@@ -3812,7 +3745,6 @@ struct StagedApply<'a, S: crate::storage::Storage> {
     prev_num_leaves: u64,
 }
 
-#[cfg(test)]
 impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     fn new(forest: &'a GridForest<S>) -> StagedApply<'a, S> {
         let row_count = usize::from(row_count_for_leaves(forest.working_num_leaves));
@@ -3840,6 +3772,7 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
         Ok(self.forest.lookup_stable_pos(hash)?.is_some())
     }
 
+    #[cfg(test)]
     fn promote_subtree(&mut self, src_row: u8, src_col: u64) -> Result<(), GridForestError> {
         promote_subtree(self, src_row, src_col)
     }
@@ -3849,7 +3782,6 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     }
 }
 
-#[cfg(test)]
 impl<S: crate::storage::Storage> ForestReadBackend for StagedApply<'_, S> {
     type Error = GridForestError;
 
@@ -3880,7 +3812,6 @@ impl<S: crate::storage::Storage> ForestReadBackend for StagedApply<'_, S> {
     }
 }
 
-#[cfg(test)]
 impl<S: crate::storage::Storage> ForestWriteBackend for StagedApply<'_, S> {
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), GridForestError> {
         let previous = self.get_coord(row, col)?;
@@ -3940,16 +3871,13 @@ impl<S: crate::storage::Storage> ForestWriteBackend for StagedApply<'_, S> {
     }
 }
 
-#[cfg(test)]
 const GRID_READ_CACHE_CHUNKS_MAX: usize = 8;
 
-#[cfg(test)]
 struct GridForestReadView<'a, S: crate::storage::Storage> {
     forest: &'a GridForest<S>,
     chunk_cache: std::collections::BTreeMap<(u8, u64), Vec<Option<Hash>>>,
 }
 
-#[cfg(test)]
 impl<'a, S: crate::storage::Storage> GridForestReadView<'a, S> {
     fn new(forest: &'a GridForest<S>) -> Self {
         Self {
@@ -3959,7 +3887,6 @@ impl<'a, S: crate::storage::Storage> GridForestReadView<'a, S> {
     }
 }
 
-#[cfg(test)]
 impl<S: crate::storage::Storage> ForestReadBackend for GridForestReadView<'_, S> {
     type Error = GridForestError;
 
@@ -3984,7 +3911,6 @@ impl<S: crate::storage::Storage> ForestReadBackend for GridForestReadView<'_, S>
     }
 }
 
-#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct GridForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
@@ -3995,13 +3921,19 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     working_live_leaves_count: u64,
     dirty_slots: std::collections::BTreeMap<(u8, u64), Option<Hash>>,
     dirty_leaves: std::collections::BTreeMap<Hash, Option<u64>>,
-    retained_committed_undo_count: u64,
-    retained_committed_undo_head: Option<crate::grid::BlockPointer>,
-    pending_undos: Vec<ForestUndo>,
+    retained_committed_start: usize,
+    retained_committed_end: usize,
+    pending_undos: std::collections::VecDeque<ForestUndo>,
     dirty: bool,
 }
 
-#[cfg(test)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge consumer in follow-up slices of #123"
+    )
+)]
 impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn open(grid: crate::grid::Grid<S>) -> Result<GridForest<S>, GridForestError> {
         Self::open_with_config(grid, GridForestConfig::DEFAULT)
@@ -4025,8 +3957,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let working_tip_height = committed_manifest.tip_height;
         let working_num_leaves = committed_manifest.num_leaves;
         let working_live_leaves_count = committed_manifest.live_leaves_count;
-        let retained_committed_undo_count = committed_manifest.undo_count;
-        let retained_committed_undo_head = committed_manifest.undo_head;
+        let retained_committed_end = committed_manifest.undo_ptrs.len();
         Ok(GridForest {
             grid,
             committed_manifest_ptr,
@@ -4036,9 +3967,9 @@ impl<S: crate::storage::Storage> GridForest<S> {
             working_live_leaves_count,
             dirty_slots: std::collections::BTreeMap::new(),
             dirty_leaves: std::collections::BTreeMap::new(),
-            retained_committed_undo_count,
-            retained_committed_undo_head,
-            pending_undos: Vec::new(),
+            retained_committed_start: 0,
+            retained_committed_end,
+            pending_undos: std::collections::VecDeque::new(),
             dirty: false,
         })
     }
@@ -4056,7 +3987,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
     }
 
     pub(crate) fn undo_count(&self) -> u64 {
-        self.retained_committed_undo_count + usize_to_u64(self.pending_undos.len())
+        let retained = self.retained_committed_end - self.retained_committed_start;
+        usize_to_u64(retained + self.pending_undos.len())
     }
 
     pub(crate) fn grid(&self) -> &crate::grid::Grid<S> {
@@ -4067,6 +3999,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.grid
     }
 
+    #[cfg(test)]
     fn get_coord(&self, row: u8, col: u64) -> Result<Option<Hash>, GridForestError> {
         let mut cache = std::collections::BTreeMap::new();
         self.get_coord_cached(row, col, &mut cache)
@@ -4158,9 +4091,13 @@ impl<S: crate::storage::Storage> GridForest<S> {
         Ok(Some(row_col_to_pos(row, col, rows)))
     }
 
-    pub(crate) fn stump(&self) -> Result<Stump, GridForestError> {
+    pub(crate) fn roots(&self) -> Result<Vec<Option<Hash>>, GridForestError> {
         let mut view = GridForestReadView::new(self);
-        let roots = collect_stump_roots(&mut view)?;
+        collect_stump_roots(&mut view)
+    }
+
+    pub(crate) fn stump(&self) -> Result<Stump, GridForestError> {
+        let roots = self.roots()?;
         Stump::from_parts(roots, self.working_num_leaves).map_err(GridForestError::Utreexo)
     }
 
@@ -4179,63 +4116,37 @@ impl<S: crate::storage::Storage> GridForest<S> {
     }
 
     pub(crate) fn read_undo(&self, height: u32) -> Result<Option<ForestUndo>, GridForestError> {
-        let h_u64 = u64::from(height);
-        if h_u64 >= self.undo_count() {
+        let Some(tip) = self.working_tip_height else {
+            return Ok(None);
+        };
+        let retained_len = self.retained_committed_end - self.retained_committed_start;
+        let total = retained_len + self.pending_undos.len();
+        if total == 0 || height > tip {
             return Ok(None);
         }
-        if h_u64 >= self.retained_committed_undo_count {
-            let Ok(offset) = usize::try_from(h_u64 - self.retained_committed_undo_count) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            return Ok(self.pending_undos.get(offset).cloned());
+        let oldest = undo_oldest_height(Some(tip), total)?;
+        let h_u64 = u64::from(height);
+        if h_u64 < oldest {
+            return Ok(None);
         }
-        let mut cur_ptr = self.retained_committed_undo_head;
-        let mut cur_h = self.retained_committed_undo_count;
-        loop {
-            let Some(ptr) = cur_ptr else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            let Some(prev_h) = cur_h.checked_sub(1) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            let Ok(expected_h) = u32::try_from(prev_h) else {
-                return Err(GridForestError::Corrupt(GridForestCorruptReason::UndoBlob));
-            };
-            if expected_h == height {
-                let (_, undo) = read_undo_node(&self.grid, ptr, expected_h)?;
-                return Ok(Some(undo));
-            }
-            let payload = self
-                .grid
-                .read_block(ptr, crate::grid::UserBlockKind::TableData)?;
-            let decoded = decode_undo_node(&payload, expected_h)?;
-            cur_ptr = decoded.prev_undo;
-            cur_h = prev_h;
+        let Ok(offset) = usize::try_from(h_u64 - oldest) else {
+            return Err(GridForestError::Corrupt(
+                GridForestCorruptReason::InvariantViolation,
+            ));
+        };
+        if offset < retained_len {
+            let ptr = self.committed_manifest.undo_ptrs[self.retained_committed_start + offset];
+            return Ok(Some(read_undo_node(&self.grid, ptr, height)?));
         }
+        Ok(self.pending_undos.get(offset - retained_len).cloned())
     }
 
-    pub(crate) fn apply_block(
+    fn apply_at_height(
         &mut self,
         height: u32,
         adds: &[Hash],
         deletes: &[u64],
     ) -> Result<ForestUndo, GridForestError> {
-        let expected_height = match self.working_tip_height {
-            None => 0,
-            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
-        };
-        if height != expected_height {
-            return Err(GridForestError::HeightMismatch {
-                expected: expected_height,
-                got: height,
-            });
-        }
         let mut staged = StagedApply::new(self);
         modify_forest(&mut staged, adds, deletes)?;
 
@@ -4266,23 +4177,102 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.working_num_leaves = post_num_leaves;
         self.working_live_leaves_count = post_live_leaves_count;
         self.working_tip_height = Some(height);
-        self.pending_undos.push(undo.clone());
+        self.pending_undos.push_back(undo.clone());
+        let retained_len = self.retained_committed_end - self.retained_committed_start;
+        if retained_len + self.pending_undos.len() > UNDO_HISTORY_MAX {
+            if self.retained_committed_start < self.retained_committed_end {
+                self.retained_committed_start += 1;
+            } else {
+                let _ = self.pending_undos.pop_front();
+            }
+        }
+        assert!(
+            (self.retained_committed_end - self.retained_committed_start)
+                + self.pending_undos.len()
+                <= UNDO_HISTORY_MAX
+        );
         self.dirty = true;
         Ok(undo)
+    }
+
+    pub(crate) fn apply_block(
+        &mut self,
+        height: u32,
+        adds: &[Hash],
+        deletes: &[u64],
+    ) -> Result<ForestUndo, GridForestError> {
+        let expected_height = match self.working_tip_height {
+            None => 0,
+            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+        };
+        if height != expected_height {
+            return Err(GridForestError::HeightMismatch {
+                expected: expected_height,
+                got: height,
+            });
+        }
+        self.apply_at_height(height, adds, deletes)
+    }
+
+    pub(crate) fn add_block(
+        &mut self,
+        height: std::num::NonZeroU32,
+        block: &crate::block::Block,
+        undo: &[u8],
+        block_hash_at: impl FnMut(std::num::NonZeroU32) -> Option<bitcoin_hashes::sha256d::Hash>,
+    ) -> Result<crate::utreexo_bridge::BlockProof, GridForestError> {
+        let expected_height = match self.working_tip_height {
+            None => 1,
+            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+        };
+        if height.get() != expected_height {
+            return Err(GridForestError::HeightMismatch {
+                expected: expected_height,
+                got: height.get(),
+            });
+        }
+
+        let update =
+            crate::utreexo_forest::block_forest_update(height, block, undo, block_hash_at)?;
+
+        let mut proof_targets = Vec::with_capacity(update.deletions.len());
+        let mut proof_leaf_data = Vec::with_capacity(update.deletions.len());
+        for deletion in update.deletions {
+            let Some(pos) = self.leaf_position(deletion.leaf_hash)? else {
+                return Err(GridForestError::MissingLeaf(deletion.leaf_hash));
+            };
+            proof_targets.push(pos);
+            proof_leaf_data.push(deletion.leaf_data);
+        }
+
+        let mut sorted_delete_positions = proof_targets.clone();
+        sorted_delete_positions.sort_unstable();
+        assert!(sorted_delete_positions.is_sorted_by(|a, b| a < b));
+
+        let proof = self.prove(&sorted_delete_positions)?;
+        let block_proof = crate::utreexo_bridge::BlockProof::new(
+            update.block_hash,
+            proof_targets,
+            proof.hashes().to_vec(),
+            proof_leaf_data,
+        )?;
+        assert_eq!(block_proof.targets().len(), sorted_delete_positions.len());
+
+        let _ = self.apply_at_height(height.get(), &update.adds, &sorted_delete_positions)?;
+        Ok(block_proof)
     }
 
     pub(crate) fn rollback_block(&mut self) -> Result<u32, GridForestError> {
         let Some(tip_height) = self.working_tip_height else {
             return Err(GridForestError::NoBlockToRollback);
         };
-        let (undo, next_retained_head) = if let Some(pending) = self.pending_undos.last() {
-            (pending.clone(), self.retained_committed_undo_head)
+        let undo = if let Some(pending) = self.pending_undos.back() {
+            pending.clone()
+        } else if self.retained_committed_start < self.retained_committed_end {
+            let ptr = self.committed_manifest.undo_ptrs[self.retained_committed_end - 1];
+            read_undo_node(&self.grid, ptr, tip_height)?
         } else {
-            let Some(head_ptr) = self.retained_committed_undo_head else {
-                return Err(GridForestError::NoBlockToRollback);
-            };
-            let (prev_undo, undo) = read_undo_node(&self.grid, head_ptr, tip_height)?;
-            (undo, prev_undo)
+            return Err(GridForestError::NoBlockToRollback);
         };
         let current_stump = self.stump()?;
         if self.working_num_leaves != undo.post_num_leaves
@@ -4377,10 +4367,9 @@ impl<S: crate::storage::Storage> GridForest<S> {
         }
         self.working_tip_height = tip_height.checked_sub(1);
         if !self.pending_undos.is_empty() {
-            let _ = self.pending_undos.pop();
+            let _ = self.pending_undos.pop_back();
         } else {
-            self.retained_committed_undo_count -= 1;
-            self.retained_committed_undo_head = next_retained_head;
+            self.retained_committed_end -= 1;
         }
         self.dirty = true;
         Ok(tip_height)
@@ -4438,12 +4427,16 @@ impl<S: crate::storage::Storage> GridForest<S> {
         }
         assert_eq!(new_row_roots.len(), new_row_count);
 
-        let (new_undo_head, new_undo_count) = update_undo_stack(
+        let new_undo_ptrs = update_undo_stack(
             &mut self.grid,
-            self.committed_manifest.undo_head,
-            self.committed_manifest.undo_count,
-            self.retained_committed_undo_count,
-            &self.pending_undos,
+            UndoStackUpdate {
+                committed_tip: self.committed_manifest.tip_height,
+                committed_ptrs: &self.committed_manifest.undo_ptrs,
+                retained_start: self.retained_committed_start,
+                retained_end: self.retained_committed_end,
+                working_tip: self.working_tip_height,
+                pending_undos: &self.pending_undos,
+            },
             &mut to_release,
         )?;
 
@@ -4458,10 +4451,9 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let new_manifest = ForestManifest {
             config,
             tip_height: self.working_tip_height,
-            undo_count: new_undo_count,
             num_leaves: self.working_num_leaves,
             live_leaves_count: self.working_live_leaves_count,
-            undo_head: new_undo_head,
+            undo_ptrs: new_undo_ptrs,
             row_roots: new_row_roots,
             lsm_levels: new_lsm_levels,
         };
@@ -4500,8 +4492,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.committed_manifest = new_manifest;
         self.dirty_slots.clear();
         self.dirty_leaves.clear();
-        self.retained_committed_undo_count = self.committed_manifest.undo_count;
-        self.retained_committed_undo_head = self.committed_manifest.undo_head;
+        self.retained_committed_start = 0;
+        self.retained_committed_end = self.committed_manifest.undo_ptrs.len();
         self.pending_undos.clear();
         self.dirty = false;
         Ok(sequence)
@@ -4538,19 +4530,15 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 &mut out,
             )?;
         }
-        let mut cur_undo = self.committed_manifest.undo_head;
-        let mut remaining_undos = self.committed_manifest.undo_count;
-        while remaining_undos > 0 {
-            let Some(ptr) = cur_undo else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            let Ok(h_u32) = u32::try_from(remaining_undos - 1) else {
+        let oldest = undo_oldest_height(
+            self.committed_manifest.tip_height,
+            self.committed_manifest.undo_ptrs.len(),
+        )?;
+        for (idx, &ptr) in self.committed_manifest.undo_ptrs.iter().enumerate() {
+            let Ok(h_u32) = u32::try_from(oldest + usize_to_u64(idx)) else {
                 return Err(GridForestError::Corrupt(GridForestCorruptReason::UndoBlob));
             };
-            cur_undo = collect_undo_node_pointers(&self.grid, ptr, h_u32, &mut out)?;
-            remaining_undos -= 1;
+            collect_undo_node_pointers(&self.grid, ptr, h_u32, &mut out)?;
         }
         for meta in self.committed_manifest.lsm_levels.iter().flatten() {
             collect_lsm_subtree_pointers(
@@ -4665,10 +4653,12 @@ pub(crate) mod fuzz {
                 usize::from(super::row_count_for_leaves(manifest.num_leaves))
             );
             match manifest.tip_height {
-                None => assert_eq!(manifest.undo_count, 0),
-                Some(height) => assert_eq!(manifest.undo_count, u64::from(height) + 1),
+                None => assert!(manifest.undo_ptrs.is_empty()),
+                Some(height) => {
+                    assert!(manifest.undo_ptrs.len() <= super::UNDO_HISTORY_MAX);
+                    assert!(super::usize_to_u64(manifest.undo_ptrs.len()) <= u64::from(height) + 1);
+                }
             }
-            assert_eq!(manifest.undo_count == 0, manifest.undo_head.is_none());
             for meta in manifest.lsm_levels.into_iter().flatten() {
                 assert!(meta.tree_height <= super::LSM_TREE_HEIGHT_MAX);
                 assert!(meta.entry_count >= 1);
@@ -4751,9 +4741,8 @@ pub(crate) mod fuzz {
             }
 
             let undo_height = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            if let Ok(node) = super::decode_undo_node(data, undo_height) {
-                assert_eq!(undo_height == 0, node.prev_undo.is_none());
-                match &node.body {
+            if let Ok(body) = super::decode_undo_node(data, undo_height) {
+                match &body {
                     super::UndoNodeBody::Inline(raw) => {
                         assert!(raw.len() <= super::UNDO_BLOB_INLINE_MAX);
                     }
@@ -4769,7 +4758,7 @@ pub(crate) mod fuzz {
                         );
                     }
                 }
-                let reencoded = super::encode_undo_node(undo_height, node.prev_undo, &node.body);
+                let reencoded = super::encode_undo_node(undo_height, &body);
                 assert_eq!(reencoded, data);
             }
         }
@@ -6276,7 +6265,8 @@ mod tests {
         assert_eq!(gf.tip_height(), expected_tip);
         assert_eq!(
             gf.undo_count(),
-            expected_tip.map_or(0, |h| u64::from(h) + 1)
+            expected_tip.map_or(0, |h| (u64::from(h) + 1)
+                .min(super::UNDO_HISTORY_MAX as u64))
         );
         assert_eq!(gf.num_leaves(), mem.num_leaves());
         assert_eq!(gf.live_leaves_count(), mem.live_leaves_count());
@@ -6360,7 +6350,7 @@ mod tests {
             Ok(ptr)
         );
         assert!(slice.is_empty());
-        let mut zero_ptr_buf = [0u8; 40];
+        let zero_ptr_buf = [0u8; 40];
         let mut s = zero_ptr_buf.as_slice();
         assert_eq!(
             super::decode_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
@@ -6368,34 +6358,14 @@ mod tests {
                 super::GridForestCorruptReason::Manifest
             ))
         );
-        zero_ptr_buf[8] = 1;
-        let mut s = zero_ptr_buf.as_slice();
+        let mut oob_ptr_buf = [0u8; 40];
+        oob_ptr_buf[0..8].copy_from_slice(&(crate::grid::GRID_BLOCKS_MAX + 1).to_le_bytes());
+        let mut s = oob_ptr_buf.as_slice();
         assert_eq!(
-            super::decode_opt_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
+            super::decode_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
             Err(super::GridForestError::Corrupt(
                 super::GridForestCorruptReason::Manifest
             ))
-        );
-        let mut oob_opt = [0u8; 40];
-        oob_opt[0..8].copy_from_slice(&(crate::grid::GRID_BLOCKS_MAX + 1).to_le_bytes());
-        let mut s = oob_opt.as_slice();
-        assert_eq!(
-            super::decode_opt_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
-            Err(super::GridForestError::Corrupt(
-                super::GridForestCorruptReason::Manifest
-            ))
-        );
-        let mut opt_buf = Vec::new();
-        super::encode_opt_block_pointer(&mut opt_buf, None);
-        super::encode_opt_block_pointer(&mut opt_buf, Some(ptr));
-        let mut s = opt_buf.as_slice();
-        assert_eq!(
-            super::decode_opt_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
-            Ok(None)
-        );
-        assert_eq!(
-            super::decode_opt_block_pointer(&mut s, super::GridForestCorruptReason::Manifest),
-            Ok(Some(ptr))
         );
 
         let mut mem = super::Forest::new();
@@ -6580,8 +6550,7 @@ mod tests {
 
         let mut manifest = super::ForestManifest::empty(small_grid_config());
         manifest.tip_height = Some(2);
-        manifest.undo_count = 3;
-        manifest.undo_head = Some(test_ptr(10, 0x11));
+        manifest.undo_ptrs = vec![test_ptr(8, 0x09), test_ptr(9, 0x0a), test_ptr(10, 0x11)];
         manifest.num_leaves = 4;
         manifest.live_leaves_count = 3;
         manifest.row_roots = vec![test_ptr(11, 1), test_ptr(12, 2), test_ptr(13, 3)];
@@ -6611,10 +6580,10 @@ mod tests {
         bad_m[30] = 1;
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
-        bad_m[36] = 1;
+        bad_m[36..40].copy_from_slice(&4u32.to_le_bytes());
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
-        bad_m[40..48].copy_from_slice(&9u64.to_le_bytes());
+        bad_m[36..40].copy_from_slice(&((super::UNDO_HISTORY_MAX + 1) as u32).to_le_bytes());
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
         bad_m.push(0);
@@ -6653,27 +6622,22 @@ mod tests {
         assert!(super::decode_manifest(&bad_bytes).is_err());
 
         let mut bad_empty_m = super::ForestManifest::empty(small_grid_config());
-        bad_empty_m.undo_count = 1;
-        let bad_bytes = super::encode_manifest(&bad_empty_m).unwrap();
-        assert!(super::decode_manifest(&bad_bytes).is_err());
-
-        let mut bad_empty_m = super::ForestManifest::empty(small_grid_config());
-        bad_empty_m.undo_head = Some(test_ptr(1, 1));
+        bad_empty_m.undo_ptrs.push(test_ptr(1, 1));
         let bad_bytes = super::encode_manifest(&bad_empty_m).unwrap();
         assert!(super::decode_manifest(&bad_bytes).is_err());
 
         let blob_disk = crate::storage::test_support::SimDisk::new();
         let blob_storage = crate::storage::test_support::SharedSimStorage::new(blob_disk);
         let mut blob_grid = crate::grid::Grid::open(blob_storage, TEST_GRID_FILE, 32).unwrap();
-        let h0_ptr = super::write_undo_node(&mut blob_grid, 0, None, &undo).unwrap();
+        let h0_ptr = super::write_undo_node(&mut blob_grid, 0, &undo).unwrap();
         assert_eq!(
             super::read_undo_node(&blob_grid, h0_ptr, 0),
-            Ok((None, undo.clone()))
+            Ok(undo.clone())
         );
-        let inline_ptr = super::write_undo_node(&mut blob_grid, 1, Some(h0_ptr), &undo).unwrap();
+        let inline_ptr = super::write_undo_node(&mut blob_grid, 1, &undo).unwrap();
         assert_eq!(
             super::read_undo_node(&blob_grid, inline_ptr, 1),
-            Ok((Some(h0_ptr), undo.clone()))
+            Ok(undo.clone())
         );
         assert_eq!(
             super::read_undo_node(&blob_grid, inline_ptr, 2),
@@ -6684,7 +6648,7 @@ mod tests {
         let mut blob_ptrs = Vec::new();
         assert_eq!(
             super::collect_undo_node_pointers(&blob_grid, inline_ptr, 1, &mut blob_ptrs),
-            Ok(Some(h0_ptr))
+            Ok(())
         );
         assert_eq!(blob_ptrs, vec![inline_ptr]);
         assert!(
@@ -6712,7 +6676,6 @@ mod tests {
         bad_indirect.extend_from_slice(&1u32.to_le_bytes());
         bad_indirect.extend_from_slice(&100u32.to_le_bytes());
         bad_indirect.extend_from_slice(&1u32.to_le_bytes());
-        super::encode_opt_block_pointer(&mut bad_indirect, Some(h0_ptr));
         super::encode_block_pointer(&mut bad_indirect, inline_ptr);
         let bad_indirect_ptr = blob_grid
             .write_block(crate::grid::UserBlockKind::TableData, &bad_indirect)
@@ -6725,7 +6688,6 @@ mod tests {
         bad_indirect_chunk_root.extend_from_slice(&1u32.to_le_bytes());
         bad_indirect_chunk_root.extend_from_slice(&big_len.to_le_bytes());
         bad_indirect_chunk_root.extend_from_slice(&1u32.to_le_bytes());
-        super::encode_opt_block_pointer(&mut bad_indirect_chunk_root, Some(h0_ptr));
         super::encode_block_pointer(&mut bad_indirect_chunk_root, inline_ptr);
         let bad_icr_ptr = blob_grid
             .write_block(
@@ -7289,6 +7251,13 @@ mod tests {
             },
             super::GridForestError::HeightOverflow,
             super::GridForestError::DuplicateLeafHash,
+            super::GridForestError::MissingLeaf([1u8; 32]),
+            super::GridForestError::BlockUpdate(
+                crate::utreexo_forest::BlockUpdateError::MissingTransactions,
+            ),
+            super::GridForestError::Bridge(
+                crate::utreexo_bridge::BridgeError::InvalidTargetPosition(9),
+            ),
             super::GridForestError::NoBlockToRollback,
             super::GridForestError::UndoTooLarge { size: 2, max: 1 },
         ];
@@ -7665,10 +7634,10 @@ mod tests {
         assert_eq!(super::decode_manifest(&fm_bytes), Ok(full_manifest));
 
         let mut bad_m = fm_bytes.clone();
-        bad_m[48..56].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
+        bad_m[40..48].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = fm_bytes.clone();
-        bad_m[56..64].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
+        bad_m[48..56].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = fm_bytes.clone();
         bad_m[29] = 1;
@@ -7684,7 +7653,6 @@ mod tests {
         inline_max_payload.extend_from_slice(&0u32.to_le_bytes());
         inline_max_payload.extend_from_slice(&(super::UNDO_BLOB_INLINE_MAX as u32).to_le_bytes());
         inline_max_payload.extend_from_slice(&0u32.to_le_bytes());
-        super::encode_opt_block_pointer(&mut inline_max_payload, None);
         inline_max_payload.resize(
             super::UNDO_NODE_HEADER_SIZE + super::UNDO_BLOB_INLINE_MAX,
             0,
@@ -7705,7 +7673,6 @@ mod tests {
             &(((super::UNDO_BLOB_BYTES_MAX + 1).div_ceil(super::UNDO_BLOB_CHUNK_MAX)) as u32)
                 .to_le_bytes(),
         );
-        super::encode_opt_block_pointer(&mut too_big_indirect, None);
         assert_eq!(
             super::decode_undo_node(&too_big_indirect, 0).err(),
             Some(super::GridForestError::UndoTooLarge {
@@ -7738,7 +7705,6 @@ mod tests {
         bad_indirect_small_valid_cc
             .extend_from_slice(&(super::UNDO_BLOB_INLINE_MAX as u32).to_le_bytes());
         bad_indirect_small_valid_cc.extend_from_slice(&1u32.to_le_bytes());
-        super::encode_opt_block_pointer(&mut bad_indirect_small_valid_cc, None);
         super::encode_block_pointer(&mut bad_indirect_small_valid_cc, test_ptr(1, 1));
         assert_eq!(
             super::decode_undo_node(&bad_indirect_small_valid_cc, 0).err(),
@@ -7752,12 +7718,26 @@ mod tests {
         bad_indirect_wrong_cc.extend_from_slice(&0u32.to_le_bytes());
         bad_indirect_wrong_cc
             .extend_from_slice(&((super::UNDO_BLOB_INLINE_MAX + 1) as u32).to_le_bytes());
-        bad_indirect_wrong_cc.extend_from_slice(&2u32.to_le_bytes());
-        super::encode_opt_block_pointer(&mut bad_indirect_wrong_cc, None);
+        bad_indirect_wrong_cc.extend_from_slice(&1u32.to_le_bytes());
         super::encode_block_pointer(&mut bad_indirect_wrong_cc, test_ptr(1, 1));
-        super::encode_block_pointer(&mut bad_indirect_wrong_cc, test_ptr(2, 2));
         assert_eq!(
             super::decode_undo_node(&bad_indirect_wrong_cc, 0).err(),
+            Some(super::GridForestError::Corrupt(
+                super::GridForestCorruptReason::UndoBlob
+            ))
+        );
+
+        let mut bad_indirect_extra_cc = Vec::new();
+        bad_indirect_extra_cc.extend_from_slice(&super::UNDO_INDIRECT_ROOT_MAGIC);
+        bad_indirect_extra_cc.extend_from_slice(&0u32.to_le_bytes());
+        bad_indirect_extra_cc
+            .extend_from_slice(&((super::UNDO_BLOB_INLINE_MAX + 1) as u32).to_le_bytes());
+        bad_indirect_extra_cc.extend_from_slice(&3u32.to_le_bytes());
+        super::encode_block_pointer(&mut bad_indirect_extra_cc, test_ptr(1, 1));
+        super::encode_block_pointer(&mut bad_indirect_extra_cc, test_ptr(2, 2));
+        super::encode_block_pointer(&mut bad_indirect_extra_cc, test_ptr(3, 3));
+        assert_eq!(
+            super::decode_undo_node(&bad_indirect_extra_cc, 0).err(),
             Some(super::GridForestError::Corrupt(
                 super::GridForestCorruptReason::UndoBlob
             ))
@@ -7767,9 +7747,9 @@ mod tests {
         let storage = crate::storage::test_support::SharedSimStorage::new(disk);
         let mut grid = crate::grid::Grid::open(storage, TEST_GRID_FILE, 1200).unwrap();
 
-        assert!(super::write_undo_node_raw(&mut grid, 0, None, &[0u8; 10], 10).is_ok());
+        assert!(super::write_undo_node_raw(&mut grid, 0, &[0u8; 10], 10).is_ok());
         assert_eq!(
-            super::write_undo_node_raw(&mut grid, 0, None, &[0u8; 11], 10),
+            super::write_undo_node_raw(&mut grid, 0, &[0u8; 11], 10),
             Err(super::GridForestError::UndoTooLarge { size: 11, max: 10 })
         );
 
@@ -7887,7 +7867,6 @@ mod tests {
                 root.extend_from_slice(&0u32.to_le_bytes());
                 root.extend_from_slice(&total.to_le_bytes());
                 root.extend_from_slice(&2u32.to_le_bytes());
-                super::encode_opt_block_pointer(&mut root, None);
                 super::encode_block_pointer(&mut root, p0);
                 super::encode_block_pointer(&mut root, p1);
                 grid.write_block(crate::grid::UserBlockKind::TableData, &root)
@@ -8231,5 +8210,1012 @@ mod tests {
             super::expected_proof_hashes(8, &[0, parent_of_0_1]),
             Err(super::Error::AncestorTarget(parent_of_0_1))
         );
+    }
+
+    fn sha256_u8(value: u8) -> super::Hash {
+        bitcoin_hashes::sha256::Hash::hash(&[value]).to_byte_array()
+    }
+
+    fn parse_opt_root(hex: &str) -> Option<super::Hash> {
+        let hash = hex_to_hash(hex);
+        (hash != [0u8; 32]).then_some(hash)
+    }
+
+    #[test]
+    fn known_answer_published_rustreexo_accumulator_test_vectors() {
+        let insertion_cases: &[(&[u8], &[&str], bool)] = &[
+            (
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                &["b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"],
+                true,
+            ),
+            (
+                &[0, 1, 2, 3, 4, 5, 6],
+                &[
+                    "df46b17be5f66f0750a4b3efa26d4679db170a72d41eb56c3e4ff75a58c65386",
+                    "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+                    "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+                ],
+                true,
+            ),
+            (
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                &[
+                    "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42",
+                    "9c053db406c1a077112189469a3aca0573d3481bef09fa3d2eda3304d7d44be8",
+                    "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+                    "4d7b3ef7300acf70c892d8327db8272f54434adbc61a4e130a563cb59a0d0f47",
+                ],
+                true,
+            ),
+            (
+                &[
+                    70, 13, 55, 152, 74, 33, 39, 122, 252, 53, 224, 211, 11, 25, 122, 14, 191, 152,
+                    115, 205, 160, 163, 90, 191, 199, 242, 216, 32, 141, 6, 200, 109, 211, 53, 72,
+                    250, 108, 163, 224, 90, 17, 25, 92, 254, 172, 211, 26, 231, 254, 159, 183, 180,
+                    135, 131, 194, 83, 207, 158, 226, 49, 138, 136, 73, 143, 105, 164, 50, 58, 94,
+                    168, 90, 128, 132, 238, 168, 47, 153, 20, 90, 106, 113, 168, 27, 136, 206, 3,
+                    117, 87, 213, 48, 104, 7, 59, 167, 164, 161, 151, 11, 63, 145, 61, 24, 40, 231,
+                    49, 78, 86, 52, 208, 35, 97, 15, 215, 238, 255, 227, 180, 226, 18, 223, 126,
+                    157, 123, 81, 149, 46, 133, 132, 173, 190, 87, 227, 139, 199, 209, 17, 210,
+                    112, 204, 177, 71, 195, 56, 23, 67, 15, 226, 97, 62, 7, 235, 63, 200, 140, 104,
+                    4, 130, 47, 168, 33, 122, 118, 169, 129, 20, 186, 121, 114, 107, 79, 215, 226,
+                    45, 0, 108, 43, 53, 218, 252, 71, 176, 54, 93, 0, 168, 238, 209, 41, 198, 111,
+                    235, 215, 216, 60, 135, 230, 205, 177, 102,
+                ],
+                &[
+                    "950c36521c4a3fa45862f31682f68b26af1e4a486fbf4d7f779a4bfcb8c9bbe9",
+                    "c9e5725dcf415c6eb0a2d381aa8b7678bc7a810ec46d8f330d4ef3ce023858bf",
+                    "a2402edac76acbf77c01dce0cdf0fbcf5e6e1acdf9eb97b891c2a6dc8582086a",
+                    "bb2202e245081accf9dfebba226acdef30ba221c8350ef5c707b0f9d294afe08",
+                    "252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111",
+                ],
+                false,
+            ),
+        ];
+
+        for &(preimages, expected_hex, unique_leaves) in insertion_cases {
+            let leaves: Vec<super::Hash> = preimages.iter().copied().map(sha256_u8).collect();
+            let expected_roots: Vec<Option<super::Hash>> =
+                expected_hex.iter().copied().map(parse_opt_root).collect();
+
+            let mut stump = super::Stump::new();
+            stump.add(&leaves).unwrap();
+            assert_eq!(stump.num_leaves(), leaves.len() as u64);
+            assert_eq!(stump.roots(), expected_roots.as_slice());
+
+            let mut forest = super::Forest::new();
+            forest.add(&leaves).unwrap();
+            assert_eq!(forest.stump(), stump);
+
+            if unique_leaves {
+                let mut gf = open_sim_grid_forest(
+                    crate::storage::test_support::SimDisk::new(),
+                    128,
+                    small_grid_config(),
+                );
+                gf.apply_block(0, &leaves, &[]).unwrap();
+                assert_eq!(gf.stump().unwrap(), stump);
+                gf.checkpoint().unwrap();
+                let reopened = open_sim_grid_forest(
+                    gf.grid().storage().disk().reboot(),
+                    128,
+                    small_grid_config(),
+                );
+                assert_eq!(reopened.stump().unwrap(), stump);
+            }
+        }
+
+        type ProofVector<'a> = (u64, &'a [&'a str], &'a [u64], &'a [u8], &'a [&'a str], bool);
+        let proof_cases: &[ProofVector<'_>] = &[
+            (
+                6,
+                &[
+                    "df46b17be5f66f0750a4b3efa26d4679db170a72d41eb56c3e4ff75a58c65386",
+                    "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+                ],
+                &[],
+                &[],
+                &[],
+                true,
+            ),
+            (
+                6,
+                &[
+                    "df46b17be5f66f0750a4b3efa26d4679db170a72d41eb56c3e4ff75a58c65386",
+                    "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+                ],
+                &[0, 1, 2, 3],
+                &[0, 1, 2, 3],
+                &[],
+                true,
+            ),
+            (
+                8,
+                &["b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"],
+                &[0],
+                &[0],
+                &[
+                    "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7",
+                ],
+                true,
+            ),
+            (
+                8,
+                &["b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"],
+                &[5, 3, 1],
+                &[5, 3, 1],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                ],
+                true,
+            ),
+            (
+                8,
+                &["859dad99dda0f8d0adb71f87a8b509fdfa9a0c1ab048399ca7b0da9fd6b258f8"],
+                &[0, 9, 11],
+                &[0, 3, 7],
+                &[
+                    "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+                ],
+                true,
+            ),
+            (
+                8,
+                &["b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42"],
+                &[0],
+                &[0],
+                &[
+                    "7cf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7",
+                ],
+                false,
+            ),
+            (
+                20,
+                &[
+                    "e121f8ffd6ca510cb55fe2d6373de3d018f7d2e9fbecb3a6d8342e1f9f6e6c7a",
+                    "3cb920c113e8ce3ace35fc835e6ff83a6566c4c127ea67eebc0f5d25d2295ea2",
+                ],
+                &[0, 5],
+                &[0, 5],
+                &[
+                    "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                    "29a408b4bec8f8d5f3a45a0d733d096524269029a690d7d98b5ce627fef5ef36",
+                ],
+                true,
+            ),
+            (
+                100,
+                &[
+                    "72c32219411b8566bda58d4310b605f85a08b8eeb661b8c57e7ef09966fcc1eb",
+                    "0a2c57a002817e70a57e44d88ce570c3b197bd54047d5883b469c0ba0df6257e",
+                    "33436f0f467c317f77eb7bf06dd182e90fd41ad27d34d09923866d89f41c4c27",
+                ],
+                &[99, 20, 19, 10, 30, 32, 31],
+                &[99, 20, 19, 10, 30, 32, 31],
+                &[
+                    "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+                    "f299791cddd3d6664f6670842812ef6053eb6501bd6282a476bbbf3ee91e750c",
+                    "2f0fd1e89b8de1d57292742ec380ea47066e307ad645f5bc3adad8a06ff58608",
+                    "bb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b62",
+                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+                    "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+                    "83b2d85c9ae3143b1b1598076c85b3830d7f35a6c67c6ad122df8ab6235c40a1",
+                    "60e6d84b9ad3355211af775aff3338289431744c79fc06f5e2c065cbdd690f79",
+                    "9a899064135333436906fe5b714ca017e61d9e952860dcda410dec4bd0fd59a5",
+                    "18b41f49a19d41613b4f717b3ef291e2cde3b963fcf60f9a371affd761f1b998",
+                    "46c5f8e5b7ccdb3eb2014f988c30a73ba8bacfccf282293acbe559e56d540a17",
+                    "e799acb98a071c4884707e4bc8c093ba22571c8d84cc0223ab0c2c9327313a5b",
+                    "6faf95884aaf779221fbe2f81d68bbac26a70751d384fa5831b2d6d0cf07293d",
+                    "a8fdcb2277476c5a76bf6a5e1d107f5c48ec59a7c813f6f9f1419a648e5568af",
+                    "b151a956139bb821d4effa34ea95c17560e0135d1e4661fc23cedc3af49dac42",
+                    "94b8dc9cecafe156b80e4e64414cf4204858f56713776c525c38fb14c2c5e622",
+                    "8ec4ba1ba4d169b8a1e5261408d9799185d984206b1d8779e4a5c1e431023fc1",
+                ],
+                true,
+            ),
+        ];
+
+        for &(num_leaves, root_hexes, targets, preimages, proof_hexes, expected) in proof_cases {
+            let roots: Vec<Option<super::Hash>> =
+                root_hexes.iter().copied().map(parse_opt_root).collect();
+            let stump = super::Stump::from_parts(roots, num_leaves).unwrap();
+            let mut pairs: Vec<(u64, super::Hash)> = targets
+                .iter()
+                .copied()
+                .zip(preimages.iter().copied().map(sha256_u8))
+                .collect();
+            pairs.sort_unstable_by_key(|&(pos, _)| pos);
+            let sorted_targets: Vec<u64> = pairs.iter().map(|&(pos, _)| pos).collect();
+            let sorted_hashes: Vec<super::Hash> = pairs.iter().map(|&(_, h)| h).collect();
+            let proof_hashes: Vec<super::Hash> =
+                proof_hexes.iter().copied().map(hex_to_hash).collect();
+            let proof = super::Proof::new(sorted_targets, proof_hashes).unwrap();
+            assert_eq!(stump.verify(&proof, &sorted_hashes).is_ok(), expected);
+        }
+
+        type DeletionVector<'a> = (u8, &'a [u64], &'a [&'a str], &'a [&'a str]);
+        let deletion_cases: &[DeletionVector<'_>] = &[
+            (
+                8,
+                &[1, 7],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "9eec588c41d87b16b0ee226cb38da3864f9537632321d8be855a73d5616dcc73",
+                ],
+                &["332c306188d35eb22ecb05d8c00446cd6a7a475f6615f46207cfaa713bb3e62c"],
+            ),
+            (
+                8,
+                &[1, 5, 7],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "67586e98fad27da0b9968bc039a1ef34c939b9b8e523a8bef89d478608c5ecf6",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                ],
+                &["3b8b6eb231437092f6d9fbf8a0696b7cb446e40f1bf81ddb23d3eabb3080b0dd"],
+            ),
+            (
+                20,
+                &[1, 10],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+                    "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7",
+                    "e799acb98a071c4884707e4bc8c093ba22571c8d84cc0223ab0c2c9327313a5b",
+                ],
+                &[
+                    "37968ef73d30dda38ede8357d66593c72acd4f0eb9f7a1a9acfeb7de850c05b4",
+                    "3cb920c113e8ce3ace35fc835e6ff83a6566c4c127ea67eebc0f5d25d2295ea2",
+                ],
+            ),
+            (
+                20,
+                &[1, 10, 16],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+                    "4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+                    "96d56447466674521007145ed72f8757517c72f7737dc4a0dcd3ecb996968971",
+                    "29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7",
+                    "e799acb98a071c4884707e4bc8c093ba22571c8d84cc0223ab0c2c9327313a5b",
+                ],
+                &[
+                    "37968ef73d30dda38ede8357d66593c72acd4f0eb9f7a1a9acfeb7de850c05b4",
+                    "21326d8aebeb6ef7bc02f40bdf778a02ba1c836b257f946ae21cab2a6f95fa18",
+                ],
+            ),
+            (
+                15,
+                &[1, 10, 5],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                    "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+                ],
+                &[
+                    "e4676ba63c94588bcb4083e5474063b633aa631897ddaabde7a4da45936890cb",
+                    "cae921bbf649d4dd84c252c55c540e2e30c6c00cb089d9704bd613ecea308643",
+                    "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+                    "4d7b3ef7300acf70c892d8327db8272f54434adbc61a4e130a563cb59a0d0f47",
+                ],
+            ),
+            (
+                15,
+                &[0, 1, 10, 5],
+                &[
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "e7cf46a078fed4fafd0b5e3aff144802b853f8ae459a4f0c14add3314b7cc3a6",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                    "cd9c77062a338e63a63ca623db438cb8676f15466641079ee61ec2dda98de796",
+                ],
+                &[
+                    "352d0d5e172316e73b6d0d40605ad411c79b7e7c1ed0b4529c565f08057bc4a8",
+                    "cae921bbf649d4dd84c252c55c540e2e30c6c00cb089d9704bd613ecea308643",
+                    "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+                    "4d7b3ef7300acf70c892d8327db8272f54434adbc61a4e130a563cb59a0d0f47",
+                ],
+            ),
+            (
+                15,
+                &[0, 1, 5, 14],
+                &[
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                ],
+                &[
+                    "352d0d5e172316e73b6d0d40605ad411c79b7e7c1ed0b4529c565f08057bc4a8",
+                    "9c053db406c1a077112189469a3aca0573d3481bef09fa3d2eda3304d7d44be8",
+                    "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                ],
+            ),
+            (
+                15,
+                &[1, 6, 5, 3],
+                &[
+                    "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+                    "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+                    "e52d9c508c502347344d8c07ad91cbd6068afc75ff6292f062a09ca381c89e71",
+                    "ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee879",
+                ],
+                &[
+                    "d6ab1f11dd0ceee1862aa84b5e4d2c7520a8651fa2652529e8c49cc2b43b4476",
+                    "9c053db406c1a077112189469a3aca0573d3481bef09fa3d2eda3304d7d44be8",
+                    "55d0a0ef8f5c25a9da266b36c0c5f4b31008ece82df2512c8966bddcc27a66a0",
+                    "4d7b3ef7300acf70c892d8327db8272f54434adbc61a4e130a563cb59a0d0f47",
+                ],
+            ),
+            (
+                100,
+                &[0, 1, 2, 4, 5, 9],
+                &[
+                    "084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5",
+                    "beead77994cf573341ec17b58bbf7eb34d2711c993c1d976b128b3188dc1829a",
+                    "34028bbc87000c39476cdc60cf80ca32d579b3a0e2d3f80e0ad8c3739a01aa91",
+                    "c413035120e8c9b0ca3e40c93d06fe60a0d056866138300bb1f1dd172b4923c3",
+                    "e799acb98a071c4884707e4bc8c093ba22571c8d84cc0223ab0c2c9327313a5b",
+                    "a9597b23de170cbd52de7b993e5fa70b89536485d7c3e0309245bffdf13290ad",
+                    "e2a793580a9b6c9dff9d7f333f68ed708e9aa6232d2a1dc1e921be09949450c9",
+                ],
+                &[
+                    "2bd42a5f0ea1798ba955bab6f3ef2e920c8cf7dc9fd205e73c73bd54af706e2a",
+                    "0a2c57a002817e70a57e44d88ce570c3b197bd54047d5883b469c0ba0df6257e",
+                    "33436f0f467c317f77eb7bf06dd182e90fd41ad27d34d09923866d89f41c4c27",
+                ],
+            ),
+            (
+                100,
+                &[38],
+                &[
+                    "265fda17a34611b1533d8a281ff680dc5791b0ce0a11c25b35e11c8e75685509",
+                    "7c804d37a0128caccf89b63d53248b708d4e6702dbdd90b01cdf8bf2be45d0f8",
+                    "b743944ca9a4e59a94fd2f32adc6d40f800a012098d7d96aab47cd3883ee7810",
+                    "94b8dc9cecafe156b80e4e64414cf4204858f56713776c525c38fb14c2c5e622",
+                    "8ec4ba1ba4d169b8a1e5261408d9799185d984206b1d8779e4a5c1e431023fc1",
+                    "c20eb2e3805095a3a63d869af5fde12237ba512104438ad914b1c0e2a53743a2",
+                ],
+                &[
+                    "2a722b6de15cfb2771f91613ab098bdb9b7f9731ac05992aba76d02aecff591e",
+                    "0a2c57a002817e70a57e44d88ce570c3b197bd54047d5883b469c0ba0df6257e",
+                    "33436f0f467c317f77eb7bf06dd182e90fd41ad27d34d09923866d89f41c4c27",
+                ],
+            ),
+            (
+                12,
+                &[0, 4, 5, 6, 7, 8],
+                &[
+                    "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "2b4c342f5433ebe591a1da77e013d1b72475562d48578dca8b84bac6651c3cb9",
+                    "9576f4ade6e9bc3a6458b506ce3e4e890df29cb14cb5d3d887672aef55647a2b",
+                    "c413035120e8c9b0ca3e40c93d06fe60a0d056866138300bb1f1dd172b4923c3",
+                ],
+                &[
+                    "2b77298feac78ab51bc5079099a074c6d789bd350442f5079fcba2b3402694e5",
+                    "84915b5adf9243dd83d67bb7d25b7a0c595ea1c37b97412e21e480c1a46f93bf",
+                ],
+            ),
+            (
+                8,
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                &[],
+                &["0000000000000000000000000000000000000000000000000000000000000000"],
+            ),
+            (
+                8,
+                &[0, 1, 2, 3],
+                &["29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7"],
+                &["29590a14c1b09384b94a2c0e94bf821ca75b62eacebc47893397ca88e3bbcbd7"],
+            ),
+            (
+                8,
+                &[0, 2, 4, 6],
+                &[
+                    "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+                    "084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5",
+                    "e77b9a9ae9e30b0dbdb6f510a264ef9de781501d7b6b92ae89eb059c5ab743db",
+                    "ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee879",
+                ],
+                &["54128834807e7f8763ff00fef2e7aea740c1d19977f95ee138ee6eecd0b9c702"],
+            ),
+        ];
+
+        for &(leaf_count, targets, expected_proof_hexes, expected_root_hexes) in deletion_cases {
+            let leaves: Vec<super::Hash> = (0..leaf_count).map(sha256_u8).collect();
+            let mut sorted_targets: Vec<u64> = targets.to_vec();
+            sorted_targets.sort_unstable();
+            let sorted_del_hashes: Vec<super::Hash> = sorted_targets
+                .iter()
+                .map(|&pos| leaves[usize::try_from(pos).unwrap()])
+                .collect();
+            let expected_proof_hashes: Vec<super::Hash> = expected_proof_hexes
+                .iter()
+                .copied()
+                .map(hex_to_hash)
+                .collect();
+            let expected_roots: Vec<Option<super::Hash>> = expected_root_hexes
+                .iter()
+                .copied()
+                .map(parse_opt_root)
+                .collect();
+
+            let mut forest = super::Forest::new();
+            forest.add(&leaves).unwrap();
+            let mem_proof = forest.prove(&sorted_targets).unwrap();
+            assert_eq!(mem_proof.hashes(), expected_proof_hashes.as_slice());
+
+            let mut stump = super::Stump::new();
+            stump.add(&leaves).unwrap();
+            stump.delete(&sorted_del_hashes, &mem_proof).unwrap();
+            assert_eq!(stump.roots(), expected_roots.as_slice());
+
+            forest.delete(&sorted_targets).unwrap();
+            assert_eq!(forest.stump(), stump);
+
+            let mut gf = open_sim_grid_forest(
+                crate::storage::test_support::SimDisk::new(),
+                256,
+                small_grid_config(),
+            );
+            gf.apply_block(0, &leaves, &[]).unwrap();
+            let grid_proof = gf.prove(&sorted_targets).unwrap();
+            assert_eq!(grid_proof, mem_proof);
+            gf.apply_block(1, &[], &sorted_targets).unwrap();
+            assert_eq!(gf.stump().unwrap(), stump);
+            gf.checkpoint().unwrap();
+            verify_zero_block_leaks_and_scrub(&gf);
+        }
+    }
+
+    fn test_p2wpkh(tag: u32) -> Vec<u8> {
+        let mut script = vec![0x00, 0x14];
+        script.extend_from_slice(&[0xab; 16]);
+        script.extend_from_slice(&tag.to_le_bytes());
+        script
+    }
+
+    fn make_simple_coinbase_block(
+        height: u32,
+        prev: bitcoin_hashes::sha256d::Hash,
+        outputs: Vec<crate::transaction::TxOut>,
+        rest: Vec<crate::transaction::Transaction>,
+    ) -> crate::block::Block {
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0u8; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: height.to_le_bytes().to_vec(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            outputs,
+            height,
+        )
+        .unwrap();
+        let txids = std::iter::once(coinbase.txid().to_byte_array())
+            .chain(rest.iter().map(|tx| tx.txid().to_byte_array()))
+            .collect();
+        let header = crate::block::BlockHeader {
+            version: 4,
+            prev,
+            merkle_root: crate::merkle::root(txids).hash,
+            time: 1_700_000_000 + height,
+            bits: 0x207f_ffff,
+            nonce: height,
+        };
+        crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest,
+            }),
+        }
+    }
+
+    fn count_committed_undo_blocks(
+        gf: &super::GridForest<crate::storage::test_support::SharedSimStorage>,
+    ) -> usize {
+        let oldest = super::undo_oldest_height(
+            gf.committed_manifest.tip_height,
+            gf.committed_manifest.undo_ptrs.len(),
+        )
+        .unwrap();
+        let mut ptrs = Vec::new();
+        for (idx, &ptr) in gf.committed_manifest.undo_ptrs.iter().enumerate() {
+            let h = u32::try_from(oldest + idx as u64).unwrap();
+            super::collect_undo_node_pointers(gf.grid(), ptr, h, &mut ptrs).unwrap();
+        }
+        ptrs.len()
+    }
+
+    #[test]
+    fn grid_forest_bounded_undo_frees_grid_blocks_below_bound() {
+        let capacity = 1024;
+        let disk = crate::storage::test_support::SimDisk::new();
+        let mut gf = open_sim_grid_forest(disk, capacity, super::GridForestConfig::DEFAULT);
+        let mut block_hashes: Vec<bitcoin_hashes::sha256d::Hash> = Vec::new();
+        let mut historical_stumps: Vec<super::Stump> = Vec::new();
+        let mut prev = bitcoin_hashes::sha256d::Hash::from_byte_array([0x01; 32]);
+
+        let mut b1_outputs = Vec::with_capacity(2048);
+        for i in 0u32..2048 {
+            b1_outputs.push(crate::transaction::TxOut {
+                value: 10_000 + i64::from(i),
+                script_pubkey: test_p2wpkh(i),
+            });
+        }
+        let b1 = make_simple_coinbase_block(1, prev, b1_outputs, Vec::new());
+        let h1 = b1.header.hash();
+        let u1 = crate::undo::encode_undo(h1, &[], &[]);
+        let b1_cb_txid = b1.transactions.as_ref().unwrap().first.txid();
+
+        assert_eq!(
+            gf.add_block(std::num::NonZeroU32::new(2).unwrap(), &b1, &u1, |_| None),
+            Err(super::GridForestError::HeightMismatch {
+                expected: 1,
+                got: 2,
+            })
+        );
+        assert_eq!(gf.tip_height(), None);
+
+        let bp1 = gf
+            .add_block(std::num::NonZeroU32::new(1).unwrap(), &b1, &u1, |_| None)
+            .unwrap();
+        assert!(bp1.targets().is_empty());
+        block_hashes.push(h1);
+        historical_stumps.push(gf.stump().unwrap());
+        prev = h1;
+
+        let mut spend_inputs = Vec::with_capacity(1024);
+        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(1024);
+        for i in 0u32..1024 {
+            let vout = i * 2;
+            let op = crate::transaction::NonNullOutPoint::from_txid_vout(b1_cb_txid, vout);
+            spend_inputs.push(crate::transaction::TxIn {
+                previous_output: op.outpoint(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            });
+            let coin = crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(10_000 + i64::from(vout)).unwrap(),
+                crate::transaction::SpendableScript::new(test_p2wpkh(vout)).unwrap(),
+                std::num::NonZeroU32::new(1).unwrap(),
+                true,
+                crate::utxo_forest::OutNum::new(u64::from(vout)).unwrap(),
+            );
+            spent_undo.push((op, coin));
+        }
+        let spend_tx = crate::transaction::Transaction::new(
+            2,
+            spend_inputs,
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![crate::script::OP_RETURN],
+            }],
+            2,
+        )
+        .unwrap();
+        let b2 = make_simple_coinbase_block(
+            2,
+            prev,
+            vec![crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![crate::script::OP_RETURN],
+            }],
+            vec![spend_tx],
+        );
+        let h2 = b2.header.hash();
+        let u2 = crate::undo::encode_undo(h2, &spent_undo, &[]);
+
+        assert_eq!(
+            gf.add_block(std::num::NonZeroU32::new(2).unwrap(), &b2, &u2, |_| None),
+            Err(super::GridForestError::BlockUpdate(
+                crate::utreexo_forest::BlockUpdateError::MissingBlockHash(
+                    std::num::NonZeroU32::new(1).unwrap()
+                )
+            ))
+        );
+        assert!(matches!(
+            gf.add_block(std::num::NonZeroU32::new(2).unwrap(), &b2, &u2, |_| {
+                Some(bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]))
+            }),
+            Err(super::GridForestError::MissingLeaf(_))
+        ));
+        assert_eq!(gf.tip_height(), Some(1));
+
+        let bp2 = gf
+            .add_block(std::num::NonZeroU32::new(2).unwrap(), &b2, &u2, |h| {
+                block_hashes.get(h.get() as usize - 1).copied()
+            })
+            .unwrap();
+        assert_eq!(bp2.targets().len(), 1024);
+        assert_eq!(
+            bp2.verify(
+                &historical_stumps[0],
+                &spent_undo
+                    .iter()
+                    .map(|(op, coin)| {
+                        crate::utreexo_forest::utreexo_leaf_hash(
+                            h1,
+                            *op,
+                            coin.height(),
+                            coin.is_coinbase(),
+                            coin.value(),
+                            coin.script_pubkey().as_slice(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            Ok(())
+        );
+        let undo2 = gf.read_undo(2).unwrap().unwrap();
+        assert!(super::encode_forest_undo(&undo2).unwrap().len() > super::UNDO_BLOB_INLINE_MAX);
+        block_hashes.push(h2);
+        historical_stumps.push(gf.stump().unwrap());
+        prev = h2;
+        gf.checkpoint().unwrap();
+        let h2_undo_blocks = count_committed_undo_blocks(&gf) - 1;
+        assert!(h2_undo_blocks >= 3);
+
+        for height in 3u32..=(super::UNDO_HISTORY_MAX as u32) {
+            let block = make_simple_coinbase_block(
+                height,
+                prev,
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN],
+                }],
+                Vec::new(),
+            );
+            let bh = block.header.hash();
+            let raw_undo = crate::undo::encode_undo(bh, &[], &[]);
+            let bp = gf
+                .add_block(
+                    std::num::NonZeroU32::new(height).unwrap(),
+                    &block,
+                    &raw_undo,
+                    |h| block_hashes.get(h.get() as usize - 1).copied(),
+                )
+                .unwrap();
+            assert!(bp.targets().is_empty());
+            block_hashes.push(bh);
+            historical_stumps.push(gf.stump().unwrap());
+            prev = bh;
+        }
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(gf.undo_count(), super::UNDO_HISTORY_MAX as u64);
+        assert!(gf.read_undo(1).unwrap().is_some());
+        assert!(gf.read_undo(2).unwrap().is_some());
+        let allocated_at_bound = gf.grid().free_set().allocated_count();
+        let undo_blocks_at_bound = count_committed_undo_blocks(&gf);
+        assert_eq!(
+            undo_blocks_at_bound,
+            super::UNDO_HISTORY_MAX - 1 + h2_undo_blocks
+        );
+
+        let block_289 = make_simple_coinbase_block(
+            super::UNDO_HISTORY_MAX as u32 + 1,
+            prev,
+            vec![crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![crate::script::OP_RETURN],
+            }],
+            Vec::new(),
+        );
+        let h289 = block_289.header.hash();
+        let u289 = crate::undo::encode_undo(h289, &[], &[]);
+        gf.add_block(
+            std::num::NonZeroU32::new(super::UNDO_HISTORY_MAX as u32 + 1).unwrap(),
+            &block_289,
+            &u289,
+            |_| None,
+        )
+        .unwrap();
+        block_hashes.push(h289);
+        historical_stumps.push(gf.stump().unwrap());
+        prev = h289;
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(gf.undo_count(), super::UNDO_HISTORY_MAX as u64);
+        assert_eq!(gf.read_undo(1).unwrap(), None);
+        assert!(gf.read_undo(2).unwrap().is_some());
+        assert_eq!(gf.grid().free_set().allocated_count(), allocated_at_bound);
+        assert_eq!(count_committed_undo_blocks(&gf), undo_blocks_at_bound);
+
+        let block_290 = make_simple_coinbase_block(
+            super::UNDO_HISTORY_MAX as u32 + 2,
+            prev,
+            vec![crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![crate::script::OP_RETURN],
+            }],
+            Vec::new(),
+        );
+        let h290 = block_290.header.hash();
+        let u290 = crate::undo::encode_undo(h290, &[], &[]);
+        gf.add_block(
+            std::num::NonZeroU32::new(super::UNDO_HISTORY_MAX as u32 + 2).unwrap(),
+            &block_290,
+            &u290,
+            |_| None,
+        )
+        .unwrap();
+        block_hashes.push(h290);
+        historical_stumps.push(gf.stump().unwrap());
+        prev = h290;
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(gf.undo_count(), super::UNDO_HISTORY_MAX as u64);
+        assert_eq!(gf.read_undo(2).unwrap(), None);
+        assert!(gf.read_undo(3).unwrap().is_some());
+        assert_eq!(count_committed_undo_blocks(&gf), super::UNDO_HISTORY_MAX);
+        assert_eq!(
+            gf.grid().free_set().allocated_count(),
+            allocated_at_bound - (h2_undo_blocks - 1) as u64
+        );
+        let steady_allocated = gf.grid().free_set().allocated_count();
+
+        for height in (super::UNDO_HISTORY_MAX as u32 + 3)..=(super::UNDO_HISTORY_MAX as u32 + 32) {
+            let block = make_simple_coinbase_block(
+                height,
+                prev,
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN],
+                }],
+                Vec::new(),
+            );
+            let bh = block.header.hash();
+            let raw_undo = crate::undo::encode_undo(bh, &[], &[]);
+            gf.add_block(
+                std::num::NonZeroU32::new(height).unwrap(),
+                &block,
+                &raw_undo,
+                |_| None,
+            )
+            .unwrap();
+            block_hashes.push(bh);
+            historical_stumps.push(gf.stump().unwrap());
+            prev = bh;
+            if height % 5 == 0 {
+                gf.checkpoint().unwrap();
+                verify_zero_block_leaks_and_scrub(&gf);
+                assert_eq!(gf.undo_count(), super::UNDO_HISTORY_MAX as u64);
+                assert_eq!(count_committed_undo_blocks(&gf), super::UNDO_HISTORY_MAX);
+                assert_eq!(gf.grid().free_set().allocated_count(), steady_allocated);
+            }
+        }
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(gf.grid().free_set().allocated_count(), steady_allocated);
+        assert_eq!(count_committed_undo_blocks(&gf), super::UNDO_HISTORY_MAX);
+
+        let tip_before_unbatched = gf.tip_height().unwrap();
+        for offset in 1u32..=(super::UNDO_HISTORY_MAX as u32 + 12) {
+            let height = tip_before_unbatched + offset;
+            let block = make_simple_coinbase_block(
+                height,
+                prev,
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN],
+                }],
+                Vec::new(),
+            );
+            let bh = block.header.hash();
+            let raw_undo = crate::undo::encode_undo(bh, &[], &[]);
+            gf.add_block(
+                std::num::NonZeroU32::new(height).unwrap(),
+                &block,
+                &raw_undo,
+                |_| None,
+            )
+            .unwrap();
+            block_hashes.push(bh);
+            historical_stumps.push(gf.stump().unwrap());
+            prev = bh;
+        }
+        assert_eq!(gf.undo_count(), super::UNDO_HISTORY_MAX as u64);
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(count_committed_undo_blocks(&gf), super::UNDO_HISTORY_MAX);
+        assert_eq!(gf.grid().free_set().allocated_count(), steady_allocated);
+
+        let rebooted = gf.grid().storage().disk().reboot();
+        let mut gf = open_sim_grid_forest(rebooted, capacity, super::GridForestConfig::DEFAULT);
+        let tip = gf.tip_height().unwrap();
+        let oldest_retained = tip + 1 - super::UNDO_HISTORY_MAX as u32;
+        assert_eq!(gf.read_undo(oldest_retained - 1).unwrap(), None);
+        assert!(gf.read_undo(oldest_retained).unwrap().is_some());
+        assert!(gf.read_undo(tip).unwrap().is_some());
+
+        for expected_rolled in (oldest_retained..=tip).rev() {
+            assert_eq!(gf.rollback_block(), Ok(expected_rolled));
+            assert_eq!(gf.tip_height(), Some(expected_rolled - 1));
+            assert_eq!(
+                gf.stump().unwrap(),
+                historical_stumps[(expected_rolled - 2) as usize]
+            );
+        }
+        assert_eq!(gf.undo_count(), 0);
+        assert_eq!(
+            gf.rollback_block(),
+            Err(super::GridForestError::NoBlockToRollback)
+        );
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+        assert_eq!(count_committed_undo_blocks(&gf), 0);
+    }
+
+    #[test]
+    fn grid_forest_crash_at_each_write_step_preserves_undo_back_to_bound() {
+        let config = super::GridForestConfig::DEFAULT;
+        let capacity = 1024;
+        let disk = crate::storage::test_support::SimDisk::new();
+        let mut gf = open_sim_grid_forest(disk, capacity, config);
+        let mut block_hashes: Vec<bitcoin_hashes::sha256d::Hash> = Vec::new();
+        let mut stumps_by_height: Vec<super::Stump> = vec![super::Stump::new()];
+        let mut prev = bitcoin_hashes::sha256d::Hash::from_byte_array([0x07; 32]);
+
+        for height in 1u32..=(super::UNDO_HISTORY_MAX as u32) {
+            let block = make_simple_coinbase_block(
+                height,
+                prev,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: test_p2wpkh(height),
+                }],
+                Vec::new(),
+            );
+            let bh = block.header.hash();
+            let raw_undo = crate::undo::encode_undo(bh, &[], &[]);
+            gf.add_block(
+                std::num::NonZeroU32::new(height).unwrap(),
+                &block,
+                &raw_undo,
+                |h| block_hashes.get(h.get() as usize - 1).copied(),
+            )
+            .unwrap();
+            block_hashes.push(bh);
+            stumps_by_height.push(gf.stump().unwrap());
+            prev = bh;
+        }
+        gf.checkpoint().unwrap();
+        verify_zero_block_leaks_and_scrub(&gf);
+
+        let before_disk = gf.grid().storage().disk().reboot();
+        let before_tip = super::UNDO_HISTORY_MAX as u32;
+        for height in (before_tip + 1)..=(before_tip + 4) {
+            let block = make_simple_coinbase_block(
+                height,
+                prev,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: test_p2wpkh(height),
+                }],
+                Vec::new(),
+            );
+            let bh = block.header.hash();
+            let raw_undo = crate::undo::encode_undo(bh, &[], &[]);
+            gf.add_block(
+                std::num::NonZeroU32::new(height).unwrap(),
+                &block,
+                &raw_undo,
+                |h| block_hashes.get(h.get() as usize - 1).copied(),
+            )
+            .unwrap();
+            block_hashes.push(bh);
+            stumps_by_height.push(gf.stump().unwrap());
+            prev = bh;
+        }
+        let after_tip = before_tip + 4;
+
+        gf.grid().storage().disk().clear_trace();
+        gf.checkpoint().unwrap();
+        let ops = gf.grid().storage().disk().ops().to_vec();
+        assert!(!ops.is_empty());
+
+        let mut saw_before = false;
+        let mut saw_after = false;
+        let mut verified_full_unwind_before = false;
+        let mut verified_full_unwind_after = false;
+
+        let mut check_recovered = |crashed_disk: crate::storage::test_support::SimDisk,
+                                   full_check: bool| {
+            let mut recovered = open_sim_grid_forest(crashed_disk, capacity, config);
+            let tip = recovered.tip_height().unwrap();
+            let is_before = if tip == before_tip {
+                saw_before = true;
+                true
+            } else {
+                assert_eq!(tip, after_tip);
+                saw_after = true;
+                false
+            };
+            assert_eq!(recovered.stump().unwrap(), stumps_by_height[tip as usize]);
+            assert_eq!(recovered.undo_count(), super::UNDO_HISTORY_MAX as u64);
+
+            if full_check {
+                verify_zero_block_leaks_and_scrub(&recovered);
+                let do_unwind = (is_before && !verified_full_unwind_before)
+                    || (!is_before && !verified_full_unwind_after);
+                if do_unwind {
+                    let oldest_retained = tip + 1 - super::UNDO_HISTORY_MAX as u32;
+                    for expected_rolled in (oldest_retained..=tip).rev() {
+                        assert_eq!(recovered.rollback_block(), Ok(expected_rolled));
+                        assert_eq!(
+                            recovered.stump().unwrap(),
+                            stumps_by_height[(expected_rolled - 1) as usize]
+                        );
+                    }
+                    assert_eq!(
+                        recovered.rollback_block(),
+                        Err(super::GridForestError::NoBlockToRollback)
+                    );
+                    if is_before {
+                        verified_full_unwind_before = true;
+                    } else {
+                        verified_full_unwind_after = true;
+                    }
+                }
+            }
+        };
+
+        for (op_index, op) in ops.iter().enumerate() {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &before_disk,
+                &ops,
+                op_index,
+                None,
+            );
+            let is_sync_or_last =
+                matches!(op, crate::storage::test_support::RecordedOp::Sync { .. })
+                    || op_index + 1 == ops.len();
+            check_recovered(crashed, is_sync_or_last);
+
+            if matches!(op, crate::storage::test_support::RecordedOp::Write { .. }) {
+                for torn_limit in [1usize, crate::storage::SECTOR_SIZE - 1] {
+                    let torn = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                        &before_disk,
+                        &ops,
+                        op_index,
+                        Some(torn_limit),
+                    );
+                    check_recovered(torn, false);
+                }
+            }
+        }
+        assert!(saw_before);
+        assert!(saw_after);
+        assert!(verified_full_unwind_before);
+        assert!(verified_full_unwind_after);
     }
 }
