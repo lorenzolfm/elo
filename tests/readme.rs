@@ -411,6 +411,13 @@ fn check_readme_status_parity(
             ));
         }
     }
+    for bip in ["BIP152", "BIP157"] {
+        if !architecture.contains(bip) {
+            return Err(format!(
+                "README.md Architecture table is missing '{bip}' serving"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -515,6 +522,7 @@ fn check_readme_parity(
         }
     }
     check_readme_status_parity(readme, sources.main_rs, sources.help, sources.rpc_methods)?;
+    check_standalone_regtest_parity(readme, reference, sources.help)?;
     check_linux_notices(readme, reference, sources.lib_rs)
 }
 
@@ -1625,6 +1633,259 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_usize_const(source: &str, name: &str) -> Result<usize, String> {
+    assert!(!name.is_empty());
+    let marker = format!("const {name}: usize = ");
+    let start = source
+        .find(&marker)
+        .ok_or_else(|| format!("missing '{marker}' in source"))?;
+    let rest = &source[start + marker.len()..];
+    let end = rest
+        .find(';')
+        .ok_or_else(|| format!("missing ';' after '{marker}'"))?;
+    let cleaned = rest[..end].trim().replace('_', "");
+    cleaned
+        .parse::<usize>()
+        .map_err(|error| format!("invalid usize constant '{name}' ('{cleaned}'): {error}"))
+}
+
+fn extract_duration_secs_const(source: &str, name: &str) -> Result<u64, String> {
+    assert!(!name.is_empty());
+    let marker = format!("const {name}: std::time::Duration =");
+    let start = source
+        .find(&marker)
+        .ok_or_else(|| format!("missing '{marker}' in source"))?;
+    let rest = &source[start + marker.len()..];
+    let end = rest
+        .find(';')
+        .ok_or_else(|| format!("missing ';' after '{marker}'"))?;
+    let expr = rest[..end].trim();
+    let inner = expr
+        .strip_prefix("std::time::Duration::from_secs(")
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| format!("unexpected Duration expression for '{name}': '{expr}'"))?;
+    let cleaned = inner.trim().replace('_', "");
+    cleaned
+        .parse::<u64>()
+        .map_err(|error| format!("invalid seconds constant '{name}' ('{cleaned}'): {error}"))
+}
+
+fn check_protocol_p2p_parity(reference: &str, p2p_bounds_rs: &str) -> Result<(), String> {
+    assert!(!reference.is_empty());
+    assert!(!p2p_bounds_rs.is_empty());
+    let section = markdown_section(reference, "Protocol");
+    for command in [
+        "sendcmpct",
+        "cmpctblock",
+        "getblocktxn",
+        "blocktxn",
+        "getcfilters",
+        "getcfheaders",
+        "getcfcheckpt",
+    ] {
+        let token = format!("`{command}`");
+        if !section.contains(&token) {
+            return Err(format!(
+                "docs/reference.md Protocol section is missing P2P command '{token}'"
+            ));
+        }
+    }
+    let cfilters_max = extract_usize_const(p2p_bounds_rs, "CFILTERS_COUNT_MAX")?;
+    let cfheaders_max = extract_usize_const(p2p_bounds_rs, "CFHEADERS_COUNT_MAX")?;
+    let cfcheckpt_interval = extract_usize_const(p2p_bounds_rs, "CFCHECKPT_INTERVAL")?;
+    let filter_paragraph = section
+        .split("\n\n")
+        .find(|paragraph| {
+            paragraph.contains("`getcfilters`")
+                && paragraph.contains("`getcfheaders`")
+                && paragraph.contains("`getcfcheckpt`")
+        })
+        .ok_or_else(|| {
+            "docs/reference.md Protocol section missing BIP157 filter serving paragraph".to_owned()
+        })?;
+    let mut cursor = filter_paragraph;
+    for (command, bound_name, value) in [
+        ("`getcfilters`", "CFILTERS_COUNT_MAX", cfilters_max),
+        ("`getcfheaders`", "CFHEADERS_COUNT_MAX", cfheaders_max),
+        ("`getcfcheckpt`", "CFCHECKPT_INTERVAL", cfcheckpt_interval),
+    ] {
+        let formatted = format_grouped_usize(value);
+        let cmd_pos = cursor.rfind(command).ok_or_else(|| {
+            format!("docs/reference.md Protocol BIP157 paragraph missing '{command}' before bound")
+        })?;
+        let after_cmd = &cursor[cmd_pos + command.len()..];
+        let val_pos = after_cmd.find(&formatted).ok_or_else(|| {
+            format!(
+                "docs/reference.md Protocol BIP157 paragraph missing {bound_name} value '{formatted}' for {command}"
+            )
+        })?;
+        cursor = &after_cmd[val_pos + formatted.len()..];
+    }
+    Ok(())
+}
+
+fn check_tx_relay_parity(reference: &str, tx_relay_rs: &str) -> Result<(), String> {
+    assert!(!reference.is_empty());
+    assert!(!tx_relay_rs.is_empty());
+    let section = markdown_section(reference, "Transaction relay");
+    if !contains_phrase_case_insensitive(section, "inbound") {
+        return Err(
+            "docs/reference.md Transaction relay section does not document inbound peer relay"
+                .to_owned(),
+        );
+    }
+    let outbound_secs = extract_duration_secs_const(tx_relay_rs, "OUTBOUND_INV_INTERVAL_MEAN")?;
+    let inbound_secs = extract_duration_secs_const(tx_relay_rs, "INBOUND_INV_INTERVAL_MEAN")?;
+    let nonpreferred_secs = extract_duration_secs_const(tx_relay_rs, "NONPREFERRED_REQUEST_DELAY")?;
+
+    let outbound_token = format!("{outbound_secs} s");
+    let inbound_token = format!("{inbound_secs} s");
+    let nonpreferred_token = format!("{nonpreferred_secs} s");
+
+    let delay_paragraph = section
+        .split("\n\n")
+        .find(|paragraph| contains_phrase_case_insensitive(paragraph, "non-preferred"))
+        .ok_or_else(|| {
+            "docs/reference.md Transaction relay section does not document non-preferred request delay"
+                .to_owned()
+        })?;
+    if !delay_paragraph.contains(&nonpreferred_token) {
+        return Err(format!(
+            "docs/reference.md Transaction relay non-preferred delay paragraph missing '{nonpreferred_token}'"
+        ));
+    }
+
+    let trickle_sentence = section
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`feefilter`"))
+        .and_then(|paragraph| {
+            paragraph
+                .split(". ")
+                .find(|sentence| sentence.contains("`feefilter`"))
+        })
+        .ok_or_else(|| {
+            "docs/reference.md Transaction relay section missing trickle announcement sentence"
+                .to_owned()
+        })?;
+    if !contains_phrase_case_insensitive(trickle_sentence, "inbound") {
+        return Err(
+            "docs/reference.md Transaction relay trickle sentence does not document inbound trickle"
+                .to_owned(),
+        );
+    }
+    for (name, token) in [
+        ("OUTBOUND_INV_INTERVAL_MEAN", outbound_token.as_str()),
+        ("INBOUND_INV_INTERVAL_MEAN", inbound_token.as_str()),
+    ] {
+        if !trickle_sentence.contains(token) {
+            return Err(format!(
+                "docs/reference.md Transaction relay trickle sentence missing {name} ('{token}')"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_setting_error(
+    error: &elo::config::SettingError,
+    style: elo::config::ErrorStyle,
+) -> String {
+    struct Formatted<'a>(&'a elo::config::SettingError, elo::config::ErrorStyle);
+    impl std::fmt::Display for Formatted<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt_with(self.1, f)
+        }
+    }
+    Formatted(error, style).to_string()
+}
+
+fn check_standalone_regtest_parity(
+    readme: &str,
+    reference: &str,
+    help: &str,
+) -> Result<(), String> {
+    assert!(!readme.is_empty());
+    assert!(!reference.is_empty());
+    assert!(!help.is_empty());
+
+    let cli_error = format_setting_error(
+        &elo::config::SettingError::StandaloneRequiresRpc,
+        elo::config::ErrorStyle::Cli,
+    );
+    for token in ["--rpc", "--listen", "--bind", "--peer", "--connect"] {
+        if !cli_error.contains(token) {
+            return Err(format!(
+                "SettingError::StandaloneRequiresRpc CLI message missing '{token}': {cli_error}"
+            ));
+        }
+    }
+    let config_error = format_setting_error(
+        &elo::config::SettingError::StandaloneRequiresRpc,
+        elo::config::ErrorStyle::Config,
+    );
+    for token in ["'rpc'", "'listen'", "'bind'", "'peer'", "'connect'"] {
+        if !config_error.contains(token) {
+            return Err(format!(
+                "SettingError::StandaloneRequiresRpc config message missing {token}: {config_error}"
+            ));
+        }
+    }
+
+    let help_arguments = help
+        .split_once("\nOptions:\n")
+        .map(|(head, _)| head)
+        .ok_or_else(|| "elo --help missing Options section".to_owned())?;
+    for token in ["--rpc", "--listen", "--bind", "--peer", "--connect"] {
+        if !help_arguments.contains(token) {
+            return Err(format!(
+                "elo --help standalone regtest description missing '{token}'"
+            ));
+        }
+    }
+
+    let cli_section = markdown_section(reference, "CLI");
+    let standalone_paragraph = cli_section
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("runs standalone"))
+        .ok_or_else(|| {
+            "docs/reference.md CLI section missing standalone regtest paragraph".to_owned()
+        })?;
+    for token in [
+        "`--rpc`",
+        "`--listen`",
+        "`--bind`",
+        "`rpc`",
+        "`listen`",
+        "`bind`",
+        "`--peer`",
+        "`--connect`",
+    ] {
+        if !standalone_paragraph.contains(token) {
+            return Err(format!(
+                "docs/reference.md standalone regtest paragraph missing '{token}'"
+            ));
+        }
+    }
+
+    let status = extract_readme_status_callout(readme)?;
+    let standalone_sentence = status
+        .built
+        .split(". ")
+        .find(|sentence| {
+            contains_phrase_case_insensitive(sentence, "standalone")
+                && contains_phrase_case_insensitive(sentence, "regtest")
+        })
+        .ok_or_else(|| "README.md status callout missing standalone regtest sentence".to_owned())?;
+    for token in ["`--rpc`", "`--listen`", "`--bind`"] {
+        if !standalone_sentence.contains(token) {
+            return Err(format!(
+                "README.md standalone regtest status sentence missing '{token}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn readme_links_and_claims_match_repo() {
     let readme = manifest_file("README.md");
@@ -1814,6 +2075,163 @@ fn reference_rpc_table_matches_rpc() {
     let reference = manifest_file("docs/reference.md");
     let live = scrape_live_rpc_methods();
     check_rpc_parity(&reference, &live).unwrap();
+}
+
+#[test]
+fn reference_protocol_p2p_matches_bounds() {
+    let reference = manifest_file("docs/reference.md");
+    let p2p_bounds_rs = manifest_file("src/p2p_bounds.rs");
+    check_protocol_p2p_parity(&reference, &p2p_bounds_rs).unwrap();
+}
+
+#[test]
+fn reference_tx_relay_matches_tx_relay() {
+    let reference = manifest_file("docs/reference.md");
+    let tx_relay_rs = manifest_file("src/tx_relay.rs");
+    check_tx_relay_parity(&reference, &tx_relay_rs).unwrap();
+}
+
+#[test]
+fn standalone_regtest_docs_and_errors_include_listen_and_bind() {
+    let readme = manifest_file("README.md");
+    let reference = manifest_file("docs/reference.md");
+    let help = run_help();
+    check_standalone_regtest_parity(&readme, &reference, &help).unwrap();
+}
+
+#[test]
+fn p2p_and_standalone_drift_checks_detect_staleness() {
+    let readme = manifest_file("README.md");
+    let reference = manifest_file("docs/reference.md");
+    let p2p_bounds_rs = manifest_file("src/p2p_bounds.rs");
+    let tx_relay_rs = manifest_file("src/tx_relay.rs");
+    let help = run_help();
+
+    for (from, to) in [
+        ("`sendcmpct`", "`other`"),
+        ("`cmpctblock`", "`other`"),
+        ("`getblocktxn`", "`other`"),
+        ("`blocktxn`", "`other`"),
+        ("`getcfilters`", "`other`"),
+        ("`getcfheaders`", "`other`"),
+        ("`getcfcheckpt`", "`other`"),
+        ("at most `1,000`\nfilters", "at most `500`\nfilters"),
+        (
+            "at most `2,000` filter headers",
+            "at most `500` filter headers",
+        ),
+        ("every `1,000` blocks", "every `500` blocks"),
+    ] {
+        let stale = reference.replace(from, to);
+        assert_ne!(stale, reference, "{from} -> {to}");
+        assert!(
+            check_protocol_p2p_parity(&stale, &p2p_bounds_rs).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        (
+            "pub(crate) const CFILTERS_COUNT_MAX: usize = 1_000;",
+            "pub(crate) const CFILTERS_COUNT_MAX: usize = 500;",
+        ),
+        (
+            "pub(crate) const CFHEADERS_COUNT_MAX: usize = 2_000;",
+            "pub(crate) const CFHEADERS_COUNT_MAX: usize = 500;",
+        ),
+        (
+            "pub(crate) const CFCHECKPT_INTERVAL: usize = 1_000;",
+            "pub(crate) const CFCHECKPT_INTERVAL: usize = 500;",
+        ),
+    ] {
+        let stale = mutated(&p2p_bounds_rs, from, to);
+        assert!(
+            check_protocol_p2p_parity(&reference, &stale).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        ("2 s non-preferred", "9 s non-preferred"),
+        ("non-preferred request delay", "custom request delay"),
+        ("2 s on average", "9 s on average"),
+        ("5 s on average", "9 s on average"),
+        ("across inbound peers", "across manual peers"),
+    ] {
+        let stale = mutated(&reference, from, to);
+        assert!(
+            check_tx_relay_parity(&stale, &tx_relay_rs).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        (
+            "const OUTBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(2);",
+            "const OUTBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(9);",
+        ),
+        (
+            "const INBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(5);",
+            "const INBOUND_INV_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_secs(9);",
+        ),
+        (
+            "const NONPREFERRED_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);",
+            "const NONPREFERRED_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(9);",
+        ),
+    ] {
+        let stale = mutated(&tx_relay_rs, from, to);
+        assert!(
+            check_tx_relay_parity(&reference, &stale).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        (
+            "or --listen\n      or --bind",
+            "or --other\n      or --bind",
+        ),
+        (
+            "or --listen\n      or --bind",
+            "or --listen\n      or --other",
+        ),
+    ] {
+        let stale_help = mutated(&help, from, to);
+        assert!(
+            check_standalone_regtest_parity(&readme, &reference, &stale_help).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        ("`--listen`/`--bind`", "`--other`/`--bind`"),
+        ("`--listen`/`--bind`", "`--listen`/`--other`"),
+        ("`listen`, or `bind`", "`other`, or `bind`"),
+        ("`listen`, or `bind`", "`listen`, or `other`"),
+    ] {
+        let stale_reference = mutated(&reference, from, to);
+        assert!(
+            check_standalone_regtest_parity(&readme, &stale_reference, &help).is_err(),
+            "{from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        (
+            "requires `--rpc` or `--listen`/`--bind`",
+            "requires `--rpc` or `--other`/`--bind`",
+        ),
+        (
+            "requires `--rpc` or `--listen`/`--bind`",
+            "requires `--rpc` or `--listen`/`--other`",
+        ),
+    ] {
+        let stale_readme = mutated(&readme, from, to);
+        assert!(
+            check_standalone_regtest_parity(&stale_readme, &reference, &help).is_err(),
+            "{from} -> {to}"
+        );
+    }
 }
 
 #[test]

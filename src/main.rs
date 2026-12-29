@@ -13,8 +13,9 @@ Arguments:
   <network>
       Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
       or regtest (18444). Regtest without --peer or --connect runs standalone
-      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth): elo dials no
-      peers and makes blocks from JSON-RPC.
+      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth, or --listen
+      or --bind): elo dials no peers and accepts blocks from JSON-RPC or
+      inbound peers.
 
 Options:
   --conf <path>
@@ -4050,7 +4051,7 @@ mod tests {
         assert_eq!(
             super::ParseError::Setting(elo::config::SettingError::StandaloneRequiresRpc)
                 .to_string(),
-            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), '--listen'/'--bind', or '--peer'/'--connect' to dial a peer"
         );
         assert_eq!(
             parse_options(&["--datadir", "/tmp/elo-regtest", "--rpc", "0", "regtest"])

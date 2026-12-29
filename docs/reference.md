@@ -153,6 +153,20 @@ is running, elo announces each newly connected block to inbound peers (`headers`
 extension when the peer sent `sendheaders`, otherwise `inv`) only after the bridge commits that
 block's proof.
 
+For BIP152 compact blocks, elo sends low-bandwidth `sendcmpct` version 2 after the handshake and
+tracks whether a peer negotiates `sendcmpct` version 2 in low-bandwidth or high-bandwidth mode.
+When a peer requests a stored block with `getdata` (`MSG_CMPCT_BLOCK`), elo serves an on-demand
+`cmpctblock` reply (or `notfound` if the block is unavailable). When a peer requests missing
+transactions with `getblocktxn`, elo replies with `blocktxn`; malformed `getblocktxn` payloads or
+invalid differential transaction indices disconnect the peer and discourage its IP.
+
+When `--blockfilterindex` is enabled (`NODE_COMPACT_FILTERS`), elo serves BIP157 basic block
+filters in response to `getcfilters`, `getcfheaders`, and `getcfcheckpt` (and ignores those
+messages when the filter index is disabled). A `getcfilters` request may ask for at most `1,000`
+filters, `getcfheaders` may ask for at most `2,000` filter headers, and `getcfcheckpt` returns
+checkpoints every `1,000` blocks. Malformed filter requests, ranges where `start_height` exceeds
+the stop height, or ranges over those bounds disconnect the peer and discourage its IP.
+
 ## CLI
 
 ```sh
@@ -286,9 +300,9 @@ seed addresses.
 Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
 no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
-warning. Only JSON-RPC can give a standalone elo blocks or peers, so it requires
-`--rpc` or `rpc` in `elo.toml` (with a datadir, an RPC cookie path, or an RPC
-user). Without it, elo exits with code 2. For example:
+warning. A standalone elo receives blocks or peers via JSON-RPC or inbound P2P, so it requires
+`--rpc` (with a datadir, an RPC cookie path, or an RPC user) or `--listen`/`--bind` (or `rpc`,
+`listen`, or `bind` in `elo.toml`). Without one of those, elo exits with code 2. For example:
 
 ```sh
 elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest
@@ -1246,16 +1260,18 @@ These operational limits are fixed at compile time:
 ## Transaction relay
 
 elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
-exchanges them with the full outbound and manual peers that ask for relay in their `version`. The
-2 block-relay-only connections and the feelers carry no transactions.
+exchanges them with the full outbound, manual, and inbound peers that ask for relay in their
+`version`. The 2 block-relay-only connections and the feelers carry no transactions.
 
 elo names a transaction by its `wtxid` when the peer also sent `wtxidrelay` (BIP339), or else by its
-`txid`. It asks for an announced transaction with `getdata`, from one peer at a time. When that peer
+`txid`. It asks for an announced transaction with `getdata`, from one peer at a time, applying a
+2 s non-preferred request delay to announcements from inbound peers. When that peer
 sends `notfound` or does not answer in 60 s, elo asks another peer that announced it. It ignores a
 transaction that it did not ask for. Until elo has the recent blocks, it asks for no transaction.
 
 elo announces each accepted transaction to each peer that does not know it, in batches at random
-intervals of 2 s on average, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
+intervals of 2 s on average per outbound or manual peer and 5 s on average on a shared schedule
+across inbound peers, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
 too. A transaction from `sendrawtransaction` that no peer asked for is announced again every
 12 min, and also when the relay skipped announcements (`relay_lag`), at most once each 5 s.
 
