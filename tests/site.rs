@@ -2916,50 +2916,179 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_live_stage_focusability(js: &str) -> Result<(), String> {
-    assert!(!js.is_empty());
+const LIVE_SHORT_MOBILE_MEDIA: &str = "@media (max-height: 719px) and (max-width: 759px)";
 
-    for (needle, message) in [
-        (
-            "document.querySelectorAll(\".stage\")",
-            "site/app.js must collect all .stage containers",
-        ),
-        (
-            "stage.querySelector(\".steps > .now h2\")",
-            "site/app.js must derive stage labels from the active step heading",
-        ),
-        (
-            "stage.querySelector(\"h1, h2\")",
-            "site/app.js must fall back to the primary section heading for stage labels",
-        ),
-        (
-            "syncStages();",
-            "site/app.js must sync stage focusability during layout measurement",
-        ),
-        (
-            "syncStage(group.parentElement);",
-            "site/app.js must sync stage focusability when active steps change",
-        ),
-        (
-            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
-            "site/app.js must observe all .stage containers in ResizeObserver",
-        ),
-    ] {
-        if !js.contains(needle) {
-            return Err(format!("{message}: missing '{needle}'"));
+fn js_section_between<'a>(
+    js: &'a str,
+    start_marker: &str,
+    end_marker: &str,
+    start_label: &str,
+    end_label: &str,
+) -> Result<&'a str, String> {
+    assert!(!js.is_empty());
+    assert!(!start_marker.is_empty());
+    assert!(!end_marker.is_empty());
+    let start = js
+        .find(start_marker)
+        .ok_or_else(|| format!("site/app.js is missing {start_label}"))?;
+    let end = js
+        .find(end_marker)
+        .ok_or_else(|| format!("site/app.js is missing {end_label}"))?;
+    if start >= end {
+        return Err(format!(
+            "site/app.js {start_label} must precede {end_label}"
+        ));
+    }
+    assert!(start < end);
+    Ok(&js[start..end])
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut inside_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => inside_tag = true,
+            '>' => inside_tag = false,
+            _ if !inside_tag => output.push(ch),
+            _ => {}
+        }
+    }
+    output
+}
+
+fn html_has_non_empty_heading(fragment: &str, tags: &[&str]) -> bool {
+    assert!(!tags.is_empty());
+    for &tag in tags {
+        assert!(!tag.is_empty());
+        let open_prefix = format!("<{tag}");
+        let close_tag = format!("</{tag}>");
+        for chunk in fragment.split(&open_prefix).skip(1) {
+            if !chunk.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>') {
+                continue;
+            }
+            let Some((_, after_open)) = chunk.split_once('>') else {
+                continue;
+            };
+            let Some((inner, _)) = after_open.split_once(&close_tag) else {
+                continue;
+            };
+            if !strip_html_tags(inner).trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_html_stage_headings(html: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    const { assert!(HTML_SECTIONS_MAX > 0) };
+
+    let mut stage_count = 0usize;
+    let mut section_count = 0usize;
+    for chunk in html.split("<section").skip(1) {
+        if !chunk.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>') {
+            continue;
+        }
+        section_count += 1;
+        if section_count > HTML_SECTIONS_MAX {
+            return Err(format!(
+                "site/index.html exceeds section bound {HTML_SECTIONS_MAX}"
+            ));
+        }
+        let Some((tag, body_and_rest)) = chunk.split_once('>') else {
+            return Err("site/index.html has unclosed <section>".to_owned());
+        };
+        let Some((body, _)) = body_and_rest.split_once("</section>") else {
+            return Err(format!(
+                "site/index.html <section{tag}> is missing </section>"
+            ));
+        };
+        let Some((_, stage_body)) = body.split_once("<div class=\"stage\">") else {
+            continue;
+        };
+        stage_count += 1;
+        let id = extract_html_attr(tag, "id").unwrap_or("unknown");
+        if !html_has_non_empty_heading(stage_body, &["h1", "h2"]) {
+            return Err(format!(
+                "site/index.html #{id} .stage must contain a non-empty h1 or h2 heading"
+            ));
+        }
+        let mut article_count = 0usize;
+        for article_chunk in stage_body.split("<article").skip(1) {
+            if !article_chunk.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>') {
+                continue;
+            }
+            article_count += 1;
+            if article_count > HTML_SECTIONS_MAX {
+                return Err(format!(
+                    "site/index.html #{id} exceeds step article bound {HTML_SECTIONS_MAX}"
+                ));
+            }
+            let Some((_, after_open)) = article_chunk.split_once('>') else {
+                return Err(format!("site/index.html #{id} has unclosed <article>"));
+            };
+            let Some((article_body, _)) = after_open.split_once("</article>") else {
+                return Err(format!("site/index.html #{id} is missing </article>"));
+            };
+            if !html_has_non_empty_heading(article_body, &["h2"]) {
+                return Err(format!(
+                    "site/index.html #{id} step <article> must contain a non-empty h2 heading"
+                ));
+            }
         }
     }
 
-    let clear_start = js
-        .find("const clearStage =")
-        .ok_or("site/app.js is missing clearStage()")?;
-    let sync_start = js
-        .find("const syncStage =")
-        .ok_or("site/app.js is missing syncStage()")?;
-    if clear_start >= sync_start {
-        return Err("site/app.js clearStage() must precede syncStage()".to_owned());
+    if stage_count == 0 {
+        return Err("site/index.html has no .stage containers".to_owned());
     }
-    let clear_body = &js[clear_start..sync_start];
+    Ok(())
+}
+
+fn check_live_stage_focusability(html: &str, css: &str, js: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!css.is_empty());
+    assert!(!js.is_empty());
+    const { assert!(!LIVE_SHORT_MOBILE_MEDIA.is_empty()) };
+
+    check_html_stage_headings(html)?;
+    check_css_media_declarations(
+        css,
+        LIVE_SHORT_MOBILE_MEDIA,
+        &[
+            (".live .stage", "padding-top", "64px"),
+            (".live #status .stage", "padding-top", "64px"),
+        ],
+    )?;
+
+    if !js.contains("const stages = [...document.querySelectorAll(\".stage\")];") {
+        return Err("site/app.js must collect all .stage containers".to_owned());
+    }
+
+    let stage_label_body = js_section_between(
+        js,
+        "\nconst stageLabel =",
+        "\nconst clearStage =",
+        "stageLabel()",
+        "clearStage()",
+    )?;
+    for needle in [
+        "stage.querySelector(\".steps > .now h2\")",
+        "stage.querySelector(\"h1, h2\")",
+    ] {
+        if !stage_label_body.contains(needle) {
+            return Err(format!("site/app.js stageLabel() is missing '{needle}'"));
+        }
+    }
+
+    let clear_body = js_section_between(
+        js,
+        "\nconst clearStage =",
+        "\nconst syncStage =",
+        "clearStage()",
+        "syncStage()",
+    )?;
     for needle in [
         "stage.removeAttribute(\"tabindex\")",
         "stage.removeAttribute(\"role\")",
@@ -2970,57 +3099,138 @@ fn check_live_stage_focusability(js: &str) -> Result<(), String> {
         }
     }
 
-    let sync_stages_start = js
-        .find("const syncStages =")
-        .ok_or("site/app.js is missing syncStages()")?;
-    if sync_start >= sync_stages_start {
-        return Err("site/app.js syncStage() must precede syncStages()".to_owned());
-    }
-    let sync_body = &js[sync_start..sync_stages_start];
+    let sync_body = js_section_between(
+        js,
+        "\nconst syncStage =",
+        "\nconst syncStages =",
+        "syncStage()",
+        "syncStages()",
+    )?;
     for needle in [
         "document.activeElement === stage",
+        "!root.classList.contains(\"live\")",
         "stage.scrollHeight > stage.clientHeight + 1",
+        "stage.scrollWidth > stage.clientWidth + 1",
         "stage.setAttribute(\"tabindex\", \"0\")",
-        "stage.setAttribute(\"role\", \"region\")",
-        "stage.setAttribute(\"aria-label\", label)",
         "clearStage(stage)",
     ] {
         if !sync_body.contains(needle) {
             return Err(format!("site/app.js syncStage() is missing '{needle}'"));
         }
     }
-
-    let wear_start = js
-        .find("const wear =")
-        .ok_or("site/app.js is missing wear()")?;
-    let go_still_start = js
-        .find("const goStill =")
-        .ok_or("site/app.js is missing goStill()")?;
-    if wear_start >= go_still_start {
-        return Err("site/app.js wear() must precede goStill()".to_owned());
+    let label_then_body = js_section_between(
+        sync_body,
+        "if (label)",
+        "} else {",
+        "syncStage() label branch",
+        "syncStage() empty-label branch",
+    )?;
+    for needle in [
+        "stage.setAttribute(\"role\", \"region\")",
+        "stage.setAttribute(\"aria-label\", label)",
+    ] {
+        if !label_then_body.contains(needle) {
+            return Err(format!(
+                "site/app.js syncStage() if (label) branch is missing '{needle}'"
+            ));
+        }
     }
-    let wear_body = &js[wear_start..go_still_start];
+    let label_else_start = sync_body
+        .find("if (label)")
+        .and_then(|pos| sync_body[pos..].find("} else {").map(|offset| pos + offset))
+        .ok_or("site/app.js syncStage() is missing empty-label else branch")?;
+    let label_else_tail = &sync_body[label_else_start..];
+    for needle in [
+        "stage.removeAttribute(\"role\")",
+        "stage.removeAttribute(\"aria-label\")",
+    ] {
+        if !label_else_tail.contains(needle) {
+            return Err(format!(
+                "site/app.js syncStage() empty-label branch is missing '{needle}'"
+            ));
+        }
+    }
+
+    let sync_stages_body = js_section_between(
+        js,
+        "\nconst syncStages =",
+        "\nconst wear =",
+        "syncStages()",
+        "wear()",
+    )?;
+    if !sync_stages_body.contains("stages.forEach((stage) => syncStage(stage))") {
+        return Err("site/app.js syncStages() must sync each stage".to_owned());
+    }
+
+    let wear_body = js_section_between(
+        js,
+        "\nconst wear =",
+        "\nconst goStill =",
+        "wear()",
+        "goStill()",
+    )?;
     if !wear_body.contains("look === \"still\"")
         || !wear_body.contains("stages.forEach(clearStage)")
     {
         return Err("site/app.js wear(\"still\") must clear stage focusability".to_owned());
     }
 
-    let focusin_start = js
-        .find("document.addEventListener(\"focusin\"")
-        .ok_or("site/app.js is missing focusin listener")?;
-    let focusout_start = js
-        .find("document.addEventListener(\"focusout\"")
-        .ok_or("site/app.js is missing focusout listener")?;
-    if focusin_start >= focusout_start {
-        return Err("site/app.js focusin listener must precede focusout listener".to_owned());
+    let measure_body = js_section_between(
+        js,
+        "\nconst measure =",
+        "\nconst around = (",
+        "measure()",
+        "around()",
+    )?;
+    if !measure_body.contains("syncStages();") {
+        return Err("site/app.js measure() must call syncStages()".to_owned());
     }
-    let focusin_body = &js[focusin_start..focusout_start];
+
+    let set_steps_body = js_section_between(
+        js,
+        "\nconst setSteps =",
+        "\nconst draw =",
+        "setSteps()",
+        "draw()",
+    )?;
+    for needle in ["group.closest(\".stage\")", "syncStage(stage)"] {
+        if !set_steps_body.contains(needle) {
+            return Err(format!("site/app.js setSteps() is missing '{needle}'"));
+        }
+    }
+
+    let begin_body = js_section_between(
+        js,
+        "\nconst begin =",
+        "\nstillness.addEventListener(",
+        "begin()",
+        "stillness listener",
+    )?;
+    if !begin_body.contains(
+        "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
+    ) {
+        return Err(
+            "site/app.js begin() must observe all .stage containers in ResizeObserver".to_owned(),
+        );
+    }
+
+    let focusin_body = js_section_between(
+        js,
+        "\ndocument.addEventListener(\"focusin\"",
+        "\ndocument.addEventListener(\"focusout\"",
+        "focusin listener",
+        "focusout listener",
+    )?;
     for needle in [
+        "target.closest?.(\".live .steps > *\")",
+        "!step.contains(document.activeElement)",
         "target.matches?.(\".live .stage\")",
         "layout.spans.find(",
         "section.classList.contains(\"off\")",
+        "scrollY >= span.top - 1 && scrollY <= span.top + span.length + 1",
+        "document.activeElement !== stage",
         "scrollTo({ top: current.top, behavior: \"instant\" });",
+        "request();",
     ] {
         if !focusin_body.contains(needle) {
             return Err(format!(
@@ -3029,9 +3239,19 @@ fn check_live_stage_focusability(js: &str) -> Result<(), String> {
         }
     }
 
+    let focusout_start = js
+        .find("\ndocument.addEventListener(\"focusout\"")
+        .ok_or("site/app.js is missing focusout listener")?;
     let focusout_tail = &js[focusout_start..];
-    if !focusout_tail.contains("syncStage(target, false)") {
-        return Err("site/app.js focusout listener must re-sync stage focusability".to_owned());
+    for needle in [
+        "target.matches?.(\".live .stage\") && target !== relatedTarget",
+        "syncStage(target, false)",
+    ] {
+        if !focusout_tail.contains(needle) {
+            return Err(format!(
+                "site/app.js focusout listener is missing '{needle}'"
+            ));
+        }
     }
 
     Ok(())
@@ -4013,42 +4233,91 @@ fn site_accessibility_checks_detect_drift() {
 
 #[test]
 fn site_live_stages_are_focusable_on_overflow() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
     let js = manifest_file("site/app.js");
-    check_live_stage_focusability(&js).unwrap();
+    check_live_stage_focusability(&html, &css, &js).unwrap();
 }
 
 #[test]
 fn site_live_stage_focusability_detects_drift() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
     let js = manifest_file("site/app.js");
-    check_live_stage_focusability(&js).unwrap();
+    check_live_stage_focusability(&html, &css, &js).unwrap();
+
+    for (from, to) in [
+        ("<h2>Everything has a limit</h2>", "<h2></h2>"),
+        ("<h2>One bad link</h2>", "<h3>One bad link</h3>"),
+    ] {
+        let drifted = mutated(&html, from, to);
+        assert!(
+            check_live_stage_focusability(&drifted, &css, &js).is_err(),
+            "html '{from}' to '{to}'"
+        );
+    }
+
+    for (from, to) in [
+        (".live #status .stage { padding-top: 64px; }", ""),
+        (
+            ".live #status .stage { padding-top: 64px; }",
+            ".live #status .stage { padding-top: 96px; }",
+        ),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_live_stage_focusability(&html, &drifted, &js).is_err(),
+            "css '{from}' to '{to}'"
+        );
+    }
 
     for (from, to) in [
         (
             "document.querySelectorAll(\".stage\")",
             "document.querySelectorAll(\"#status .stage\")",
         ),
+        ("!root.classList.contains(\"live\")", "false"),
         ("stage.scrollHeight > stage.clientHeight + 1", "false"),
+        ("stage.scrollWidth > stage.clientWidth + 1", "false"),
         ("stage.querySelector(\".steps > .now h2\")", "null"),
         ("stage.querySelector(\"h1, h2\")", "null"),
         ("document.activeElement === stage", "false"),
         ("stage.setAttribute(\"tabindex\", \"0\")", ""),
         ("stage.setAttribute(\"role\", \"region\")", ""),
         ("stage.setAttribute(\"aria-label\", label)", ""),
+        (
+            "stage.setAttribute(\"tabindex\", \"0\");\n    const label = stageLabel(stage);\n    if (label) {\n      stage.setAttribute(\"role\", \"region\");",
+            "stage.setAttribute(\"tabindex\", \"0\");\n    stage.setAttribute(\"role\", \"region\");\n    const label = stageLabel(stage);\n    if (label) {",
+        ),
+        (
+            "} else {\n      stage.removeAttribute(\"role\");",
+            "} else {",
+        ),
         ("stage.removeAttribute(\"tabindex\")", ""),
         ("stage.removeAttribute(\"role\")", ""),
         ("stage.removeAttribute(\"aria-label\")", ""),
         ("stages.forEach(clearStage)", ""),
         ("syncStages();", ""),
-        ("syncStage(group.parentElement);", ""),
+        ("group.closest(\".stage\")", "null"),
+        ("syncStage(stage)", ""),
+        ("if (stage) syncStage(stage);", ""),
         (
             "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
             "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps\")",
         ),
+        ("target.closest?.(\".live .steps > *\")", "null"),
+        ("!step.contains(document.activeElement)", "false"),
         ("target.matches?.(\".live .stage\")", "false"),
+        (
+            "scrollY >= span.top - 1 && scrollY <= span.top + span.length + 1",
+            "scrollY >= span.top && scrollY <= span.top + span.length",
+        ),
+        ("document.activeElement !== stage", "false"),
         (
             "document.addEventListener(\"focusout\"",
             "document.addEventListener(\"blur\"",
         ),
+        ("target !== relatedTarget", "true"),
         ("syncStage(target, false)", ""),
         (
             "scrollTo({ top: current.top, behavior: \"instant\" });",
@@ -4057,8 +4326,8 @@ fn site_live_stage_focusability_detects_drift() {
     ] {
         let drifted = mutated(&js, from, to);
         assert!(
-            check_live_stage_focusability(&drifted).is_err(),
-            "'{from}' to '{to}'"
+            check_live_stage_focusability(&html, &css, &drifted).is_err(),
+            "js '{from}' to '{to}'"
         );
     }
 }
