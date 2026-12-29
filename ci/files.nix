@@ -18,6 +18,7 @@
       ../.githooks
       ../.github/workflows
       (fileset.fileFilter (file: file.hasExt "sh") ../ci)
+      (fileset.fileFilter (file: file.hasExt "sh") ../fuzz)
     ];
     elo-clippy = compiledTests;
     elo-fmt = fileset.unions [
@@ -65,9 +66,6 @@
     ../.gitignore
     ../AGENTS.md
     ../flake.lock
-    ../fuzz/entrypoint.sh
-    ../fuzz/garimpo-job-run.sh
-    ../fuzz/session.sh
     ../rust-toolchain.toml
     ../site
   ];

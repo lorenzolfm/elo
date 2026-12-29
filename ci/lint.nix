@@ -17,7 +17,28 @@
         mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
         wait $!
         (( ''${#hook_files[@]} > 0 ))
-        shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
+        mapfile -d "" fuzz_scripts < <(find fuzz -maxdepth 1 -type f -name '*.sh' -print0)
+        wait $!
+        (( ''${#fuzz_scripts[@]} > 0 ))
+        garimpo_job_run_script="fuzz/garimpo-job-run.sh"
+        standard_fuzz_scripts=()
+        garimpo_job_run_found=0
+        for script in "''${fuzz_scripts[@]}"; do
+          if [[ "$script" == "$garimpo_job_run_script" ]]; then
+            garimpo_job_run_found=1
+          else
+            standard_fuzz_scripts+=("$script")
+          fi
+        done
+        (( ''${#standard_fuzz_scripts[@]} + garimpo_job_run_found == ''${#fuzz_scripts[@]} ))
+        shell_scripts=("''${hook_files[@]}" ci/*.sh)
+        if (( ''${#standard_fuzz_scripts[@]} > 0 )); then
+          shell_scripts+=("''${standard_fuzz_scripts[@]}")
+        fi
+        shellcheck --norc --shell=bash -- "''${shell_scripts[@]}"
+        if (( garimpo_job_run_found == 1 )); then
+          shellcheck --norc --shell=bash --exclude=SC2329 -- "$garimpo_job_run_script"
+        fi
       '';
     };
 
