@@ -535,6 +535,7 @@ level=info event=stop signal=SIGTERM
 | `zmq_exposed` | `warn` | `address` `reason`: ZMQ is bound to a non-loopback address with unauthenticated cleartext ZMTP |
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
+| `zmq_dropped` | `warn` | `topic` `reason` `dropped`: ZMQ dropped `dropped` notifications for active subscribers on `topic` because the internal channel (`channel`) or a subscriber queue (`queue`) was full, at most one line each 5 s per `topic` and `reason` |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |

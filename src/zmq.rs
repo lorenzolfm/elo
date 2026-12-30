@@ -27,6 +27,8 @@ const UNSUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 const FAILURE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+const DROP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 const MESSAGES_PER_POLL_MAX: usize = 32;
 
 const READS_PER_POLL_MAX: usize = 8;
@@ -95,6 +97,19 @@ const _: () = assert!(SUBSCRIPTION_LENGTH_MAX < FRAME_BODY_LENGTH_MAX);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(UNSUBSCRIBED_TIMEOUT.as_millis() > HANDSHAKE_TIMEOUT.as_millis());
 const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
+const _: () = assert!(!DROP_LOG_INTERVAL.is_zero());
+const _: () = assert!(DropReason::ALL.len() == 2);
+const _: () = assert!(DropReason::Channel.index() == 0);
+const _: () = assert!(DropReason::Queue.index() == 1);
+const _: () = assert!(matches!(
+    DropReason::ALL[DropReason::Channel.index()],
+    DropReason::Channel
+));
+const _: () = assert!(matches!(
+    DropReason::ALL[DropReason::Queue.index()],
+    DropReason::Queue
+));
+const _: () = assert!(SUBSCRIBERS_MAX as u64 <= u64::MAX / u32::MAX as u64);
 const _: () = assert!(SEQUENCE_BLOCK_BODY_LENGTH == 32 + 1);
 const _: () = assert!(SEQUENCE_MEMPOOL_BODY_LENGTH == 32 + 1 + std::mem::size_of::<u64>());
 
@@ -125,6 +140,30 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    Channel,
+    Queue,
+}
+
+impl DropReason {
+    const ALL: [DropReason; 2] = [DropReason::Channel, DropReason::Queue];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            DropReason::Channel => "channel",
+            DropReason::Queue => "queue",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            DropReason::Channel => 0,
+            DropReason::Queue => 1,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FailureLogThrottle {
     last: Option<tokio::time::Instant>,
@@ -142,6 +181,102 @@ impl FailureLogThrottle {
         assert!(self.last.is_some());
         emit
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropLogAction {
+    Emit {
+        dropped: std::num::NonZeroU64,
+        next: DropLog,
+    },
+    Suppress {
+        next: DropLog,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropLog {
+    #[default]
+    Idle,
+    Quiet {
+        last: tokio::time::Instant,
+    },
+    Pending {
+        last: tokio::time::Instant,
+        dropped: std::num::NonZeroU64,
+    },
+}
+
+impl DropLog {
+    fn plan_record(self, count: std::num::NonZeroU64, now: tokio::time::Instant) -> DropLogAction {
+        assert!(!DROP_LOG_INTERVAL.is_zero());
+        match self {
+            DropLog::Idle => DropLogAction::Emit {
+                dropped: count,
+                next: DropLog::Quiet { last: now },
+            },
+            DropLog::Quiet { last } => {
+                if now.saturating_duration_since(last) >= DROP_LOG_INTERVAL {
+                    DropLogAction::Emit {
+                        dropped: count,
+                        next: DropLog::Quiet { last: now },
+                    }
+                } else {
+                    DropLogAction::Suppress {
+                        next: DropLog::Pending {
+                            last,
+                            dropped: count,
+                        },
+                    }
+                }
+            }
+            DropLog::Pending { last, dropped } => {
+                let total = dropped.saturating_add(count.get());
+                assert!(total >= count);
+                assert!(total >= dropped);
+                if now.saturating_duration_since(last) >= DROP_LOG_INTERVAL {
+                    DropLogAction::Emit {
+                        dropped: total,
+                        next: DropLog::Quiet { last: now },
+                    }
+                } else {
+                    DropLogAction::Suppress {
+                        next: DropLog::Pending {
+                            last,
+                            dropped: total,
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    fn plan_flush(self, now: tokio::time::Instant) -> Option<(std::num::NonZeroU64, DropLog)> {
+        assert!(!DROP_LOG_INTERVAL.is_zero());
+        match self {
+            DropLog::Idle | DropLog::Quiet { .. } => None,
+            DropLog::Pending { last, dropped } => {
+                if now.saturating_duration_since(last) >= DROP_LOG_INTERVAL {
+                    Some((dropped, DropLog::Quiet { last: now }))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn pending_deadline(self) -> Option<tokio::time::Instant> {
+        assert!(!DROP_LOG_INTERVAL.is_zero());
+        match self {
+            DropLog::Idle | DropLog::Quiet { .. } => None,
+            DropLog::Pending { last, .. } => last.checked_add(DROP_LOG_INTERVAL),
+        }
+    }
+}
+
+struct DropFlushWait {
+    deadline: tokio::time::Instant,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +857,8 @@ pub struct Publisher {
     subscribers: Vec<Subscriber>,
     accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
+    drop_logs: [[DropLog; DropReason::ALL.len()]; Topic::ALL.len()],
+    drop_flush_wait: Option<DropFlushWait>,
     is_saturated: bool,
 }
 
@@ -733,6 +870,8 @@ impl Publisher {
             subscribers: Vec::new(),
             accept_wait: None,
             accept_failure_throttle: FailureLogThrottle::default(),
+            drop_logs: Default::default(),
+            drop_flush_wait: None,
             is_saturated: false,
         }
     }
@@ -774,14 +913,23 @@ impl Publisher {
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.poll_accept(context, metrics, on_log)?;
+        let mut exhausted = true;
         for _ in 0..MESSAGES_PER_POLL_MAX {
             self.poll_subscribers(context, metrics, on_log)?;
             match self.messages.poll_recv(context) {
-                std::task::Poll::Ready(Some(received)) => self.publish(&received, metrics),
-                std::task::Poll::Ready(None) | std::task::Poll::Pending => return Ok(()),
+                std::task::Poll::Ready(Some(received)) => {
+                    self.publish(&received, metrics, on_log)?;
+                }
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => {
+                    exhausted = false;
+                    break;
+                }
             }
         }
-        context.waker().wake_by_ref();
+        self.poll_drop_flush(context, on_log)?;
+        if exhausted {
+            context.waker().wake_by_ref();
+        }
         Ok(())
     }
 
@@ -896,18 +1044,156 @@ impl Publisher {
         Ok(())
     }
 
-    fn publish(&mut self, received: &Received, metrics: &crate::metrics::Metrics) {
+    fn publish<E>(
+        &mut self,
+        received: &Received,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
         let message = &received.message;
+        let mut channel_dropped = 0u64;
+        let mut queue_dropped = 0u64;
         for subscriber in &mut self.subscribers {
+            assert!(subscriber.queue.len() <= SUBSCRIBER_QUEUE_CAPACITY);
             if subscriber.is_subscribed(message.topic) {
                 metrics.zmq_messages_dropped(message.topic, received.missed);
+                channel_dropped = channel_dropped
+                    .checked_add(u64::from(received.missed))
+                    .expect("channel drops bounded by SUBSCRIBERS_MAX * u32::MAX");
                 if subscriber.queue.len() < SUBSCRIBER_QUEUE_CAPACITY {
                     subscriber.queue.push_back(message.clone());
                 } else {
                     metrics.zmq_messages_dropped(message.topic, 1);
+                    queue_dropped = queue_dropped
+                        .checked_add(1)
+                        .expect("queue drops bounded by SUBSCRIBERS_MAX");
+                }
+            }
+            assert!(subscriber.queue.len() <= SUBSCRIBER_QUEUE_CAPACITY);
+        }
+        let subscribers_count = u64::try_from(self.subscribers.len()).unwrap();
+        assert!(channel_dropped <= u64::from(received.missed) * subscribers_count);
+        assert!(queue_dropped <= subscribers_count);
+        let channel_dropped = std::num::NonZeroU64::new(channel_dropped);
+        let queue_dropped = std::num::NonZeroU64::new(queue_dropped);
+        if channel_dropped.is_some() || queue_dropped.is_some() {
+            let now = tokio::time::Instant::now();
+            if let Some(dropped) = channel_dropped {
+                self.record_drop(message.topic, DropReason::Channel, dropped, now, on_log)?;
+            }
+            if let Some(dropped) = queue_dropped {
+                self.record_drop(message.topic, DropReason::Queue, dropped, now, on_log)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_drop<E>(
+        &mut self,
+        topic: Topic,
+        reason: DropReason,
+        count: std::num::NonZeroU64,
+        now: tokio::time::Instant,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        assert!(topic.index() < self.drop_logs.len());
+        assert!(reason.index() < self.drop_logs[topic.index()].len());
+        let slot = &mut self.drop_logs[topic.index()][reason.index()];
+        match slot.plan_record(count, now) {
+            DropLogAction::Emit { dropped, next } => {
+                on_log(&crate::logging::Event::ZmqDropped {
+                    topic,
+                    reason,
+                    dropped,
+                })?;
+                *slot = next;
+                assert!(matches!(*slot, DropLog::Quiet { .. }));
+            }
+            DropLogAction::Suppress { next } => {
+                *slot = next;
+                assert!(matches!(*slot, DropLog::Pending { .. }));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_due_drops<E>(
+        &mut self,
+        now: tokio::time::Instant,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        assert!(!DROP_LOG_INTERVAL.is_zero());
+        for topic in Topic::ALL {
+            for reason in DropReason::ALL {
+                let slot = &mut self.drop_logs[topic.index()][reason.index()];
+                if let Some((dropped, next)) = slot.plan_flush(now) {
+                    on_log(&crate::logging::Event::ZmqDropped {
+                        topic,
+                        reason,
+                        dropped,
+                    })?;
+                    *slot = next;
+                    assert!(matches!(*slot, DropLog::Quiet { .. }));
                 }
             }
         }
+        Ok(())
+    }
+
+    fn next_drop_flush_deadline(&self) -> Option<tokio::time::Instant> {
+        let mut earliest: Option<tokio::time::Instant> = None;
+        for topic_logs in &self.drop_logs {
+            for slot in topic_logs {
+                if let Some(deadline) = slot.pending_deadline() {
+                    earliest = Some(match earliest {
+                        Some(current) => current.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+        }
+        earliest
+    }
+
+    fn poll_drop_flush<E>(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(mut deadline) = self.next_drop_flush_deadline() else {
+            self.drop_flush_wait = None;
+            return Ok(());
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            self.flush_due_drops(now, on_log)?;
+            let Some(next_deadline) = self.next_drop_flush_deadline() else {
+                self.drop_flush_wait = None;
+                return Ok(());
+            };
+            assert!(next_deadline > now);
+            deadline = next_deadline;
+        }
+        let needs_arm = self
+            .drop_flush_wait
+            .as_ref()
+            .is_none_or(|wait| wait.deadline != deadline);
+        if needs_arm {
+            self.drop_flush_wait = Some(DropFlushWait {
+                deadline,
+                sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            });
+        }
+        let wait = self
+            .drop_flush_wait
+            .as_mut()
+            .expect("drop flush wait armed above");
+        if wait.sleep.as_mut().poll(context).is_ready() {
+            self.drop_flush_wait = None;
+            context.waker().wake_by_ref();
+        }
+        Ok(())
     }
 }
 
@@ -2809,6 +3095,518 @@ mod tests {
                 assert_eq!(metric(metrics, "messages_sent_total", "sequence"), 3);
             })
             .await;
+        }));
+    }
+
+    #[test]
+    fn dropped_messages_log_rate_limited_per_topic_and_reason() {
+        run(with_metrics(async |metrics| {
+            let (_sender, mut publisher, address) = bind_both();
+            let logs = std::cell::RefCell::new(Vec::new());
+            let mut capture = |event: &crate::logging::Event<'_>| {
+                let mut bytes = Vec::new();
+                event.write(&mut bytes)?;
+                logs.borrow_mut().push(String::from_utf8(bytes).unwrap());
+                Ok::<(), std::io::Error>(())
+            };
+
+            let make_received = |topic, missed, sequence| super::Received {
+                message: super::Message {
+                    topic,
+                    body: body(0x42, 32),
+                    sequence,
+                },
+                missed,
+            };
+
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 5, 5),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert!(logs.borrow().is_empty());
+            assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 0);
+
+            let _clients = [
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+            ];
+            let mut streams = Vec::new();
+            for _ in 0..3 {
+                let (stream, _) = publisher.endpoints[0].listener.accept().await.unwrap();
+                streams.push(stream);
+            }
+            let topics = publisher.endpoints[0].topics;
+            let mut sub1 = super::Subscriber::new(streams.pop().unwrap(), topics);
+            sub1.session.phase = super::Phase::Active {
+                subscriptions: vec![b"hashblock".to_vec()],
+            };
+            let mut sub2 = super::Subscriber::new(streams.pop().unwrap(), topics);
+            sub2.session.phase = super::Phase::Active {
+                subscriptions: vec![b"hashblock".to_vec()],
+            };
+            let mut sub3 = super::Subscriber::new(streams.pop().unwrap(), topics);
+            sub3.session.phase = super::Phase::Active {
+                subscriptions: vec![b"rawblock".to_vec()],
+            };
+            publisher.subscribers.extend([sub1, sub2, sub3]);
+
+            tokio::time::pause();
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 3, 10),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                *logs.borrow(),
+                ["level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n"]
+            );
+            assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 6);
+
+            let before_interval = super::DROP_LOG_INTERVAL - std::time::Duration::from_millis(1);
+            tokio::time::advance(before_interval).await;
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 2, 13),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(logs.borrow().len(), 1);
+            assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 10);
+
+            for subscriber in &mut publisher.subscribers[..2] {
+                while subscriber.queue.len() < super::SUBSCRIBER_QUEUE_CAPACITY {
+                    subscriber.queue.push_back(super::Message {
+                        topic: super::Topic::HashBlock,
+                        body: body(0x01, 32),
+                        sequence: 0,
+                    });
+                }
+            }
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 0, 14),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                *logs.borrow(),
+                [
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=queue dropped=2\n",
+                ]
+            );
+
+            publisher
+                .publish(
+                    &make_received(super::Topic::RawBlock, 4, 4),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                *logs.borrow(),
+                [
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=queue dropped=2\n",
+                    "level=warn event=zmq_dropped topic=rawblock reason=channel dropped=4\n",
+                ]
+            );
+
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 1, 16),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                *logs.borrow(),
+                [
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=queue dropped=2\n",
+                    "level=warn event=zmq_dropped topic=rawblock reason=channel dropped=4\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                ]
+            );
+
+            tokio::time::advance(super::DROP_LOG_INTERVAL).await;
+            publisher
+                .publish(
+                    &make_received(super::Topic::HashBlock, 1, 18),
+                    metrics,
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                *logs.borrow(),
+                [
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=queue dropped=2\n",
+                    "level=warn event=zmq_dropped topic=rawblock reason=channel dropped=4\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=6\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=2\n",
+                    "level=warn event=zmq_dropped topic=hashblock reason=queue dropped=4\n",
+                ]
+            );
+        }));
+    }
+
+    #[test]
+    fn serve_logs_channel_drops_and_propagates_drop_log_errors() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let logs_writer = std::rc::Rc::clone(&logs);
+            serve_during_with_log(
+                publisher,
+                metrics,
+                move |event| {
+                    let mut bytes = Vec::new();
+                    event.write(&mut bytes)?;
+                    logs_writer
+                        .borrow_mut()
+                        .push(String::from_utf8(bytes).unwrap());
+                    Ok(())
+                },
+                async {
+                    let mut subscriber = subscribe(address, b"hashblock").await;
+                    let capacity = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                    for _ in 0..capacity + 3 {
+                        sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    }
+                    for sequence in 0..capacity {
+                        assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                    }
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    assert_eq!(read_message(&mut subscriber).await.2, capacity + 3);
+                    assert_eq!(
+                        *logs.borrow(),
+                        ["level=warn event=zmq_dropped topic=hashblock reason=channel dropped=3\n"]
+                    );
+                },
+            )
+            .await;
+            sender.send(super::Topic::HashBlock, body(0x55, 32));
+            assert_eq!(logs.borrow().len(), 1);
+        }));
+
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            let mut serve = std::pin::pin!(publisher.serve(metrics, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdout closed",
+                ))
+            }));
+            let client = async {
+                let mut subscriber = subscribe(address, b"hashblock").await;
+                let capacity = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                for _ in 0..capacity + 1 {
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                }
+                for _ in 0..capacity {
+                    let _ = read_message(&mut subscriber).await;
+                }
+                sender.send(super::Topic::HashBlock, body(0x55, 32));
+                std::future::pending::<()>().await;
+            };
+            let mut client = std::pin::pin!(client);
+            let error = std::future::poll_fn(|context| {
+                let _ = client.as_mut().poll(context);
+                match serve.as_mut().poll(context) {
+                    std::task::Poll::Ready(Ok(never)) => match never {},
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(error),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }));
+    }
+
+    #[test]
+    fn drop_log_state_machine_saturates_flushes_and_preserves_state_on_log_error() {
+        run(with_metrics(async |metrics| {
+            tokio::time::pause();
+            let t0 = tokio::time::Instant::now();
+            let nz = |value| std::num::NonZeroU64::new(value).unwrap();
+
+            let mut slot = super::DropLog::default();
+            assert_eq!(slot, super::DropLog::Idle);
+            assert_eq!(slot.pending_deadline(), None);
+            assert_eq!(slot.plan_flush(t0), None);
+
+            assert_eq!(
+                slot.plan_record(nz(3), t0),
+                super::DropLogAction::Emit {
+                    dropped: nz(3),
+                    next: super::DropLog::Quiet { last: t0 },
+                }
+            );
+            slot = super::DropLog::Quiet { last: t0 };
+            assert_eq!(slot.pending_deadline(), None);
+            assert_eq!(slot.plan_flush(t0 + super::DROP_LOG_INTERVAL), None);
+
+            let before_interval =
+                t0 + super::DROP_LOG_INTERVAL - std::time::Duration::from_millis(1);
+            assert_eq!(
+                slot.plan_record(nz(u64::MAX - 2), before_interval),
+                super::DropLogAction::Suppress {
+                    next: super::DropLog::Pending {
+                        last: t0,
+                        dropped: nz(u64::MAX - 2),
+                    },
+                }
+            );
+            slot = super::DropLog::Pending {
+                last: t0,
+                dropped: nz(u64::MAX - 2),
+            };
+            assert_eq!(slot.pending_deadline(), Some(t0 + super::DROP_LOG_INTERVAL));
+            assert_eq!(slot.plan_flush(before_interval), None);
+
+            assert_eq!(
+                slot.plan_record(nz(10), before_interval),
+                super::DropLogAction::Suppress {
+                    next: super::DropLog::Pending {
+                        last: t0,
+                        dropped: std::num::NonZeroU64::MAX,
+                    },
+                }
+            );
+            slot = super::DropLog::Pending {
+                last: t0,
+                dropped: std::num::NonZeroU64::MAX,
+            };
+            let at_interval = t0 + super::DROP_LOG_INTERVAL;
+            assert_eq!(
+                slot.plan_flush(at_interval),
+                Some((
+                    std::num::NonZeroU64::MAX,
+                    super::DropLog::Quiet { last: at_interval },
+                ))
+            );
+
+            let (_sender, mut publisher, _address) = bind_both();
+            let err = publisher.record_drop(
+                super::Topic::HashBlock,
+                super::DropReason::Queue,
+                nz(5),
+                t0,
+                &mut |_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stdout closed",
+                    ))
+                },
+            );
+            assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                publisher.drop_logs[super::Topic::HashBlock.index()]
+                    [super::DropReason::Queue.index()],
+                super::DropLog::Idle
+            );
+
+            let mut emitted = Vec::new();
+            publisher
+                .record_drop(
+                    super::Topic::HashBlock,
+                    super::DropReason::Queue,
+                    nz(5),
+                    t0,
+                    &mut |event| {
+                        let mut bytes = Vec::new();
+                        event.write(&mut bytes)?;
+                        emitted.push(String::from_utf8(bytes).unwrap());
+                        Ok::<(), std::io::Error>(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                emitted,
+                ["level=warn event=zmq_dropped topic=hashblock reason=queue dropped=5\n"]
+            );
+
+            publisher
+                .record_drop(
+                    super::Topic::HashBlock,
+                    super::DropReason::Queue,
+                    nz(7),
+                    before_interval,
+                    &mut |_| Ok::<(), std::io::Error>(()),
+                )
+                .unwrap();
+            let err = publisher.flush_due_drops(at_interval, &mut |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdout closed",
+                ))
+            });
+            assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                publisher.drop_logs[super::Topic::HashBlock.index()]
+                    [super::DropReason::Queue.index()],
+                super::DropLog::Pending {
+                    last: t0,
+                    dropped: nz(7),
+                }
+            );
+            let t1 = t0 + std::time::Duration::from_secs(2);
+            publisher.drop_logs[super::Topic::RawBlock.index()]
+                [super::DropReason::Channel.index()] = super::DropLog::Pending {
+                last: t1,
+                dropped: nz(2),
+            };
+            assert_eq!(
+                publisher.next_drop_flush_deadline(),
+                Some(t0 + super::DROP_LOG_INTERVAL)
+            );
+            let mut flushed = Vec::new();
+            publisher
+                .flush_due_drops(at_interval, &mut |event| {
+                    let mut bytes = Vec::new();
+                    event.write(&mut bytes)?;
+                    flushed.push(String::from_utf8(bytes).unwrap());
+                    Ok::<(), std::io::Error>(())
+                })
+                .unwrap();
+            assert_eq!(
+                flushed,
+                ["level=warn event=zmq_dropped topic=hashblock reason=queue dropped=7\n"]
+            );
+            assert_eq!(
+                publisher.next_drop_flush_deadline(),
+                Some(t1 + super::DROP_LOG_INTERVAL)
+            );
+            assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 0);
+        }));
+    }
+
+    #[test]
+    fn serve_flushes_suppressed_drops_after_interval_without_further_drops() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let logs_writer = std::rc::Rc::clone(&logs);
+            serve_during_with_log(
+                publisher,
+                metrics,
+                move |event| {
+                    let mut bytes = Vec::new();
+                    event.write(&mut bytes)?;
+                    logs_writer
+                        .borrow_mut()
+                        .push(String::from_utf8(bytes).unwrap());
+                    Ok(())
+                },
+                async {
+                    let mut subscriber = subscribe(address, b"hashblock").await;
+                    tokio::time::pause();
+                    let capacity = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+
+                    for _ in 0..capacity + 2 {
+                        sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    }
+                    for sequence in 0..capacity {
+                        assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                    }
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    assert_eq!(read_message(&mut subscriber).await.2, capacity + 2);
+                    assert_eq!(
+                        *logs.borrow(),
+                        ["level=warn event=zmq_dropped topic=hashblock reason=channel dropped=2\n"]
+                    );
+
+                    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                    for _ in 0..capacity + 4 {
+                        sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    }
+                    for sequence in capacity + 3..2 * capacity + 3 {
+                        assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                    }
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                    assert_eq!(read_message(&mut subscriber).await.2, 2 * capacity + 7);
+                    assert_eq!(logs.borrow().len(), 1);
+
+                    tokio::time::advance(
+                        super::DROP_LOG_INTERVAL - std::time::Duration::from_secs(1),
+                    )
+                    .await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(
+                        *logs.borrow(),
+                        [
+                            "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=2\n",
+                            "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=4\n",
+                        ]
+                    );
+                },
+            )
+            .await;
+            sender.send(super::Topic::HashBlock, body(0x55, 32));
+        }));
+
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            let mut emitted = 0u32;
+            let mut serve = std::pin::pin!(publisher.serve(metrics, move |_| {
+                emitted += 1;
+                if emitted == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stdout closed",
+                    ))
+                }
+            }));
+            let client = async {
+                let mut subscriber = subscribe(address, b"hashblock").await;
+                tokio::time::pause();
+                let capacity = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                for _ in 0..capacity + 1 {
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                }
+                for sequence in 0..capacity {
+                    assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                }
+                sender.send(super::Topic::HashBlock, body(0x55, 32));
+                assert_eq!(read_message(&mut subscriber).await.2, capacity + 1);
+
+                for _ in 0..capacity + 1 {
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                }
+                for sequence in capacity + 2..2 * capacity + 2 {
+                    assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                }
+                sender.send(super::Topic::HashBlock, body(0x55, 32));
+                assert_eq!(read_message(&mut subscriber).await.2, 2 * capacity + 3);
+
+                tokio::time::advance(super::DROP_LOG_INTERVAL).await;
+                std::future::pending::<()>().await;
+            };
+            let mut client = std::pin::pin!(client);
+            let error = std::future::poll_fn(|context| {
+                let _ = client.as_mut().poll(context);
+                match serve.as_mut().poll(context) {
+                    std::task::Poll::Ready(Ok(never)) => match never {},
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(error),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         }));
     }
 }

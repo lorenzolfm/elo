@@ -231,6 +231,11 @@ pub enum Event<'a> {
     ZmqSaturated {
         limit: std::num::NonZeroUsize,
     },
+    ZmqDropped {
+        topic: crate::zmq::Topic,
+        reason: crate::zmq::DropReason,
+        dropped: std::num::NonZeroU64,
+    },
     Electrum {
         address: std::net::SocketAddr,
     },
@@ -374,6 +379,7 @@ impl Event<'_> {
             Event::ZmqExposed { .. } => "zmq_exposed",
             Event::ZmqFailure { .. } => "zmq_failure",
             Event::ZmqSaturated { .. } => "zmq_saturated",
+            Event::ZmqDropped { .. } => "zmq_dropped",
             Event::Electrum { .. } => "electrum",
             Event::ElectrumExposed { .. } => "electrum_exposed",
             Event::ElectrumFailure { .. } => "electrum_failure",
@@ -436,6 +442,7 @@ impl Event<'_> {
             | Event::ZmqExposed { .. }
             | Event::ZmqFailure { .. }
             | Event::ZmqSaturated { .. }
+            | Event::ZmqDropped { .. }
             | Event::ElectrumExposed { .. }
             | Event::ElectrumFailure { .. }
             | Event::ElectrumSaturated { .. }
@@ -707,6 +714,15 @@ impl Event<'_> {
             Event::ZmqSaturated { limit } => {
                 line.field("connections", limit);
                 line.field("limit", limit);
+            }
+            Event::ZmqDropped {
+                topic,
+                reason,
+                dropped,
+            } => {
+                line.field("topic", topic.name());
+                line.field("reason", reason.name());
+                line.field("dropped", dropped);
             }
             Event::Electrum { address } => line.field("address", address),
             Event::ElectrumExposed { address } => {
@@ -1578,6 +1594,22 @@ mod tests {
                     limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=zmq_saturated connections=64 limit=64",
+            ),
+            (
+                super::Event::ZmqDropped {
+                    topic: crate::zmq::Topic::HashBlock,
+                    reason: crate::zmq::DropReason::Channel,
+                    dropped: std::num::NonZeroU64::new(3).unwrap(),
+                },
+                "level=warn event=zmq_dropped topic=hashblock reason=channel dropped=3",
+            ),
+            (
+                super::Event::ZmqDropped {
+                    topic: crate::zmq::Topic::RawTx,
+                    reason: crate::zmq::DropReason::Queue,
+                    dropped: std::num::NonZeroU64::new(12).unwrap(),
+                },
+                "level=warn event=zmq_dropped topic=rawtx reason=queue dropped=12",
             ),
             (
                 super::Event::ElectrumExposed {
