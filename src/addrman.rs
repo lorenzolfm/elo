@@ -1413,12 +1413,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.len() == 0
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn new_len(&self) -> usize {
         self.new_table.entry_count()
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn tried_len(&self) -> usize {
         self.tried_table.entry_count()
     }
@@ -1962,7 +1960,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
     pub(crate) fn get_node_addresses(
         &self,
-        count: usize,
+        limit: crate::peer_control::NodeAddressLimit,
         network: Option<crate::addr_relay::AddrNetwork>,
         now: u64,
         rng: &mut impl AddrRng,
@@ -1984,10 +1982,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 time: u32::try_from(record.entry().last_seen).unwrap_or(u32::MAX),
             })
             .collect();
-        let target = if count == 0 {
-            eligible.len()
-        } else {
-            eligible.len().min(count)
+        let target = match limit {
+            crate::peer_control::NodeAddressLimit::All => eligible.len(),
+            crate::peer_control::NodeAddressLimit::Max(max) => eligible
+                .len()
+                .min(usize::try_from(max.get()).unwrap_or(usize::MAX)),
         };
         assert!(target <= eligible.len());
         for index in 0..target {
@@ -2004,11 +2003,16 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         eligible
     }
 
-    pub(crate) fn network_counts(&self, network: crate::addr_relay::AddrNetwork) -> (usize, usize) {
+    pub(crate) fn network_counts(&self, network: crate::addr_relay::AddrNetwork) -> (u32, u32) {
         let index = network_index(network);
+        assert!(index < NETWORK_COUNT);
+        let new = self.new_table.entry_counts[index];
+        let tried = self.tried_table.entry_counts[index];
+        assert!(new <= NEW_CAPACITY);
+        assert!(tried <= TRIED_CAPACITY);
         (
-            self.new_table.entry_counts[index],
-            self.tried_table.entry_counts[index],
+            u32::try_from(new).expect("NEW_CAPACITY fits in u32"),
+            u32::try_from(tried).expect("TRIED_CAPACITY fits in u32"),
         )
     }
 
@@ -5307,27 +5311,45 @@ mod tests {
             (1, 0)
         );
 
-        let all = am.get_node_addresses(0, None, now, &mut rng);
+        let all = am.get_node_addresses(
+            crate::peer_control::NodeAddressLimit::All,
+            None,
+            now,
+            &mut rng,
+        );
         assert_eq!(all.len(), 5);
 
-        let two = am.get_node_addresses(2, None, now, &mut rng);
+        let two = am.get_node_addresses(
+            crate::peer_control::NodeAddressLimit::Max(std::num::NonZeroU32::new(2).unwrap()),
+            None,
+            now,
+            &mut rng,
+        );
         assert_eq!(two.len(), 2);
 
-        let only_v4 =
-            am.get_node_addresses(0, Some(crate::addr_relay::AddrNetwork::Ipv4), now, &mut rng);
+        let only_v4 = am.get_node_addresses(
+            crate::peer_control::NodeAddressLimit::All,
+            Some(crate::addr_relay::AddrNetwork::Ipv4),
+            now,
+            &mut rng,
+        );
         assert_eq!(only_v4.len(), 3);
         assert!(only_v4.iter().all(|entry| {
             crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr())
                 == crate::addr_relay::AddrNetwork::Ipv4
         }));
 
-        let only_v6 =
-            am.get_node_addresses(0, Some(crate::addr_relay::AddrNetwork::Ipv6), now, &mut rng);
+        let only_v6 = am.get_node_addresses(
+            crate::peer_control::NodeAddressLimit::All,
+            Some(crate::addr_relay::AddrNetwork::Ipv6),
+            now,
+            &mut rng,
+        );
         assert_eq!(only_v6.len(), 1);
         assert_eq!(only_v6[0].addr, crate::net::NetSocketAddr::from(v6));
 
         let only_onion = am.get_node_addresses(
-            0,
+            crate::peer_control::NodeAddressLimit::All,
             Some(crate::addr_relay::AddrNetwork::Onion),
             now,
             &mut rng,
@@ -5337,7 +5359,12 @@ mod tests {
 
         let future = now + super::HORIZON_SECS + 100;
         assert!(!am.good(v4_a, true, future));
-        let non_terrible = am.get_node_addresses(0, None, future, &mut rng);
+        let non_terrible = am.get_node_addresses(
+            crate::peer_control::NodeAddressLimit::All,
+            None,
+            future,
+            &mut rng,
+        );
         assert_eq!(non_terrible.len(), 1);
         assert_eq!(non_terrible[0].addr, crate::net::NetSocketAddr::from(v4_a));
     }

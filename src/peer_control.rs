@@ -46,8 +46,8 @@ pub(crate) struct NetTotals {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NetworkCounts {
-    pub(crate) new: usize,
-    pub(crate) tried: usize,
+    pub(crate) new: u32,
+    pub(crate) tried: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,10 +58,9 @@ pub(crate) struct AddrManInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NodeAddressNetwork {
+pub(crate) enum NodeAddressLimit {
     All,
-    Only(crate::addr_relay::AddrNetwork),
-    Unsupported,
+    Max(std::num::NonZeroU32),
 }
 
 #[derive(Debug)]
@@ -119,8 +118,8 @@ pub(crate) enum Command {
         reply: Reply<NetTotals>,
     },
     NodeAddresses {
-        count: usize,
-        network: NodeAddressNetwork,
+        limit: NodeAddressLimit,
+        network: Option<crate::addr_relay::AddrNetwork>,
         reply: Reply<Vec<crate::addr_relay::WireAddr>>,
     },
     AddrManInfo {
@@ -162,9 +161,13 @@ impl PeerController {
         result.await.ok()
     }
 
+    pub(crate) fn is_available(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
     pub(crate) fn is_network_active(&self) -> bool {
         self.network_active
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -178,6 +181,6 @@ impl PeerCommands {
 
     pub(crate) fn set_network_active(&self, active: bool) {
         self.network_active
-            .store(active, std::sync::atomic::Ordering::Relaxed);
+            .store(active, std::sync::atomic::Ordering::Release);
     }
 }

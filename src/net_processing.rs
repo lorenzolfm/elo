@@ -707,6 +707,24 @@ impl PeerActivity {
         self.compact_block_v2
     }
 
+    fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        let (next, ping) = self.ping.request_ping(now, nonce);
+        self.ping = next;
+        assert!(matches!(
+            self.ping,
+            PingState::Outstanding { .. } | PingState::Warned { .. }
+        ));
+        if let Some((sent_nonce, wake)) = ping {
+            assert_eq!(sent_nonce, nonce);
+            assert!(wake > now);
+        }
+        ping
+    }
+
     fn supports_compact_block_v2(&self) -> bool {
         matches!(
             self.compact_block_v2,
@@ -844,9 +862,7 @@ impl WaitingState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Option<(u64, std::time::Instant)> {
-        let (next, ping) = self.activity.ping.request_ping(now, nonce);
-        self.activity.ping = next;
-        ping
+        self.activity.request_ping(now, nonce)
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
@@ -2040,9 +2056,7 @@ impl SyncingState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Option<(u64, std::time::Instant)> {
-        let (next, ping) = self.activity.ping.request_ping(now, nonce);
-        self.activity.ping = next;
-        ping
+        self.activity.request_ping(now, nonce)
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
@@ -2410,9 +2424,7 @@ impl SyncedState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Option<(u64, std::time::Instant)> {
-        let (next, ping) = self.activity.ping.request_ping(now, nonce);
-        self.activity.ping = next;
-        ping
+        self.activity.request_ping(now, nonce)
     }
 
     pub(crate) fn active_stall(
@@ -3419,14 +3431,22 @@ impl PingState {
     ) -> (PingState, Option<(u64, std::time::Instant)>) {
         match self {
             PingState::Unsent => {
-                let (ping, sent_nonce, wake, _) = PingState::send(now, nonce, None);
-                (ping, sent_nonce.map(|value| (value, wake)))
+                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, None);
+                assert_eq!(sent_nonce, Some(nonce));
+                assert!(stall.is_none());
+                (ping, Some((nonce, wake)))
             }
-            PingState::Answered { last_rtt, .. } => {
-                let (ping, sent_nonce, wake, _) = PingState::send(now, nonce, Some(last_rtt));
-                (ping, sent_nonce.map(|value| (value, wake)))
+            PingState::Answered { sent, last_rtt } => {
+                assert!(sent <= now);
+                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, Some(last_rtt));
+                assert_eq!(sent_nonce, Some(nonce));
+                assert!(stall.is_none());
+                (ping, Some((nonce, wake)))
             }
-            PingState::Outstanding { .. } | PingState::Warned { .. } => (self, None),
+            PingState::Outstanding { sent, .. } | PingState::Warned { sent, .. } => {
+                assert!(sent <= now);
+                (self, None)
+            }
         }
     }
 
