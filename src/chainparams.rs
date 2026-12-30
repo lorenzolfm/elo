@@ -322,14 +322,14 @@ const SUBSIDY_HALVING_INTERVAL_REGTEST: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(150).expect("not 0");
 
 const BIP30_REPEAT_91842_HEIGHT: usize = 91_842;
-const BIP30_REPEAT_91842_PRIOR_HEIGHT: u32 = 91_812;
+const BIP30_REPEAT_91842_PRIOR_HEIGHT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(91_812).expect("not 0");
 const BIP30_REPEAT_91880_HEIGHT: usize = 91_880;
-const BIP30_REPEAT_91880_PRIOR_HEIGHT: u32 = 91_722;
+const BIP30_REPEAT_91880_PRIOR_HEIGHT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(91_722).expect("not 0");
 
-const _: () = assert!(BIP30_REPEAT_91842_PRIOR_HEIGHT > 0);
-const _: () = assert!((BIP30_REPEAT_91842_PRIOR_HEIGHT as usize) < BIP30_REPEAT_91842_HEIGHT);
-const _: () = assert!(BIP30_REPEAT_91880_PRIOR_HEIGHT > 0);
-const _: () = assert!((BIP30_REPEAT_91880_PRIOR_HEIGHT as usize) < BIP30_REPEAT_91880_HEIGHT);
+const _: () = assert!((BIP30_REPEAT_91842_PRIOR_HEIGHT.get() as usize) < BIP30_REPEAT_91842_HEIGHT);
+const _: () = assert!((BIP30_REPEAT_91880_PRIOR_HEIGHT.get() as usize) < BIP30_REPEAT_91880_HEIGHT);
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91880_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP30_REPEAT_91880_HEIGHT);
@@ -935,8 +935,8 @@ pub(crate) fn bip30_repeat_prior_height(
     }?;
     assert_eq!(network, Network::Mainnet);
     assert!(height < network.bip34_height());
-    let prior = std::num::NonZeroU32::new(prior).expect("BIP30 prior height is nonzero");
-    assert!((prior.get() as usize) < height.get());
+    let prior_usize = usize::try_from(prior.get()).expect("BIP30 prior height fits in usize");
+    assert!(prior_usize < height.get());
     Some(prior)
 }
 

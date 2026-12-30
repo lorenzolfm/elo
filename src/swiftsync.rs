@@ -1381,16 +1381,33 @@ impl std::fmt::Debug for SwiftSyncSalt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonZeroAccumulatorError;
+
+impl std::fmt::Display for NonZeroAccumulatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "swiftsync accumulator is nonzero at completion")
+    }
+}
+
+impl std::error::Error for NonZeroAccumulatorError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwiftSyncFinishError {
     NonZeroAccumulator,
     DuplicateHintedOutPoint,
+}
+
+impl From<NonZeroAccumulatorError> for SwiftSyncFinishError {
+    fn from(_: NonZeroAccumulatorError) -> SwiftSyncFinishError {
+        SwiftSyncFinishError::NonZeroAccumulator
+    }
 }
 
 impl std::fmt::Display for SwiftSyncFinishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SwiftSyncFinishError::NonZeroAccumulator => {
-                write!(f, "swiftsync accumulator is nonzero at completion")
+                write!(f, "{NonZeroAccumulatorError}")
             }
             SwiftSyncFinishError::DuplicateHintedOutPoint => {
                 write!(f, "swiftsync hinted coin set contains a duplicate outpoint")
@@ -1729,11 +1746,9 @@ impl std::error::Error for SwiftSyncBlockError {}
         reason = "wired to SwiftSync ingest in follow-up slices of #122"
     )
 )]
-enum IntraBlockSlot {
-    Unspent {
-        coin: SpentCoin,
-        hinted_index: Option<u64>,
-    },
+enum BlockCoinSlot {
+    Unspent(SpentCoin),
+    Hinted { index: u64 },
     Spent,
 }
 
@@ -1745,10 +1760,7 @@ enum IntraBlockSlot {
     )
 )]
 enum ResolvedBlockSpend<'a> {
-    IntraBlock {
-        outpoint: crate::transaction::NonNullOutPoint,
-        hinted_index: Option<u64>,
-    },
+    IntraBlock(crate::transaction::NonNullOutPoint),
     External {
         outpoint: crate::transaction::NonNullOutPoint,
         coin: &'a SpentCoin,
@@ -1766,7 +1778,7 @@ struct BlockOutputsBuilder<'a> {
     height: std::num::NonZeroU32,
     output_index: u64,
     hints_iter: std::iter::Peekable<EliasFanoIter<'a>>,
-    intra_block: std::collections::HashMap<crate::transaction::NonNullOutPoint, IntraBlockSlot>,
+    coins: std::collections::HashMap<crate::transaction::NonNullOutPoint, BlockCoinSlot>,
     hinted_coins: Vec<HintedCoin>,
     unhinted_created: Vec<crate::transaction::NonNullOutPoint>,
 }
@@ -1786,13 +1798,17 @@ impl<'a> BlockOutputsBuilder<'a> {
         inputs_count: usize,
     ) -> BlockOutputsBuilder<'a> {
         assert!(height.get() <= COIN_HEIGHT_MAX);
+        assert!(outputs_count >= 1);
+        assert!(outputs_count <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        assert!(inputs_count <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        assert!(hints.len() <= outputs_count);
         BlockOutputsBuilder {
             height,
             output_index: 0,
             hints_iter: hints.iter().peekable(),
-            intra_block: std::collections::HashMap::with_capacity(outputs_count + inputs_count),
+            coins: std::collections::HashMap::with_capacity(outputs_count + inputs_count),
             hinted_coins: Vec::with_capacity(hints.len()),
-            unhinted_created: Vec::with_capacity(outputs_count.saturating_sub(hints.len())),
+            unhinted_created: Vec::with_capacity(outputs_count - hints.len()),
         }
     }
 
@@ -1802,6 +1818,7 @@ impl<'a> BlockOutputsBuilder<'a> {
         outputs: &crate::transaction::CheckedOutputs,
         is_coinbase: bool,
     ) -> Result<(), SwiftSyncBlockError> {
+        let start_output_index = self.output_index;
         for (vout, output) in (0u32..).zip(outputs.iter()) {
             let current_index = self.output_index;
             self.output_index += 1;
@@ -1819,24 +1836,30 @@ impl<'a> BlockOutputsBuilder<'a> {
                 continue;
             };
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-            let coin = SpentCoin {
-                output: spendable.clone(),
-                height: self.height,
-                is_coinbase,
-            };
-            if hinted_index.is_some() {
-                self.hinted_coins.push(HintedCoin {
-                    outpoint,
-                    coin: coin.clone(),
-                });
-            } else {
-                self.unhinted_created.push(outpoint);
+            if self.coins.contains_key(&outpoint) {
+                return Err(SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::DuplicateTxId,
+                ));
             }
-            let previous = self
-                .intra_block
-                .insert(outpoint, IntraBlockSlot::Unspent { coin, hinted_index });
+            let coin = SpentCoin::new(spendable.clone(), self.height, is_coinbase)
+                .expect("block height fits in COIN_HEIGHT_MAX");
+            let slot = match hinted_index {
+                Some(index) => {
+                    self.hinted_coins.push(HintedCoin { outpoint, coin });
+                    BlockCoinSlot::Hinted { index }
+                }
+                None => {
+                    self.unhinted_created.push(outpoint);
+                    BlockCoinSlot::Unspent(coin)
+                }
+            };
+            let previous = self.coins.insert(outpoint, slot);
             assert!(previous.is_none());
         }
+        assert_eq!(
+            self.output_index - start_output_index,
+            u64::try_from(outputs.len().get()).expect("outputs len fits in u64")
+        );
         Ok(())
     }
 }
@@ -1891,11 +1914,11 @@ impl SwiftSyncAccumulator {
         self.limbs == [0; 4]
     }
 
-    pub fn finish(self) -> Result<(), SwiftSyncFinishError> {
+    pub fn finish(self) -> Result<(), NonZeroAccumulatorError> {
         if self.is_zero() {
             Ok(())
         } else {
-            Err(SwiftSyncFinishError::NonZeroAccumulator)
+            Err(NonZeroAccumulatorError)
         }
     }
 
@@ -2074,10 +2097,11 @@ impl SwiftSyncAccumulator {
         let outputs_count_u64 = u64::from(outputs_count);
         let mut prev_hint: Option<u64> = None;
         for index in hints.iter() {
-            if let Some(prev) = prev_hint
-                && index <= prev
-            {
-                return Err(SwiftSyncBlockError::DuplicateHintIndex(index));
+            if let Some(prev) = prev_hint {
+                assert!(index >= prev);
+                if index == prev {
+                    return Err(SwiftSyncBlockError::DuplicateHintIndex(index));
+                }
             }
             if index >= outputs_count_u64 {
                 return Err(SwiftSyncBlockError::HintIndexOutOfRange {
@@ -2095,8 +2119,9 @@ impl SwiftSyncAccumulator {
         let inserted = block_txids.insert(coinbase_txid, 0usize);
         assert!(inserted.is_none());
         for (tx_index, transaction) in rest.iter().enumerate() {
-            let inserted = block_txids.insert(transaction.txid(), tx_index + 1);
-            assert!(inserted.is_none());
+            block_txids
+                .entry(transaction.txid())
+                .or_insert(tx_index + 1);
         }
 
         let outputs_count_usize =
@@ -2126,22 +2151,22 @@ impl SwiftSyncAccumulator {
                     if creator_tx_pos >= current_tx_pos {
                         return Err(SwiftSyncBlockError::SameBlockOutOfOrderSpend);
                     }
-                    match builder.intra_block.get(&previous_output) {
-                        Some(IntraBlockSlot::Unspent { coin, hinted_index }) => {
-                            tx_spends.push(ResolvedBlockSpend::IntraBlock {
-                                outpoint: previous_output,
-                                hinted_index: *hinted_index,
-                            });
+                    match builder.coins.get(&previous_output) {
+                        Some(BlockCoinSlot::Unspent(coin)) => {
+                            tx_spends.push(ResolvedBlockSpend::IntraBlock(previous_output));
                             Ok(coin)
                         }
-                        Some(IntraBlockSlot::Spent) | None => Err(SwiftSyncBlockError::Consensus(
+                        Some(BlockCoinSlot::Hinted { index }) => {
+                            Err(SwiftSyncBlockError::HintedOutputSpentInBlock { index: *index })
+                        }
+                        Some(BlockCoinSlot::Spent) | None => Err(SwiftSyncBlockError::Consensus(
                             crate::utxo::ConnectError::MissingInputs,
                         )),
                     }
                 } else {
                     if matches!(
-                        builder.intra_block.get(&previous_output),
-                        Some(IntraBlockSlot::Spent)
+                        builder.coins.get(&previous_output),
+                        Some(BlockCoinSlot::Spent)
                     ) {
                         return Err(SwiftSyncBlockError::Consensus(
                             crate::utxo::ConnectError::MissingInputs,
@@ -2172,24 +2197,12 @@ impl SwiftSyncAccumulator {
             assert_eq!(tx_spends.len(), transaction.inputs_count().get());
             for spend in tx_spends.drain(..) {
                 match spend {
-                    ResolvedBlockSpend::IntraBlock {
-                        outpoint,
-                        hinted_index,
-                    } => {
-                        if let Some(index) = hinted_index {
-                            return Err(SwiftSyncBlockError::HintedOutputSpentInBlock { index });
-                        }
-                        let previous = builder.intra_block.insert(outpoint, IntraBlockSlot::Spent);
-                        assert!(matches!(
-                            previous,
-                            Some(IntraBlockSlot::Unspent {
-                                hinted_index: None,
-                                ..
-                            })
-                        ));
+                    ResolvedBlockSpend::IntraBlock(outpoint) => {
+                        let previous = builder.coins.insert(outpoint, BlockCoinSlot::Spent);
+                        assert!(matches!(previous, Some(BlockCoinSlot::Unspent(_))));
                     }
                     ResolvedBlockSpend::External { outpoint, coin } => {
-                        let previous = builder.intra_block.insert(outpoint, IntraBlockSlot::Spent);
+                        let previous = builder.coins.insert(outpoint, BlockCoinSlot::Spent);
                         assert!(previous.is_none());
                         external_spends.push((outpoint, coin));
                     }
@@ -2202,6 +2215,9 @@ impl SwiftSyncAccumulator {
         assert_eq!(builder.output_index, outputs_count_u64);
         assert!(builder.hints_iter.peek().is_none());
         assert_eq!(builder.hinted_coins.len(), hints.len());
+        assert_eq!(external_spends.len(), spent_cursor);
+        assert!(spent_cursor <= inputs_count);
+        assert!(spent_cursor <= spent_coins.len());
         if spent_cursor != spent_coins.len() {
             return Err(SwiftSyncBlockError::ExtraSpentCoins {
                 expected: spent_cursor,
@@ -2210,7 +2226,7 @@ impl SwiftSyncAccumulator {
         }
 
         let fees = validation
-            .finish(coinbase)
+            .finish()
             .map_err(SwiftSyncBlockError::Consensus)?;
         session.finish().map_err(|failure| {
             assert_eq!(failure.block_index, 0);
@@ -2219,16 +2235,19 @@ impl SwiftSyncAccumulator {
 
         let mut block_acc = self.fork_empty();
         for outpoint in builder.unhinted_created {
-            if let Some(IntraBlockSlot::Unspent { coin, hinted_index }) =
-                builder.intra_block.get(&outpoint)
-            {
-                assert!(hinted_index.is_none());
-                block_acc.add_coin_parts(
-                    outpoint,
-                    coin.height(),
-                    coin.is_coinbase(),
-                    coin.output(),
-                );
+            match builder.coins.get(&outpoint) {
+                Some(BlockCoinSlot::Unspent(coin)) => {
+                    block_acc.add_coin_parts(
+                        outpoint,
+                        coin.height(),
+                        coin.is_coinbase(),
+                        coin.output(),
+                    );
+                }
+                Some(BlockCoinSlot::Spent) => {}
+                Some(BlockCoinSlot::Hinted { .. }) | None => {
+                    unreachable!("unhinted created output must be unspent or spent");
+                }
             }
         }
         for (outpoint, coin) in external_spends {
@@ -2269,11 +2288,15 @@ pub(crate) fn finalize_hinted_coins(
 > {
     accumulator.finish()?;
     let mut coins = std::collections::BTreeMap::new();
+    let mut inserted_count: usize = 0;
     for hinted in hinted_coins {
         if coins.insert(hinted.outpoint, hinted.coin).is_some() {
             return Err(SwiftSyncFinishError::DuplicateHintedOutPoint);
         }
+        inserted_count += 1;
+        assert_eq!(coins.len(), inserted_count);
     }
+    assert_eq!(coins.len(), inserted_count);
     Ok(coins)
 }
 
@@ -6533,6 +6556,10 @@ mod tests {
         assert_eq!(block_strings.len(), block_errors.len());
         assert!(block_strings.iter().all(|s| !s.is_empty()));
 
+        assert_eq!(
+            super::NonZeroAccumulatorError.to_string(),
+            super::SwiftSyncFinishError::NonZeroAccumulator.to_string()
+        );
         let finish_errors = [
             super::SwiftSyncFinishError::NonZeroAccumulator,
             super::SwiftSyncFinishError::DuplicateHintedOutPoint,
@@ -7105,10 +7132,90 @@ mod tests {
                 &mut pool,
             )
             .unwrap();
-        assert_eq!(
-            sbc_acc.finish(),
-            Err(super::SwiftSyncFinishError::NonZeroAccumulator)
+        assert_eq!(sbc_acc.finish(), Err(super::NonZeroAccumulatorError));
+
+        let tx_dup_same_a = build_signed_tx(
+            2,
+            &[crate::utxo::fuzz::InputPlan {
+                outpoint: cb2_outpoint,
+                coin_value: cb2_value,
+                script_kind: crate::utxo::fuzz::ScriptKind::OpTrue,
+                sequence: u32::MAX,
+                bad_script: false,
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_500_000,
+                script_pubkey: vec![0x51],
+            }],
+            true,
         );
+        let tx_other = build_signed_tx(
+            2,
+            &[crate::utxo::fuzz::InputPlan {
+                outpoint: cb1_outpoint,
+                coin_value: cb1_value,
+                script_kind: crate::utxo::fuzz::ScriptKind::P2wpkh,
+                sequence: u32::MAX,
+                bad_script: false,
+            }],
+            vec![crate::transaction::TxOut {
+                value: cb1_value.satoshis(),
+                script_pubkey: vec![0x51],
+            }],
+            true,
+        );
+        let dup_txid_3tx_block = build_block_with_txs(TestBlockSpec {
+            network,
+            height: spend_height,
+            prev_hash: spend_prev.hash(),
+            prev_mtp: spend_prev_mtp,
+            block_time: spend_prev.time + 600,
+            nonce: nonce + 13,
+            coinbase_value: spend_subsidy,
+            coinbase_script_pubkey: vec![0x51],
+            extra_coinbase_outputs: Vec::new(),
+            rest: vec![tx_dup_same_a.clone(), tx_dup_same_a.clone()],
+        });
+        let dup_txid_4tx_block = build_block_with_txs(TestBlockSpec {
+            network,
+            height: spend_height,
+            prev_hash: spend_prev.hash(),
+            prev_mtp: spend_prev_mtp,
+            block_time: spend_prev.time + 600,
+            nonce: nonce + 14,
+            coinbase_value: spend_subsidy,
+            coinbase_script_pubkey: vec![0x51],
+            extra_coinbase_outputs: Vec::new(),
+            rest: vec![tx_dup_same_a.clone(), tx_other, tx_dup_same_a],
+        });
+        let cb2_dup_spent =
+            super::SpentCoin::from_raw(cb2_value.satoshis(), vec![0x51], 2, true).unwrap();
+        assert_eq!(
+            acc.check_block(
+                &dup_txid_3tx_block,
+                std::slice::from_ref(&cb2_dup_spent),
+                &super::EliasFano::empty(),
+                |h| mtps[h],
+                &mut pool,
+            ),
+            Err(super::SwiftSyncBlockError::Consensus(
+                crate::utxo::ConnectError::MissingInputs
+            ))
+        );
+        assert!(acc.is_zero());
+        assert_eq!(
+            acc.check_block(
+                &dup_txid_4tx_block,
+                &[cb2_dup_spent, spend_coins[0].clone()],
+                &super::EliasFano::empty(),
+                |h| mtps[h],
+                &mut pool,
+            ),
+            Err(super::SwiftSyncBlockError::Consensus(
+                crate::utxo::ConnectError::MissingInputs
+            ))
+        );
+        assert!(acc.is_zero());
 
         let tx_dup_a = build_signed_tx(
             2,

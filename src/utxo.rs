@@ -2211,7 +2211,7 @@ impl UtxoSet {
             first_out_num.get() + u64::from(out_count.get())
         );
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        let fees = validation.finish(coinbase)?;
+        let fees = validation.finish()?;
 
         Ok(PreparedBlock {
             position,
@@ -2958,6 +2958,9 @@ pub(crate) struct BlockValidation<'session, 'pool> {
     height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     enforce_bip68: bool,
+    coinbase_value_out: crate::transaction::Amount,
+    transactions_count: usize,
+    transactions_checked: usize,
     sigops_cost: usize,
     fees: crate::transaction::Amount,
     script_batch: crate::script_pool::SessionBlockBatch<'session, 'pool>,
@@ -2978,12 +2981,16 @@ impl<'session, 'pool> BlockValidation<'session, 'pool> {
             .legacy_sigop_count()
             .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
         assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
+        let transactions_count = block.rest().len();
         let script_batch = session.begin_block(block.rest_shared(), script_flags);
         BlockValidation {
             network,
             height,
             prev_median_time_past: position.prev_median_time_past(),
             enforce_bip68,
+            coinbase_value_out: block.coinbase().value_out(),
+            transactions_count,
+            transactions_checked: 0,
             sigops_cost,
             fees: crate::transaction::Amount::ZERO,
             script_batch,
@@ -2996,6 +3003,8 @@ impl<'session, 'pool> BlockValidation<'session, 'pool> {
         resolved: crate::transaction::ResolvedInputs<'tx, &'tx C>,
         ancestor_median_time_past: &impl Fn(usize) -> u32,
     ) -> Result<(), ConnectError> {
+        assert_eq!(tx_index, self.transactions_checked);
+        assert!(self.transactions_checked < self.transactions_count);
         let transaction = resolved.transaction();
         let mut value_in = crate::transaction::Amount::ZERO;
         for (_, coin) in resolved.pairs() {
@@ -3043,21 +3052,22 @@ impl<'session, 'pool> BlockValidation<'session, 'pool> {
         if self.sigops_cost > crate::block::SIGOPS_COST_MAX {
             return Err(ConnectError::SigOpsTooMany);
         }
+        assert!(self.sigops_cost <= crate::block::SIGOPS_COST_MAX);
 
         self.script_batch
             .enqueue(tx_index, resolved, |coin| coin.output());
+        self.transactions_checked += 1;
+        assert!(self.transactions_checked <= self.transactions_count);
         Ok(())
     }
 
-    pub(crate) fn finish(
-        self,
-        coinbase: &crate::transaction::CheckedCoinbase,
-    ) -> Result<crate::transaction::Amount, ConnectError> {
+    pub(crate) fn finish(self) -> Result<crate::transaction::Amount, ConnectError> {
+        assert_eq!(self.transactions_checked, self.transactions_count);
         assert!(self.sigops_cost <= crate::block::SIGOPS_COST_MAX);
         let block_reward = block_subsidy(self.network, self.height)
             .checked_add(self.fees)
             .ok_or(ConnectError::CoinbaseAmount)?;
-        if coinbase.value_out() > block_reward {
+        if self.coinbase_value_out > block_reward {
             return Err(ConnectError::CoinbaseAmount);
         }
         self.script_batch.submit();
