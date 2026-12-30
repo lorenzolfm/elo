@@ -751,15 +751,35 @@ pub(crate) fn package_result_json(
 ) -> crate::json::Value {
     assert!(result.tx_results().len() <= PACKAGE_COUNT_MAX);
     assert!(!result.package_msg().is_empty());
-    let tx_results = result
-        .tx_results()
-        .iter()
-        .map(|entry| {
-            let wtxid = crate::chain::hash_display(entry.wtxid).to_string();
-            (wtxid, package_tx_result_json(entry))
-        })
-        .collect();
-    let mut entries = vec![
+    let tx_results = match result {
+        crate::mempool_accept::PackageResult::Invalid { submitted, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(submitted.len());
+            let mut entries = Vec::with_capacity(submitted.len());
+            for &(txid, wtxid) in submitted {
+                if seen.insert(wtxid) {
+                    entries.push((
+                        crate::chain::hash_display(wtxid).to_string(),
+                        super::object([
+                            ("txid", hash_value(txid)),
+                            (
+                                "error",
+                                crate::json::Value::String(String::from("package-not-validated")),
+                            ),
+                        ]),
+                    ));
+                }
+            }
+            entries
+        }
+        crate::mempool_accept::PackageResult::Evaluated { tx_results, .. } => tx_results
+            .iter()
+            .map(|entry| {
+                let wtxid = crate::chain::hash_display(entry.wtxid).to_string();
+                (wtxid, package_tx_result_json(entry))
+            })
+            .collect(),
+    };
+    let entries = vec![
         (
             String::from("package_msg"),
             crate::json::Value::String(String::from(result.package_msg())),
@@ -768,14 +788,11 @@ pub(crate) fn package_result_json(
             String::from("tx-results"),
             crate::json::Value::Object(tx_results),
         ),
-    ];
-    let replaced = result.replaced_transactions();
-    if !replaced.is_empty() {
-        entries.push((
+        (
             String::from("replaced-transactions"),
-            hashes_value(replaced.iter().copied()),
-        ));
-    }
+            hashes_value(result.replaced_transactions().iter().copied()),
+        ),
+    ];
     crate::json::Value::Object(entries)
 }
 
@@ -1667,6 +1684,14 @@ impl super::Server {
                 format!(
                     "Unspendable output exceeds maximum configured by user (maxburnamount) at index {index} ({txid})"
                 ),
+            ));
+        }
+        if transactions.len() > 1
+            && !crate::mempool_accept::is_child_with_parents_tree(&transactions)
+        {
+            return Err(super::RpcError::new(
+                super::RPC_VERIFY_ERROR,
+                "package topology disallowed. unsupported package type.",
             ));
         }
         let result = self
@@ -2943,6 +2968,7 @@ pub(super) mod tests {
         assert!(!has_field(&reply, "error"), "{reply:?}");
         let result = field(&reply, "result");
         assert_eq!(field(result, "package_msg").as_str(), Some("success"));
+        assert_eq!(field(result, "replaced-transactions").to_json(), "[]");
         let tx_results = field(result, "tx-results");
         let parent_wtxid = crate::chain::hash_display(parent.wtxid()).to_string();
         let child_wtxid = crate::chain::hash_display(child.wtxid()).to_string();
@@ -2986,6 +3012,10 @@ pub(super) mod tests {
             field(high_fee_result, "package_msg").as_str(),
             Some("transaction failed")
         );
+        assert_eq!(
+            field(high_fee_result, "replaced-transactions").to_json(),
+            "[]"
+        );
         let high_wtxid = crate::chain::hash_display(too_high_fee.wtxid()).to_string();
         assert_eq!(
             field(
@@ -3015,25 +3045,163 @@ pub(super) mod tests {
             error(-25, &burn_message)
         );
 
-        let unsorted = rpc.reply(
-            "submitpackage",
-            &format!(r#"[["{}","{}"]]"#, hex(&child), hex(&parent)),
-        );
         assert_eq!(
-            field(field(&unsorted, "result"), "package_msg").as_str(),
-            Some("package-not-sorted")
+            rpc.error(
+                "submitpackage",
+                &format!(r#"[["{}","{}"]]"#, hex(&child), hex(&parent)),
+            ),
+            error(
+                -25,
+                "package topology disallowed. unsupported package type."
+            )
         );
 
         let conflict_a = spend(&[coin(1)], vec![output(COIN_VALUE - 1_000)]);
         let conflict_b = spend(&[coin(1)], vec![output(COIN_VALUE - 2_000)]);
+        assert_eq!(
+            rpc.error(
+                "submitpackage",
+                &format!(r#"[["{}","{}"]]"#, hex(&conflict_a), hex(&conflict_b)),
+            ),
+            error(
+                -25,
+                "package topology disallowed. unsupported package type."
+            )
+        );
+        let conflict_child = spend(
+            &[
+                crate::transaction::OutPoint {
+                    txid: conflict_a.txid(),
+                    vout: 0,
+                },
+                crate::transaction::OutPoint {
+                    txid: conflict_b.txid(),
+                    vout: 0,
+                },
+            ],
+            vec![output(COIN_VALUE * 2 - 5_000)],
+        );
         let conflict_reply = rpc.reply(
             "submitpackage",
-            &format!(r#"[["{}","{}"]]"#, hex(&conflict_a), hex(&conflict_b)),
+            &format!(
+                r#"[["{}","{}","{}"]]"#,
+                hex(&conflict_a),
+                hex(&conflict_b),
+                hex(&conflict_child)
+            ),
         );
+        let conflict_result = field(&conflict_reply, "result");
         assert_eq!(
-            field(field(&conflict_reply, "result"), "package_msg").as_str(),
+            field(conflict_result, "package_msg").as_str(),
             Some("conflict-in-package")
         );
+        assert_eq!(
+            field(conflict_result, "replaced-transactions").to_json(),
+            "[]"
+        );
+        let conflict_tx_results = field(conflict_result, "tx-results");
+        for tx in [&conflict_a, &conflict_b, &conflict_child] {
+            let wtxid = crate::chain::hash_display(tx.wtxid()).to_string();
+            let txid = crate::chain::hash_display(tx.txid()).to_string();
+            let entry = field(conflict_tx_results, &wtxid);
+            assert_eq!(field(entry, "txid").as_str(), Some(txid.as_str()));
+            assert_eq!(
+                field(entry, "error").as_str(),
+                Some("package-not-validated")
+            );
+        }
+    }
+
+    #[test]
+    fn submitpackage_rejects_disallowed_topologies_and_formats_invalid_packages() {
+        let rpc = Rpc::new();
+        let parent_a = spend(&[coin(0)], vec![output(COIN_VALUE - 10_000), output(5_000)]);
+        let parent_b = spend(&[coin(1)], vec![output(COIN_VALUE - 2_000)]);
+        let child_a1 = spend(
+            &[crate::transaction::OutPoint {
+                txid: parent_a.txid(),
+                vout: 0,
+            }],
+            vec![output(COIN_VALUE - 15_000)],
+        );
+        let child_a2 = spend(
+            &[crate::transaction::OutPoint {
+                txid: parent_a.txid(),
+                vout: 1,
+            }],
+            vec![output(3_000)],
+        );
+        let grandchild = spend(
+            &[crate::transaction::OutPoint {
+                txid: child_a1.txid(),
+                vout: 0,
+            }],
+            vec![output(COIN_VALUE - 20_000)],
+        );
+        let dag_child = spend(
+            &[
+                crate::transaction::OutPoint {
+                    txid: parent_a.txid(),
+                    vout: 1,
+                },
+                crate::transaction::OutPoint {
+                    txid: child_a1.txid(),
+                    vout: 0,
+                },
+            ],
+            vec![output(COIN_VALUE - 18_000)],
+        );
+
+        let expected = error(
+            -25,
+            "package topology disallowed. unsupported package type.",
+        );
+        for disallowed in [
+            vec![&parent_a, &child_a1, &grandchild],
+            vec![&parent_a, &parent_b],
+            vec![&parent_a, &child_a1, &child_a2],
+            vec![&parent_a, &child_a1, &dag_child],
+        ] {
+            let raws: Vec<String> = disallowed
+                .iter()
+                .map(|tx| format!(r#""{}""#, hex(tx)))
+                .collect();
+            assert_eq!(
+                rpc.error("submitpackage", &format!("[[{}]]", raws.join(","))),
+                expected
+            );
+        }
+
+        let dup_reply = rpc.reply(
+            "submitpackage",
+            &format!(
+                r#"[["{}","{}","{}"]]"#,
+                hex(&parent_a),
+                hex(&parent_a),
+                hex(&child_a1)
+            ),
+        );
+        let dup_result = field(&dup_reply, "result");
+        assert_eq!(
+            field(dup_result, "package_msg").as_str(),
+            Some("package-contains-duplicates")
+        );
+        assert_eq!(field(dup_result, "replaced-transactions").to_json(), "[]");
+        let dup_tx_results = field(dup_result, "tx-results");
+        let crate::json::Value::Object(dup_entries) = dup_tx_results else {
+            panic!("expected tx-results object");
+        };
+        assert_eq!(dup_entries.len(), 2);
+        for tx in [&parent_a, &child_a1] {
+            let wtxid = crate::chain::hash_display(tx.wtxid()).to_string();
+            let txid = crate::chain::hash_display(tx.txid()).to_string();
+            let entry = field(dup_tx_results, &wtxid);
+            assert_eq!(field(entry, "txid").as_str(), Some(txid.as_str()));
+            assert_eq!(
+                field(entry, "error").as_str(),
+                Some("package-not-validated")
+            );
+        }
     }
 
     #[test]
