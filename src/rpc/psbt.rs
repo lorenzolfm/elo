@@ -3638,6 +3638,7 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
     let mut all_final = true;
     let mut weight_estimates: Option<Vec<InputWeightEstimate>> =
         Some(Vec::with_capacity(psbt.inputs.len()));
+    let mut psbt_error: Option<&'static str> = None;
 
     for (txin, psbt_in) in psbt.unsigned_tx.inputs().iter().zip(&psbt.inputs) {
         let is_final = psbt_in.is_final();
@@ -3720,10 +3721,7 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                         fields.push((String::from("missing"), missing.to_json()));
                     }
                     if let Some(message) = input_error {
-                        fields.push((
-                            String::from("error"),
-                            crate::json::Value::String(String::from(message)),
-                        ));
+                        psbt_error.get_or_insert(message);
                     }
                     fields.push((
                         String::from("next"),
@@ -3731,6 +3729,11 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                     ));
                 }
             }
+        } else {
+            fields.push((
+                String::from("next"),
+                crate::json::Value::String(String::from(PsbtRole::Extractor.as_str())),
+            ));
         }
         input_analyses.push(crate::json::Value::Object(fields));
     }
@@ -3773,10 +3776,13 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
     });
 
     let fee = compute_psbt_fee(psbt);
-    let mut result = vec![(
-        String::from("inputs"),
-        crate::json::Value::Array(input_analyses),
-    )];
+    let mut result = Vec::new();
+    if !input_analyses.is_empty() {
+        result.push((
+            String::from("inputs"),
+            crate::json::Value::Array(input_analyses),
+        ));
+    }
     if let Some(vsize) = estimated_vsize {
         result.push((
             String::from("estimated_vsize"),
@@ -3805,6 +3811,12 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
         String::from("next"),
         crate::json::Value::String(String::from(next_role.as_str())),
     ));
+    if let Some(message) = psbt_error {
+        result.push((
+            String::from("error"),
+            crate::json::Value::String(String::from(message)),
+        ));
+    }
     crate::json::Value::Object(result)
 }
 
@@ -8316,12 +8328,23 @@ mod tests {
             &format!(r#"["{}",true]"#, bad_commit_psbt.encode_base64()),
         );
         assert!(bad_commit_fin.contains(r#""complete":false"#));
-        let bad_commit_analysis = rpc.result(
-            "analyzepsbt",
-            &format!(r#"["{}"]"#, bad_commit_psbt.encode_base64()),
+        let bad_commit_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, bad_commit_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        assert_eq!(
+            json_field(&bad_commit_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("signer")
         );
-        assert!(bad_commit_analysis.contains(r#""next":"signer""#));
-        assert!(bad_commit_analysis.contains(r#""error""#));
+        assert_eq!(
+            json_field(&bad_commit_analysis, "error").and_then(crate::json::Value::as_str),
+            Some("Taproot leaf script control block does not commit to output key")
+        );
+        assert!(json_field(json_first_input(&bad_commit_analysis), "error").is_none());
 
         let (_, valid_control, valid_leaf_hash) = taproot_commit_tree(
             internal_pk,
@@ -8398,13 +8421,25 @@ mod tests {
             &format!(r#"["{}",true]"#, custom_psbt.encode_base64()),
         );
         assert!(custom_fin.contains(r#""complete":false"#));
-        let custom_analysis = rpc.result(
-            "analyzepsbt",
-            &format!(r#"["{}"]"#, custom_psbt.encode_base64()),
+        let custom_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, custom_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        assert_eq!(
+            json_field(&custom_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("signer")
         );
-        assert!(custom_analysis.contains(r#""next":"signer""#));
-        assert!(custom_analysis.contains("unsupported script template"));
-        assert!(!custom_analysis.contains(r#""estimated_vsize""#));
+        assert!(
+            json_field(&custom_analysis, "error")
+                .and_then(crate::json::Value::as_str)
+                .is_some_and(|message| message.contains("unsupported script template"))
+        );
+        assert!(json_field(json_first_input(&custom_analysis), "error").is_none());
+        assert!(json_field(&custom_analysis, "estimated_vsize").is_none());
 
         let mut incomplete_key_path = make_spending_psbt(
             bitcoin_hashes::sha256d::Hash::from_byte_array([0x78; 32]),
@@ -8586,12 +8621,207 @@ mod tests {
             &format!(r#"["{}",true]"#, unknown_psbt.encode_base64()),
         );
         assert!(unknown_fin.contains(r#""complete":false"#));
-        let unknown_analysis = rpc.result(
-            "analyzepsbt",
-            &format!(r#"["{}"]"#, unknown_psbt.encode_base64()),
+        let unknown_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, unknown_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        assert_eq!(
+            json_field(&unknown_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("signer")
         );
-        assert!(unknown_analysis.contains(r#""next":"signer""#));
-        assert!(unknown_analysis.contains("unsupported leaf version"));
-        assert!(!unknown_analysis.contains(r#""estimated_vsize""#));
+        assert!(
+            json_field(&unknown_analysis, "error")
+                .and_then(crate::json::Value::as_str)
+                .is_some_and(|message| message.contains("unsupported leaf version"))
+        );
+        assert!(json_field(json_first_input(&unknown_analysis), "error").is_none());
+        assert!(json_field(&unknown_analysis, "estimated_vsize").is_none());
+    }
+
+    #[test]
+    fn analyzepsbt_matches_core_v31_schema_for_finalized_empty_and_errors() {
+        let rpc = Rpc::new();
+
+        let pk1 = sample_pubkey(60);
+        let pk1_key = sample_pubkey_bytes(60);
+        let sig1 = sample_der_sig(60);
+        let funding = make_funding_tx(100_000, p2pkh_script(&pk1));
+        let mut p2pkh_psbt = make_spending_psbt(funding.txid(), 0, 90_000);
+        p2pkh_psbt.inputs[0].non_witness_utxo = Some(funding);
+        p2pkh_psbt.inputs[0].partial_sigs.insert(pk1_key, sig1);
+        let (complete, finalized_psbt) = finalize_without_extract(&rpc, &p2pkh_psbt);
+        assert!(complete);
+
+        let finalized_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, finalized_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        let finalized_input = json_first_input(&finalized_analysis);
+        assert_eq!(
+            json_field(finalized_input, "has_utxo").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            json_field(finalized_input, "is_final").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            json_field(finalized_input, "next").and_then(crate::json::Value::as_str),
+            Some("extractor")
+        );
+        assert!(json_field(finalized_input, "error").is_none());
+        assert_eq!(
+            json_field(&finalized_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("extractor")
+        );
+        assert!(json_field(&finalized_analysis, "error").is_none());
+
+        let mut finalized_no_utxo = finalized_psbt;
+        finalized_no_utxo.inputs[0].non_witness_utxo = None;
+        let finalized_no_utxo_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, finalized_no_utxo.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        let finalized_no_utxo_input = json_first_input(&finalized_no_utxo_analysis);
+        assert_eq!(
+            json_field(finalized_no_utxo_input, "has_utxo").and_then(crate::json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            json_field(finalized_no_utxo_input, "is_final").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            json_field(finalized_no_utxo_input, "next").and_then(crate::json::Value::as_str),
+            Some("extractor")
+        );
+
+        let empty_tx = build_transaction(
+            2,
+            Vec::new(),
+            vec![crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+            }],
+            0,
+        )
+        .expect("valid zero-input tx");
+        let empty_psbt = Psbt::from_unsigned_tx(empty_tx).expect("valid zero-input psbt");
+        let empty_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, empty_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        assert!(json_field(&empty_analysis, "inputs").is_none());
+        assert_eq!(
+            json_field(&empty_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("extractor")
+        );
+        assert!(json_field(&empty_analysis, "estimated_vsize").is_some());
+        assert!(json_field(&empty_analysis, "error").is_none());
+
+        let (_, internal_pk) = taproot_test_keypair(61);
+        let (_, tap_pk) = taproot_test_keypair(62);
+        let leaf_script = single_key_tapscript(tap_pk);
+
+        let (bad_out_key, mut bad_control, _) = taproot_commit_tree(
+            internal_pk,
+            &leaf_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        bad_control[1] ^= 0x01;
+
+        let unknown_version = crate::script::TAPROOT_LEAF_TAPSCRIPT + 2;
+        let (unknown_out_key, unknown_control, _) =
+            taproot_commit_tree(internal_pk, &leaf_script, unknown_version, &[]);
+
+        let multi_error_tx = build_transaction(
+            2,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x91; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: SEQUENCE_RBF,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x92; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: SEQUENCE_RBF,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 80_000,
+                script_pubkey: p2wpkh_script(&sample_pubkey(9)),
+            }],
+            0,
+        )
+        .expect("valid two-input tx");
+        let mut multi_error_psbt =
+            Psbt::from_unsigned_tx(multi_error_tx).expect("valid two-input psbt");
+        multi_error_psbt.inputs[0].witness_utxo =
+            Some(utxo_output(50_000, p2tr_script(bad_out_key)));
+        multi_error_psbt.inputs[0].tap_leaf_scripts.insert(
+            bad_control,
+            (leaf_script.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        multi_error_psbt.inputs[1].witness_utxo =
+            Some(utxo_output(50_000, p2tr_script(unknown_out_key)));
+        multi_error_psbt.inputs[1]
+            .tap_leaf_scripts
+            .insert(unknown_control, (leaf_script, unknown_version));
+
+        let multi_error_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, multi_error_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid analyzepsbt json");
+        assert_eq!(
+            json_field(&multi_error_analysis, "next").and_then(crate::json::Value::as_str),
+            Some("signer")
+        );
+        assert_eq!(
+            json_field(&multi_error_analysis, "error").and_then(crate::json::Value::as_str),
+            Some("Taproot leaf script control block does not commit to output key")
+        );
+        let crate::json::Value::Array(multi_inputs) =
+            json_field(&multi_error_analysis, "inputs").expect("inputs array")
+        else {
+            panic!("expected inputs array");
+        };
+        assert_eq!(multi_inputs.len(), 2);
+        for input in multi_inputs {
+            assert!(json_field(input, "error").is_none());
+            assert_eq!(
+                json_field(input, "next").and_then(crate::json::Value::as_str),
+                Some("signer")
+            );
+        }
     }
 }
