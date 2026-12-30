@@ -904,11 +904,16 @@ progress continue. Send the request again later.
 | `Network` | `clearbanned` | Lifts all bans and forgets all discouraged addresses. |
 | `Network` | `disconnectnode ( "address" nodeid )` | Disconnects a peer at once. Give either its address or its nodeid. |
 | `Network` | `getaddednodeinfo ( "node" )` | Returns the manual peers from addnode, --peer and --connect. A onetry peer is not in the list. |
+| `Network` | `getaddrmaninfo` | Provides information about the node's address manager by returning the number of addresses in the `new` and `tried` tables and their sum for all networks. |
 | `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
+| `Network` | `getnettotals` | Returns information about network traffic, including bytes in, bytes out, and current time. |
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
+| `Network` | `getnodeaddresses ( count "network" )` | Return known addresses, after filtering for quality and recency. These can potentially be used to find new peers in the network. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
+| `Network` | `ping` | Requests that a ping be sent to all other nodes, to measure ping time. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. With --datadir, bans persist in banlist.json across restarts. |
+| `Network` | `setnetworkactive state` | Disable/enable all p2p network activity. |
 | `Rawtransactions` | `analyzepsbt "psbt"` | Analyzes and provides information about the current status of a PSBT and its inputs, including Taproot key-path and standard Tapscript script-path spends. |
 | `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
 | `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |

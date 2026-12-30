@@ -1,4 +1,6 @@
-use crate::peer_control::{AddNodeError, AddNodeMode, Command, NotFound, PeerSelector};
+use crate::peer_control::{
+    AddNodeError, AddNodeMode, Command, NodeAddressLimit, NotFound, PeerSelector,
+};
 
 const RPC_INVALID_PARAMS: i64 = -32602;
 const RPC_CLIENT_NODE_ALREADY_ADDED: i64 = -23;
@@ -6,6 +8,16 @@ const RPC_CLIENT_NODE_NOT_ADDED: i64 = -24;
 const RPC_CLIENT_NODE_NOT_CONNECTED: i64 = -29;
 const RPC_CLIENT_INVALID_IP_OR_SUBNET: i64 = -30;
 const RPC_CLIENT_NODE_CAPACITY_REACHED: i64 = -34;
+const UPLOAD_TARGET_TIMEFRAME_SECS: u64 = 86_400;
+
+const _: () = assert!(UPLOAD_TARGET_TIMEFRAME_SECS == 86_400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeAddressFilter {
+    All,
+    Only(crate::addr_relay::AddrNetwork),
+    Unsupported,
+}
 
 const ADD_NODE_ARGS: [super::HelpArg; 3] = [
     super::HelpArg {
@@ -161,11 +173,114 @@ pub(super) const LIST_BANNED_HELP: super::HelpEntry = super::HelpEntry {
 ]",
 };
 
+const SET_NETWORK_ACTIVE_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "state",
+    aliases: &[],
+    arg_type: "boolean",
+    requirement: super::Requirement::Required,
+    description: "true to enable networking, false to disable",
+}];
+
+const GET_NODE_ADDRESSES_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "count",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional { default: "1" },
+        description: "The maximum number of addresses to return. Specify 0 to return all known addresses.",
+    },
+    super::HelpArg {
+        name: "network",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "all networks",
+        },
+        description: "Return only addresses of the specified network (ipv4, ipv6, onion, i2p, cjdns)",
+    },
+];
+
 pub(super) const CLEAR_BANNED_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Network,
     name: "clearbanned",
     synopsis: "clearbanned",
     description: "Lifts all bans and forgets all discouraged addresses.",
+    args: &[],
+    result: "null",
+};
+
+pub(super) const SET_NETWORK_ACTIVE_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Network,
+    name: "setnetworkactive",
+    synopsis: "setnetworkactive state",
+    description: "Disable/enable all p2p network activity.",
+    args: &SET_NETWORK_ACTIVE_ARGS,
+    result: "true|false    (boolean) The value that was passed in",
+};
+
+pub(super) const GET_NET_TOTALS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Network,
+    name: "getnettotals",
+    synopsis: "getnettotals",
+    description: "Returns information about network traffic, including bytes in, bytes out, and current time.",
+    args: &[],
+    result: "\
+{
+  \"totalbytesrecv\": n,        (numeric) Total bytes received
+  \"totalbytessent\": n,        (numeric) Total bytes sent
+  \"timemillis\": n,            (numeric) Current UNIX epoch time in milliseconds
+  \"uploadtarget\": {           (json object)
+    \"timeframe\": n,           (numeric) Length of the measuring timeframe in seconds
+    \"target\": n,              (numeric) Target in bytes
+    \"target_reached\": bool,   (boolean) True if target is reached
+    \"serve_historical_blocks\": bool, (boolean) True if serving historical blocks
+    \"bytes_left_in_cycle\": n, (numeric) Bytes left in current time cycle
+    \"time_left_in_cycle\": n   (numeric) Seconds left in current time cycle
+  }
+}",
+};
+
+pub(super) const GET_NODE_ADDRESSES_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Network,
+    name: "getnodeaddresses",
+    synopsis: "getnodeaddresses ( count \"network\" )",
+    description: "Return known addresses, after filtering for quality and recency. These can potentially be used to find new peers in the network.",
+    args: &GET_NODE_ADDRESSES_ARGS,
+    result: "\
+[
+  {
+    \"time\": n,                (numeric) The UNIX epoch time when the node was last seen
+    \"services\": n,            (numeric) The services offered by the node
+    \"address\": \"str\",         (string) The address of the node
+    \"port\": n,                (numeric) The port number of the node
+    \"network\": \"str\"          (string) The network (ipv4, ipv6, onion) the node connected through
+  },
+  ...
+]",
+};
+
+pub(super) const GET_ADDR_MAN_INFO_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Network,
+    name: "getaddrmaninfo",
+    synopsis: "getaddrmaninfo",
+    description: "Provides information about the node's address manager by returning the number of addresses in the `new` and `tried` tables and their sum for all networks.",
+    args: &[],
+    result: "\
+{
+  \"network\": {                (json object) The network (ipv4, ipv6, onion, i2p, cjdns, all_networks)
+    \"new\": n,                 (numeric) Number of addresses in the new table
+    \"tried\": n,               (numeric) Number of addresses in the tried table
+    \"total\": n                (numeric) Total number of addresses in both new/tried tables
+  },
+  ...
+}",
+};
+
+pub(super) const PING_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Network,
+    name: "ping",
+    synopsis: "ping",
+    description: "Requests that a ping be sent to all other nodes, to measure ping time.",
     args: &[],
     result: "null",
 };
@@ -264,6 +379,88 @@ fn added_node_json(node: &crate::peer_control::AddedNode) -> crate::json::Value 
             crate::json::Value::Bool(node.address.is_some()),
         ),
         ("addresses", crate::json::Value::Array(addresses)),
+    ])
+}
+
+fn require_bool_param(
+    value: Option<&crate::json::Value>,
+    name: &str,
+) -> Result<bool, super::RpcError> {
+    assert!(!name.is_empty());
+    let value = value.ok_or_else(|| {
+        super::RpcError::new(super::RPC_MISC_ERROR, format!("Missing parameter: {name}"))
+    })?;
+    value.as_bool().ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not a boolean as expected",
+        )
+    })
+}
+
+fn parse_node_address_limit(raw_count: i64) -> Result<NodeAddressLimit, super::RpcError> {
+    let count_i32 = i32::try_from(raw_count)
+        .map_err(|_| super::RpcError::new(super::RPC_MISC_ERROR, "JSON integer out of range"))?;
+    let count_u32 = u32::try_from(count_i32).map_err(|_| {
+        super::RpcError::new(super::RPC_INVALID_PARAMETER, "Address count out of range")
+    })?;
+    Ok(std::num::NonZeroU32::new(count_u32).map_or(NodeAddressLimit::All, NodeAddressLimit::Max))
+}
+
+fn parse_node_address_network(network: Option<&str>) -> Result<NodeAddressFilter, super::RpcError> {
+    match network {
+        None => Ok(NodeAddressFilter::All),
+        Some("ipv4") => Ok(NodeAddressFilter::Only(
+            crate::addr_relay::AddrNetwork::Ipv4,
+        )),
+        Some("ipv6") => Ok(NodeAddressFilter::Only(
+            crate::addr_relay::AddrNetwork::Ipv6,
+        )),
+        Some("onion") => Ok(NodeAddressFilter::Only(
+            crate::addr_relay::AddrNetwork::Onion,
+        )),
+        Some("i2p" | "cjdns") => Ok(NodeAddressFilter::Unsupported),
+        Some(other) => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Network not recognized: {other}"),
+        )),
+    }
+}
+
+fn addr_network_name(network: crate::addr_relay::AddrNetwork) -> &'static str {
+    match network {
+        crate::addr_relay::AddrNetwork::Ipv4 => "ipv4",
+        crate::addr_relay::AddrNetwork::Ipv6 => "ipv6",
+        crate::addr_relay::AddrNetwork::Onion => "onion",
+    }
+}
+
+fn node_address_json(entry: &crate::addr_relay::WireAddr) -> crate::json::Value {
+    let addr = entry.addr.addr().to_canonical();
+    let network = addr_network_name(crate::addr_relay::AddrNetwork::from_net_addr(addr));
+    super::object([
+        ("time", crate::json::Value::unsigned(u64::from(entry.time))),
+        ("services", crate::json::Value::unsigned(entry.services)),
+        ("address", crate::json::Value::String(addr.to_string())),
+        (
+            "port",
+            crate::json::Value::unsigned(u64::from(entry.addr.port())),
+        ),
+        ("network", crate::json::Value::String(String::from(network))),
+    ])
+}
+
+fn addrman_counts_json(counts: crate::peer_control::NetworkCounts) -> crate::json::Value {
+    assert!(usize::try_from(counts.new).is_ok_and(|value| value <= crate::addrman::NEW_CAPACITY));
+    assert!(
+        usize::try_from(counts.tried).is_ok_and(|value| value <= crate::addrman::TRIED_CAPACITY)
+    );
+    let new = u64::from(counts.new);
+    let tried = u64::from(counts.tried);
+    super::object([
+        ("new", crate::json::Value::unsigned(new)),
+        ("tried", crate::json::Value::unsigned(tried)),
+        ("total", crate::json::Value::unsigned(new + tried)),
     ])
 }
 
@@ -484,6 +681,124 @@ impl super::Server {
         self.control(|reply| Command::ClearBans { reply }).await?;
         Ok(crate::json::Value::Null)
     }
+
+    fn require_peer_controller_available(&self) -> Result<(), super::RpcError> {
+        let available = self
+            .peer_controller
+            .as_ref()
+            .is_some_and(crate::peer_control::PeerController::is_available);
+        if available {
+            Ok(())
+        } else {
+            Err(super::RpcError::new(
+                super::RPC_INTERNAL_ERROR,
+                "Peer control is unavailable",
+            ))
+        }
+    }
+
+    pub(super) async fn set_network_active(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [state_value] = super::take_params(params, &SET_NETWORK_ACTIVE_ARGS)?;
+        let active = require_bool_param(state_value.as_ref(), "state")?;
+        let state = self
+            .control(|reply| Command::SetNetworkActive { active, reply })
+            .await?;
+        assert_eq!(state, active);
+        Ok(crate::json::Value::Bool(state))
+    }
+
+    pub(super) async fn get_net_totals(&self) -> Result<crate::json::Value, super::RpcError> {
+        let totals = self.control(|reply| Command::NetTotals { reply }).await?;
+        let upload_target = super::object([
+            (
+                "timeframe",
+                crate::json::Value::unsigned(UPLOAD_TARGET_TIMEFRAME_SECS),
+            ),
+            ("target", crate::json::Value::unsigned(0)),
+            ("target_reached", crate::json::Value::Bool(false)),
+            ("serve_historical_blocks", crate::json::Value::Bool(true)),
+            ("bytes_left_in_cycle", crate::json::Value::unsigned(0)),
+            ("time_left_in_cycle", crate::json::Value::unsigned(0)),
+        ]);
+        Ok(super::object([
+            (
+                "totalbytesrecv",
+                crate::json::Value::unsigned(totals.total_bytes_recv),
+            ),
+            (
+                "totalbytessent",
+                crate::json::Value::unsigned(totals.total_bytes_sent),
+            ),
+            (
+                "timemillis",
+                crate::json::Value::unsigned(totals.time_millis),
+            ),
+            ("uploadtarget", upload_target),
+        ]))
+    }
+
+    pub(super) async fn get_node_addresses(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [count_value, network_value] = super::take_params(params, &GET_NODE_ADDRESSES_ARGS)?;
+        let raw_count = optional_integer_param(count_value.as_ref())?.unwrap_or(1);
+        let limit = parse_node_address_limit(raw_count)?;
+        let network =
+            match parse_node_address_network(super::optional_str_param(network_value.as_ref())?)? {
+                NodeAddressFilter::All => None,
+                NodeAddressFilter::Only(addr_network) => Some(addr_network),
+                NodeAddressFilter::Unsupported => {
+                    self.require_peer_controller_available()?;
+                    return Ok(crate::json::Value::Array(Vec::new()));
+                }
+            };
+        let addresses = self
+            .control(|reply| Command::NodeAddresses {
+                limit,
+                network,
+                reply,
+            })
+            .await?;
+        Ok(crate::json::Value::Array(
+            addresses.iter().map(node_address_json).collect(),
+        ))
+    }
+
+    pub(super) async fn get_addrman_info(&self) -> Result<crate::json::Value, super::RpcError> {
+        let info = self.control(|reply| Command::AddrManInfo { reply }).await?;
+        let empty = crate::peer_control::NetworkCounts { new: 0, tried: 0 };
+        let all = crate::peer_control::NetworkCounts {
+            new: info
+                .ipv4
+                .new
+                .checked_add(info.ipv6.new)
+                .and_then(|sum| sum.checked_add(info.onion.new))
+                .expect("addrman new counts fit in u32"),
+            tried: info
+                .ipv4
+                .tried
+                .checked_add(info.ipv6.tried)
+                .and_then(|sum| sum.checked_add(info.onion.tried))
+                .expect("addrman tried counts fit in u32"),
+        };
+        Ok(super::object([
+            ("ipv4", addrman_counts_json(info.ipv4)),
+            ("ipv6", addrman_counts_json(info.ipv6)),
+            ("onion", addrman_counts_json(info.onion)),
+            ("i2p", addrman_counts_json(empty)),
+            ("cjdns", addrman_counts_json(empty)),
+            ("all_networks", addrman_counts_json(all)),
+        ]))
+    }
+
+    pub(super) async fn ping(&self) -> Result<crate::json::Value, super::RpcError> {
+        self.control(|reply| Command::Ping { reply }).await?;
+        Ok(crate::json::Value::Null)
+    }
 }
 
 #[cfg(test)]
@@ -688,6 +1003,22 @@ mod tests {
             ("setban", r#"["1.2.3.4","add",-1,true]"#, -8),
             ("listbanned", "[1]", -1),
             ("clearbanned", "[1]", -1),
+            ("setnetworkactive", "[]", -1),
+            ("setnetworkactive", "[1]", -3),
+            ("setnetworkactive", r#"["true"]"#, -3),
+            ("setnetworkactive", "[null]", -3),
+            ("setnetworkactive", "[true,false]", -1),
+            ("getnettotals", "[1]", -1),
+            ("getaddrmaninfo", "[1]", -1),
+            ("ping", "[1]", -1),
+            ("getnodeaddresses", r#"["1"]"#, -3),
+            ("getnodeaddresses", "[-1]", -8),
+            ("getnodeaddresses", "[2147483648]", -1),
+            ("getnodeaddresses", "[-2147483649]", -1),
+            ("getnodeaddresses", "[1,2]", -3),
+            ("getnodeaddresses", r#"[1,"unknown"]"#, -8),
+            ("getnodeaddresses", r#"[1,""]"#, -8),
+            ("getnodeaddresses", r#"[1,"ipv4",true]"#, -1),
         ] {
             assert_eq!(rpc.error(method, params, None).0, code, "{method} {params}");
         }
@@ -868,16 +1199,179 @@ mod tests {
     }
 
     #[test]
+    fn setnetworkactive_getnettotals_getnodeaddresses_getaddrmaninfo_and_ping_format_responses() {
+        use crate::peer_control::{AddrManInfo, NetTotals, NetworkCounts, NodeAddressLimit};
+        let rpc = Rpc::new(crate::net::ProxyConfig::default());
+
+        for (params, expected) in [
+            ("[false]", false),
+            ("[true]", true),
+            (r#"{"state":false}"#, false),
+        ] {
+            let result = rpc.result("setnetworkactive", params, &|command| {
+                let Command::SetNetworkActive { active, reply } = command else {
+                    panic!("{command:?}");
+                };
+                assert_eq!(active, expected);
+                reply.send(active);
+            });
+            assert_eq!(result, expected.to_string());
+        }
+
+        let totals = rpc.result("getnettotals", "[]", &|command| {
+            let Command::NetTotals { reply } = command else {
+                panic!("{command:?}");
+            };
+            reply.send(NetTotals {
+                total_bytes_recv: 1234,
+                total_bytes_sent: 5678,
+                time_millis: 1_700_000_000_123,
+            });
+        });
+        assert_eq!(
+            totals,
+            r#"{"totalbytesrecv":1234,"totalbytessent":5678,"timemillis":1700000000123,"uploadtarget":{"timeframe":86400,"target":0,"target_reached":false,"serve_historical_blocks":true,"bytes_left_in_cycle":0,"time_left_in_cycle":0}}"#
+        );
+
+        let onion = crate::net::NetAddr::TorV3([7_u8; 32]);
+        let onion_str = onion.to_string();
+        let nonzero = |n| std::num::NonZeroU32::new(n).unwrap();
+        for (params, expected_limit, expected_network) in [
+            ("[]", NodeAddressLimit::Max(nonzero(1)), None),
+            ("[0]", NodeAddressLimit::All, None),
+            ("[null,null]", NodeAddressLimit::Max(nonzero(1)), None),
+            (
+                r#"[5,"ipv4"]"#,
+                NodeAddressLimit::Max(nonzero(5)),
+                Some(crate::addr_relay::AddrNetwork::Ipv4),
+            ),
+            (
+                r#"{"count":2,"network":"ipv6"}"#,
+                NodeAddressLimit::Max(nonzero(2)),
+                Some(crate::addr_relay::AddrNetwork::Ipv6),
+            ),
+            (
+                r#"[0,"onion"]"#,
+                NodeAddressLimit::All,
+                Some(crate::addr_relay::AddrNetwork::Onion),
+            ),
+        ] {
+            let addresses = rpc.result("getnodeaddresses", params, &|command| {
+                let Command::NodeAddresses {
+                    limit,
+                    network,
+                    reply,
+                } = command
+                else {
+                    panic!("{command:?}");
+                };
+                assert_eq!(limit, expected_limit);
+                assert_eq!(network, expected_network);
+                reply.send(vec![
+                    crate::addr_relay::WireAddr {
+                        addr: crate::net::NetSocketAddr::from(
+                            "1.2.3.4:8333".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        services: 1033,
+                        time: 1_700_000_001,
+                    },
+                    crate::addr_relay::WireAddr {
+                        addr: crate::net::NetSocketAddr::new(onion, 8333),
+                        services: 9,
+                        time: 1_700_000_002,
+                    },
+                ]);
+            });
+            assert_eq!(
+                addresses,
+                format!(
+                    r#"[{{"time":1700000001,"services":1033,"address":"1.2.3.4","port":8333,"network":"ipv4"}},{{"time":1700000002,"services":9,"address":"{onion_str}","port":8333,"network":"onion"}}]"#
+                )
+            );
+        }
+        for params in [r#"[3,"i2p"]"#, r#"[3,"cjdns"]"#] {
+            let reply = rpc.call("getnodeaddresses", params, None);
+            assert_eq!(field(&reply, "result").to_json(), "[]");
+        }
+
+        let info = rpc.result("getaddrmaninfo", "[]", &|command| {
+            let Command::AddrManInfo { reply } = command else {
+                panic!("{command:?}");
+            };
+            reply.send(AddrManInfo {
+                ipv4: NetworkCounts { new: 10, tried: 3 },
+                ipv6: NetworkCounts { new: 4, tried: 1 },
+                onion: NetworkCounts { new: 2, tried: 5 },
+            });
+        });
+        assert_eq!(
+            info,
+            r#"{"ipv4":{"new":10,"tried":3,"total":13},"ipv6":{"new":4,"tried":1,"total":5},"onion":{"new":2,"tried":5,"total":7},"i2p":{"new":0,"tried":0,"total":0},"cjdns":{"new":0,"tried":0,"total":0},"all_networks":{"new":16,"tried":9,"total":25}}"#
+        );
+
+        let pinged = rpc.result("ping", "[]", &|command| {
+            let Command::Ping { reply } = command else {
+                panic!("{command:?}");
+            };
+            reply.send(());
+        });
+        assert_eq!(pinged, "null");
+    }
+
+    #[test]
+    fn getnetworkinfo_reflects_peer_controller_network_active_flag() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let standalone = start_server(&chain, temp_cookie("net-active-standalone")).unwrap();
+        let auth = basic_auth(&standalone);
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"getnetworkinfo"}"#;
+        let reply = ok_json(super::super::tests::post(&standalone, Some(&auth), body));
+        assert_eq!(
+            field(field(&reply, "result"), "networkactive").as_bool(),
+            Some(true)
+        );
+
+        let (controller, commands) = crate::peer_control::channel();
+        let server = start_server(&chain, temp_cookie("net-active-controlled"))
+            .unwrap()
+            .with_peer_controller(controller);
+        let auth = basic_auth(&server);
+        let reply = ok_json(super::super::tests::post(&server, Some(&auth), body));
+        assert_eq!(
+            field(field(&reply, "result"), "networkactive").as_bool(),
+            Some(true)
+        );
+
+        commands.set_network_active(false);
+        let reply = ok_json(super::super::tests::post(&server, Some(&auth), body));
+        assert_eq!(
+            field(field(&reply, "result"), "networkactive").as_bool(),
+            Some(false)
+        );
+
+        commands.set_network_active(true);
+        let reply = ok_json(super::super::tests::post(&server, Some(&auth), body));
+        assert_eq!(
+            field(field(&reply, "result"), "networkactive").as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn a_server_without_a_node_refuses_peer_control() {
         let chain =
             crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let server = start_server(&chain, temp_cookie("no-control")).unwrap();
         let auth = basic_auth(&server);
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"listbanned"}"#;
-        let reply = ok_json(super::super::tests::post(&server, Some(&auth), body));
-        assert_eq!(
-            field(field(&reply, "error"), "code").as_i64(),
-            Some(super::super::RPC_INTERNAL_ERROR)
-        );
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"listbanned"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"getnodeaddresses","params":[1,"i2p"]}"#,
+        ] {
+            let reply = ok_json(super::super::tests::post(&server, Some(&auth), body));
+            assert_eq!(
+                field(field(&reply, "error"), "code").as_i64(),
+                Some(super::super::RPC_INTERNAL_ERROR)
+            );
+        }
     }
 }
