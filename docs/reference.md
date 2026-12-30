@@ -1630,6 +1630,11 @@ Other `Display` implementations can produce addresses, work values or metrics th
 Keep those in scope, along with peer timers and RPC timeout checks. The build script verifies the
 embedded AS map and generates no Rust source to filter.
 
+Some mutations of `zmq::parse_property` return a fresh, nonempty remainder on every call.
+The READY parser then loops and allocates until it hits the container memory limit. The
+`mutants` profile runs the READY metadata test early and stops it after two seconds so that
+nextest can catch the loop while keeping the parser in scope.
+
 ### Nightly shards
 
 For the desktop, set the garimpo schedule to 30 shards and a six-hour slot when CI is idle.
@@ -1643,7 +1648,7 @@ To list the first shard locally, run
 nix develop -c cargo mutants --package elo --shard 0/30 --list
 ```
 
-The target runs two jobs on 12 CPUs with 16 GiB of memory. Each job reuses incremental builds
+The target runs two jobs on 16 CPUs with 16 GiB of memory. Each job reuses incremental builds
 between mutants. Both build directories live on the memory-backed `/tmp`, so increasing the job
 count costs memory for the build cache as well as the compilers.
 

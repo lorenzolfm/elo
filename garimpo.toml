@@ -499,5 +499,5 @@ package = "elo"
 scope = ["--jobs", "2"]
 default_duration_seconds = 21600
 default_overrun_policy = "allow_overrun"
-cpu_millicores = 12000
+cpu_millicores = 16000
 memory_mib = 16384
