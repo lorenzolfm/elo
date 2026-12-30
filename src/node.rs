@@ -11158,16 +11158,22 @@ mod tests {
         let destination = crate::net::Destination::Address(peer_addr);
         let now_secs = node.now_secs(tokio::time::Instant::now());
         let mut actions = Vec::new();
-        node.peer_manager.handle(
+        let event = if role == crate::peer_manager::PeerRole::Inbound {
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: peer_id,
+                addr: addr.into(),
+                addr_format: crate::peer_manager::AddrFormat::V2,
+                now_secs,
+            }
+        } else {
             crate::peer_manager::PeerEvent::Connected {
                 peer: peer_id,
                 addr: addr.into(),
                 role,
                 now_secs,
-            },
-            &mut node.rng,
-            &mut actions,
-        );
+            }
+        };
+        node.peer_manager.handle(event, &mut node.rng, &mut actions);
         assert!(
             !actions
                 .iter()
@@ -11176,15 +11182,19 @@ mod tests {
         );
         let peer = node.peer_manager.peer(peer_id).unwrap();
         let asn = peer.group().asn();
-        let mut rpc_info = crate::rpc::PeerInfo::outbound(
-            peer_id.get(),
-            addr,
-            &fake_version(),
-            now_secs,
-            None,
-            crate::rpc::ConnectionType::from(peer),
-            asn,
-        );
+        let mut rpc_info = if role == crate::peer_manager::PeerRole::Inbound {
+            crate::rpc::PeerInfo::inbound(peer_id.get(), addr, &fake_version(), now_secs, None, asn)
+        } else {
+            crate::rpc::PeerInfo::outbound(
+                peer_id.get(),
+                addr,
+                &fake_version(),
+                now_secs,
+                None,
+                crate::rpc::ConnectionType::from(peer),
+                asn,
+            )
+        };
         if matches!(sync, super::PeerSync::Synced(_)) {
             rpc_info.set_synced_headers(node.tip().height());
         }
@@ -26652,7 +26662,10 @@ mod tests {
             .unwrap();
             assert_eq!(node.downloader.buffered_count(), 1);
             assert!(node.connected.contains_key(&hb_peer));
-            assert_eq!(node.last_logged_tip.map(crate::chain::Tip::height), Some(3));
+            assert_eq!(
+                node.last_logged_tip.as_ref().map(crate::chain::Tip::height),
+                Some(3)
+            );
             node.drain_background().await;
         });
     }
@@ -26687,6 +26700,8 @@ mod tests {
                 },
                 crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
             )
+            .unwrap()
+            .with_inbound_slots(8)
             .unwrap();
             let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
@@ -26780,6 +26795,8 @@ mod tests {
                 },
                 crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
             )
+            .unwrap()
+            .with_inbound_slots(8)
             .unwrap();
             let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
