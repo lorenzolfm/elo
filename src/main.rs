@@ -1021,8 +1021,8 @@ async fn run_opened(
         .map_err(RunFailure::Stdout)?;
     }
     let mut metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
-    if let Some(handle) = utreexo_bridge_handle {
-        metrics = metrics.with_utreexo_bridge(handle);
+    if let Some(handle) = &utreexo_bridge_handle {
+        metrics = metrics.with_utreexo_bridge(handle.clone());
     }
     let serve = async {
         match listener {
@@ -1141,6 +1141,9 @@ async fn run_opened(
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     if let Some(bound) = p2p_listener {
         node = node.with_p2p_listener(bound.listener);
+    }
+    if let Some(handle) = utreexo_bridge_handle {
+        node = node.with_utreexo_bridge(handle);
     }
     let done = {
         let prune_serve = async {

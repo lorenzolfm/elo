@@ -2542,7 +2542,7 @@ mod tests {
                     assert_eq!(msg.proof_hashes(), block_proof.proof_hashes());
                     assert_eq!(msg.leaf_data(), block_proof.leaf_data());
                 }
-                crate::utreexo_bridge::BridgeReply::NotFound(_) => {
+                crate::utreexo_bridge::BridgeReply::NotFound(_, _) => {
                     panic!("small proof fits within v1 transport limit")
                 }
             }

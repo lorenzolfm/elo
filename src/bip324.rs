@@ -1,17 +1,17 @@
 use bitcoin_hashes::Hash;
 use bitcoin_hashes::HashEngine;
 
-pub(crate) const ELLSWIFT_PUBKEY_LEN: usize = secp256k1::constants::ELLSWIFT_ENCODING_SIZE;
-pub(crate) const KEY_LEN: usize = 32;
-pub(crate) const TAG_LEN: usize = 16;
+pub const ELLSWIFT_PUBKEY_LEN: usize = secp256k1::constants::ELLSWIFT_ENCODING_SIZE;
+pub const KEY_LEN: usize = 32;
+pub const TAG_LEN: usize = 16;
 pub(crate) const BLOCK_LEN: usize = 64;
 const POLY1305_BLOCK_LEN: usize = 16;
-pub(crate) const SESSION_ID_LEN: usize = 32;
-pub(crate) const GARBAGE_TERMINATOR_LEN: usize = 16;
-pub(crate) const LENGTH_LEN: usize = 3;
-pub(crate) const HEADER_LEN: usize = 1;
-pub(crate) const PACKET_EXPANSION: usize = LENGTH_LEN + HEADER_LEN + TAG_LEN;
-pub(crate) const PACKET_CONTENTS_MAX: usize = (1 << 24) - 1;
+pub const SESSION_ID_LEN: usize = 32;
+pub const GARBAGE_TERMINATOR_LEN: usize = 16;
+pub const LENGTH_LEN: usize = 3;
+pub const HEADER_LEN: usize = 1;
+pub const PACKET_EXPANSION: usize = LENGTH_LEN + HEADER_LEN + TAG_LEN;
+pub const PACKET_CONTENTS_MAX: usize = (1 << 24) - 1;
 const IGNORE_BIT: u8 = 0x80;
 pub(crate) const REKEY_INTERVAL: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(224).expect("REKEY_INTERVAL is non-zero");
@@ -51,7 +51,7 @@ const _: () = assert!(REKEY_INTERVAL.get() == 224);
 const _: () = assert!(GARBAGE_TERMINATOR_LEN * 2 == KEY_LEN);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     LengthMismatch { expected: usize, actual: usize },
     ContentsTooLong { length: usize },
     AuthenticationFailed,
@@ -1269,13 +1269,13 @@ impl HkdfSha256 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     Initiator,
     Responder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PacketKind {
+pub enum PacketKind {
     Genuine,
     Decoy,
 }
@@ -1330,7 +1330,7 @@ enum RecvState {
     AwaitingPayload { contents_len: usize },
 }
 
-pub(crate) struct KeyPair {
+pub struct KeyPair {
     secret_key: secp256k1::SecretKey,
     pubkey: secp256k1::ellswift::ElligatorSwift,
 }
@@ -1342,7 +1342,7 @@ impl std::fmt::Debug for KeyPair {
 }
 
 impl KeyPair {
-    pub(crate) fn new(secret_key: secp256k1::SecretKey, entropy: [u8; KEY_LEN]) -> Self {
+    pub fn new(secret_key: secp256k1::SecretKey, entropy: [u8; KEY_LEN]) -> Self {
         let pubkey = secp256k1::ellswift::ElligatorSwift::from_seckey(secret_key, Some(entropy));
         Self { secret_key, pubkey }
     }
@@ -1358,11 +1358,11 @@ impl KeyPair {
         }
     }
 
-    pub(crate) fn pubkey(&self) -> [u8; ELLSWIFT_PUBKEY_LEN] {
+    pub fn pubkey(&self) -> [u8; ELLSWIFT_PUBKEY_LEN] {
         self.pubkey.to_byte_array()
     }
 
-    pub(crate) fn shared_secret(
+    pub fn shared_secret(
         &self,
         their_pubkey: &[u8; ELLSWIFT_PUBKEY_LEN],
         role: Role,
@@ -1381,7 +1381,7 @@ impl KeyPair {
         .to_secret_bytes()
     }
 
-    pub(crate) fn derive_cipher(
+    pub fn derive_cipher(
         self,
         their_pubkey: &[u8; ELLSWIFT_PUBKEY_LEN],
         network: crate::chainparams::Network,
@@ -1484,7 +1484,6 @@ impl Bip324RecvCipher {
         len
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn decrypt(
         &mut self,
         input: &[u8],
@@ -1536,7 +1535,7 @@ impl Bip324RecvCipher {
     }
 }
 
-pub(crate) struct Bip324Cipher {
+pub struct Bip324Cipher {
     send: Bip324SendCipher,
     recv: Bip324RecvCipher,
 }
@@ -1608,15 +1607,15 @@ impl Bip324Cipher {
         self.send.session_id()
     }
 
-    pub(crate) fn send_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
+    pub fn send_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
         self.send.send_garbage_terminator()
     }
 
-    pub(crate) fn recv_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
+    pub fn recv_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
         self.recv.recv_garbage_terminator()
     }
 
-    pub(crate) fn encrypt(
+    pub fn encrypt(
         &mut self,
         contents: &[u8],
         aad: &[u8],
@@ -1626,13 +1625,11 @@ impl Bip324Cipher {
         self.send.encrypt(contents, aad, kind, output)
     }
 
-    #[cfg(any(test, fuzzing))]
-    pub(crate) fn decrypt_length(&mut self, input: &[u8; LENGTH_LEN]) -> usize {
+    pub fn decrypt_length(&mut self, input: &[u8; LENGTH_LEN]) -> usize {
         self.recv.decrypt_length(input)
     }
 
-    #[cfg(any(test, fuzzing))]
-    pub(crate) fn decrypt(
+    pub fn decrypt(
         &mut self,
         input: &[u8],
         aad: &[u8],

@@ -3810,7 +3810,13 @@ impl Server {
         let connections_in = usize_to_u64(peers.iter().filter(|peer| peer.is_inbound()).count());
         let connections_out = connections - connections_in;
         let warnings = self.warnings(&peers);
-        let local_services = self.local_services;
+        let chain_snapshot = self.chain.snapshot();
+        let utreexo_services = crate::utreexo_bridge::UtreexoBridgeHandle::advertised_service_flags(
+            self.utreexo_bridge.as_ref(),
+            &chain_snapshot,
+            !self.local_addresses.is_empty(),
+        );
+        let local_services = self.local_services.with(utreexo_services);
         let local_addresses = self
             .local_addresses
             .iter()
@@ -5498,6 +5504,8 @@ fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::js
                 6 => String::from("COMPACT_FILTERS"),
                 10 => String::from("NETWORK_LIMITED"),
                 11 => String::from("P2P_V2"),
+                12 => String::from("UTREEXO"),
+                13 => String::from("UTREEXO_ARCHIVE"),
                 _ => format!("UNKNOWN[2^{bit}]"),
             };
             names.push(crate::json::Value::String(name));
@@ -15246,6 +15254,19 @@ mod tests {
         };
         let names: Vec<_> = names.iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(names, vec!["NETWORK", "WITNESS", "P2P_V2"]);
+        let utreexo_flags_json = super::service_flag_names_json(
+            local_services
+                .with(crate::protocol::ServiceFlags::UTREEXO)
+                .with(crate::protocol::ServiceFlags::UTREEXO_ARCHIVE),
+        );
+        let crate::json::Value::Array(ref utreexo_names) = utreexo_flags_json else {
+            panic!("expected array");
+        };
+        let utreexo_names: Vec<_> = utreexo_names.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(
+            utreexo_names,
+            vec!["NETWORK", "WITNESS", "P2P_V2", "UTREEXO", "UTREEXO_ARCHIVE"]
+        );
         let crate::json::Value::Array(local_addrs) = field(&net_info, "localaddresses") else {
             panic!("expected array");
         };

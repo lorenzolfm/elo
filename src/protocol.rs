@@ -20,41 +20,30 @@ const INV_TYPE_WITNESS_TX: u32 = 0x4000_0001;
 
 const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
 
-#[cfg(test)]
 pub(crate) const INV_TYPE_UTREEXO_FLAG: u32 = 1 << 24;
 
-#[cfg(test)]
 pub(crate) const INV_TYPE_UTREEXO_BLOCK: u32 = 0x0100_0002;
 
-#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_TARGETS: u8 = 0x01;
 
-#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_PROOF_HASHES: u8 = 0x02;
 
-#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_LEAF_DATA: u8 = 0x04;
 
-#[cfg(test)]
 pub(crate) const GETUPROOF_MASK_ALL: u8 = 0x07;
 
-#[cfg(any(test, fuzzing))]
 pub(crate) const PROOF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_HASHES_MAX.div_ceil(8);
 
-#[cfg(any(test, fuzzing))]
 pub(crate) const LEAF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_TARGETS_MAX.div_ceil(8);
 
 const _: () = assert!(INV_TYPE_CMPCT_BLOCK == 4);
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
 const _: () = assert!(INV_TYPE_WITNESS_TX == INV_TYPE_TX | (1 << 30));
-#[cfg(test)]
 const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
-#[cfg(test)]
 const _: () = assert!(
     GETUPROOF_MASK_ALL
         == GETUPROOF_MASK_TARGETS | GETUPROOF_MASK_PROOF_HASHES | GETUPROOF_MASK_LEAF_DATA
 );
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     32 + 1 + 5 + PROOF_BITMAP_BYTES_MAX + 5 + LEAF_BITMAP_BYTES_MAX
         <= crate::transport::PAYLOAD_LENGTH_MAX as usize
@@ -114,11 +103,11 @@ message_types! {
     CFHEADERS = "cfheaders",
     GETCFCHECKPT = "getcfcheckpt",
     CFCHECKPT = "cfcheckpt",
+    GETUPROOF = "getuproof",
+    UPROOF = "uproof",
 }
 
 pub(crate) const SENDTXRCNCL: MessageType = MessageType::from_name("sendtxrcncl");
-pub(crate) const UPROOF: MessageType = MessageType::from_name("uproof");
-pub(crate) const GETUPROOF: MessageType = MessageType::from_name("getuproof");
 
 impl MessageType {
     pub(crate) const EMPTY: Self = Self([0; MESSAGE_TYPE_SIZE]);
@@ -160,7 +149,6 @@ impl MessageType {
         &self.0
     }
 
-    #[cfg(test)]
     pub(crate) const fn const_eq(self, other: Self) -> bool {
         let mut index = 0;
         while index < MESSAGE_TYPE_SIZE {
@@ -183,10 +171,8 @@ impl ServiceFlags {
     pub const NETWORK_WITNESS: Self = Self(0b1001);
     pub const COMPACT_FILTERS: Self = Self(1 << 6);
     pub const P2P_V2: Self = Self(1 << 11);
-    #[cfg(test)]
-    pub(crate) const UTREEXO: Self = Self(1 << 12);
-    #[cfg(test)]
-    pub(crate) const UTREEXO_ARCHIVE: Self = Self(1 << 13);
+    pub const UTREEXO: Self = Self(1 << 12);
+    pub const UTREEXO_ARCHIVE: Self = Self(1 << 13);
     pub(crate) const ALL_BITS: Self = Self(u64::MAX);
 
     pub const fn bits(self) -> u64 {
@@ -892,6 +878,12 @@ pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
 
+pub(crate) fn encode_block_inv(hash: bitcoin_hashes::sha256d::Hash, out: &mut Vec<u8>) {
+    crate::serialize::write_compact_size(out, 1);
+    INV_TYPE_BLOCK.encode(out);
+    hash.encode(out);
+}
+
 impl NotFound {
     pub(crate) fn new(items: Vec<InvItem>) -> Self {
         assert!(!items.is_empty());
@@ -899,7 +891,6 @@ impl NotFound {
         Self { items }
     }
 
-    #[cfg(test)]
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
         Self {
             items: vec![InvItem {
@@ -2198,7 +2189,6 @@ impl Encode for CFCheckPt {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 pub(crate) fn bitmap_bit_set(bitmap: &[u8], index: usize) -> bool {
     bitmap
         .get(index / 8)
@@ -2393,16 +2383,14 @@ impl CompactLeafData {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GetUtreexoProofError {
+pub enum GetUtreexoProofError {
     Payload(crate::serialize::Error),
     ProofBitmapTooLong { length: usize, max: usize },
     LeafBitmapTooLong { length: usize, max: usize },
     TrailingBytes(usize),
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GetUtreexoProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2420,10 +2408,8 @@ impl std::fmt::Display for GetUtreexoProofError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for GetUtreexoProofError {}
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GetUtreexoProof {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -2432,7 +2418,6 @@ pub(crate) struct GetUtreexoProof {
     leaf_bitmap: Vec<u8>,
 }
 
-#[cfg(any(test, fuzzing))]
 impl GetUtreexoProof {
     #[cfg(test)]
     pub(crate) fn all(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
@@ -2444,6 +2429,7 @@ impl GetUtreexoProof {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn partial(
         block_hash: bitcoin_hashes::sha256d::Hash,
         request_mask: u8,
@@ -2499,14 +2485,17 @@ impl GetUtreexoProof {
         &self.leaf_bitmap
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn is_proof_hash_requested(&self, index: usize) -> bool {
         self.requests_all_proof_hashes() || bitmap_bit_set(&self.proof_bitmap, index)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn is_leaf_data_requested(&self, index: usize) -> bool {
         self.requests_all_leaf_data() || bitmap_bit_set(&self.leaf_bitmap, index)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.proof_bitmap.len() <= PROOF_BITMAP_BYTES_MAX);
         assert!(self.leaf_bitmap.len() <= LEAF_BITMAP_BYTES_MAX);
@@ -2516,6 +2505,7 @@ impl GetUtreexoProof {
         crate::serialize::write_string(out, &self.leaf_bitmap);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let len = 32
             + 1
@@ -2557,7 +2547,6 @@ impl GetUtreexoProof {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn read_limited_bitmap(
     input: &mut &[u8],
     max: usize,
@@ -2626,7 +2615,6 @@ impl std::fmt::Display for UtreexoProofError {
 
 impl std::error::Error for UtreexoProofError {}
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UtreexoProofMessage {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -2635,7 +2623,6 @@ pub(crate) struct UtreexoProofMessage {
     leaf_data: Vec<CompactLeafData>,
 }
 
-#[cfg(any(test, fuzzing))]
 impl UtreexoProofMessage {
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,
@@ -2675,18 +2662,22 @@ impl UtreexoProofMessage {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn proof_hashes(&self) -> &[crate::utreexo::Hash] {
         &self.proof_hashes
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn targets(&self) -> &[u64] {
         &self.targets
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn leaf_data(&self) -> &[CompactLeafData] {
         &self.leaf_data
     }
@@ -2742,6 +2733,7 @@ impl UtreexoProofMessage {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(UtreexoProofError::Payload)?;
@@ -2799,6 +2791,7 @@ impl UtreexoProofMessage {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, UtreexoProofError> {
         let mut input = bytes;
         let proof = Self::decode(&mut input)?;

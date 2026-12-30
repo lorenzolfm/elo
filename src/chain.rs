@@ -830,6 +830,10 @@ impl ChainSnapshot {
         self.connected_work
     }
 
+    pub(crate) fn has_minimum_work(self) -> bool {
+        self.connected_work >= self.work_min
+    }
+
     pub(crate) fn tip_bits(self) -> u32 {
         self.best_block_bits
     }
