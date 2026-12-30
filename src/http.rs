@@ -34,7 +34,27 @@ pub(crate) const FORBIDDEN_ALLOWIP_BODY: &str = "forbidden: client IP not allowe
 
 pub(crate) const PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX: usize = 256;
 
-pub(crate) const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 1;
+const PAYLOAD_TOO_LARGE_SIZE_PREFIX: &str =
+    "payload too large: request body exceeds maximum size of ";
+
+const PAYLOAD_TOO_LARGE_SIZE_SUFFIX: &str = " bytes\n";
+
+const PAYLOAD_TOO_LARGE_CHUNKS_PREFIX: &str =
+    "payload too large: chunked request exceeds maximum of ";
+
+const PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX: &str = " chunks\n";
+
+pub(crate) const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: std::num::NonZeroU64 =
+    std::num::NonZeroU64::new(1).unwrap();
+
+pub(crate) const fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
 
 const LISTEN_BACKLOG: u32 = 4;
 
@@ -63,7 +83,24 @@ const _: () = assert!(!FORBIDDEN_ALLOWIP_BODY.is_empty());
 const _: () = assert!(FORBIDDEN_ALLOWIP_BODY.as_bytes()[FORBIDDEN_ALLOWIP_BODY.len() - 1] == b'\n');
 const _: () = assert!(FORBIDDEN_ALLOWIP_BODY.len() <= FORBIDDEN_BODY_LENGTH_MAX);
 const _: () = assert!(PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX > 0);
-const _: () = assert!(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS > 0);
+const _: () = assert!(
+    PAYLOAD_TOO_LARGE_SIZE_PREFIX.len()
+        + decimal_digits(usize::MAX)
+        + PAYLOAD_TOO_LARGE_SIZE_SUFFIX.len()
+        <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX
+);
+const _: () = assert!(
+    PAYLOAD_TOO_LARGE_CHUNKS_PREFIX.len()
+        + decimal_digits(CHUNKS_COUNT_MAX)
+        + PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.len()
+        <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX
+);
+const _: () = assert!(
+    PAYLOAD_TOO_LARGE_SIZE_SUFFIX.as_bytes()[PAYLOAD_TOO_LARGE_SIZE_SUFFIX.len() - 1] == b'\n'
+);
+const _: () = assert!(
+    PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.as_bytes()[PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.len() - 1] == b'\n'
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowPolicy {
@@ -184,27 +221,28 @@ impl From<Response> for Answer<'_> {
     }
 }
 
+fn assert_single_line_body(body: &str, length_max: usize) {
+    assert!(length_max > 0);
+    assert!(body.len() <= length_max);
+    let text = body
+        .strip_suffix('\n')
+        .expect("single-line body ends with newline");
+    assert!(!text.is_empty());
+    assert!(!text.chars().any(char::is_control));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForbiddenBody(std::borrow::Cow<'static, str>);
 
 impl ForbiddenBody {
     fn new(body: impl Into<std::borrow::Cow<'static, str>>) -> ForbiddenBody {
         let body = body.into();
-        Self::assert_valid(&body);
+        assert_single_line_body(&body, FORBIDDEN_BODY_LENGTH_MAX);
         ForbiddenBody(body)
     }
 
-    fn assert_valid(body: &str) {
-        assert!(body.len() <= FORBIDDEN_BODY_LENGTH_MAX);
-        let text = body
-            .strip_suffix('\n')
-            .expect("forbidden body ends with newline");
-        assert!(!text.is_empty());
-        assert!(!text.chars().any(char::is_control));
-    }
-
     fn as_bytes(&self) -> &[u8] {
-        Self::assert_valid(&self.0);
+        assert_single_line_body(&self.0, FORBIDDEN_BODY_LENGTH_MAX);
         self.0.as_bytes()
     }
 }
@@ -215,21 +253,12 @@ pub(crate) struct PayloadTooLargeBody(std::borrow::Cow<'static, str>);
 impl PayloadTooLargeBody {
     fn new(body: impl Into<std::borrow::Cow<'static, str>>) -> PayloadTooLargeBody {
         let body = body.into();
-        Self::assert_valid(&body);
+        assert_single_line_body(&body, PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
         PayloadTooLargeBody(body)
     }
 
-    fn assert_valid(body: &str) {
-        assert!(body.len() <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
-        let Some(text) = body.strip_suffix('\n') else {
-            panic!("payload too large body ends with newline");
-        };
-        assert!(!text.is_empty());
-        assert!(!text.chars().any(char::is_control));
-    }
-
     fn as_bytes(&self) -> &[u8] {
-        Self::assert_valid(&self.0);
+        assert_single_line_body(&self.0, PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
         self.0.as_bytes()
     }
 }
@@ -1097,6 +1126,8 @@ async fn read_chunked_body(
         if length == 0 {
             break;
         }
+        assert!(body.len() <= body_length_max);
+        assert!(chunks_count <= CHUNKS_COUNT_MAX);
         if length > body_length_max - body.len() {
             return Err(BodyError::TooLarge);
         }
@@ -1255,11 +1286,20 @@ fn token_byte(byte: u8) -> bool {
 }
 
 fn payload_too_large_body(body_length_max: usize) -> String {
-    format!("payload too large: request body exceeds maximum size of {body_length_max} bytes\n")
+    let body =
+        format!("{PAYLOAD_TOO_LARGE_SIZE_PREFIX}{body_length_max}{PAYLOAD_TOO_LARGE_SIZE_SUFFIX}");
+    assert!(body.len() <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+    assert!(body.ends_with('\n'));
+    body
 }
 
 fn too_many_chunks_body() -> String {
-    format!("payload too large: chunked request exceeds maximum of {CHUNKS_COUNT_MAX} chunks\n")
+    let body = format!(
+        "{PAYLOAD_TOO_LARGE_CHUNKS_PREFIX}{CHUNKS_COUNT_MAX}{PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX}"
+    );
+    assert!(body.len() <= PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+    assert!(body.ends_with('\n'));
+    body
 }
 
 impl Response {
@@ -1376,14 +1416,17 @@ impl Response {
                 String::from("Content-Type: application/json\r\n"),
                 body.as_bytes(),
             ),
-            Response::TextError { status, body } => (
-                status.text(),
-                format!(
-                    "Content-Type: text/plain\r\n{}",
-                    CacheControl::NoStore.header()
-                ),
-                body.as_bytes(),
-            ),
+            Response::TextError { status, body } => {
+                assert!(body.ends_with("\r\n"));
+                (
+                    status.text(),
+                    format!(
+                        "Content-Type: text/plain\r\n{}",
+                        CacheControl::NoStore.header()
+                    ),
+                    body.as_bytes(),
+                )
+            }
         };
         let head = format!(
             "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n{connection}\r\n",
@@ -1438,26 +1481,51 @@ mod tests {
     ) -> String {
         let address = listener.local_addr().unwrap();
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-        client.write_all(sent).await.unwrap();
-        client.shutdown().await.unwrap();
         let (mut server, peer) = listener.accept().await.unwrap();
-        let result = super::exchange(
-            &mut server,
-            peer,
-            config,
-            &|_| Ok(super::HeadDecision::ReadBody(config.body_length_max)),
-            &async |request| {
-                Ok::<_, std::convert::Infallible>(super::Answer::Reply(handler(request)))
-            },
-            || false,
-            &std::cell::Cell::new(super::ExchangePhase::Active),
-        )
+        let send = async {
+            client.write_all(sent).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            received
+        };
+        let serve = async {
+            let result = super::exchange(
+                &mut server,
+                peer,
+                config,
+                &|_| Ok(super::HeadDecision::ReadBody(config.body_length_max)),
+                &async |request| {
+                    Ok::<_, std::convert::Infallible>(super::Answer::Reply(handler(request)))
+                },
+                || false,
+                &std::cell::Cell::new(super::ExchangePhase::Active),
+            )
+            .await;
+            result.unwrap();
+            drop(server);
+        };
+        let mut send = std::pin::pin!(send);
+        let mut serve = std::pin::pin!(serve);
+        let mut received = None;
+        let mut serve_done = false;
+        std::future::poll_fn(|context| {
+            if received.is_none()
+                && let std::task::Poll::Ready(bytes) = send.as_mut().poll(context)
+            {
+                received = Some(bytes);
+            }
+            if !serve_done && serve.as_mut().poll(context).is_ready() {
+                serve_done = true;
+            }
+            if received.is_some() && serve_done {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
         .await;
-        result.unwrap();
-        drop(server);
-        let mut received = Vec::new();
-        client.read_to_end(&mut received).await.unwrap();
-        String::from_utf8(received).unwrap()
+        String::from_utf8(received.unwrap()).unwrap()
     }
 
     async fn exchange(listener: &tokio::net::TcpListener, sent: &[u8]) -> String {
@@ -2014,6 +2082,21 @@ mod tests {
             });
             assert!(built.is_err(), "{invalid:?}");
         }
+        let max_size_body = super::payload_too_large_body(usize::MAX);
+        let max_size_response = super::Response::payload_too_large(max_size_body.clone());
+        assert!(
+            String::from_utf8(max_size_response.bytes(super::Connection::Close))
+                .unwrap()
+                .ends_with(&format!("\r\n\r\n{max_size_body}"))
+        );
+        let bad_text_error = std::panic::catch_unwind(|| {
+            super::Response::TextError {
+                status: super::ErrorStatus::NotFound,
+                body: String::from("missing cr\n"),
+            }
+            .bytes(super::Connection::Close)
+        });
+        assert!(bad_text_error.is_err());
     }
 
     #[test]

@@ -1720,10 +1720,30 @@ const FORBIDDEN_METHOD_SUFFIX: &str = " not allowed\n";
 
 const FORBIDDEN_WHITELIST_DEFAULT_BODY: &str = "forbidden: user has no rpc-whitelist rule\n";
 
-const REST_DISABLED_BODY: &str = "REST interface is disabled; start elo with --rest to enable it\n";
+const REST_DISABLED_BODY: &str =
+    "REST interface is disabled; start elo with --rest to enable it\r\n";
 
-const _: () = assert!(!REST_DISABLED_BODY.is_empty());
+const RPC_PAYLOAD_TOO_LARGE_PREFIX: &str = "payload too large: request body exceeds ";
+
+const RPC_PAYLOAD_TOO_LARGE_MIDDLE: &str = " bytes (1 MiB); only single submitblock, generateblock, or getblocktemplate requests allow up to ";
+
+const RPC_PAYLOAD_TOO_LARGE_SUFFIX: &str = " bytes\n";
+
+const _: () = assert!(REST_DISABLED_BODY.len() > 2);
+const _: () = assert!(REST_DISABLED_BODY.as_bytes()[REST_DISABLED_BODY.len() - 2] == b'\r');
 const _: () = assert!(REST_DISABLED_BODY.as_bytes()[REST_DISABLED_BODY.len() - 1] == b'\n');
+const _: () = assert!(BODY_LENGTH_MAX == 1024 * 1024);
+const _: () = assert!(
+    RPC_PAYLOAD_TOO_LARGE_PREFIX.len()
+        + crate::http::decimal_digits(BODY_LENGTH_MAX)
+        + RPC_PAYLOAD_TOO_LARGE_MIDDLE.len()
+        + crate::http::decimal_digits(BLOCK_BODY_LENGTH_MAX)
+        + RPC_PAYLOAD_TOO_LARGE_SUFFIX.len()
+        <= crate::http::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX
+);
+const _: () = assert!(
+    RPC_PAYLOAD_TOO_LARGE_SUFFIX.as_bytes()[RPC_PAYLOAD_TOO_LARGE_SUFFIX.len() - 1] == b'\n'
+);
 
 const _: () = assert!(!DENIAL_LOG_WINDOW.is_zero());
 const _: () = assert!(DENIED_METHOD_LENGTH_MAX > 0);
@@ -1886,6 +1906,15 @@ fn forbidden_method_response(method: &str) -> crate::http::Response {
     assert!(body.starts_with(FORBIDDEN_METHOD_PREFIX));
     assert!(body.ends_with(FORBIDDEN_METHOD_SUFFIX));
     crate::http::Response::forbidden(body)
+}
+
+fn rpc_payload_too_large_response() -> crate::http::Response {
+    let body = format!(
+        "{RPC_PAYLOAD_TOO_LARGE_PREFIX}{BODY_LENGTH_MAX}{RPC_PAYLOAD_TOO_LARGE_MIDDLE}{BLOCK_BODY_LENGTH_MAX}{RPC_PAYLOAD_TOO_LARGE_SUFFIX}"
+    );
+    assert!(body.len() <= crate::http::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+    assert!(body.ends_with('\n'));
+    crate::http::Response::payload_too_large(body)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2358,11 +2387,7 @@ impl Server {
         };
 
         if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
-            return Ok(crate::http::Response::payload_too_large(format!(
-                "payload too large: request body exceeds {BODY_LENGTH_MAX} bytes (1 MiB); \
-                 only submitblock and generateblock allow up to {BLOCK_BODY_LENGTH_MAX} bytes\n"
-            ))
-            .into());
+            return Ok(rpc_payload_too_large_response().into());
         }
 
         match &mut value {
@@ -14367,11 +14392,11 @@ mod tests {
         let over = super::BODY_LENGTH_MAX + 1;
         let expected_payload_too_large = crate::http::Response::payload_too_large(format!(
             "payload too large: request body exceeds {} bytes (1 MiB); \
-             only submitblock and generateblock allow up to {} bytes\n",
+             only single submitblock, generateblock, or getblocktemplate requests allow up to {} bytes\n",
             super::BODY_LENGTH_MAX,
             super::BLOCK_BODY_LENGTH_MAX
         ));
-        for method in ["submitblock", "generateblock"] {
+        for method in ["submitblock", "generateblock", "getblocktemplate"] {
             let body = request(method, over);
             assert_eq!(body.len(), over);
             let reply = ok_json(post(&server, Some(&auth), &body));
