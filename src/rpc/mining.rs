@@ -261,15 +261,13 @@ impl super::Server {
                             reply: Box::pin(super::reply_singleton(reply, async move |target| {
                                 self.wait_for_template_change(target_poll).await?;
                                 self.check_template_readiness(has_segwit_rule)?;
-                                let value = self.build_block_template().await?;
-                                super::encode_reply(&value, target)
+                                self.encode_block_template(target).await
                             })),
                         });
                     }
                 }
                 super::reply_singleton(reply, async |target| {
-                    let value = self.build_block_template().await?;
-                    super::encode_reply(&value, target)
+                    self.encode_block_template(target).await
                 })
                 .await
                 .into()
@@ -294,7 +292,8 @@ impl super::Server {
                     ));
                 }
                 self.check_template_readiness(has_segwit_rule)?;
-                self.build_block_template().await
+                let (base, selection) = self.fetch_block_template().await?;
+                super::run_blocking(move || format_block_template(base, selection)).await
             }
         }
     }
@@ -398,7 +397,10 @@ impl super::Server {
         }
     }
 
-    async fn build_block_template(&self) -> Result<crate::json::Value, super::RpcError> {
+    async fn fetch_block_template(
+        &self,
+    ) -> Result<(crate::chain::MiningBase, crate::mempool::TemplateSelection), super::RpcError>
+    {
         let clock = crate::net::clock();
         let (base, selection) = self
             .chain
@@ -420,168 +422,22 @@ impl super::Server {
             weight: assembled_weight,
         });
 
-        let network = base.network;
-        let height = base.height.get();
-        let subsidy = crate::utxo::block_subsidy(network, base.height);
-        let coinbase_value = subsidy
-            .checked_add(selection.total_fees)
-            .expect("the subsidy plus the fees of a valid block is money");
-        let target = crate::pow::target_bytes(base.bits, network)
-            .expect("mining base bits produce a valid target");
+        Ok((base, selection))
+    }
 
-        let mut rules = Vec::new();
-        if height >= network.csv_height().get() {
-            rules.push(crate::json::Value::String(String::from("csv")));
+    async fn encode_block_template(
+        &self,
+        target: super::ReplyTarget,
+    ) -> Result<super::DispatchReply, super::DispatchError> {
+        let (base, selection) = self.fetch_block_template().await?;
+        if matches!(target, super::ReplyTarget::Omit) {
+            return Ok(super::DispatchReply::Omitted);
         }
-        let segwit_active = height >= network.segwit_height();
-        if segwit_active {
-            rules.push(crate::json::Value::String(String::from("!segwit")));
-        }
-        if network != crate::chainparams::Network::Mainnet || height >= TAPROOT_HEIGHT_MAINNET {
-            rules.push(crate::json::Value::String(String::from("taproot")));
-        }
-
-        let default_witness_commitment = segwit_active.then(|| {
-            let script = crate::block::witness_commitment_script(
-                selection.transactions.iter().map(|tx| tx.wtxid),
-                crate::mining::WITNESS_RESERVED_VALUE,
-            );
-            hex_lower(&script)
-        });
-
-        let transactions: Vec<crate::json::Value> = selection
-            .transactions
-            .iter()
-            .map(|tx| {
-                let depends = tx
-                    .depends
-                    .iter()
-                    .map(|&index| crate::json::Value::unsigned(super::usize_to_u64(index)))
-                    .collect();
-                super::object([
-                    ("data", crate::json::Value::String(hex_lower(&tx.raw))),
-                    (
-                        "txid",
-                        crate::json::Value::String(crate::chain::hash_display(tx.txid).to_string()),
-                    ),
-                    (
-                        "hash",
-                        crate::json::Value::String(
-                            crate::chain::hash_display(tx.wtxid).to_string(),
-                        ),
-                    ),
-                    ("depends", crate::json::Value::Array(depends)),
-                    ("fee", crate::json::Value::integer(tx.fee_sats)),
-                    (
-                        "sigops",
-                        crate::json::Value::unsigned(super::usize_to_u64(tx.sigops_cost)),
-                    ),
-                    (
-                        "weight",
-                        crate::json::Value::unsigned(super::usize_to_u64(tx.weight)),
-                    ),
-                ])
-            })
-            .collect();
-
-        let prev_hash_hex = crate::chain::hash_display(base.prev_hash).to_string();
-        let longpollid = format!("{prev_hash_hex}{}", selection.updates);
-        assert!(longpollid.is_ascii());
-        assert!((LONGPOLLID_LENGTH_MIN..=LONGPOLLID_LENGTH_MAX).contains(&longpollid.len()));
-
-        let mut fields = vec![
-            (
-                String::from("capabilities"),
-                crate::json::Value::Array(vec![crate::json::Value::String(String::from(
-                    "proposal",
-                ))]),
-            ),
-            (
-                String::from("version"),
-                crate::json::Value::integer(i64::from(crate::mining::BLOCK_VERSION)),
-            ),
-            (String::from("rules"), crate::json::Value::Array(rules)),
-            (
-                String::from("vbavailable"),
-                crate::json::Value::Object(Vec::new()),
-            ),
-            (String::from("vbrequired"), crate::json::Value::unsigned(0)),
-            (
-                String::from("previousblockhash"),
-                crate::json::Value::String(prev_hash_hex),
-            ),
-            (
-                String::from("transactions"),
-                crate::json::Value::Array(transactions),
-            ),
-            (
-                String::from("coinbaseaux"),
-                crate::json::Value::Object(Vec::new()),
-            ),
-            (
-                String::from("coinbasevalue"),
-                crate::json::Value::integer(coinbase_value.satoshis()),
-            ),
-            (
-                String::from("longpollid"),
-                crate::json::Value::String(longpollid),
-            ),
-            (
-                String::from("target"),
-                crate::json::Value::String(hex_lower(&target)),
-            ),
-            (
-                String::from("mintime"),
-                crate::json::Value::unsigned(u64::from(base.time_min)),
-            ),
-            (
-                String::from("mutable"),
-                crate::json::Value::Array(vec![
-                    crate::json::Value::String(String::from("time")),
-                    crate::json::Value::String(String::from("transactions")),
-                    crate::json::Value::String(String::from("prevblock")),
-                ]),
-            ),
-            (
-                String::from("noncerange"),
-                crate::json::Value::String(String::from("00000000ffffffff")),
-            ),
-            (
-                String::from("sigoplimit"),
-                crate::json::Value::unsigned(super::usize_to_u64(crate::block::SIGOPS_COST_MAX)),
-            ),
-            (
-                String::from("sizelimit"),
-                crate::json::Value::unsigned(super::usize_to_u64(
-                    crate::transaction::BLOCK_WEIGHT_MAX,
-                )),
-            ),
-            (
-                String::from("weightlimit"),
-                crate::json::Value::unsigned(super::usize_to_u64(
-                    crate::transaction::BLOCK_WEIGHT_MAX,
-                )),
-            ),
-            (
-                String::from("curtime"),
-                crate::json::Value::unsigned(u64::from(base.time)),
-            ),
-            (
-                String::from("bits"),
-                crate::json::Value::String(format!("{:08x}", base.bits)),
-            ),
-            (
-                String::from("height"),
-                crate::json::Value::unsigned(super::usize_to_u64(height)),
-            ),
-        ];
-        if let Some(commitment) = default_witness_commitment {
-            fields.push((
-                String::from("default_witness_commitment"),
-                crate::json::Value::String(commitment),
-            ));
-        }
-        Ok(crate::json::Value::Object(fields))
+        super::run_blocking(move || {
+            let value = format_block_template(base, selection);
+            super::encode_reply(&value, target)
+        })
+        .await?
     }
 
     pub(super) async fn get_mining_info(&self) -> Result<crate::json::Value, super::RpcError> {
@@ -795,6 +651,166 @@ impl super::Server {
         }
         Ok(crate::json::Value::Object(items))
     }
+}
+
+fn format_block_template(
+    base: crate::chain::MiningBase,
+    selection: crate::mempool::TemplateSelection,
+) -> crate::json::Value {
+    let network = base.network;
+    let height = base.height.get();
+    let subsidy = crate::utxo::block_subsidy(network, base.height);
+    let coinbase_value = subsidy
+        .checked_add(selection.total_fees)
+        .expect("the subsidy plus the fees of a valid block is money");
+    let target = crate::pow::target_bytes(base.bits, network)
+        .expect("mining base bits produce a valid target");
+
+    let mut rules = Vec::new();
+    if height >= network.csv_height().get() {
+        rules.push(crate::json::Value::String(String::from("csv")));
+    }
+    let segwit_active = height >= network.segwit_height();
+    if segwit_active {
+        rules.push(crate::json::Value::String(String::from("!segwit")));
+    }
+    if network != crate::chainparams::Network::Mainnet || height >= TAPROOT_HEIGHT_MAINNET {
+        rules.push(crate::json::Value::String(String::from("taproot")));
+    }
+
+    let default_witness_commitment = segwit_active.then(|| {
+        let script = crate::block::witness_commitment_script(
+            selection.transactions.iter().map(|tx| tx.wtxid),
+            crate::mining::WITNESS_RESERVED_VALUE,
+        );
+        hex_lower(&script)
+    });
+
+    let transactions: Vec<crate::json::Value> = selection
+        .transactions
+        .iter()
+        .map(|tx| {
+            let depends = tx
+                .depends
+                .iter()
+                .map(|&index| crate::json::Value::unsigned(super::usize_to_u64(index)))
+                .collect();
+            super::object([
+                ("data", crate::json::Value::String(hex_lower(&tx.raw))),
+                (
+                    "txid",
+                    crate::json::Value::String(crate::chain::hash_display(tx.txid).to_string()),
+                ),
+                (
+                    "hash",
+                    crate::json::Value::String(crate::chain::hash_display(tx.wtxid).to_string()),
+                ),
+                ("depends", crate::json::Value::Array(depends)),
+                ("fee", crate::json::Value::integer(tx.fee_sats)),
+                (
+                    "sigops",
+                    crate::json::Value::unsigned(super::usize_to_u64(tx.sigops_cost)),
+                ),
+                (
+                    "weight",
+                    crate::json::Value::unsigned(super::usize_to_u64(tx.weight)),
+                ),
+            ])
+        })
+        .collect();
+
+    let prev_hash_hex = crate::chain::hash_display(base.prev_hash).to_string();
+    let longpollid = format!("{prev_hash_hex}{}", selection.updates);
+    assert!(longpollid.is_ascii());
+    assert!((LONGPOLLID_LENGTH_MIN..=LONGPOLLID_LENGTH_MAX).contains(&longpollid.len()));
+
+    let mut fields = vec![
+        (
+            String::from("capabilities"),
+            crate::json::Value::Array(vec![crate::json::Value::String(String::from("proposal"))]),
+        ),
+        (
+            String::from("version"),
+            crate::json::Value::integer(i64::from(crate::mining::BLOCK_VERSION)),
+        ),
+        (String::from("rules"), crate::json::Value::Array(rules)),
+        (
+            String::from("vbavailable"),
+            crate::json::Value::Object(Vec::new()),
+        ),
+        (String::from("vbrequired"), crate::json::Value::unsigned(0)),
+        (
+            String::from("previousblockhash"),
+            crate::json::Value::String(prev_hash_hex),
+        ),
+        (
+            String::from("transactions"),
+            crate::json::Value::Array(transactions),
+        ),
+        (
+            String::from("coinbaseaux"),
+            crate::json::Value::Object(Vec::new()),
+        ),
+        (
+            String::from("coinbasevalue"),
+            crate::json::Value::integer(coinbase_value.satoshis()),
+        ),
+        (
+            String::from("longpollid"),
+            crate::json::Value::String(longpollid),
+        ),
+        (
+            String::from("target"),
+            crate::json::Value::String(hex_lower(&target)),
+        ),
+        (
+            String::from("mintime"),
+            crate::json::Value::unsigned(u64::from(base.time_min)),
+        ),
+        (
+            String::from("mutable"),
+            crate::json::Value::Array(vec![
+                crate::json::Value::String(String::from("time")),
+                crate::json::Value::String(String::from("transactions")),
+                crate::json::Value::String(String::from("prevblock")),
+            ]),
+        ),
+        (
+            String::from("noncerange"),
+            crate::json::Value::String(String::from("00000000ffffffff")),
+        ),
+        (
+            String::from("sigoplimit"),
+            crate::json::Value::unsigned(super::usize_to_u64(crate::block::SIGOPS_COST_MAX)),
+        ),
+        (
+            String::from("sizelimit"),
+            crate::json::Value::unsigned(super::usize_to_u64(crate::transaction::BLOCK_WEIGHT_MAX)),
+        ),
+        (
+            String::from("weightlimit"),
+            crate::json::Value::unsigned(super::usize_to_u64(crate::transaction::BLOCK_WEIGHT_MAX)),
+        ),
+        (
+            String::from("curtime"),
+            crate::json::Value::unsigned(u64::from(base.time)),
+        ),
+        (
+            String::from("bits"),
+            crate::json::Value::String(format!("{:08x}", base.bits)),
+        ),
+        (
+            String::from("height"),
+            crate::json::Value::unsigned(super::usize_to_u64(height)),
+        ),
+    ];
+    if let Some(commitment) = default_witness_commitment {
+        fields.push((
+            String::from("default_witness_commitment"),
+            crate::json::Value::String(commitment),
+        ));
+    }
+    crate::json::Value::Object(fields)
 }
 
 fn parse_template_request(params: super::Params) -> Result<TemplateRequest, super::RpcError> {
@@ -1706,5 +1722,157 @@ mod tests {
             rpc_err.message,
             format!("Failed to update mempool fee delta: {graph_err}")
         );
+    }
+
+    #[test]
+    fn getblocktemplate_notification_updates_last_template_and_omits_reply() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("gbt-notify")).unwrap();
+
+        let mining_before = rpc_result(&server, "getmininginfo", "[]");
+        assert!(!has_field(&mining_before, "currentblockweight"));
+        assert!(!has_field(&mining_before, "currentblocktx"));
+
+        let notify_body =
+            r#"{"jsonrpc":"2.0","method":"getblocktemplate","params":[{"rules":["segwit"]}]}"#;
+        let response = post(&server, Some(&basic_auth(&server)), notify_body);
+        assert!(matches!(response, crate::http::Response::NoContent));
+
+        let mining_after = rpc_result(&server, "getmininginfo", "[]");
+        assert_eq!(
+            field(&mining_after, "currentblockweight").as_i64(),
+            Some(i64::try_from(crate::mempool::BLOCK_RESERVED_WEIGHT).unwrap())
+        );
+        assert_eq!(field(&mining_after, "currentblocktx").as_i64(), Some(0));
+    }
+
+    #[test]
+    fn getblocktemplate_singleton_and_batch_return_identical_templates() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("gbt-singleton-batch")).unwrap();
+
+        let singleton = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        let batch_body = r#"[{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}]"#;
+        let batch_reply = ok_json(post(&server, Some(&basic_auth(&server)), batch_body));
+        let crate::json::Value::Array(items) = &batch_reply else {
+            panic!("expected batch array reply");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(!has_field(&items[0], "error"), "{:?}", items[0]);
+        assert_eq!(field(&items[0], "result").to_json(), singleton.to_json());
+    }
+
+    #[test]
+    fn format_block_template_formats_transactions_fees_and_segwit_rules() {
+        let prev_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0xab; 32]);
+        let tx1_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let tx1_wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x12; 32]);
+        let tx2_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x21; 32]);
+        let tx2_wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]);
+        let height = std::num::NonZeroUsize::new(101).unwrap();
+        let base = crate::chain::MiningBase {
+            network: crate::chainparams::Network::Regtest,
+            height,
+            prev_hash,
+            time: 1_700_000_100,
+            time_min: 1_700_000_050,
+            bits: 0x207f_ffff,
+            recent_times: crate::chain::RecentTimes::single(1_700_000_000),
+        };
+        let selection = crate::mempool::TemplateSelection {
+            transactions: vec![
+                crate::mempool::TemplateTransaction {
+                    raw: vec![0x01, 0x02, 0x03],
+                    txid: tx1_txid,
+                    wtxid: tx1_wtxid,
+                    fee_sats: 1_500,
+                    sigops_cost: 4,
+                    weight: 440,
+                    depends: Vec::new(),
+                },
+                crate::mempool::TemplateTransaction {
+                    raw: vec![0xde, 0xad, 0xbe, 0xef],
+                    txid: tx2_txid,
+                    wtxid: tx2_wtxid,
+                    fee_sats: 2_500,
+                    sigops_cost: 8,
+                    weight: 600,
+                    depends: vec![1],
+                },
+            ],
+            total_fees: crate::transaction::Amount::from_satoshis(4_000).unwrap(),
+            total_weight: 1_040,
+            updates: 7,
+        };
+
+        let template = super::format_block_template(base, selection);
+        let expected_subsidy =
+            crate::utxo::block_subsidy(crate::chainparams::Network::Regtest, height);
+        assert_eq!(
+            field(&template, "coinbasevalue").as_i64(),
+            Some(expected_subsidy.satoshis() + 4_000)
+        );
+        let prev_hex = crate::chain::hash_display(prev_hash).to_string();
+        assert_eq!(
+            field(&template, "previousblockhash").as_str(),
+            Some(prev_hex.as_str())
+        );
+        assert_eq!(
+            field(&template, "longpollid").as_str(),
+            Some(format!("{prev_hex}7").as_str())
+        );
+        let expected_commitment = super::hex_lower(&crate::block::witness_commitment_script(
+            [tx1_wtxid, tx2_wtxid].into_iter(),
+            crate::mining::WITNESS_RESERVED_VALUE,
+        ));
+        assert_eq!(
+            field(&template, "default_witness_commitment").as_str(),
+            Some(expected_commitment.as_str())
+        );
+
+        let crate::json::Value::Array(txs) = field(&template, "transactions") else {
+            panic!("transactions is not an array");
+        };
+        assert_eq!(txs.len(), 2);
+        assert_eq!(field(&txs[0], "data").as_str(), Some("010203"));
+        assert_eq!(
+            field(&txs[0], "txid").as_str(),
+            Some(crate::chain::hash_display(tx1_txid).to_string().as_str())
+        );
+        assert_eq!(
+            field(&txs[0], "hash").as_str(),
+            Some(crate::chain::hash_display(tx1_wtxid).to_string().as_str())
+        );
+        assert_eq!(field(&txs[0], "fee").as_i64(), Some(1_500));
+        assert_eq!(field(&txs[0], "sigops").as_i64(), Some(4));
+        assert_eq!(field(&txs[0], "weight").as_i64(), Some(440));
+        assert_eq!(field(&txs[0], "depends").to_json(), "[]");
+
+        assert_eq!(field(&txs[1], "data").as_str(), Some("deadbeef"));
+        assert_eq!(field(&txs[1], "fee").as_i64(), Some(2_500));
+        assert_eq!(field(&txs[1], "depends").to_json(), "[1]");
+
+        let pre_segwit_base = crate::chain::MiningBase {
+            network: crate::chainparams::Network::Mainnet,
+            height: std::num::NonZeroUsize::new(1).unwrap(),
+            prev_hash,
+            time: 1_231_006_506,
+            time_min: 1_231_006_505,
+            bits: 0x1d00_ffff,
+            recent_times: crate::chain::RecentTimes::single(1_231_006_505),
+        };
+        let empty_selection = crate::mempool::TemplateSelection {
+            transactions: Vec::new(),
+            total_fees: crate::transaction::Amount::ZERO,
+            total_weight: 0,
+            updates: 0,
+        };
+        let pre_segwit = super::format_block_template(pre_segwit_base, empty_selection);
+        assert!(!has_field(&pre_segwit, "default_witness_commitment"));
+        assert_eq!(field(&pre_segwit, "rules").to_json(), "[]");
     }
 }
