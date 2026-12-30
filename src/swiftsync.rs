@@ -2898,38 +2898,81 @@ fn read_exact_or_unexpected_end<R: std::io::Read>(
     }
 }
 
-fn read_compact_u64_from_reader<R: std::io::Read>(reader: &mut R) -> Result<u64, SnapshotIoError> {
-    let mut prefix = [0u8; 1];
-    read_exact_or_unexpected_end(reader, &mut prefix)?;
-    let first = prefix[0];
-    let mut buf = [0u8; 9];
-    buf[0] = first;
+fn read_compact_u64_from_reader<R: std::io::BufRead>(
+    reader: &mut R,
+) -> Result<u64, SnapshotIoError> {
+    let buf = reader.fill_buf()?;
+    let Some(&first) = buf.first() else {
+        return Err(SnapshotError::UnexpectedEnd.into());
+    };
     let total = match first {
         0..=0xfc => 1,
         0xfd => 3,
         0xfe => 5,
         0xff => 9,
     };
-    if total > 1 {
-        read_exact_or_unexpected_end(reader, &mut buf[1..total])?;
+    if buf.len() >= total {
+        let mut slice = &buf[..total];
+        let value = read_compact_u64(&mut slice).map_err(SnapshotError::from)?;
+        assert!(slice.is_empty());
+        reader.consume(total);
+        return Ok(value);
     }
-    let mut slice = &buf[..total];
+    let buffered = buf.len();
+    assert!(buffered < total);
+    let mut bytes = [0u8; 9];
+    bytes[..buffered].copy_from_slice(buf);
+    reader.consume(buffered);
+    read_exact_or_unexpected_end(reader, &mut bytes[buffered..total])?;
+    let mut slice = &bytes[..total];
     let value = read_compact_u64(&mut slice).map_err(SnapshotError::from)?;
     assert!(slice.is_empty());
     Ok(value)
 }
 
-fn read_varint_bytes_from_reader<R: std::io::Read>(
-    reader: &mut R,
-    out: &mut Vec<u8>,
-) -> Result<u64, SnapshotIoError> {
-    let start = out.len();
-    for _ in 0..crate::coin_compression::VARINT_BYTES_MAX {
-        let mut byte = [0u8; 1];
-        read_exact_or_unexpected_end(reader, &mut byte)?;
-        out.push(byte[0]);
-        if (byte[0] & 0x80) == 0 {
-            let mut slice = &out[start..];
+fn read_varint_from_reader<R: std::io::BufRead>(reader: &mut R) -> Result<u64, SnapshotIoError> {
+    let buf = reader.fill_buf()?;
+    if buf.is_empty() {
+        return Err(SnapshotError::UnexpectedEnd.into());
+    }
+    let mut slice = buf;
+    match crate::coin_compression::decode_varint(&mut slice) {
+        Ok(value) => {
+            let consumed = buf.len() - slice.len();
+            assert!(consumed >= 1);
+            assert!(consumed <= crate::coin_compression::VARINT_BYTES_MAX);
+            reader.consume(consumed);
+            return Ok(value);
+        }
+        Err(crate::coin_compression::CompressionError::UnexpectedEnd) => {}
+        Err(error) => return Err(SnapshotError::from(error).into()),
+    }
+    let mut bytes = [0u8; crate::coin_compression::VARINT_BYTES_MAX];
+    let mut len = buf.len();
+    assert!(len < crate::coin_compression::VARINT_BYTES_MAX);
+    bytes[..len].copy_from_slice(buf);
+    reader.consume(len);
+    while len < crate::coin_compression::VARINT_BYTES_MAX {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Err(SnapshotError::UnexpectedEnd.into());
+        }
+        let remaining = crate::coin_compression::VARINT_BYTES_MAX - len;
+        let take = chunk.len().min(remaining);
+        let mut done = false;
+        let mut consumed = 0usize;
+        for &byte in &chunk[..take] {
+            bytes[len] = byte;
+            len += 1;
+            consumed += 1;
+            if (byte & 0x80) == 0 {
+                done = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            let mut slice = &bytes[..len];
             let value =
                 crate::coin_compression::decode_varint(&mut slice).map_err(SnapshotError::from)?;
             assert!(slice.is_empty());
@@ -2939,30 +2982,39 @@ fn read_varint_bytes_from_reader<R: std::io::Read>(
     Err(SnapshotError::VarIntOverflow.into())
 }
 
-fn read_compressed_script_from_reader<R: std::io::Read>(
+fn read_compressed_script_from_reader<R: std::io::BufRead>(
     reader: &mut R,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, SnapshotIoError> {
+    let tag = read_varint_from_reader(reader)?;
+    let payload_len =
+        crate::coin_compression::script_payload_len(tag).map_err(SnapshotError::from)?;
+    let buf = reader.fill_buf()?;
+    if buf.len() >= payload_len {
+        let script = crate::coin_compression::decompress_script_payload(tag, &buf[..payload_len])
+            .map_err(SnapshotError::from)?;
+        reader.consume(payload_len);
+        return Ok(script);
+    }
+    let buffered = buf.len();
+    assert!(buffered < payload_len);
+    let mut stack_buf = [0u8; crate::coin_compression::PUBKEY_X_SIZE];
+    if payload_len <= stack_buf.len() {
+        stack_buf[..buffered].copy_from_slice(buf);
+        reader.consume(buffered);
+        read_exact_or_unexpected_end(reader, &mut stack_buf[buffered..payload_len])?;
+        let script =
+            crate::coin_compression::decompress_script_payload(tag, &stack_buf[..payload_len])
+                .map_err(SnapshotError::from)?;
+        return Ok(script);
+    }
     scratch.clear();
-    let tag = read_varint_bytes_from_reader(reader, scratch)?;
-    let payload_len = match tag {
-        0 | 1 => 20usize,
-        2..=5 => 32usize,
-        _ => {
-            let raw_len = tag - 6;
-            if raw_len > crate::script::SCRIPT_SIZE_MAX as u64 {
-                return Err(SnapshotError::ScriptTooLarge(raw_len).into());
-            }
-            usize::try_from(raw_len).map_err(|_| SnapshotError::ScriptTooLarge(raw_len))?
-        }
-    };
-    let old_len = scratch.len();
-    scratch.resize(old_len + payload_len, 0);
-    read_exact_or_unexpected_end(reader, &mut scratch[old_len..])?;
-    let mut slice = scratch.as_slice();
-    let script =
-        crate::coin_compression::decompress_script(&mut slice).map_err(SnapshotError::from)?;
-    assert!(slice.is_empty());
+    scratch.resize(payload_len, 0);
+    scratch[..buffered].copy_from_slice(buf);
+    reader.consume(buffered);
+    read_exact_or_unexpected_end(reader, &mut scratch[buffered..payload_len])?;
+    let script = crate::coin_compression::decompress_script_payload(tag, scratch.as_slice())
+        .map_err(SnapshotError::from)?;
     Ok(script)
 }
 
@@ -3044,16 +3096,13 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
                 return Err(SnapshotError::UnsortedOrDuplicateVout.into());
             }
             last_vout = Some(vout);
-            self.scratch.clear();
-            let code_u64 = read_varint_bytes_from_reader(&mut self.reader, &mut self.scratch)?;
+            let code_u64 = read_varint_from_reader(&mut self.reader)?;
             let code =
                 u32::try_from(code_u64).map_err(|_| SnapshotError::CoinCodeOverflow(code_u64))?;
             let is_coinbase = (code & 1) != 0;
             let height =
                 std::num::NonZeroU32::new(code >> 1).ok_or(SnapshotError::ZeroCoinHeight)?;
-            self.scratch.clear();
-            let compressed_amount =
-                read_varint_bytes_from_reader(&mut self.reader, &mut self.scratch)?;
+            let compressed_amount = read_varint_from_reader(&mut self.reader)?;
             let amount = crate::coin_compression::decompress_amount(compressed_amount)
                 .map_err(SnapshotError::from)?;
             let script_pubkey =
@@ -5894,6 +5943,333 @@ mod tests {
             writer.finish(),
             Err(super::SnapshotIoError::Snapshot(
                 super::SnapshotError::CoinCountMismatch
+            ))
+        ));
+    }
+
+    #[test]
+    fn snapshot_file_reader_matches_across_bufread_capacities_and_straddles() {
+        let nz = |value: u32| std::num::NonZeroU32::new(value).unwrap();
+        let base_block = bitcoin_hashes::sha256d::Hash::from_byte_array([0x31; 32]);
+        let txid_special = bitcoin_hashes::sha256d::Hash::from_byte_array([0x10; 32]);
+        let txid_raw = bitcoin_hashes::sha256d::Hash::from_byte_array([0x20; 32]);
+
+        let p2pkh = crate::coin_compression::tests::p2pkh_script([0xaa; 20]);
+        let p2sh = crate::coin_compression::tests::p2sh_script([0xbb; 20]);
+        let p2pk_even = crate::coin_compression::tests::p2pk_compressed_script(0x02, [0xcc; 32]);
+        let p2pk_odd = crate::coin_compression::tests::p2pk_compressed_script(0x03, [0xdd; 32]);
+        let mut uncompressed_even = None;
+        let mut uncompressed_odd = None;
+        for seed in 1..=20u8 {
+            let (script, is_odd) = crate::coin_compression::tests::p2pk_uncompressed_script(seed);
+            if is_odd {
+                uncompressed_odd.get_or_insert(script);
+            } else {
+                uncompressed_even.get_or_insert(script);
+            }
+            if uncompressed_even.is_some() && uncompressed_odd.is_some() {
+                break;
+            }
+        }
+        let uncompressed_even = uncompressed_even.unwrap();
+        let uncompressed_odd = uncompressed_odd.unwrap();
+
+        let special_coins = [
+            super::SnapshotCoin::new(txid_special, 0, nz(1), true, 0, p2pkh).unwrap(),
+            super::SnapshotCoin::new(txid_special, 253, nz(128), false, 4_749_997_810, p2sh)
+                .unwrap(),
+            super::SnapshotCoin::new(
+                txid_special,
+                65_536,
+                nz(840_000),
+                true,
+                crate::coin_compression::MONEY_MAX_SATOSHIS,
+                p2pk_even,
+            )
+            .unwrap(),
+            super::SnapshotCoin::new(txid_special, 100_000, nz(16_512), false, 123_456, p2pk_odd)
+                .unwrap(),
+            super::SnapshotCoin::new(
+                txid_special,
+                200_000,
+                nz(super::COIN_HEIGHT_MAX),
+                false,
+                50_000_000_000,
+                uncompressed_even,
+            )
+            .unwrap(),
+            super::SnapshotCoin::new(txid_special, 300_000, nz(2), true, 1, uncompressed_odd)
+                .unwrap(),
+        ];
+
+        let mut special_bytes = Vec::new();
+        let special_header = super::SnapshotHeader::new(
+            crate::chainparams::Network::Regtest,
+            base_block,
+            special_coins.len() as u64,
+        )
+        .unwrap();
+        {
+            let mut writer =
+                super::SnapshotFileWriter::new(&mut special_bytes, special_header).unwrap();
+            for coin in &special_coins {
+                writer.push_coin(coin.clone()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let reference_special: Vec<super::SnapshotCoin> =
+            super::SnapshotReader::open(&special_bytes)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+
+        for capacity in [1usize, 3, 17, 20, 32, 65_536] {
+            let buffered = std::io::BufReader::with_capacity(capacity, special_bytes.as_slice());
+            let mut reader = super::SnapshotFileReader::open(buffered).unwrap();
+            let group = reader.next_txid_group().unwrap().unwrap();
+            assert_eq!(group, reference_special, "capacity {capacity}");
+            assert_eq!(reader.next_txid_group().unwrap(), None);
+            assert!(reader.scratch.is_empty(), "capacity {capacity}");
+        }
+
+        let raw_coins = [
+            super::SnapshotCoin::new(txid_raw, 0, nz(10), false, 1000, Vec::new()).unwrap(),
+            super::SnapshotCoin::new(txid_raw, 1, nz(20), true, 2000, vec![0x00, 0x14, 1, 2, 3])
+                .unwrap(),
+            super::SnapshotCoin::new(txid_raw, 2, nz(30), false, 3000, vec![0x51; 32]).unwrap(),
+            super::SnapshotCoin::new(txid_raw, 3, nz(40), false, 4000, vec![0x52; 33]).unwrap(),
+            super::SnapshotCoin::new(
+                txid_raw,
+                4,
+                nz(50),
+                false,
+                5000,
+                vec![0x53; crate::script::SCRIPT_SIZE_MAX],
+            )
+            .unwrap(),
+        ];
+
+        let mut all_bytes = Vec::new();
+        let all_header = super::SnapshotHeader::new(
+            crate::chainparams::Network::Regtest,
+            base_block,
+            (special_coins.len() + raw_coins.len()) as u64,
+        )
+        .unwrap();
+        {
+            let mut writer = super::SnapshotFileWriter::new(&mut all_bytes, all_header).unwrap();
+            for coin in special_coins.iter().chain(raw_coins.iter()) {
+                writer.push_coin(coin.clone()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let reference_all: Vec<super::SnapshotCoin> = super::SnapshotReader::open(&all_bytes)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        for capacity in [1usize, 3, 17, 32, 65_536] {
+            let buffered = std::io::BufReader::with_capacity(capacity, all_bytes.as_slice());
+            let mut reader = super::SnapshotFileReader::open(buffered).unwrap();
+            let mut decoded = Vec::new();
+            while let Some(group) = reader.next_txid_group().unwrap() {
+                decoded.extend(group);
+            }
+            assert_eq!(decoded, reference_all, "capacity {capacity}");
+            if capacity == 65_536 {
+                assert!(reader.scratch.is_empty());
+            } else {
+                assert!(!reader.scratch.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_file_reader_preserves_errors_across_small_bufread_capacities() {
+        let base_block = bitcoin_hashes::sha256d::Hash::from_byte_array([0x41; 32]);
+        let txid = [0x12u8; 32];
+        let header =
+            super::SnapshotHeader::new(crate::chainparams::Network::Regtest, base_block, 1)
+                .unwrap();
+        let mut header_bytes = Vec::new();
+        header.encode(&mut header_bytes);
+
+        let drain = |bytes: &[u8], capacity: usize| -> super::SnapshotError {
+            let buffered = std::io::BufReader::with_capacity(capacity, bytes);
+            let mut reader = super::SnapshotFileReader::open(buffered).unwrap();
+            match reader.next_txid_group() {
+                Err(super::SnapshotIoError::Snapshot(err)) => err,
+                other => panic!("expected SnapshotError for capacity {capacity}, got {other:?}"),
+            }
+        };
+
+        let mut non_canonical_group = header_bytes.clone();
+        non_canonical_group.extend_from_slice(&txid);
+        non_canonical_group.extend_from_slice(&[0xfd, 0x01, 0x00]);
+        for capacity in [1usize, 2, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&non_canonical_group, capacity),
+                super::SnapshotError::NonCanonicalCompactSize
+            );
+        }
+
+        let mut truncated_compact = header_bytes.clone();
+        truncated_compact.extend_from_slice(&txid);
+        truncated_compact.extend_from_slice(&[0xfd, 0x01]);
+        for capacity in [1usize, 2, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&truncated_compact, capacity),
+                super::SnapshotError::UnexpectedEnd
+            );
+        }
+
+        let mut truncated_varint = header_bytes.clone();
+        truncated_varint.extend_from_slice(&txid);
+        truncated_varint.extend_from_slice(&[1, 0, 0x80]);
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&truncated_varint, capacity),
+                super::SnapshotError::UnexpectedEnd
+            );
+        }
+
+        let mut overflow_varint_continuations = header_bytes.clone();
+        overflow_varint_continuations.extend_from_slice(&txid);
+        overflow_varint_continuations.extend_from_slice(&[1, 0]);
+        overflow_varint_continuations.extend_from_slice(&[0x80; 11]);
+        for capacity in [1usize, 3, 9, 17, 65_536] {
+            assert_eq!(
+                drain(&overflow_varint_continuations, capacity),
+                super::SnapshotError::VarIntOverflow
+            );
+        }
+
+        let mut overflow_varint_value = header_bytes.clone();
+        overflow_varint_value.extend_from_slice(&txid);
+        overflow_varint_value.extend_from_slice(&[1, 0]);
+        overflow_varint_value
+            .extend_from_slice(&[0x82, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
+        for capacity in [1usize, 3, 9, 17, 65_536] {
+            assert_eq!(
+                drain(&overflow_varint_value, capacity),
+                super::SnapshotError::VarIntOverflow
+            );
+        }
+
+        let mut truncated_overflow_prefix = header_bytes.clone();
+        truncated_overflow_prefix.extend_from_slice(&txid);
+        truncated_overflow_prefix.extend_from_slice(&[1, 0]);
+        truncated_overflow_prefix
+            .extend_from_slice(&[0x82, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        for capacity in [1usize, 3, 9, 17, 65_536] {
+            assert_eq!(
+                drain(&truncated_overflow_prefix, capacity),
+                super::SnapshotError::UnexpectedEnd
+            );
+        }
+
+        let mut truncated_special_script = header_bytes.clone();
+        truncated_special_script.extend_from_slice(&txid);
+        truncated_special_script.extend_from_slice(&[1, 0, 2, 0, 0]);
+        truncated_special_script.extend_from_slice(&[0xab; 10]);
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&truncated_special_script, capacity),
+                super::SnapshotError::UnexpectedEnd
+            );
+        }
+
+        let mut truncated_raw_script = header_bytes.clone();
+        truncated_raw_script.extend_from_slice(&txid);
+        truncated_raw_script.extend_from_slice(&[1, 0, 2, 0]);
+        crate::coin_compression::encode_varint(&mut truncated_raw_script, 6 + 40);
+        truncated_raw_script.extend_from_slice(&[0x51; 20]);
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&truncated_raw_script, capacity),
+                super::SnapshotError::UnexpectedEnd
+            );
+        }
+
+        let mut oversized_script = header_bytes.clone();
+        oversized_script.extend_from_slice(&txid);
+        oversized_script.extend_from_slice(&[1, 0, 2, 0]);
+        crate::coin_compression::encode_varint(
+            &mut oversized_script,
+            6 + crate::script::SCRIPT_SIZE_MAX as u64 + 1,
+        );
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&oversized_script, capacity),
+                super::SnapshotError::ScriptTooLarge(crate::script::SCRIPT_SIZE_MAX as u64 + 1)
+            );
+        }
+
+        let mut non_canonical_script = header_bytes.clone();
+        non_canonical_script.extend_from_slice(&txid);
+        non_canonical_script.extend_from_slice(&[1, 0, 2, 0]);
+        let p2pkh = crate::coin_compression::tests::p2pkh_script([0x22; 20]);
+        crate::coin_compression::encode_varint(&mut non_canonical_script, 6 + p2pkh.len() as u64);
+        non_canonical_script.extend_from_slice(&p2pkh);
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&non_canonical_script, capacity),
+                super::SnapshotError::NonCanonicalScript
+            );
+        }
+
+        let mut bad_pubkey_script = header_bytes.clone();
+        bad_pubkey_script.extend_from_slice(&txid);
+        bad_pubkey_script.extend_from_slice(&[1, 0, 2, 0, 4]);
+        bad_pubkey_script.extend_from_slice(&[0xff; 32]);
+        for capacity in [1usize, 3, 17, 65_536] {
+            assert_eq!(
+                drain(&bad_pubkey_script, capacity),
+                super::SnapshotError::InvalidCompressedPubKey
+            );
+        }
+
+        for value in [0u64, 252, 253, 65_535, 65_536, u32::MAX as u64, u64::MAX] {
+            let mut encoded = Vec::new();
+            crate::serialize::write_compact_u64(&mut encoded, value);
+            for capacity in [1usize, 2, 3, 5, 9, 64] {
+                let mut reader = std::io::BufReader::with_capacity(capacity, encoded.as_slice());
+                assert_eq!(
+                    super::read_compact_u64_from_reader(&mut reader).unwrap(),
+                    value
+                );
+            }
+        }
+        assert!(matches!(
+            super::read_compact_u64_from_reader(&mut std::io::BufReader::with_capacity(1, &[][..])),
+            Err(super::SnapshotIoError::Snapshot(
+                super::SnapshotError::UnexpectedEnd
+            ))
+        ));
+
+        for value in [
+            0u64,
+            127,
+            128,
+            16_511,
+            16_512,
+            4_274_998_022,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let mut encoded = Vec::new();
+            crate::coin_compression::encode_varint(&mut encoded, value);
+            for capacity in [1usize, 2, 3, 5, 9, 10, 64] {
+                let mut reader = std::io::BufReader::with_capacity(capacity, encoded.as_slice());
+                assert_eq!(super::read_varint_from_reader(&mut reader).unwrap(), value);
+            }
+        }
+        assert!(matches!(
+            super::read_varint_from_reader(&mut std::io::BufReader::with_capacity(1, &[][..])),
+            Err(super::SnapshotIoError::Snapshot(
+                super::SnapshotError::UnexpectedEnd
             ))
         ));
     }
