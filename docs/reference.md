@@ -1600,7 +1600,6 @@ A session does not start when its files take more than 1 GiB. Then remove files 
 ## Mutants
 
 To run mutation tests locally on the lines your branch changes, use the diff against `main`.
-Scheduled mutation testing is tracked in [garimpo#257](https://github.com/lorenzolfm/garimpo/issues/257).
 
 ```sh
 git -c core.quotePath=false diff origin/main... > /tmp/elo.diff
@@ -1615,6 +1614,42 @@ caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeo
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
 `impl` function named `new`. Check changes there by hand.
+
+### What the filters skip
+
+The exclusions in `.cargo/mutants.toml` cover diagnostic text.
+
+- Replacing a `Debug` formatter with an empty body only suppresses diagnostic output.
+- The error, run failure, signal and corruption formatters describe an outcome the code has
+  already chosen. Keep the checks that detect corruption and the code that handles signals.
+- `FormattedSetting` and `FormattedValue` print a setting and its value in an error message.
+  `ErrorStyle::fmt_limit` and `SettingError::fmt_with` choose the wording for the CLI or config
+  file. The parsers and limit checks stay in scope.
+
+Other `Display` implementations can produce addresses, work values or metrics that programs read.
+Keep those in scope, along with peer timers and RPC timeout checks. The build script verifies the
+embedded AS map and generates no Rust source to filter.
+
+### Nightly shards
+
+For the desktop, set the garimpo schedule to 30 shards and a six-hour slot when CI is idle.
+The schedule owns the shard count and rotates the index from 0 through 29. Leave `--shard` out
+of the target's `scope` so the worker can supply it. One shard per night covers a fixed inventory
+in 30 nights. Changing the target defaults in `garimpo.toml` leaves existing schedules alone.
+
+To list the first shard locally, run
+
+```sh
+nix develop -c cargo mutants --package elo --shard 0/30 --list
+```
+
+The target runs two jobs on 12 CPUs with 16 GiB of memory. Each job reuses incremental builds
+between mutants. Both build directories live on the memory-backed `/tmp`, so increasing the job
+count costs memory for the build cache as well as the compilers.
+
+The entrypoint writes `mutants.json`, `outcomes.json` and the diffs under
+`/data/projects/elo/reports/$GARIMPO_RUN_ID`. Garimpo reports
+survivors as findings. A completed scheduled run with survivors still succeeds.
 
 ## Sync benchmark
 

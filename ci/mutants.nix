@@ -60,7 +60,7 @@
           "TMPDIR=/tmp"
           "CARGO_NET_OFFLINE=true"
           "CARGO_PROFILE_TEST_DEBUG=0"
-          "CARGO_INCREMENTAL=0"
+          "CARGO_INCREMENTAL=1"
           "BITCOIND=${bitcoind}"
           "BITCOIN_CLI=${bitcoinCli}"
           "NEXTEST_TEST_THREADS=4"

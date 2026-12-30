@@ -8,4 +8,9 @@ gitignore = true
 
 sharding = "round-robin"
 
-exclude_re = ['<impl std::fmt::Display for \w*Error>::fmt']
+exclude_re = [
+    '<impl std::fmt::Debug for .*>::fmt',
+    '<impl std::fmt::Display for (\w*Error|RunFailure|Signal|\w*CorruptReason)>::fmt',
+    "<impl std::fmt::Display for (FormattedSetting|FormattedValue<'_>)>::fmt",
+    '(ErrorStyle::fmt_limit|SettingError::fmt_with)\b',
+]
