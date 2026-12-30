@@ -1597,12 +1597,13 @@ impl Encode for BlockTxn {
     }
 }
 
-const GETCFILTERS_PAYLOAD_BYTES: usize = size_of::<u8>() + size_of::<u32>() + 32;
-const GETCFHEADERS_PAYLOAD_BYTES: usize = size_of::<u8>() + size_of::<u32>() + 32;
-const GETCFCHECKPT_PAYLOAD_BYTES: usize = size_of::<u8>() + 32;
+const BLOCK_FILTER_HASH_BYTES: usize = size_of::<bitcoin_hashes::sha256d::Hash>();
+const BLOCK_FILTER_RANGE_REQUEST_PAYLOAD_BYTES: usize =
+    size_of::<u8>() + size_of::<u32>() + BLOCK_FILTER_HASH_BYTES;
+const GETCFCHECKPT_PAYLOAD_BYTES: usize = size_of::<u8>() + BLOCK_FILTER_HASH_BYTES;
 
-const _: () = assert!(GETCFILTERS_PAYLOAD_BYTES == 37);
-const _: () = assert!(GETCFHEADERS_PAYLOAD_BYTES == 37);
+const _: () = assert!(BLOCK_FILTER_HASH_BYTES == 32);
+const _: () = assert!(BLOCK_FILTER_RANGE_REQUEST_PAYLOAD_BYTES == 37);
 const _: () = assert!(GETCFCHECKPT_PAYLOAD_BYTES == 33);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1681,6 +1682,112 @@ impl BlockFilterType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockFilterHashListKind {
+    FilterHeaders,
+    Checkpoints,
+}
+
+impl BlockFilterHashListKind {
+    const fn check_count(self, count: usize) -> Result<(), BlockFilterError> {
+        match self {
+            Self::FilterHeaders => match crate::p2p_bounds::check_cfheaders_count(count) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(BlockFilterError::TooManyFilterHeaders(count)),
+            },
+            Self::Checkpoints => match crate::p2p_bounds::check_cfcheckpt_count(count) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(BlockFilterError::TooManyCheckpoints(count)),
+            },
+        }
+    }
+}
+
+fn decode_block_filter_message<T>(
+    bytes: &[u8],
+    decode: impl FnOnce(&mut &[u8]) -> Result<T, BlockFilterError>,
+) -> Result<T, BlockFilterError> {
+    let mut input = bytes;
+    let message = decode(&mut input)?;
+    assert!(input.len() < bytes.len());
+    if input.is_empty() {
+        Ok(message)
+    } else {
+        Err(BlockFilterError::TrailingBytes(input.len()))
+    }
+}
+
+fn decode_block_filter_range_request(
+    input: &mut &[u8],
+) -> Result<(BlockFilterType, u32, bitcoin_hashes::sha256d::Hash), BlockFilterError> {
+    let start = input.len();
+    let raw_filter_type = u8::decode(input).map_err(BlockFilterError::Payload)?;
+    let start_height = u32::decode(input).map_err(BlockFilterError::Payload)?;
+    let stop_hash =
+        bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
+    assert_eq!(
+        start - input.len(),
+        BLOCK_FILTER_RANGE_REQUEST_PAYLOAD_BYTES
+    );
+    let filter_type = BlockFilterType::from_wire(raw_filter_type)?;
+    Ok((filter_type, start_height, stop_hash))
+}
+
+fn encode_block_filter_range_request(
+    filter_type: BlockFilterType,
+    start_height: u32,
+    stop_hash: &bitcoin_hashes::sha256d::Hash,
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    filter_type.to_wire().encode(out);
+    start_height.encode(out);
+    stop_hash.encode(out);
+    assert_eq!(out.len() - start, BLOCK_FILTER_RANGE_REQUEST_PAYLOAD_BYTES);
+}
+
+#[cfg(test)]
+fn decode_block_filter_hash_list(
+    input: &mut &[u8],
+    kind: BlockFilterHashListKind,
+) -> Result<Vec<bitcoin_hashes::sha256d::Hash>, BlockFilterError> {
+    let start = input.len();
+    let count = crate::serialize::read_compact_size(input).map_err(BlockFilterError::Payload)?;
+    kind.check_count(count)?;
+    let mut hashes = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        hashes
+            .push(bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?);
+    }
+    assert_eq!(hashes.len(), count);
+    assert_eq!(
+        start - input.len(),
+        crate::serialize::compact_size_length(count) + count * BLOCK_FILTER_HASH_BYTES
+    );
+    Ok(hashes)
+}
+
+fn encode_block_filter_hash_list(
+    kind: BlockFilterHashListKind,
+    hashes: &[bitcoin_hashes::sha256d::Hash],
+    out: &mut Vec<u8>,
+) {
+    assert!(kind.check_count(hashes.len()).is_ok());
+    let hashes_bytes = hashes.len() * BLOCK_FILTER_HASH_BYTES;
+    let start = out.len();
+    crate::serialize::write_compact_size(out, hashes.len());
+    let hashes_start = out.len();
+    out.reserve(hashes_bytes);
+    for hash in hashes {
+        hash.encode(out);
+    }
+    assert_eq!(out.len() - hashes_start, hashes_bytes);
+    assert_eq!(
+        out.len() - start,
+        crate::serialize::compact_size_length(hashes.len()) + hashes_bytes
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GetCFilters {
     filter_type: BlockFilterType,
     start_height: u32,
@@ -1715,11 +1822,7 @@ impl GetCFilters {
     }
 
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockFilterError> {
-        let raw_filter_type = u8::decode(input).map_err(BlockFilterError::Payload)?;
-        let start_height = u32::decode(input).map_err(BlockFilterError::Payload)?;
-        let stop_hash =
-            bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
-        let filter_type = BlockFilterType::from_wire(raw_filter_type)?;
+        let (filter_type, start_height, stop_hash) = decode_block_filter_range_request(input)?;
         Ok(Self {
             filter_type,
             start_height,
@@ -1728,22 +1831,18 @@ impl GetCFilters {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
 impl Encode for GetCFilters {
     fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        self.filter_type.to_wire().encode(out);
-        self.start_height.encode(out);
-        self.stop_hash.encode(out);
-        assert_eq!(out.len() - start, GETCFILTERS_PAYLOAD_BYTES);
+        encode_block_filter_range_request(
+            self.filter_type,
+            self.start_height,
+            &self.stop_hash,
+            out,
+        );
     }
 }
 
@@ -1812,12 +1911,7 @@ impl CFilter {
 
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
@@ -1868,11 +1962,7 @@ impl GetCFHeaders {
     }
 
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockFilterError> {
-        let raw_filter_type = u8::decode(input).map_err(BlockFilterError::Payload)?;
-        let start_height = u32::decode(input).map_err(BlockFilterError::Payload)?;
-        let stop_hash =
-            bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
-        let filter_type = BlockFilterType::from_wire(raw_filter_type)?;
+        let (filter_type, start_height, stop_hash) = decode_block_filter_range_request(input)?;
         Ok(Self {
             filter_type,
             start_height,
@@ -1881,22 +1971,18 @@ impl GetCFHeaders {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
 impl Encode for GetCFHeaders {
     fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        self.filter_type.to_wire().encode(out);
-        self.start_height.encode(out);
-        self.stop_hash.encode(out);
-        assert_eq!(out.len() - start, GETCFHEADERS_PAYLOAD_BYTES);
+        encode_block_filter_range_request(
+            self.filter_type,
+            self.start_height,
+            &self.stop_hash,
+            out,
+        );
     }
 }
 
@@ -1953,18 +2039,8 @@ impl CFHeaders {
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
         let previous_filter_header =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
-        let count =
-            crate::serialize::read_compact_size(input).map_err(BlockFilterError::Payload)?;
-        if crate::p2p_bounds::check_cfheaders_count(count).is_err() {
-            return Err(BlockFilterError::TooManyFilterHeaders(count));
-        }
-        let mut filter_hashes = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            filter_hashes.push(
-                bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?,
-            );
-        }
-        assert_eq!(filter_hashes.len(), count);
+        let filter_hashes =
+            decode_block_filter_hash_list(input, BlockFilterHashListKind::FilterHeaders)?;
         let filter_type = BlockFilterType::from_wire(raw_filter_type)?;
         Ok(Self {
             filter_type,
@@ -1976,12 +2052,7 @@ impl CFHeaders {
 
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
@@ -1992,10 +2063,11 @@ impl Encode for CFHeaders {
         self.filter_type.to_wire().encode(out);
         self.stop_hash.encode(out);
         self.previous_filter_header.encode(out);
-        crate::serialize::write_compact_size(out, self.filter_hashes.len());
-        for hash in &self.filter_hashes {
-            hash.encode(out);
-        }
+        encode_block_filter_hash_list(
+            BlockFilterHashListKind::FilterHeaders,
+            &self.filter_hashes,
+            out,
+        );
         assert!(out.len() - start <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     }
 }
@@ -2039,12 +2111,7 @@ impl GetCFCheckPt {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
@@ -2100,18 +2167,8 @@ impl CFCheckPt {
         let raw_filter_type = u8::decode(input).map_err(BlockFilterError::Payload)?;
         let stop_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?;
-        let count =
-            crate::serialize::read_compact_size(input).map_err(BlockFilterError::Payload)?;
-        if crate::p2p_bounds::check_cfcheckpt_count(count).is_err() {
-            return Err(BlockFilterError::TooManyCheckpoints(count));
-        }
-        let mut filter_headers = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            filter_headers.push(
-                bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockFilterError::Payload)?,
-            );
-        }
-        assert_eq!(filter_headers.len(), count);
+        let filter_headers =
+            decode_block_filter_hash_list(input, BlockFilterHashListKind::Checkpoints)?;
         let filter_type = BlockFilterType::from_wire(raw_filter_type)?;
         Ok(Self {
             filter_type,
@@ -2122,12 +2179,7 @@ impl CFCheckPt {
 
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockFilterError> {
-        let mut input = bytes;
-        let msg = Self::decode(&mut input)?;
-        if !input.is_empty() {
-            return Err(BlockFilterError::TrailingBytes(input.len()));
-        }
-        Ok(msg)
+        decode_block_filter_message(bytes, Self::decode)
     }
 }
 
@@ -2137,10 +2189,11 @@ impl Encode for CFCheckPt {
         let start = out.len();
         self.filter_type.to_wire().encode(out);
         self.stop_hash.encode(out);
-        crate::serialize::write_compact_size(out, self.filter_headers.len());
-        for header in &self.filter_headers {
-            header.encode(out);
-        }
+        encode_block_filter_hash_list(
+            BlockFilterHashListKind::Checkpoints,
+            &self.filter_headers,
+            out,
+        );
         assert!(out.len() - start <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     }
 }
