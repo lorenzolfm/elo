@@ -567,12 +567,6 @@ struct SpentOutput {
 
 type SpentCoins = std::collections::BTreeMap<crate::transaction::OutPoint, SpentOutput>;
 
-struct ScannedBlockTransactions<'a> {
-    first: crate::transaction::HashedTransaction,
-    rest: Vec<crate::transaction::IdentifiedRawTransaction<'a>>,
-    intra_block_spent: std::collections::HashSet<crate::transaction::OutPoint>,
-}
-
 fn txout_utxo_size(script_len: usize) -> Result<i64, &'static str> {
     let serialized = TXOUT_VALUE_BYTES
         .checked_add(crate::serialize::compact_size_length(script_len))
@@ -664,30 +658,6 @@ fn calculate_percentiles_by_weight(
     assert!(result[0] >= scores[0].0);
     assert!(result[PERCENTILE_COUNT - 1] <= last_feerate);
     Ok(result)
-}
-
-fn scan_block_transactions<'a>(
-    raw: &'a [u8],
-    info: crate::chain::HeaderInfo,
-) -> Result<ScannedBlockTransactions<'a>, &'static str> {
-    let scanned = super::block_details::scan_raw_block(
-        raw,
-        info,
-        Some(crate::block::BLOCK_TRANSACTIONS_COUNT_MAX),
-        |_| {},
-    )?;
-    super::block_details::check_tx_count(info.status, scanned.count)?;
-
-    let first = scanned.first.decode();
-    assert_eq!(first.txid(), scanned.first.txid());
-    if first.transaction().coinbase_input().is_none() {
-        return Err("Block data has no coinbase input");
-    }
-    Ok(ScannedBlockTransactions {
-        first,
-        rest: scanned.rest,
-        intra_block_spent: scanned.intra_block_spent,
-    })
 }
 
 fn collect_spent_coins(spent: crate::undo::UndoCoins) -> Result<SpentCoins, &'static str> {
@@ -956,30 +926,26 @@ fn compute_block_stats(
     info: crate::chain::HeaderInfo,
     network: crate::chainparams::Network,
 ) -> Result<BlockStats, &'static str> {
-    let scanned = scan_block_transactions(raw, info)?;
-    let count = scanned.rest.len() + 1;
-    let txs = i64::try_from(count).map_err(|_| "Transaction count overflow")?;
+    let scanned = super::block_details::scan_raw_block(raw, info)?;
+    let count = scanned.transactions_count();
+    let txs = i64::try_from(count.get()).map_err(|_| "Transaction count overflow")?;
 
     let mut coins = collect_spent_coins(spent)?;
     let mut deltas = UtxoDeltas::default();
     let is_genesis = info.height == 0;
     apply_coinbase_outputs(
-        &scanned.first,
+        scanned.first(),
         is_genesis,
-        &scanned.intra_block_spent,
+        scanned.intra_block_spent(),
         &mut coins,
         &mut deltas,
     )?;
 
-    let non_coinbase = if scanned.rest.is_empty() {
+    let (rest, intra_block_spent) = scanned.into_rest_and_intra_block_spent();
+    let non_coinbase = if rest.is_empty() {
         NonCoinbaseStats::ZERO
     } else {
-        compute_non_coinbase_stats(
-            scanned.rest,
-            &scanned.intra_block_spent,
-            &mut coins,
-            &mut deltas,
-        )?
+        compute_non_coinbase_stats(rest, &intra_block_spent, &mut coins, &mut deltas)?
     };
 
     if !coins.is_empty() {
