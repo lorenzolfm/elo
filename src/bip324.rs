@@ -345,13 +345,24 @@ impl ChaCha20 {
         out
     }
 
-    pub(crate) fn keystream(&mut self, mut out: &mut [u8]) {
+    #[inline]
+    fn stream_bytes(
+        &mut self,
+        mut out: &mut [u8],
+        mut apply_slice: impl FnMut(usize, &mut [u8], &[u8]),
+        mut apply_block_rows: impl FnMut(usize, &mut [u8; BLOCK_LEN], &[[u32; 4]; 4]),
+    ) {
         assert!(self.buffer_left < BLOCK_LEN);
+        let total_len = out.len();
+        let mut offset = 0usize;
+
         let reuse = self.buffer_left.min(out.len());
         let start = BLOCK_LEN - self.buffer_left;
-        out[..reuse].copy_from_slice(&self.buffer[start..start + reuse]);
+        let (reused, rest) = out.split_at_mut(reuse);
+        apply_slice(offset, reused, &self.buffer[start..start + reuse]);
         self.buffer_left -= reuse;
-        out = &mut out[reuse..];
+        offset += reuse;
+        out = rest;
 
         let (k0, k1) = self.key_rows();
         let (par_blocks, par_tail) = out.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
@@ -359,96 +370,11 @@ impl ChaCha20 {
             let (blocks, remainder) = chunk.as_chunks_mut::<BLOCK_LEN>();
             assert!(remainder.is_empty());
             assert_eq!(blocks.len(), CHACHA20_PARALLEL_BLOCKS);
-            for (lane, dst) in blocks.iter_mut().enumerate() {
-                let offset = u32::try_from(lane).expect("lane fits in u32");
-                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
-                write_block_rows(&rows, dst);
-            }
-            self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
-        }
-
-        let (blocks, tail) = par_tail.as_chunks_mut::<BLOCK_LEN>();
-        for block in blocks {
-            *block = self.next_block();
-        }
-
-        if !tail.is_empty() {
-            self.buffer = self.next_block();
-            tail.copy_from_slice(&self.buffer[..tail.len()]);
-            self.buffer_left = BLOCK_LEN - tail.len();
-        }
-        assert!(self.buffer_left < BLOCK_LEN);
-    }
-
-    fn crypt_same_len(&mut self, mut input: &[u8], mut output: &mut [u8]) {
-        assert_eq!(input.len(), output.len());
-        assert!(self.buffer_left < BLOCK_LEN);
-        let reuse = self.buffer_left.min(input.len());
-        let start = BLOCK_LEN - self.buffer_left;
-        xor_same_len(
-            &input[..reuse],
-            &self.buffer[start..start + reuse],
-            &mut output[..reuse],
-        );
-        self.buffer_left -= reuse;
-        input = &input[reuse..];
-        output = &mut output[reuse..];
-
-        let (k0, k1) = self.key_rows();
-        let (in_par, in_par_tail) = input.as_chunks::<CHACHA20_PARALLEL_LEN>();
-        let (out_par, out_par_tail) = output.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
-        assert_eq!(in_par.len(), out_par.len());
-        assert_eq!(in_par_tail.len(), out_par_tail.len());
-        for (out_chunk, in_chunk) in out_par.iter_mut().zip(in_par) {
-            let (in_blocks, in_remainder) = in_chunk.as_chunks::<BLOCK_LEN>();
-            let (out_blocks, out_remainder) = out_chunk.as_chunks_mut::<BLOCK_LEN>();
-            assert!(in_remainder.is_empty());
-            assert!(out_remainder.is_empty());
-            assert_eq!(in_blocks.len(), CHACHA20_PARALLEL_BLOCKS);
-            assert_eq!(out_blocks.len(), CHACHA20_PARALLEL_BLOCKS);
-            for (lane, (dst, src)) in out_blocks.iter_mut().zip(in_blocks).enumerate() {
-                let offset = u32::try_from(lane).expect("lane fits in u32");
-                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
-                xor_block_rows_same_len(&rows, src, dst);
-            }
-            self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
-        }
-
-        let (in_blocks, in_tail) = in_par_tail.as_chunks::<BLOCK_LEN>();
-        let (out_blocks, out_tail) = out_par_tail.as_chunks_mut::<BLOCK_LEN>();
-        assert_eq!(in_blocks.len(), out_blocks.len());
-        assert_eq!(in_tail.len(), out_tail.len());
-        for (out_block, in_block) in out_blocks.iter_mut().zip(in_blocks) {
-            let ks = self.next_block();
-            xor_same_len(in_block, &ks, out_block);
-        }
-
-        if !in_tail.is_empty() {
-            self.buffer = self.next_block();
-            xor_same_len(in_tail, &self.buffer[..in_tail.len()], out_tail);
-            self.buffer_left = BLOCK_LEN - in_tail.len();
-        }
-        assert!(self.buffer_left < BLOCK_LEN);
-    }
-
-    fn crypt_in_place(&mut self, mut data: &mut [u8]) {
-        assert!(self.buffer_left < BLOCK_LEN);
-        let reuse = self.buffer_left.min(data.len());
-        let start = BLOCK_LEN - self.buffer_left;
-        xor_in_place(&mut data[..reuse], &self.buffer[start..start + reuse]);
-        self.buffer_left -= reuse;
-        data = &mut data[reuse..];
-
-        let (k0, k1) = self.key_rows();
-        let (par_blocks, par_tail) = data.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
-        for chunk in par_blocks {
-            let (blocks, remainder) = chunk.as_chunks_mut::<BLOCK_LEN>();
-            assert!(remainder.is_empty());
-            assert_eq!(blocks.len(), CHACHA20_PARALLEL_BLOCKS);
             for (lane, block) in blocks.iter_mut().enumerate() {
-                let offset = u32::try_from(lane).expect("lane fits in u32");
-                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
-                xor_block_rows_in_place(&rows, block);
+                let lane_offset = u32::try_from(lane).expect("lane fits in u32");
+                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(lane_offset));
+                apply_block_rows(offset, block, &rows);
+                offset += BLOCK_LEN;
             }
             self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
         }
@@ -456,15 +382,51 @@ impl ChaCha20 {
         let (blocks, tail) = par_tail.as_chunks_mut::<BLOCK_LEN>();
         for block in blocks {
             let ks = self.next_block();
-            xor_in_place(block, &ks);
+            apply_slice(offset, block, &ks);
+            offset += BLOCK_LEN;
         }
 
         if !tail.is_empty() {
             self.buffer = self.next_block();
-            xor_in_place(tail, &self.buffer[..tail.len()]);
+            apply_slice(offset, tail, &self.buffer[..tail.len()]);
             self.buffer_left = BLOCK_LEN - tail.len();
+            offset += tail.len();
         }
+
+        debug_assert_eq!(offset, total_len);
         assert!(self.buffer_left < BLOCK_LEN);
+    }
+
+    pub(crate) fn keystream(&mut self, out: &mut [u8]) {
+        self.stream_bytes(
+            out,
+            |_offset, dst, ks| dst.copy_from_slice(ks),
+            |_offset, dst, rows| write_block_rows(rows, dst),
+        );
+    }
+
+    fn crypt_same_len(&mut self, input: &[u8], output: &mut [u8]) {
+        assert_eq!(input.len(), output.len());
+        self.stream_bytes(
+            output,
+            |offset, dst, ks| {
+                xor_same_len(&input[offset..offset + ks.len()], ks, dst);
+            },
+            |offset, dst, rows| {
+                let src = input[offset..]
+                    .first_chunk::<BLOCK_LEN>()
+                    .expect("input block has BLOCK_LEN bytes");
+                xor_block_rows_same_len(rows, src, dst);
+            },
+        );
+    }
+
+    fn crypt_in_place(&mut self, data: &mut [u8]) {
+        self.stream_bytes(
+            data,
+            |_offset, buf, ks| xor_in_place(buf, ks),
+            |_offset, block, rows| xor_block_rows_in_place(rows, block),
+        );
     }
 
     #[cfg(any(test, fuzzing))]
@@ -4103,6 +4065,52 @@ mod tests {
         }
         assert_eq!(offset, input.len());
         assert_eq!(in_place_chunked, expected);
+
+        let parallel_chunks = [0usize, 1, 13, 256, 50, 273, 64, 17, 321, 5];
+        let parallel_len: usize = parallel_chunks.iter().sum();
+        let parallel_input: Vec<u8> = (0..parallel_len)
+            .map(|i| (i.wrapping_mul(31) ^ 0xa5) as u8)
+            .collect();
+
+        let mut expected_ks = vec![0u8; parallel_len];
+        let mut ks_ref = super::ChaCha20::new(&key);
+        ks_ref.seek(nonce, 1);
+        ks_ref.keystream(&mut expected_ks);
+
+        let expected_ct: Vec<u8> = parallel_input
+            .iter()
+            .zip(&expected_ks)
+            .map(|(&p, &k)| p ^ k)
+            .collect();
+
+        let mut ks_chunked = vec![0u8; parallel_len];
+        let mut crypt_chunked = vec![0u8; parallel_len];
+        let mut in_place_parallel = parallel_input.clone();
+        let mut ks_cipher = super::ChaCha20::new(&key);
+        let mut crypt_cipher = super::ChaCha20::new(&key);
+        let mut in_place_cipher = super::ChaCha20::new(&key);
+        ks_cipher.seek(nonce, 1);
+        crypt_cipher.seek(nonce, 1);
+        in_place_cipher.seek(nonce, 1);
+
+        let mut parallel_offset = 0;
+        for size in parallel_chunks {
+            let end = parallel_offset + size;
+            ks_cipher.keystream(&mut ks_chunked[parallel_offset..end]);
+            assert_eq!(
+                crypt_cipher.crypt(
+                    &parallel_input[parallel_offset..end],
+                    &mut crypt_chunked[parallel_offset..end],
+                ),
+                Ok(())
+            );
+            in_place_cipher.crypt_in_place(&mut in_place_parallel[parallel_offset..end]);
+            parallel_offset = end;
+        }
+        assert_eq!(parallel_offset, parallel_len);
+        assert_eq!(ks_chunked, expected_ks);
+        assert_eq!(crypt_chunked, expected_ct);
+        assert_eq!(in_place_parallel, expected_ct);
     }
 
     #[test]
