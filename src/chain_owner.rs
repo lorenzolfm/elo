@@ -3685,6 +3685,12 @@ impl Owner {
                 clock,
                 reply,
             } => {
+                if inner.is_swiftsync_active() {
+                    let _ = reply.send(Err(crate::submission::SubmitError::Reject(
+                        crate::submission::Reject::Inconclusive,
+                    )));
+                    return;
+                }
                 let result =
                     crate::submission::submit_branch(inner, &mut self.block_pool, &branch, clock);
                 inner.publish_snapshot();

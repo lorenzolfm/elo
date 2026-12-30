@@ -1127,10 +1127,14 @@ impl std::fmt::Debug for ActiveSwiftSyncSession {
 }
 
 #[derive(Debug)]
-pub(crate) struct SwiftSyncAbsorbFailure {
-    pub(crate) error: crate::swiftsync_ingest::SwiftSyncIngestError,
-    pub(crate) raw_block: Vec<u8>,
-    pub(crate) spent_coins: Vec<crate::swiftsync::SpentCoin>,
+pub(crate) enum SwiftSyncAbsorbFailure {
+    BlockPeer {
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+    },
+    SpentPeer {
+        raw_block: Vec<u8>,
+    },
+    Fatal(crate::swiftsync_ingest::SwiftSyncIngestError),
 }
 
 #[derive(Debug, Default)]
@@ -3844,6 +3848,9 @@ impl ChainInner {
             }
             crate::storage::PruneMode::Manual => {}
         }
+        if self.is_swiftsync_active() {
+            return Ok((0, None));
+        }
         let StoreState::Persistent(store) = &self.store else {
             return Err(PruneBlockchainError::NotPruneMode);
         };
@@ -6036,7 +6043,7 @@ impl ChainInner {
         path: &std::path::Path,
         file: SnapshotFile,
     ) -> Result<LoadTxOutSetInfo, LoadSnapshotError> {
-        if self.is_commit_in_flight() {
+        if self.is_commit_in_flight() || self.is_swiftsync_active() {
             return Err(LoadSnapshotError::CommitInFlight);
         }
         if self.mode.is_snapshot_backed() {
@@ -6430,34 +6437,28 @@ impl ChainInner {
         spent_coins: Vec<crate::swiftsync::SpentCoin>,
         hints: &crate::swiftsync::EliasFano,
     ) -> Result<(), SwiftSyncAbsorbFailure> {
-        use crate::swiftsync_ingest::SwiftSyncIngestErrorKind;
+        use crate::swiftsync_ingest::{SwiftSyncAbsorbBlame, SwiftSyncIngestErrorKind};
         let StoreState::Persistent(store_locks) = &self.store else {
-            return Err(SwiftSyncAbsorbFailure {
-                error: SwiftSyncIngestErrorKind::RequiresPersistentStore.into(),
-                raw_block,
-                spent_coins,
-            });
+            return Err(SwiftSyncAbsorbFailure::Fatal(
+                SwiftSyncIngestErrorKind::RequiresPersistentStore.into(),
+            ));
         };
         let Some(active) = self.swiftsync_session.as_ref() else {
-            return Err(SwiftSyncAbsorbFailure {
-                error: SwiftSyncIngestErrorKind::InvalidConfig.into(),
-                raw_block,
-                spent_coins,
-            });
+            return Err(SwiftSyncAbsorbFailure::Fatal(
+                SwiftSyncIngestErrorKind::InvalidConfig.into(),
+            ));
         };
         assert_eq!(height.get(), active.session.next_height());
         assert!(height.get() <= active.session.target_height());
         let header_height = self.below_tip.len();
         if height.get() > header_height || self.header_at(height.get()).hash() != expected_hash {
-            return Err(SwiftSyncAbsorbFailure {
-                error: SwiftSyncIngestErrorKind::MissingHeaders {
+            return Err(SwiftSyncAbsorbFailure::Fatal(
+                SwiftSyncIngestErrorKind::MissingHeaders {
                     target_height: height.get(),
                     header_height,
                 }
                 .into(),
-                raw_block,
-                spent_coins,
-            });
+            ));
         }
         let position = self
             .block_position(height)
@@ -6465,14 +6466,7 @@ impl ChainInner {
         assert_eq!(position.hash(), expected_hash);
         let Some(checked_block) = crate::block::CheckedBlock::decode_raw(position, &raw_block)
         else {
-            return Err(SwiftSyncAbsorbFailure {
-                error: SwiftSyncIngestErrorKind::InvalidBlock {
-                    height: height.get(),
-                }
-                .into(),
-                raw_block,
-                spent_coins,
-            });
+            return Err(SwiftSyncAbsorbFailure::BlockPeer { spent_coins });
         };
         let active = self
             .swiftsync_session
@@ -6496,21 +6490,18 @@ impl ChainInner {
                 assert_eq!(active.absorbed_hashes.len(), height.get());
                 Ok(())
             }
-            Err((error, raw_block, spent_coins)) if error.is_spent_coin_blame() => {
-                Err(SwiftSyncAbsorbFailure {
-                    error,
-                    raw_block,
-                    spent_coins,
-                })
-            }
-            Err((error, raw_block, spent_coins)) => {
-                self.swiftsync_abort();
-                Err(SwiftSyncAbsorbFailure {
-                    error,
-                    raw_block,
-                    spent_coins,
-                })
-            }
+            Err((error, raw_block, spent_coins)) => match error.absorb_blame() {
+                SwiftSyncAbsorbBlame::BlockPeer => {
+                    Err(SwiftSyncAbsorbFailure::BlockPeer { spent_coins })
+                }
+                SwiftSyncAbsorbBlame::SpentPeer => {
+                    Err(SwiftSyncAbsorbFailure::SpentPeer { raw_block })
+                }
+                SwiftSyncAbsorbBlame::Fatal => {
+                    self.swiftsync_abort();
+                    Err(SwiftSyncAbsorbFailure::Fatal(error))
+                }
+            },
         }
     }
     pub(crate) fn swiftsync_finish(
@@ -6592,7 +6583,9 @@ impl ChainInner {
             if let Err(error) =
                 store.commit_swiftsync_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
             {
-                store.cleanup_aborted_swiftsync();
+                if store.blocks_height() == 0 && store.utxo_checkpoint().grid.is_none() {
+                    store.cleanup_aborted_swiftsync();
+                }
                 return Err(SwiftSyncIngestErrorKind::Storage(error).into());
             }
             assert_eq!(store.blocks_height(), target_height);
@@ -6646,7 +6639,7 @@ impl ChainInner {
     fn swiftsync_cleanup_store(&self) {
         if let StoreState::Persistent(store_locks) = &self.store {
             let mut store = lock_header_store(store_locks);
-            if store.blocks_height() == 0 {
+            if store.blocks_height() == 0 && store.utxo_checkpoint().grid.is_none() {
                 store.cleanup_aborted_swiftsync();
             }
         }

@@ -153,11 +153,12 @@ node's undo records only when `--serve-bspent` and `--listen` are enabled (off b
   `compress_amount`), and `script` (canonical compressed scriptPubKey via `compress_script`).
 
 Serving `getbspent` enforces the same per-peer in-flight limit as serving blocks (`16` requests in
-flight per peer) and a bounded concurrent disk read pool (`4` concurrent reads). Requests for
-pruned, unknown, unstored, genesis, over-limit, oversized (`> 4,000,000` bytes), or disabled blocks
-are refused immediately with `notfound` using inventory type `INV_TYPE_BSPENT` (`0x02000002`) so
-peers can distinguish refusal from a stall. Malformed or unknown-version `getbspent` or `bspent`
-messages disconnect and discourage the peer.
+flight per peer), a bounded concurrent disk read pool (`4` concurrent reads), and a bounded send
+queue (`16 MiB` queued per peer, `64 MiB` queued globally). Requests for
+pruned, unknown, unstored, genesis, over-limit, oversized (`> 4,000,000` bytes), busy, or disabled
+blocks are refused immediately with `notfound` using inventory type `INV_TYPE_BSPENT`
+(`0x02000002`) so peers can distinguish refusal from a stall. Malformed or unknown-version
+`getbspent` or `bspent` messages disconnect and discourage the peer.
 
 With `--utreexobridge` and `--listen`, elo answers `getuproof` requests from inbound peers over v1
 and BIP324 v2 on a bounded read pool (at most 4 concurrent disk reads, 16 requests in flight per

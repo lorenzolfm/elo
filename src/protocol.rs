@@ -32,6 +32,8 @@ pub(crate) const BSPENT_VERSION: u8 = 1;
 
 pub(crate) const GETBSPENT_PAYLOAD_BYTES: usize = 1 + 32;
 
+pub(crate) const BSPENT_PAYLOAD_MIN_BYTES: usize = 1 + 32 + 1;
+
 pub(crate) const GETUPROOF_MASK_TARGETS: u8 = 0x01;
 
 pub(crate) const GETUPROOF_MASK_PROOF_HASHES: u8 = 0x02;
@@ -50,6 +52,8 @@ const _: () = assert!(INV_TYPE_WITNESS_TX == INV_TYPE_TX | (1 << 30));
 const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
 const _: () = assert!(INV_TYPE_BSPENT == INV_TYPE_BLOCK | INV_TYPE_BSPENT_FLAG);
 const _: () = assert!(GETBSPENT_PAYLOAD_BYTES == 33);
+const _: () = assert!(BSPENT_PAYLOAD_MIN_BYTES == 34);
+const _: () = assert!(BSPENT_PAYLOAD_MIN_BYTES <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(
     GETUPROOF_MASK_ALL
         == GETUPROOF_MASK_TARGETS | GETUPROOF_MASK_PROOF_HASHES | GETUPROOF_MASK_LEAF_DATA
@@ -2990,6 +2994,7 @@ impl BlockSpent {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
         assert_eq!(self.version, BSPENT_VERSION);
         assert!(self.spent_coins.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
         self.version.encode(out);
@@ -3010,6 +3015,7 @@ impl BlockSpent {
             crate::coin_compression::compress_script(coin.output().script_pubkey().as_slice(), out)
                 .expect("spendable script fits size limit");
         }
+        assert!(out.len() - start >= BSPENT_PAYLOAD_MIN_BYTES);
     }
 
     pub(crate) fn try_to_bytes(&self) -> Option<Vec<u8>> {
@@ -3018,7 +3024,9 @@ impl BlockSpent {
         (out.len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize).then_some(out)
     }
 
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockSpentError> {
+    fn decode_header_slice(
+        bytes: &[u8],
+    ) -> Result<(bitcoin_hashes::sha256d::Hash, &[u8]), BlockSpentError> {
         if bytes.len() > crate::transport::PAYLOAD_LENGTH_MAX as usize {
             return Err(BlockSpentError::TooLarge(bytes.len()));
         }
@@ -3029,6 +3037,18 @@ impl BlockSpent {
         }
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(&mut input).map_err(BlockSpentError::Payload)?;
+        Ok((block_hash, input))
+    }
+
+    pub(crate) fn decode_header(
+        bytes: &[u8],
+    ) -> Result<bitcoin_hashes::sha256d::Hash, BlockSpentError> {
+        let (block_hash, _) = Self::decode_header_slice(bytes)?;
+        Ok(block_hash)
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockSpentError> {
+        let (block_hash, mut input) = Self::decode_header_slice(bytes)?;
         let count =
             crate::serialize::read_compact_size(&mut input).map_err(BlockSpentError::Payload)?;
         let max_count = crate::transaction::TX_INPUTS_COUNT_MAX;
@@ -3096,7 +3116,7 @@ impl BlockSpent {
         }
         assert_eq!(spent_coins.len(), count);
         Ok(Self {
-            version,
+            version: BSPENT_VERSION,
             block_hash,
             spent_coins,
         })
@@ -4613,10 +4633,15 @@ mod tests {
         .unwrap();
         let reply = super::BlockSpent::new(hash, vec![coin_a, coin_b]);
         let reply_bytes = reply.try_to_bytes().unwrap();
+        assert_eq!(super::BlockSpent::decode_header(&reply_bytes), Ok(hash));
         assert_eq!(super::BlockSpent::from_bytes(&reply_bytes), Ok(reply));
 
         let mut bad_reply_ver = reply_bytes.clone();
         bad_reply_ver[0] = 0;
+        assert_eq!(
+            super::BlockSpent::decode_header(&bad_reply_ver),
+            Err(super::BlockSpentError::UnsupportedVersion(0))
+        );
         assert_eq!(
             super::BlockSpent::from_bytes(&bad_reply_ver),
             Err(super::BlockSpentError::UnsupportedVersion(0))

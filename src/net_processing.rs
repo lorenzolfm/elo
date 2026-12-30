@@ -590,7 +590,7 @@ pub(crate) enum PeerOutbound {
     NotFound(crate::protocol::NotFound),
     UProof(crate::net::QueuedUProof),
     GetBlockSpent(crate::protocol::GetBlockSpent),
-    BlockSpent(Vec<u8>),
+    BlockSpent(crate::net::QueuedBspent),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     BlockTxn(crate::protocol::BlockTxn),
     CFilter(crate::protocol::CFilter),

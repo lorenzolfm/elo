@@ -23,6 +23,7 @@ const UPROOF_SERVE_CONCURRENCY_MAX: usize = crate::utreexo_bridge::PROOF_CONCURR
 const UPROOF_BUDGET_RETRIES_MAX: usize = 2;
 const BSPENT_IN_FLIGHT_PER_PEER_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 const BSPENT_SERVE_CONCURRENCY_MAX: usize = 4;
+const BSPENT_BUDGET_RETRIES_MAX: usize = 2;
 const BLOCK_ANNOUNCE_HEADERS_MAX: usize = 8;
 
 const _: () = assert!(RECONNECT_WAIT_MIN.as_secs() > 0);
@@ -43,6 +44,7 @@ const _: () = assert!(UPROOF_BUDGET_RETRIES_MAX >= 1);
 const _: () = assert!(BSPENT_IN_FLIGHT_PER_PEER_MAX >= 1);
 const _: () = assert!(BSPENT_IN_FLIGHT_PER_PEER_MAX <= crate::net::PEER_OUTBOX_CAPACITY);
 const _: () = assert!(BSPENT_SERVE_CONCURRENCY_MAX >= 1);
+const _: () = assert!(BSPENT_BUDGET_RETRIES_MAX >= 1);
 const _: () = assert!(BLOCK_ANNOUNCE_HEADERS_MAX >= 1);
 const _: () = assert!(BLOCK_ANNOUNCE_HEADERS_MAX <= crate::protocol::HEADERS_COUNT_MAX);
 const _: () = {
@@ -992,9 +994,17 @@ impl Drop for BspentServeWorker {
 }
 
 struct BspentServeWorkerConfig {
+    peer_id: crate::peer_manager::PeerId,
     chain: crate::chain_owner::ChainHandle,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    send_budget: crate::net::ProofSendBudget,
+}
+
+enum BspentReadStep {
+    Ready(crate::net::QueuedBspent),
+    NotFound,
+    NeedBudget { bytes: usize },
 }
 
 fn read_bspent_outbound_for_peer(
@@ -1007,6 +1017,9 @@ fn read_bspent_outbound_for_peer(
     let (_, spent) = plan
         .read_raw_and_spent(crate::storage::UNDO_RAW_SIZE_MAX_U32)
         .ok()??;
+    if spent.len() > crate::transaction::TX_INPUTS_COUNT_MAX {
+        return None;
+    }
     let mut spent_coins = Vec::with_capacity(spent.len());
     for (_, coin) in &spent {
         let spent_coin = crate::swiftsync::SpentCoin::from_forest_coin(coin).ok()?;
@@ -1014,6 +1027,100 @@ fn read_bspent_outbound_for_peer(
     }
     let msg = crate::protocol::BlockSpent::new(block_hash, spent_coins);
     msg.try_to_bytes()
+}
+
+async fn read_and_budget_bspent(
+    config: &BspentServeWorkerConfig,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+) -> Option<crate::net_processing::PeerOutbound> {
+    let mut held_permit: Option<crate::net::ProofQueuedPermit> = None;
+
+    for attempt in 0..=BSPENT_BUDGET_RETRIES_MAX {
+        let plan = match config.chain.block_read_plan(block_hash).await {
+            Ok(Ok(plan)) if plan.info().height > 0 => plan,
+            Ok(Ok(_)) | Ok(Err(_)) => {
+                return Some(crate::net_processing::PeerOutbound::NotFound(
+                    crate::protocol::NotFound::block_spent(block_hash),
+                ));
+            }
+            Err(_) => return None,
+        };
+        let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
+            .acquire_owned()
+            .await
+        else {
+            return None;
+        };
+        let send_budget = config.send_budget.clone();
+        let peer_id = config.peer_id;
+        let permit_for_task = held_permit.take();
+        let step = tokio::task::spawn_blocking(move || {
+            let _slot = read_permit;
+            let Some(raw) = read_bspent_outbound_for_peer(plan, block_hash) else {
+                drop(permit_for_task);
+                return BspentReadStep::NotFound;
+            };
+            let encoded_size = raw.len();
+            assert!(encoded_size >= crate::protocol::BSPENT_PAYLOAD_MIN_BYTES);
+            assert!(encoded_size <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
+            let permit = match permit_for_task {
+                Some(mut permit) if encoded_size <= permit.bytes() => {
+                    permit.shrink(encoded_size);
+                    permit
+                }
+                Some(permit) => {
+                    drop(permit);
+                    match send_budget.try_acquire(peer_id, encoded_size) {
+                        Some(permit) => permit,
+                        None => {
+                            drop(raw);
+                            return BspentReadStep::NeedBudget {
+                                bytes: encoded_size,
+                            };
+                        }
+                    }
+                }
+                None => match send_budget.try_acquire(peer_id, encoded_size) {
+                    Some(permit) => permit,
+                    None => {
+                        drop(raw);
+                        return BspentReadStep::NeedBudget {
+                            bytes: encoded_size,
+                        };
+                    }
+                },
+            };
+            BspentReadStep::Ready(crate::net::QueuedBspent::new(raw, permit))
+        })
+        .await
+        .expect("bspent read task panicked");
+
+        match step {
+            BspentReadStep::Ready(queued) => {
+                return Some(crate::net_processing::PeerOutbound::BlockSpent(queued));
+            }
+            BspentReadStep::NotFound => {
+                return Some(crate::net_processing::PeerOutbound::NotFound(
+                    crate::protocol::NotFound::block_spent(block_hash),
+                ));
+            }
+            BspentReadStep::NeedBudget { bytes } => {
+                assert!(bytes >= crate::protocol::BSPENT_PAYLOAD_MIN_BYTES);
+                assert!(bytes <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
+                if attempt == BSPENT_BUDGET_RETRIES_MAX {
+                    return Some(crate::net_processing::PeerOutbound::NotFound(
+                        crate::protocol::NotFound::block_spent(block_hash),
+                    ));
+                }
+                let permit = config
+                    .send_budget
+                    .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+                    .await?;
+                held_permit = Some(permit);
+            }
+        }
+    }
+    unreachable!("bounded retry loop always returns")
 }
 
 async fn run_bspent_serve_worker(
@@ -1028,31 +1135,8 @@ async fn run_bspent_serve_worker(
             block_hash,
             _permit: _in_flight_permit,
         } = job;
-        let outbound = match config.chain.block_read_plan(block_hash).await {
-            Ok(Ok(plan)) if plan.info().height > 0 => {
-                let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
-                    .acquire_owned()
-                    .await
-                else {
-                    return;
-                };
-                let encoded = tokio::task::spawn_blocking(move || {
-                    let _slot = read_permit;
-                    read_bspent_outbound_for_peer(plan, block_hash)
-                })
-                .await
-                .expect("bspent read task panicked");
-                match encoded {
-                    Some(raw) => crate::net_processing::PeerOutbound::BlockSpent(raw),
-                    None => crate::net_processing::PeerOutbound::NotFound(
-                        crate::protocol::NotFound::block_spent(block_hash),
-                    ),
-                }
-            }
-            Ok(Ok(_)) | Ok(Err(_)) => crate::net_processing::PeerOutbound::NotFound(
-                crate::protocol::NotFound::block_spent(block_hash),
-            ),
-            Err(_) => return,
+        let Some(outbound) = read_and_budget_bspent(&config, block_hash).await else {
+            return;
         };
         if config
             .peer_tx
@@ -1094,7 +1178,6 @@ impl SwiftSyncRunConfig {
 enum SwiftSyncJobDone {
     Absorb {
         height: std::num::NonZeroUsize,
-        hash: bitcoin_hashes::sha256d::Hash,
         result: Result<
             Result<(), crate::chain::SwiftSyncAbsorbFailure>,
             crate::chain_owner::ChainCallError,
@@ -1111,15 +1194,17 @@ enum SwiftSyncJobDone {
     },
 }
 
+struct ActiveSwiftSyncHints {
+    reader: Option<crate::swiftsync::HintsfileFileReader<std::io::BufReader<std::fs::File>>>,
+    current_hint: Option<(usize, crate::swiftsync::EliasFano)>,
+}
+
 struct SwiftSyncRuntime {
     config: SwiftSyncRunConfig,
     started_at: tokio::time::Instant,
     downloader: crate::swiftsync_download::SwiftSyncDownloader,
-    session_started: bool,
+    active_hints: Option<ActiveSwiftSyncHints>,
     needs_restart: bool,
-    hints_reader: Option<crate::swiftsync::HintsfileFileReader<std::io::BufReader<std::fs::File>>>,
-    current_hint: Option<(usize, crate::swiftsync::EliasFano)>,
-    absorbed_hashes: Vec<bitcoin_hashes::sha256d::Hash>,
     in_flight_job: Option<tokio::task::JoinHandle<SwiftSyncJobDone>>,
     no_capable_peer_since: Option<tokio::time::Instant>,
     next_downloader_wake: Option<tokio::time::Instant>,
@@ -1133,15 +1218,20 @@ impl SwiftSyncRuntime {
             config,
             started_at: now,
             downloader: crate::swiftsync_download::SwiftSyncDownloader::new(stop_height),
-            session_started: false,
+            active_hints: None,
             needs_restart: false,
-            hints_reader: None,
-            current_hint: None,
-            absorbed_hashes: Vec::new(),
             in_flight_job: None,
             no_capable_peer_since: None,
             next_downloader_wake: None,
         }
+    }
+
+    fn is_session_started(&self) -> bool {
+        self.active_hints.is_some()
+    }
+
+    fn absorbed_count(&self) -> usize {
+        self.downloader.next_height() - 1
     }
 
     fn elapsed_ms(&self, now: tokio::time::Instant) -> u64 {
@@ -1155,7 +1245,10 @@ impl SwiftSyncRuntime {
         }
     }
 
-    fn open_hints_reader(&mut self) -> Result<(), String> {
+    fn open_hints_reader(
+        &self,
+    ) -> Result<crate::swiftsync::HintsfileFileReader<std::io::BufReader<std::fs::File>>, String>
+    {
         let file = std::fs::File::open(&self.config.hints_path).map_err(|error| {
             format!(
                 "swiftsync hintsfile {}: {error}",
@@ -1183,20 +1276,39 @@ impl SwiftSyncRuntime {
                 self.config.hints_path.display()
             ));
         }
-        self.hints_reader = Some(reader);
-        self.current_hint = None;
-        Ok(())
+        Ok(reader)
+    }
+
+    fn start_session(
+        &mut self,
+        reader: crate::swiftsync::HintsfileFileReader<std::io::BufReader<std::fs::File>>,
+    ) {
+        assert!(self.active_hints.is_none());
+        self.active_hints = Some(ActiveSwiftSyncHints {
+            reader: Some(reader),
+            current_hint: None,
+        });
+    }
+
+    fn clear_current_hint(&mut self) {
+        if let Some(hints) = self.active_hints.as_mut() {
+            hints.current_hint = None;
+        }
     }
 
     fn hint_for_height(&mut self, height: usize) -> Result<crate::swiftsync::EliasFano, String> {
-        if let Some((cached_height, cached)) = &self.current_hint {
+        let hints = self
+            .active_hints
+            .as_mut()
+            .expect("swiftsync session started before absorbing blocks");
+        if let Some((cached_height, cached)) = &hints.current_hint {
             assert_eq!(*cached_height, height);
             return Ok(cached.clone());
         }
-        let reader = self
-            .hints_reader
+        let reader = hints
+            .reader
             .as_mut()
-            .expect("hints reader opened before absorbing blocks");
+            .expect("hints reader open while absorbing blocks");
         let hint = reader
             .next_block_hints()
             .map_err(|error| {
@@ -1211,12 +1323,14 @@ impl SwiftSyncRuntime {
                     self.config.hints_path.display()
                 )
             })?;
-        self.current_hint = Some((height, hint.clone()));
+        hints.current_hint = Some((height, hint.clone()));
         Ok(hint)
     }
 
     fn finish_hints_eof(&mut self) -> Result<(), String> {
-        if let Some(reader) = self.hints_reader.take() {
+        if let Some(hints) = self.active_hints.as_mut()
+            && let Some(reader) = hints.reader.take()
+        {
             reader.finish_eof().map_err(|error| {
                 format!(
                     "swiftsync hintsfile {}: {error}",
@@ -1812,6 +1926,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     proof_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     bspent_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     proof_send_budget: crate::net::ProofSendBudget,
+    bspent_send_budget: crate::net::ProofSendBudget,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     bridge_watch:
         Option<tokio::sync::watch::Receiver<crate::utreexo_bridge::UtreexoBridgeSnapshot>>,
@@ -1962,6 +2077,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 BSPENT_SERVE_CONCURRENCY_MAX,
             )),
             proof_send_budget: crate::net::ProofSendBudget::new(),
+            bspent_send_budget: crate::net::ProofSendBudget::new(),
             utreexo_bridge: None,
             bridge_watch: None,
             network_dir,
@@ -3622,9 +3738,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let (tx, rx) = tokio::sync::mpsc::channel(BSPENT_IN_FLIGHT_PER_PEER_MAX);
             let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let config = BspentServeWorkerConfig {
+                peer_id,
                 chain: self.chain.clone(),
                 peer_tx: session.meta.tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.bspent_read_slots),
+                send_budget: self.bspent_send_budget.clone(),
             };
             let handle = tokio::spawn(run_bspent_serve_worker(rx, config));
             session.meta.bspent_worker = Some(BspentServeWorker {
@@ -3671,6 +3789,24 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if self.swiftsync.is_none() {
             return Ok(());
         }
+        let header_hash = match crate::protocol::BlockSpent::decode_header(payload) {
+            Ok(hash) => hash,
+            Err(error) => {
+                let run_error =
+                    crate::net::RunError::from(crate::net_processing::PeerError::BlockSpent(error));
+                self.record_run_misbehavior(peer_id, &run_error);
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
+                assert!(!self.connected.contains_key(&peer_id));
+                return self.recover_after_peer_drop(on_log).await;
+            }
+        };
+        let is_expected = self
+            .swiftsync
+            .as_ref()
+            .is_some_and(|s| s.downloader.peer_has_in_flight_spent(peer_id, header_hash));
+        if !is_expected {
+            return Ok(());
+        }
         let reply = match crate::protocol::BlockSpent::from_bytes(payload) {
             Ok(reply) => reply,
             Err(error) => {
@@ -3683,6 +3819,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
         };
         let (block_hash, spent_coins) = reply.into_parts();
+        assert_eq!(block_hash, header_hash);
         if let Some(swiftsync) = self.swiftsync.as_mut() {
             swiftsync
                 .downloader
@@ -3751,8 +3888,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             return Ok(());
         }
 
+        let connected_outbound = self
+            .connected
+            .values()
+            .filter(|s| s.meta.role != crate::peer_manager::PeerRole::Inbound)
+            .count();
+
         if self.is_connect_only
-            && self.connected.len() >= self.connect_only_count
+            && connected_outbound >= self.connect_only_count
             && self.pending_dials.is_empty()
         {
             if connected_capable == 0 {
@@ -3832,11 +3975,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             self.window_positions.clear();
             if let Some(swiftsync) = self.swiftsync.as_mut() {
                 swiftsync.downloader.reset();
-                swiftsync.session_started = false;
+                swiftsync.active_hints = None;
                 swiftsync.needs_restart = false;
-                swiftsync.hints_reader = None;
-                swiftsync.current_hint = None;
-                swiftsync.absorbed_hashes.clear();
                 swiftsync.next_downloader_wake = None;
             }
         }
@@ -3855,19 +3995,23 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             return Ok(false);
         }
 
-        let session_started = self.swiftsync.as_ref().is_some_and(|s| s.session_started);
+        let session_started = self
+            .swiftsync
+            .as_ref()
+            .is_some_and(SwiftSyncRuntime::is_session_started);
         if !session_started {
-            let ingest_config = {
-                let swiftsync = self.swiftsync.as_mut().expect("swiftsync active");
-                if let Err(reason) = swiftsync.open_hints_reader() {
-                    return Err(self.abort_swiftsync_and_fail(reason).await);
-                }
-                swiftsync.config.ingest_config
+            let (reader, ingest_config) = {
+                let swiftsync = self.swiftsync.as_ref().expect("swiftsync active");
+                let reader = match swiftsync.open_hints_reader() {
+                    Ok(reader) => reader,
+                    Err(reason) => return Err(self.abort_swiftsync_and_fail(reason).await),
+                };
+                (reader, swiftsync.config.ingest_config)
             };
             match self.chain.swiftsync_begin(stop_height, ingest_config).await {
                 Ok(Ok(())) => {
                     if let Some(swiftsync) = self.swiftsync.as_mut() {
-                        swiftsync.session_started = true;
+                        swiftsync.start_session(reader);
                     }
                 }
                 Ok(Err(error)) => {
@@ -4046,11 +4190,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     let result = chain
                         .swiftsync_absorb_block(height, hash, raw_block, spent_coins, hint)
                         .await;
-                    SwiftSyncJobDone::Absorb {
-                        height,
-                        hash,
-                        result,
-                    }
+                    SwiftSyncJobDone::Absorb { height, result }
                 });
                 self.swiftsync
                     .as_mut()
@@ -4068,64 +4208,66 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         match done {
-            SwiftSyncJobDone::Absorb {
-                height,
-                hash,
-                result,
-            } => {
+            SwiftSyncJobDone::Absorb { height, result } => {
                 let absorb = result.map_err(|_| chain_closed_stop())?;
+                if self.swiftsync.as_ref().is_some_and(|s| s.needs_restart) {
+                    if let Err(crate::chain::SwiftSyncAbsorbFailure::Fatal(error)) = &absorb
+                        && error.is_storage_error()
+                    {
+                        return Err(self
+                            .abort_swiftsync_and_fail(format!("swiftsync failed: {error}"))
+                            .await);
+                    }
+                    if self.drive_swiftsync(on_log).await? {
+                        self.recover_after_peer_drop(on_log).await?;
+                    }
+                    return Ok(());
+                }
                 match absorb {
                     Ok(()) => {
                         if let Some(swiftsync) = self.swiftsync.as_mut() {
                             swiftsync.downloader.finish_absorb_ok(height);
-                            swiftsync.current_hint = None;
-                            swiftsync.absorbed_hashes.push(hash);
+                            swiftsync.clear_current_hint();
                         }
                         if self.drive_swiftsync(on_log).await? {
                             self.recover_after_peer_drop(on_log).await?;
                         }
                         Ok(())
                     }
-                    Err(failure) => {
-                        if failure.error.is_invalid_block() {
-                            let blamed = self
-                                .swiftsync
-                                .as_mut()
-                                .expect("swiftsync active")
-                                .downloader
-                                .fail_absorb_invalid_block(height, failure.spent_coins);
-                            let run_error = crate::net::RunError::from(
-                                crate::net_processing::PeerError::Block(
-                                    crate::serialize::Error::UnexpectedEnd,
-                                ),
-                            );
-                            self.record_run_misbehavior(blamed, &run_error);
-                            self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
-                            self.recover_after_peer_drop(on_log).await?;
-                            Ok(())
-                        } else if failure.error.is_spent_coin_blame() {
-                            let blamed = self
-                                .swiftsync
-                                .as_mut()
-                                .expect("swiftsync active")
-                                .downloader
-                                .fail_absorb_bad_spent(height, failure.raw_block);
-                            let run_error = crate::net::RunError::from(
-                                crate::net_processing::PeerError::InvalidSpentCoins,
-                            );
-                            self.record_run_misbehavior(blamed, &run_error);
-                            self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
-                            self.recover_after_peer_drop(on_log).await?;
-                            Ok(())
-                        } else {
-                            Err(self
-                                .abort_swiftsync_and_fail(format!(
-                                    "swiftsync failed: {}",
-                                    failure.error
-                                ))
-                                .await)
-                        }
+                    Err(crate::chain::SwiftSyncAbsorbFailure::BlockPeer { spent_coins }) => {
+                        let blamed = self
+                            .swiftsync
+                            .as_mut()
+                            .expect("swiftsync active")
+                            .downloader
+                            .fail_absorb_invalid_block(height, spent_coins);
+                        let run_error =
+                            crate::net::RunError::from(crate::net_processing::PeerError::Block(
+                                crate::serialize::Error::UnexpectedEnd,
+                            ));
+                        self.record_run_misbehavior(blamed, &run_error);
+                        self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
+                        self.recover_after_peer_drop(on_log).await?;
+                        Ok(())
                     }
+                    Err(crate::chain::SwiftSyncAbsorbFailure::SpentPeer { raw_block }) => {
+                        let blamed = self
+                            .swiftsync
+                            .as_mut()
+                            .expect("swiftsync active")
+                            .downloader
+                            .fail_absorb_bad_spent(height, raw_block);
+                        let run_error = crate::net::RunError::from(
+                            crate::net_processing::PeerError::InvalidSpentCoins,
+                        );
+                        self.record_run_misbehavior(blamed, &run_error);
+                        self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
+                        self.recover_after_peer_drop(on_log).await?;
+                        Ok(())
+                    }
+                    Err(crate::chain::SwiftSyncAbsorbFailure::Fatal(error)) => Err(self
+                        .abort_swiftsync_and_fail(format!("swiftsync failed: {error}"))
+                        .await),
                 }
             }
             SwiftSyncJobDone::Finish { result } => {
@@ -4152,6 +4294,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         Ok(())
                     }
                     Err(error) => {
+                        if self.swiftsync.as_ref().is_some_and(|s| s.needs_restart)
+                            && !error.is_storage_error()
+                        {
+                            if self.drive_swiftsync(on_log).await? {
+                                self.recover_after_peer_drop(on_log).await?;
+                            }
+                            return Ok(());
+                        }
                         self.swiftsync = None;
                         Err(RunStop::Fatal(format!("swiftsync failed: {error}")))
                     }
@@ -6804,11 +6954,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.synced_connected_height = connected_height;
         self.window_positions
             .retain(|&height, _| height <= fork_height);
-        if let Some(swiftsync) = self.swiftsync.as_mut()
-            && swiftsync.session_started
-            && fork_height < swiftsync.absorbed_hashes.len()
-        {
-            swiftsync.needs_restart = true;
+        if let Some(swiftsync) = self.swiftsync.as_mut() {
+            let invalidated_progress = swiftsync.downloader.reorg(fork_height);
+            if (swiftsync.is_session_started() && fork_height < swiftsync.absorbed_count())
+                || invalidated_progress
+            {
+                swiftsync.needs_restart = true;
+            }
         }
         Reorg {
             fork_height,
@@ -6927,7 +7079,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     ) -> Result<(), RunStop> {
         self.finish_single_in_flight_connect(on_log).await?;
         self.finish_compaction(on_log).await?;
-        if self.in_flight_connect.is_some() {
+        if self.in_flight_connect.is_some() || self.swiftsync.is_some() {
             submission.reply(Err(crate::submission::Reject::Inconclusive));
             return Ok(());
         }
@@ -24048,9 +24200,10 @@ mod tests {
                 .unwrap()
             {
                 crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::BlockSpent(
-                    raw,
+                    queued,
                 )) => {
-                    let decoded = crate::protocol::BlockSpent::from_bytes(&raw).unwrap();
+                    let decoded =
+                        crate::protocol::BlockSpent::from_bytes(queued.payload()).unwrap();
                     let (hash, coins) = decoded.into_parts();
                     assert_eq!(hash, unpruned_hash);
                     assert!(coins.is_empty());
