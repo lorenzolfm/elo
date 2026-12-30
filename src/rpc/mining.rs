@@ -278,9 +278,13 @@ impl super::Server {
     pub(super) async fn get_block_template_in_batch(
         &self,
         params: super::Params,
-    ) -> Result<crate::json::Value, super::RpcError> {
+        target: super::ReplyTarget,
+    ) -> Result<super::DispatchReply, super::DispatchError> {
         match parse_template_request(params)? {
-            TemplateRequest::Proposal { data } => self.check_proposal(data).await,
+            TemplateRequest::Proposal { data } => {
+                let value = self.check_proposal(data).await?;
+                super::encode_reply(&value, target)
+            }
             TemplateRequest::Template {
                 has_segwit_rule,
                 longpoll,
@@ -289,11 +293,11 @@ impl super::Server {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_REQUEST,
                         "getblocktemplate with longpollid is not available in a batch",
-                    ));
+                    )
+                    .into());
                 }
                 self.check_template_readiness(has_segwit_rule)?;
-                let (base, selection) = self.fetch_block_template().await?;
-                super::run_blocking(move || format_block_template(base, selection)).await
+                self.encode_block_template(target).await
             }
         }
     }
@@ -410,9 +414,12 @@ impl super::Server {
             .map_err(|error| template_assembly_error(&error))?;
 
         let tx_count = selection.transactions.len();
+        assert!(tx_count < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+        assert!(selection.total_weight <= crate::mempool::BLOCK_TEMPLATE_WEIGHT_MAX);
         let assembled_weight = selection
             .total_weight
-            .saturating_add(crate::mempool::BLOCK_RESERVED_WEIGHT);
+            .checked_add(crate::mempool::BLOCK_RESERVED_WEIGHT)
+            .expect("template weight plus reserved weight fits in usize");
         assert!(assembled_weight <= crate::transaction::BLOCK_WEIGHT_MAX);
         *self
             .last_template
@@ -430,12 +437,18 @@ impl super::Server {
         target: super::ReplyTarget,
     ) -> Result<super::DispatchReply, super::DispatchError> {
         let (base, selection) = self.fetch_block_template().await?;
-        if matches!(target, super::ReplyTarget::Omit) {
+        let super::ReplyTarget::Encode {
+            envelope,
+            bytes_max,
+        } = target
+        else {
             return Ok(super::DispatchReply::Omitted);
-        }
+        };
         super::run_blocking(move || {
             let value = format_block_template(base, selection);
-            super::encode_reply(&value, target)
+            Ok(super::DispatchReply::Encoded(
+                envelope.encode_value(&value, bytes_max)?,
+            ))
         })
         .await?
     }
@@ -657,6 +670,10 @@ fn format_block_template(
     base: crate::chain::MiningBase,
     selection: crate::mempool::TemplateSelection,
 ) -> crate::json::Value {
+    assert!(base.time >= base.time_min);
+    assert!(selection.transactions.len() < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+    assert!(selection.total_weight <= crate::mempool::BLOCK_TEMPLATE_WEIGHT_MAX);
+
     let network = base.network;
     let height = base.height.get();
     let subsidy = crate::utxo::block_subsidy(network, base.height);
@@ -666,7 +683,7 @@ fn format_block_template(
     let target = crate::pow::target_bytes(base.bits, network)
         .expect("mining base bits produce a valid target");
 
-    let mut rules = Vec::new();
+    let mut rules = Vec::with_capacity(3);
     if height >= network.csv_height().get() {
         rules.push(crate::json::Value::String(String::from("csv")));
     }
@@ -686,40 +703,45 @@ fn format_block_template(
         hex_lower(&script)
     });
 
-    let transactions: Vec<crate::json::Value> = selection
-        .transactions
-        .iter()
-        .map(|tx| {
-            let depends = tx
-                .depends
-                .iter()
-                .map(|&index| crate::json::Value::unsigned(super::usize_to_u64(index)))
-                .collect();
-            super::object([
-                ("data", crate::json::Value::String(hex_lower(&tx.raw))),
-                (
-                    "txid",
-                    crate::json::Value::String(crate::chain::hash_display(tx.txid).to_string()),
-                ),
-                (
-                    "hash",
-                    crate::json::Value::String(crate::chain::hash_display(tx.wtxid).to_string()),
-                ),
-                ("depends", crate::json::Value::Array(depends)),
-                ("fee", crate::json::Value::integer(tx.fee_sats)),
-                (
-                    "sigops",
-                    crate::json::Value::unsigned(super::usize_to_u64(tx.sigops_cost)),
-                ),
-                (
-                    "weight",
-                    crate::json::Value::unsigned(super::usize_to_u64(tx.weight)),
-                ),
-            ])
-        })
-        .collect();
+    let mut transactions = Vec::with_capacity(selection.transactions.len());
+    for (pos, tx) in selection.transactions.iter().enumerate() {
+        assert!(!tx.raw.is_empty());
+        assert!(tx.fee_sats >= 0);
+        assert!(tx.sigops_cost <= crate::mempool::BLOCK_TEMPLATE_SIGOPS_MAX);
+        assert!(tx.weight > 0);
+        assert!(tx.weight <= crate::mempool::BLOCK_TEMPLATE_WEIGHT_MAX);
+        assert!(tx.depends.len() <= pos);
+        let mut depends = Vec::with_capacity(tx.depends.len());
+        for &index in &tx.depends {
+            assert!((1..=pos).contains(&index));
+            depends.push(crate::json::Value::unsigned(super::usize_to_u64(index)));
+        }
+        transactions.push(super::object([
+            ("data", crate::json::Value::String(hex_lower(&tx.raw))),
+            (
+                "txid",
+                crate::json::Value::String(crate::chain::hash_display(tx.txid).to_string()),
+            ),
+            (
+                "hash",
+                crate::json::Value::String(crate::chain::hash_display(tx.wtxid).to_string()),
+            ),
+            ("depends", crate::json::Value::Array(depends)),
+            ("fee", crate::json::Value::integer(tx.fee_sats)),
+            (
+                "sigops",
+                crate::json::Value::unsigned(super::usize_to_u64(tx.sigops_cost)),
+            ),
+            (
+                "weight",
+                crate::json::Value::unsigned(super::usize_to_u64(tx.weight)),
+            ),
+        ]));
+    }
+    assert_eq!(transactions.len(), selection.transactions.len());
 
     let prev_hash_hex = crate::chain::hash_display(base.prev_hash).to_string();
+    assert_eq!(prev_hash_hex.len(), LONGPOLLID_HASH_HEX_BYTES);
     let longpollid = format!("{prev_hash_hex}{}", selection.updates);
     assert!(longpollid.is_ascii());
     assert!((LONGPOLLID_LENGTH_MIN..=LONGPOLLID_LENGTH_MAX).contains(&longpollid.len()));
@@ -1763,7 +1785,79 @@ mod tests {
         };
         assert_eq!(items.len(), 1);
         assert!(!has_field(&items[0], "error"), "{:?}", items[0]);
-        assert_eq!(field(&items[0], "result").to_json(), singleton.to_json());
+        let batch_result = field(&items[0], "result");
+        let singleton_curtime = field(&singleton, "curtime").as_i64().unwrap();
+        let batch_curtime = field(batch_result, "curtime").as_i64().unwrap();
+        let mintime = field(&singleton, "mintime").as_i64().unwrap();
+        assert!(singleton_curtime >= mintime);
+        assert!(batch_curtime >= singleton_curtime);
+        let crate::json::Value::Object(singleton_fields) = &singleton else {
+            panic!("expected singleton template object");
+        };
+        let crate::json::Value::Object(batch_fields) = batch_result else {
+            panic!("expected batch template object");
+        };
+        assert_eq!(batch_fields.len(), singleton_fields.len());
+        for ((batch_key, batch_value), (singleton_key, singleton_value)) in
+            batch_fields.iter().zip(singleton_fields.iter())
+        {
+            assert_eq!(batch_key, singleton_key);
+            if batch_key != "curtime" {
+                assert_eq!(batch_value.to_json(), singleton_value.to_json());
+            }
+        }
+    }
+
+    #[test]
+    fn getblocktemplate_batch_notification_and_size_limit() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("gbt-batch-notify-limit")).unwrap();
+
+        let mining_before = rpc_result(&server, "getmininginfo", "[]");
+        assert!(!has_field(&mining_before, "currentblockweight"));
+        assert!(!has_field(&mining_before, "currentblocktx"));
+
+        let notify_batch =
+            r#"[{"jsonrpc":"2.0","method":"getblocktemplate","params":[{"rules":["segwit"]}]}]"#;
+        let response = post(&server, Some(&basic_auth(&server)), notify_batch);
+        assert!(matches!(response, crate::http::Response::NoContent));
+
+        let mining_after = rpc_result(&server, "getmininginfo", "[]");
+        assert_eq!(
+            field(&mining_after, "currentblockweight").as_i64(),
+            Some(i64::try_from(crate::mempool::BLOCK_RESERVED_WEIGHT).unwrap())
+        );
+        assert_eq!(field(&mining_after, "currentblocktx").as_i64(), Some(0));
+
+        let mut raw_batch = crate::json::parse(
+            br#"[{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}]"#,
+        )
+        .unwrap();
+        let crate::json::Value::Array(items) = &mut raw_batch else {
+            panic!("expected JSON array");
+        };
+        let items = std::mem::take(items);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let limited = runtime.block_on(server.handle_batch_with_limit(items, 128));
+        let crate::http::Response::JsonError { status, body } = limited else {
+            panic!("expected batch size limit error, got {limited:?}");
+        };
+        assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+        let parsed = crate::json::parse(body.as_bytes()).unwrap();
+        let error = field(&parsed, "error");
+        assert_eq!(
+            field(error, "code").as_i64(),
+            Some(super::super::RPC_INVALID_REQUEST)
+        );
+        assert_eq!(
+            field(error, "message").as_str(),
+            Some("Batch response too large (maximum 128 bytes)")
+        );
     }
 
     #[test]
