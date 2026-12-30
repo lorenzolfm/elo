@@ -5867,6 +5867,7 @@ fn metrics_bind_failure_precedes_migration_and_preserves_anchors() {
     assert_eq!(std::fs::read(&anchors).unwrap(), saved);
     let superblock = std::fs::read(regtest_dir.join("superblock")).unwrap();
     assert_eq!(u32::from_le_bytes(superblock[4..8].try_into().unwrap()), 3);
+    assert!(!regtest_dir.join("utxo_grid").exists());
 
     let mut retry = Elo::start_with(&[
         "--datadir",
@@ -5880,6 +5881,7 @@ fn metrics_bind_failure_precedes_migration_and_preserves_anchors() {
         "regtest",
     ]);
     retry.event("metrics", SYNC_TIMEOUT);
+    retry.event("ready", END_TIMEOUT);
     assert_eq!(
         retry.events("migrate").last().unwrap(),
         "level=info event=migrate phase=done from=3 to=7 headers=105 blocks=105"
@@ -5914,8 +5916,9 @@ fn signal_during_anchor_loading_stops_before_metrics_event() {
         "regtest",
     ]);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let anchors_writer = anchors.clone();
     let writer = std::thread::spawn(move || {
-        let pipe = std::fs::OpenOptions::new().write(true).open(anchors);
+        let pipe = std::fs::OpenOptions::new().write(true).open(anchors_writer);
         sender.send(pipe).unwrap();
     });
     let pipe = receiver
@@ -5937,6 +5940,7 @@ fn signal_during_anchor_loading_stops_before_metrics_event() {
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(elo.events("metrics").is_empty());
     assert!(elo.events("ready").is_empty());
+    assert!(anchors.try_exists().unwrap());
 }
 
 #[test]
