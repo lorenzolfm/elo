@@ -158,6 +158,31 @@ const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
     "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
 );
 
+const UTREEXO_BRIDGE_ENABLED: Definition = Definition::gauge(
+    "elo_utreexo_bridge_enabled",
+    "Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.",
+);
+
+const UTREEXO_BRIDGE_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_height",
+    "The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis.",
+);
+
+const UTREEXO_BRIDGE_BLOCKS_PER_SECOND: Definition = Definition::gauge(
+    "elo_utreexo_bridge_blocks_per_second",
+    "The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle.",
+);
+
+const UTREEXO_BRIDGE_GRID_BLOCKS: Definition = Definition::gauge(
+    "elo_utreexo_bridge_grid_blocks",
+    "The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled.",
+);
+
+const UTREEXO_BRIDGE_LEAVES: Definition = Definition::gauge(
+    "elo_utreexo_bridge_leaves",
+    "Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.",
+);
+
 const STORAGE_SIZE_BYTES: Definition = Definition::gauge(
     "elo_storage_size_bytes",
     "The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.",
@@ -320,6 +345,7 @@ pub struct Metrics {
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
+    utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     blocks_disconnected: std::cell::Cell<u64>,
     header_reorgs: std::cell::Cell<u64>,
     block_reorgs: std::cell::Cell<u64>,
@@ -490,6 +516,7 @@ impl Metrics {
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
+            utreexo_bridge: None,
             blocks_disconnected: std::cell::Cell::new(0),
             header_reorgs: std::cell::Cell::new(0),
             block_reorgs: std::cell::Cell::new(0),
@@ -526,6 +553,15 @@ impl Metrics {
             electrum_failures: [const { std::cell::Cell::new(0) };
                 crate::electrum::Failure::ALL.len()],
         }
+    }
+
+    #[must_use]
+    pub fn with_utreexo_bridge(
+        mut self,
+        handle: crate::utreexo_bridge::UtreexoBridgeHandle,
+    ) -> Self {
+        self.utreexo_bridge = Some(handle);
+        self
     }
 
     pub(crate) fn synced(&self) {
@@ -905,6 +941,28 @@ impl Metrics {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
         }
+        let (bridge_enabled, bridge_height, bridge_bps, bridge_grid_blocks, bridge_leaves) =
+            match &self.utreexo_bridge {
+                Some(bridge) => {
+                    let s = bridge.snapshot();
+                    (
+                        1u8,
+                        s.height,
+                        s.blocks_per_sec,
+                        s.grid_blocks_used,
+                        s.num_leaves,
+                    )
+                }
+                None => (0u8, 0u32, 0.0f64, 0u64, 0u64),
+            };
+        text.family(UTREEXO_BRIDGE_ENABLED).sample(bridge_enabled);
+        text.family(UTREEXO_BRIDGE_HEIGHT)
+            .sample(u64::from(bridge_height));
+        text.family(UTREEXO_BRIDGE_BLOCKS_PER_SECOND)
+            .sample(FixedRate(bridge_bps));
+        text.family(UTREEXO_BRIDGE_GRID_BLOCKS)
+            .sample(bridge_grid_blocks);
+        text.family(UTREEXO_BRIDGE_LEAVES).sample(bridge_leaves);
         text.family(STORAGE_SIZE_BYTES)
             .sample(snapshot.size_on_disk());
         text.family(PRUNE_HEIGHT)
@@ -1182,6 +1240,23 @@ impl Value for crate::pow::Decimal {
     const LENGTH_MAX: usize = crate::pow::Decimal::LENGTH_MAX;
 }
 
+struct FixedRate(f64);
+
+impl std::fmt::Display for FixedRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let clamped = if self.0.is_finite() && self.0 > 0.0 {
+            self.0.min(1_000_000_000.0)
+        } else {
+            0.0
+        };
+        write!(f, "{clamped:.3}")
+    }
+}
+
+impl Value for FixedRate {
+    const LENGTH_MAX: usize = 14;
+}
+
 struct Text {
     text: String,
     growth: usize,
@@ -1399,6 +1474,21 @@ elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
 elo_index_lag_blocks{name=\"electrum\"} 0
+# HELP elo_utreexo_bridge_enabled Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.
+# TYPE elo_utreexo_bridge_enabled gauge
+elo_utreexo_bridge_enabled 0
+# HELP elo_utreexo_bridge_height The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis.
+# TYPE elo_utreexo_bridge_height gauge
+elo_utreexo_bridge_height 0
+# HELP elo_utreexo_bridge_blocks_per_second The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle.
+# TYPE elo_utreexo_bridge_blocks_per_second gauge
+elo_utreexo_bridge_blocks_per_second 0.000
+# HELP elo_utreexo_bridge_grid_blocks The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled.
+# TYPE elo_utreexo_bridge_grid_blocks gauge
+elo_utreexo_bridge_grid_blocks 0
+# HELP elo_utreexo_bridge_leaves Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.
+# TYPE elo_utreexo_bridge_leaves gauge
+elo_utreexo_bridge_leaves 0
 # HELP elo_storage_size_bytes The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.
 # TYPE elo_storage_size_bytes gauge
 elo_storage_size_bytes 0

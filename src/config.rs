@@ -295,6 +295,7 @@ pub struct Section {
     pub blockfilterindex: Option<Spanned<bool>>,
     pub txindex: Option<Spanned<bool>>,
     pub electrumindex: Option<Spanned<bool>>,
+    pub utreexobridge: Option<Spanned<bool>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
     pub prune: Option<Spanned<crate::storage::PruneMode>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
@@ -1235,6 +1236,7 @@ impl Config {
             blockfilterindex: specific.blockfilterindex.or(self.global.blockfilterindex),
             txindex: specific.txindex.or(self.global.txindex),
             electrumindex: specific.electrumindex.or(self.global.electrumindex),
+            utreexobridge: specific.utreexobridge.or(self.global.utreexobridge),
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
             prune: specific.prune.or(self.global.prune),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
@@ -1954,6 +1956,10 @@ fn apply_key(
             let flag = expect_bool("electrumindex", value)?;
             set_once(&mut section.electrumindex, "electrumindex", flag, line)
         }
+        "utreexobridge" => {
+            let flag = expect_bool("utreexobridge", value)?;
+            set_once(&mut section.utreexobridge, "utreexobridge", flag, line)
+        }
         "nursery-bytes" => {
             let bytes = expect_bytes("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", bytes, line)
@@ -2246,6 +2252,7 @@ pub(crate) mod fuzz {
             blockfilterindex,
             txindex,
             electrumindex,
+            utreexobridge,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2302,6 +2309,9 @@ pub(crate) mod fuzz {
         }
         if let Some(electrumindex) = electrumindex {
             assert!(electrumindex.line.get() <= line_count);
+        }
+        if let Some(utreexobridge) = utreexobridge {
+            assert!(utreexobridge.line.get() <= line_count);
         }
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
@@ -2423,6 +2433,7 @@ pub(crate) mod fuzz {
             blockfilterindex,
             txindex,
             electrumindex,
+            utreexobridge,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2458,6 +2469,7 @@ pub(crate) mod fuzz {
         assert_eq!(value(blockfilterindex), value(&right.blockfilterindex));
         assert_eq!(value(txindex), value(&right.txindex));
         assert_eq!(value(electrumindex), value(&right.electrumindex));
+        assert_eq!(value(utreexobridge), value(&right.utreexobridge));
         assert_eq!(value(nursery_bytes), value(&right.nursery_bytes));
         assert_eq!(value(prune), value(&right.prune));
         assert_eq!(value(mempool_bytes), value(&right.mempool_bytes));
@@ -2633,6 +2645,7 @@ pub(crate) mod fuzz {
             blockfilterindex,
             txindex,
             electrumindex,
+            utreexobridge,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2712,6 +2725,13 @@ pub(crate) mod fuzz {
                 "electrumindex = true\n"
             } else {
                 "electrumindex = false\n"
+            });
+        }
+        if let Some(utreexobridge) = *utreexobridge {
+            out.push_str(if utreexobridge.value {
+                "utreexobridge = true\n"
+            } else {
+                "utreexobridge = false\n"
             });
         }
         if let Some(nursery_bytes) = nursery_bytes {
@@ -5446,5 +5466,20 @@ rpc-whitelist = ['alice:uptime']
             bind_overrides_global_false.for_network(crate::chainparams::Network::Mainnet);
         assert_eq!(main_off.listen.map(|s| s.value), Some(false));
         assert_eq!(main_off.bind, None);
+    }
+
+    #[test]
+    fn utreexobridge_parses_in_top_level_and_network_sections() {
+        let parsed = parse("utreexobridge = true\n[regtest]\nutreexobridge = false\n").unwrap();
+        let main_merged = parsed.for_network(crate::chainparams::Network::Mainnet);
+        let regtest_merged = parsed.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(
+            main_merged.utreexobridge.map(|value| value.value),
+            Some(true)
+        );
+        assert_eq!(
+            regtest_merged.utreexobridge.map(|value| value.value),
+            Some(false)
+        );
     }
 }

@@ -46,6 +46,7 @@ impl Drop for TempDir {
 struct Elo {
     process: std::process::Child,
     address: std::net::SocketAddr,
+    metrics: Option<std::net::SocketAddr>,
     cookie: std::path::PathBuf,
     log: std::sync::mpsc::Receiver<Vec<String>>,
 }
@@ -70,12 +71,16 @@ impl Elo {
             .unwrap();
         let stdout = std::io::BufReader::new(process.stdout.take().unwrap());
         let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let (metrics_tx, metrics_rx) = std::sync::mpsc::channel();
         let (log_tx, log) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut lines = Vec::new();
             for line in stdout.lines().map_while(Result::ok) {
                 if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
                     let _ = address_tx.send(String::from(rest.split(' ').next().unwrap()));
+                }
+                if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+                    let _ = metrics_tx.send(String::from(rest.split(' ').next().unwrap()));
                 }
                 lines.push(line);
             }
@@ -84,6 +89,7 @@ impl Elo {
         Elo {
             process,
             address: address_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+            metrics: Some(metrics_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap()),
             cookie: datadir.0.join("regtest").join(".cookie"),
             log,
         }
@@ -1168,6 +1174,7 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
     let elo = Elo {
         process,
         address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+        metrics: None,
         cookie: datadir.0.join("regtest").join(".cookie"),
         log,
     };
@@ -1619,6 +1626,7 @@ fn electrum_broadcast_package_accepts_1p1c_cpfp() {
     let elo = Elo {
         process,
         address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+        metrics: None,
         cookie: datadir.0.join("regtest").join(".cookie"),
         log,
     };
@@ -1701,4 +1709,130 @@ fn electrum_broadcast_package_accepts_1p1c_cpfp() {
     drop(reader);
     drop(writer);
     elo.stop();
+}
+
+#[test]
+fn utreexobridge_off_creates_no_file_and_on_survives_reorg_restart_and_sigkill() {
+    let datadir = TempDir::new("utreexobridge");
+    let utreexo_grid_path = datadir.0.join("regtest").join("utreexo_grid");
+
+    let elo_off = Elo::start(&datadir, &[]);
+    assert!(!utreexo_grid_path.exists());
+    let off_roots = elo_off.call("getutreexoroots", "[]");
+    assert!(off_roots.contains("\"code\":-1"), "{off_roots}");
+
+    let hashes = elo_off.generate(120, ADDRESSES[0].0);
+    let block_hexes: Vec<String> = hashes.iter().map(|h| elo_off.block_hex(h)).collect();
+    assert!(!utreexo_grid_path.exists());
+    elo_off.stop();
+    assert!(!utreexo_grid_path.exists());
+
+    let mut elo_kill = Elo::start(&datadir, &["--utreexobridge"]);
+    let kill_deadline = std::time::Instant::now() + TIMEOUT;
+    while !utreexo_grid_path.exists() {
+        assert!(std::time::Instant::now() < kill_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    elo_kill.process.kill().unwrap();
+    let _ = elo_kill.process.wait();
+
+    let elo_on = Elo::start(&datadir, &["--utreexobridge"]);
+    let wait_for_bridge_height = |node: &Elo, target: u32| -> String {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let reply = node.result("getutreexoroots", "[]");
+            if reply.contains(&format!("\"height\":{target},")) {
+                return reply;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bridge did not reach height {target}; last reply: {reply}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let roots_120 = wait_for_bridge_height(&elo_on, 120);
+    assert!(
+        roots_120.contains(&format!("\"blockhash\":\"{}\"", hashes[119])),
+        "{roots_120}"
+    );
+    assert!(roots_120.contains("\"num_leaves\":120"), "{roots_120}");
+
+    let hist_100 = elo_on.result("getutreexoroots", "[100]");
+    assert!(
+        hist_100.contains("\"height\":100")
+            && hist_100.contains(&format!("\"blockhash\":\"{}\"", hashes[99]))
+            && hist_100.contains("\"num_leaves\":100"),
+        "{hist_100}"
+    );
+
+    let above_tip = elo_on.call("getutreexoroots", "[121]");
+    assert!(above_tip.contains("\"code\":-8"), "{above_tip}");
+
+    let fork_datadir = TempDir::new("utreexobridge-fork");
+    let fork_node = Elo::start(&fork_datadir, &[]);
+    for hex in &block_hexes[..118] {
+        assert!(
+            fork_node
+                .result("submitblock", &format!(r#"["{hex}"]"#))
+                .contains("\"result\":null")
+        );
+    }
+    let fork_new_hashes = fork_node.generate(3, ADDRESSES[1].0);
+    let fork_new_hexes: Vec<String> = fork_new_hashes
+        .iter()
+        .map(|h| fork_node.block_hex(h))
+        .collect();
+    fork_node.stop();
+
+    for hex in &fork_new_hexes {
+        let _ = elo_on.result("submitblock", &format!(r#"["{hex}"]"#));
+    }
+    let reorged_roots = wait_for_bridge_height(&elo_on, 121);
+    assert!(
+        reorged_roots.contains(&format!("\"blockhash\":\"{}\"", fork_new_hashes[2])),
+        "{reorged_roots}"
+    );
+
+    let mut metrics_stream = std::net::TcpStream::connect(elo_on.metrics.unwrap()).unwrap();
+    metrics_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    use std::io::{Read, Write};
+    metrics_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut metrics_body = String::new();
+    metrics_stream.read_to_string(&mut metrics_body).unwrap();
+    assert!(
+        metrics_body.contains("elo_utreexo_bridge_enabled 1\n")
+            && metrics_body.contains("elo_utreexo_bridge_height 121\n")
+            && metrics_body.contains("elo_utreexo_bridge_leaves 121\n")
+            && metrics_body.contains("elo_utreexo_bridge_blocks_per_second ")
+            && metrics_body.contains("elo_utreexo_bridge_grid_blocks "),
+        "{metrics_body}"
+    );
+
+    let log = elo_on.stop();
+    assert!(
+        log.iter().any(|line| {
+            line.contains("event=utreexo_bridge ")
+                && line.contains("height=121")
+                && line.contains("blocks_per_sec=")
+                && line.contains("grid_blocks=")
+        }),
+        "{log:?}"
+    );
+
+    let fresh_datadir = TempDir::new("utreexobridge-fresh");
+    let fresh = Elo::start(&fresh_datadir, &["--utreexobridge"]);
+    for hex in block_hexes[..118].iter().chain(&fork_new_hexes) {
+        assert!(
+            fresh
+                .result("submitblock", &format!(r#"["{hex}"]"#))
+                .contains("\"result\":null")
+        );
+    }
+    let fresh_roots = wait_for_bridge_height(&fresh, 121);
+    assert_eq!(reorged_roots, fresh_roots);
+    fresh.stop();
 }

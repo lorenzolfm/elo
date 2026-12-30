@@ -393,6 +393,19 @@ enum ChainCommand {
             Result<Option<crate::index::PlannedBatch>, crate::index::IndexError>,
         >,
     },
+    CheckUtreexoBridgeStartup {
+        tip_height: u32,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::utreexo_bridge::UtreexoBridgeError>>,
+    },
+    PlanUtreexoBridgeBatch {
+        request: crate::utreexo_bridge::BridgePlanRequest,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                Option<crate::utreexo_bridge::PlannedBridgeBatch>,
+                crate::utreexo_bridge::UtreexoBridgeError,
+            >,
+        >,
+    },
     PublishSnapshot {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -591,6 +604,8 @@ impl ChainCommand {
             | ChainCommand::TxIndexReadEpoch { .. }
             | ChainCommand::OpenIndexes { .. }
             | ChainCommand::PlanIndexBatch { .. }
+            | ChainCommand::CheckUtreexoBridgeStartup { .. }
+            | ChainCommand::PlanUtreexoBridgeBatch { .. }
             | ChainCommand::PublishSnapshot { .. }
             | ChainCommand::AttachZmq { .. }
             | ChainCommand::NodeNewSyncing { .. }
@@ -718,6 +733,7 @@ async fn spawn_index_read<T: Send + 'static>(
 pub struct ChainHandle {
     pub(crate) peers: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) utreexo_bridge: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) utxo_scans: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
@@ -833,6 +849,7 @@ impl ChainOwner {
             prune_events,
             peers: Default::default(),
             indexes: Default::default(),
+            utreexo_bridge: Default::default(),
             utxo_scans: Default::default(),
         };
         (Self { tx, join }, handle)
@@ -1924,6 +1941,22 @@ impl ChainHandle {
         request: crate::index::IndexPlanRequest,
     ) -> Result<crate::index::IndexPlanReply, ChainCallError> {
         self.start_call(|reply| ChainCommand::PlanIndexBatch { request, reply })
+            .await
+    }
+
+    pub(crate) async fn check_utreexo_bridge_startup(
+        &self,
+        tip_height: u32,
+    ) -> Result<Result<(), crate::utreexo_bridge::UtreexoBridgeError>, ChainCallError> {
+        self.call(|reply| ChainCommand::CheckUtreexoBridgeStartup { tip_height, reply })
+            .await
+    }
+
+    pub(crate) async fn start_plan_utreexo_bridge_batch(
+        &self,
+        request: crate::utreexo_bridge::BridgePlanRequest,
+    ) -> Result<crate::utreexo_bridge::BridgePlanReply, ChainCallError> {
+        self.start_call(|reply| ChainCommand::PlanUtreexoBridgeBatch { request, reply })
             .await
     }
 
@@ -3172,6 +3205,15 @@ impl Owner {
                     request.consumers(),
                     request.batch_max(),
                 );
+                let _ = reply.send(result);
+            }
+            ChainCommand::CheckUtreexoBridgeStartup { tip_height, reply } => {
+                let result =
+                    crate::utreexo_bridge::check_bridge_startup_on_inner(inner, tip_height);
+                let _ = reply.send(result);
+            }
+            ChainCommand::PlanUtreexoBridgeBatch { request, reply } => {
+                let result = crate::utreexo_bridge::prepare_bridge_batch_on_inner(inner, request);
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {

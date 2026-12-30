@@ -227,6 +227,26 @@ pub enum Event<'a> {
         name: &'static str,
         height: usize,
     },
+    UtreexoBridge {
+        height: u32,
+        blocks_per_sec: f64,
+        grid_blocks: u64,
+    },
+    UtreexoRebuild {
+        height: u32,
+        undo_bound: usize,
+        reason: &'static str,
+    },
+    UtreexoCheckpoint {
+        height: u32,
+        hash: bitcoin_hashes::sha256d::Hash,
+        leaves: u64,
+        matched: bool,
+    },
+    UtreexoStopped {
+        height: u32,
+        reason: &'a dyn std::fmt::Display,
+    },
     Prune(crate::chain::PruneEvent),
     MempoolWipe {
         evicted: u64,
@@ -334,6 +354,10 @@ impl Event<'_> {
             Event::ElectrumSaturated { .. } => "electrum_saturated",
             Event::P2pListen { .. } => "p2p_listen",
             Event::Index { .. } => "index",
+            Event::UtreexoBridge { .. } => "utreexo_bridge",
+            Event::UtreexoRebuild { .. } => "utreexo_rebuild",
+            Event::UtreexoCheckpoint { .. } => "utreexo_checkpoint",
+            Event::UtreexoStopped { .. } => "utreexo_stopped",
             Event::Prune(_) => "prune",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -367,6 +391,8 @@ impl Event<'_> {
             | Event::Electrum { .. }
             | Event::P2pListen { .. }
             | Event::Index { .. }
+            | Event::UtreexoBridge { .. }
+            | Event::UtreexoCheckpoint { .. }
             | Event::Prune(_)
             | Event::MempoolReload(_)
             | Event::FeeEstimatesReload(_)
@@ -391,7 +417,9 @@ impl Event<'_> {
             | Event::MempoolSave { .. }
             | Event::RelayLag { .. }
             | Event::PeerCache(_)
-            | Event::End { .. } => Level::Warn,
+            | Event::End { .. }
+            | Event::UtreexoRebuild { .. } => Level::Warn,
+            Event::UtreexoStopped { .. } => Level::Error,
             #[cfg(test)]
             Event::ProofFailed { .. } => Level::Warn,
         }
@@ -646,6 +674,39 @@ impl Event<'_> {
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
+            }
+            Event::UtreexoBridge {
+                height,
+                blocks_per_sec,
+                grid_blocks,
+            } => {
+                line.field("height", height);
+                line.field("blocks_per_sec", format_args!("{blocks_per_sec:.1}"));
+                line.field("grid_blocks", grid_blocks);
+            }
+            Event::UtreexoRebuild {
+                height,
+                undo_bound,
+                reason,
+            } => {
+                line.field("height", height);
+                line.field("undo_bound", undo_bound);
+                line.field("reason", reason);
+            }
+            Event::UtreexoCheckpoint {
+                height,
+                hash,
+                leaves,
+                matched,
+            } => {
+                line.field("result", if matched { "match" } else { "mismatch" });
+                line.field("height", height);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("leaves", leaves);
+            }
+            Event::UtreexoStopped { height, reason } => {
+                line.field("height", height);
+                line.field("reason", reason);
             }
             Event::Prune(event) => {
                 line.field("mode", event.mode.name());
