@@ -3014,7 +3014,9 @@ impl Server {
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
             RpcMethod::GenerateBlock => self.generate_block(params).await?,
             RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
-            RpcMethod::GetBlockTemplate => self.get_block_template_in_batch(params).await?,
+            RpcMethod::GetBlockTemplate => {
+                return self.get_block_template_in_batch(params, target).await;
+            }
             RpcMethod::GetMiningInfo => {
                 require_no_params(params)?;
                 self.get_mining_info().await?
