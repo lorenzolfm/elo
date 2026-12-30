@@ -1485,6 +1485,7 @@ pub(crate) struct Progress {
     utxo: crate::utxo::UtxoSummary,
     forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
+    invalidation_epoch: u64,
     blocks_in_flight: usize,
     peer_stall: Option<TrackedStall>,
 }
@@ -1515,6 +1516,7 @@ impl Progress {
             snapshot.utxo(),
             snapshot.forest(),
             snapshot.blocks_connected(),
+            snapshot.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1551,6 +1553,7 @@ impl Progress {
             chain.utxo_summary(),
             chain.forest_metrics(),
             chain.blocks_connected(),
+            chain.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1567,6 +1570,7 @@ impl Progress {
         utxo: crate::utxo::UtxoSummary,
         forest: crate::utxo::UtxoForestMetrics,
         blocks_connected: u64,
+        invalidation_epoch: u64,
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
@@ -1584,6 +1588,7 @@ impl Progress {
             utxo,
             forest,
             blocks_connected,
+            invalidation_epoch,
             blocks_in_flight,
             peer_stall,
         }
@@ -1611,6 +1616,10 @@ impl Progress {
 
     pub(crate) fn blocks_connected(self) -> u64 {
         self.blocks_connected
+    }
+
+    pub(crate) fn invalidation_epoch(self) -> u64 {
+        self.invalidation_epoch
     }
 
     pub(crate) fn blocks_in_flight(self) -> usize {

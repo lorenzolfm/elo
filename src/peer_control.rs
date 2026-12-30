@@ -17,7 +17,11 @@ pub(crate) struct NotFound;
 pub(crate) enum GetBlockFromPeerError {
     PeerNotFound,
     PeerNotReady,
+    HeaderMissing,
+    AlreadyDownloaded,
     AlreadyRequested,
+    OutOfWindow,
+    TooManyRequests,
     SendFailed,
 }
 

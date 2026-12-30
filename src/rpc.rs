@@ -3361,6 +3361,9 @@ impl Server {
                 crate::chain::InvalidateBlockError::Genesis => {
                     RpcError::new(RPC_MISC_ERROR, "Cannot invalidate genesis block")
                 }
+                crate::chain::InvalidateBlockError::BelowMinimumChainWork => {
+                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate below minimum chain work")
+                }
                 crate::chain::InvalidateBlockError::SnapshotBacked => RpcError::new(
                     RPC_MISC_ERROR,
                     "Cannot invalidate below assumeutxo snapshot base height",
@@ -3379,9 +3382,10 @@ impl Server {
         if let Some(fork_height) = rewound_height
             && let Some(controller) = &self.peer_controller
         {
-            let _ = controller
+            controller
                 .call(|reply| crate::peer_control::Command::RewindPeers { fork_height, reply })
-                .await;
+                .await
+                .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "Peer service unavailable"))?;
         }
         Ok(crate::json::Value::Null)
     }
@@ -3412,42 +3416,44 @@ impl Server {
     async fn verify_chain(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [check_level_value, num_blocks_value] = take_params(params, &VERIFY_CHAIN_ARGS)?;
         let check_level = match check_level_value {
-            None | Some(crate::json::Value::Null) => 3u8,
+            None | Some(crate::json::Value::Null) => crate::chain::VerifyChainLevel::DEFAULT,
             Some(value) => {
-                let Some(level) = value.as_i64() else {
+                let raw = if let Some(unsigned) = value.as_u64() {
+                    u8::try_from(unsigned).ok()
+                } else if value.as_i64().is_some() {
+                    None
+                } else {
                     return Err(RpcError::new(
                         RPC_TYPE_ERROR,
                         "JSON value is not an integer as expected",
                     ));
                 };
-                let Ok(level) = u8::try_from(level) else {
+                let Some(level) = raw.and_then(crate::chain::VerifyChainLevel::new) else {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
                         "checklevel out of range",
                     ));
                 };
-                if level > crate::chain::VERIFY_CHAIN_LEVEL_MAX {
-                    return Err(RpcError::new(
-                        RPC_INVALID_PARAMETER,
-                        "checklevel out of range",
-                    ));
-                }
                 level
             }
         };
         let num_blocks = match num_blocks_value {
-            None | Some(crate::json::Value::Null) => 6usize,
+            None | Some(crate::json::Value::Null) => crate::chain::VerifyChainBlocks::DEFAULT,
             Some(value) => {
-                let Some(count) = value.as_i64() else {
+                let raw = if let Some(unsigned) = value.as_u64() {
+                    usize::try_from(unsigned).ok()
+                } else if value.as_i64().is_some() {
+                    None
+                } else {
                     return Err(RpcError::new(
                         RPC_TYPE_ERROR,
                         "JSON value is not an integer as expected",
                     ));
                 };
-                let Ok(count) = usize::try_from(count) else {
+                let Some(count) = raw else {
                     return Err(RpcError::new(RPC_INVALID_PARAMETER, "nblocks out of range"));
                 };
-                count
+                crate::chain::VerifyChainBlocks::from_count(count)
             }
         };
         let verified = self
@@ -3463,7 +3469,11 @@ impl Server {
         let block_hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let peer_id_value = peer_id_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: peer_id"))?;
-        let Some(peer_id_i64) = peer_id_value.as_i64() else {
+        let peer_id_u64 = if let Some(unsigned) = peer_id_value.as_u64() {
+            Some(unsigned)
+        } else if peer_id_value.as_i64().is_some() {
+            None
+        } else {
             return Err(RpcError::new(
                 RPC_TYPE_ERROR,
                 "JSON value is not an integer as expected",
@@ -3494,15 +3504,19 @@ impl Server {
             {
                 return Err(RpcError::new(RPC_MISC_ERROR, "Block already downloaded"));
             }
+            Err(crate::chain::ReadStoredBlockError::Pruned) => {
+                return Err(RpcError::new(RPC_MISC_ERROR, "Cannot fetch pruned block"));
+            }
+            Err(crate::chain::ReadStoredBlockError::NotFound) => {
+                return Err(RpcError::new(RPC_MISC_ERROR, "Block header missing"));
+            }
             Err(
-                crate::chain::ReadStoredBlockError::Pruned
-                | crate::chain::ReadStoredBlockError::NotStored
+                crate::chain::ReadStoredBlockError::NotStored
                 | crate::chain::ReadStoredBlockError::NoDatadir
-                | crate::chain::ReadStoredBlockError::NotFound
                 | crate::chain::ReadStoredBlockError::ReadFailed,
             ) => {}
         }
-        let Ok(peer_id_u64) = u64::try_from(peer_id_i64) else {
+        let Some(peer_id_u64) = peer_id_u64 else {
             return Err(RpcError::new(RPC_MISC_ERROR, "Peer does not exist"));
         };
         let Some(controller) = &self.peer_controller else {
@@ -3526,9 +3540,23 @@ impl Server {
                 RPC_MISC_ERROR,
                 "Peer is not ready to serve blocks",
             )),
+            Err(crate::peer_control::GetBlockFromPeerError::HeaderMissing) => {
+                Err(RpcError::new(RPC_MISC_ERROR, "Block header missing"))
+            }
+            Err(crate::peer_control::GetBlockFromPeerError::AlreadyDownloaded) => {
+                Err(RpcError::new(RPC_MISC_ERROR, "Block already downloaded"))
+            }
             Err(crate::peer_control::GetBlockFromPeerError::AlreadyRequested) => Err(
                 RpcError::new(RPC_MISC_ERROR, "In-flight block request already exists"),
             ),
+            Err(crate::peer_control::GetBlockFromPeerError::OutOfWindow) => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Block height is outside the active download window",
+            )),
+            Err(crate::peer_control::GetBlockFromPeerError::TooManyRequests) => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Too many in-flight block requests for peer",
+            )),
             Err(crate::peer_control::GetBlockFromPeerError::SendFailed) => Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "Failed to request block from peer",
@@ -17193,6 +17221,26 @@ mod tests {
         assert_eq!(
             field(field(&verify_bad_level, "error"), "code").as_i64(),
             Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let verify_neg_blocks = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":102,"method":"verifychain","params":[3, -1]}"#,
+        ));
+        assert_eq!(
+            field(field(&verify_neg_blocks, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let verify_str_level = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":103,"method":"verifychain","params":["3", 0]}"#,
+        ));
+        assert_eq!(
+            field(field(&verify_str_level, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
         );
 
         let inv_genesis = ok_json(post(
