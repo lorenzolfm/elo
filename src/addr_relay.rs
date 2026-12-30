@@ -351,6 +351,10 @@ impl AddrReply {
         }
     }
 
+    pub(crate) fn encoded_size(&self) -> usize {
+        self.encode_payload().len()
+    }
+
     pub(crate) fn encode_payload(&self) -> Vec<u8> {
         assert!(!self.addresses.is_empty());
         assert!(self.addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);

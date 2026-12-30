@@ -611,6 +611,36 @@ pub(crate) enum PeerOutbound {
     Relay(crate::tx_relay::Outbound),
 }
 
+impl PeerOutbound {
+    pub(crate) fn budgeted_bytes(&self) -> usize {
+        match self {
+            PeerOutbound::Ping(_)
+            | PeerOutbound::Pong(_)
+            | PeerOutbound::SendHeaders
+            | PeerOutbound::SendCmpct(_)
+            | PeerOutbound::GetAddr
+            | PeerOutbound::GetHeaders(_)
+            | PeerOutbound::BlockInv(_)
+            | PeerOutbound::Inv(_)
+            | PeerOutbound::GetData(_)
+            | PeerOutbound::GetBlockSpent(_)
+            | PeerOutbound::GetBlockTxn(_)
+            | PeerOutbound::UProof(_)
+            | PeerOutbound::BlockSpent(_) => 0,
+            PeerOutbound::Addr(reply) => reply.encoded_size(),
+            PeerOutbound::Headers(headers) => headers.encoded_size(),
+            PeerOutbound::Block(raw) => raw.len().max(1),
+            PeerOutbound::CmpctBlock(cmpct_block) => cmpct_block.encoded_size(),
+            PeerOutbound::NotFound(not_found) => not_found.encoded_size(),
+            PeerOutbound::BlockTxn(block_txn) => block_txn.encoded_size(),
+            PeerOutbound::CFilter(cfilter) => cfilter.encoded_size(),
+            PeerOutbound::CFHeaders(cfheaders) => cfheaders.encoded_size(),
+            PeerOutbound::CFCheckPt(cfcheckpt) => cfcheckpt.encoded_size(),
+            PeerOutbound::Relay(outbound) => outbound.budgeted_bytes(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SyncingOutbound {
     ping: Option<u64>,

@@ -104,6 +104,10 @@ pub(crate) const RECEIVE_BUDGET_PEERS_MAX: usize = PEERS_COUNT_MAX + PENDING_INB
 
 pub(crate) const GLOBAL_MEMORY_BYTES_MAX: usize = 128 * 1024 * 1024;
 
+pub(crate) const OUTBOUND_QUEUED_BYTES_PER_PEER_MAX: usize = 8 * 1024 * 1024;
+
+pub(crate) const OUTBOUND_QUEUED_BYTES_GLOBAL_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) const INV_ENTRY_BYTES: usize = size_of::<u32>() + 32;
 
 const MESSAGE_FRAME_BYTES_MAX: usize =
@@ -273,6 +277,12 @@ const _: () = assert!(
         .checked_mul(PEERS_COUNT_MAX)
         .is_some()
 );
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_PER_PEER_MAX == 8 * 1024 * 1024);
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_PER_PEER_MAX > 0);
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_PER_PEER_MAX >= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_GLOBAL_MAX == 64 * 1024 * 1024);
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_GLOBAL_MAX >= OUTBOUND_QUEUED_BYTES_PER_PEER_MAX);
+const _: () = assert!(OUTBOUND_QUEUED_BYTES_GLOBAL_MAX <= GLOBAL_MEMORY_BYTES_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(u64);

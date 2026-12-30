@@ -580,6 +580,12 @@ impl Headers {
         Self(headers)
     }
 
+    pub(crate) fn encoded_size(&self) -> usize {
+        assert!(self.0.len() <= HEADERS_COUNT_MAX);
+        crate::serialize::compact_size_length(self.0.len())
+            + self.0.len() * (crate::block::BLOCK_HEADER_SIZE + 1)
+    }
+
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, HeadersError> {
         let count = crate::serialize::read_compact_size(input).map_err(HeadersError::Payload)?;
         if crate::p2p_bounds::check_headers_count(count).is_err() {
@@ -774,6 +780,13 @@ impl TxEntries {
         TxEntries(entries)
     }
 
+    pub(crate) fn encoded_size(&self) -> usize {
+        assert!(!self.0.is_empty());
+        assert!(self.0.len() <= INV_COUNT_MAX);
+        crate::serialize::compact_size_length(self.0.len())
+            + self.0.len() * crate::p2p_bounds::INV_ENTRY_BYTES
+    }
+
     pub(crate) fn announce(hashes: impl Iterator<Item = TxHash>) -> TxEntries {
         let entry = |hash| TxEntry::new(hash, TxEncoding::Stripped);
         TxEntries::new(hashes.map(entry).collect())
@@ -944,6 +957,13 @@ impl NotFound {
         assert!(!items.is_empty());
         assert!(items.len() <= INV_COUNT_MAX);
         Self { items }
+    }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        assert!(!self.items.is_empty());
+        assert!(self.items.len() <= INV_COUNT_MAX);
+        crate::serialize::compact_size_length(self.items.len())
+            + self.items.len() * crate::p2p_bounds::INV_ENTRY_BYTES
     }
 
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
@@ -1399,6 +1419,25 @@ impl CmpctBlock {
         assert!(total <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
         total
     }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        let mut size = crate::block::BLOCK_HEADER_SIZE
+            + size_of::<u64>()
+            + crate::serialize::compact_size_length(self.short_ids.len())
+            + self.short_ids.len() * crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES
+            + crate::serialize::compact_size_length(self.prefilled_txns.len());
+        let mut last_index: Option<usize> = None;
+        for prefilled in &self.prefilled_txns {
+            let diff = match last_index {
+                None => prefilled.index,
+                Some(prev) => prefilled.index - prev - 1,
+            };
+            last_index = Some(prefilled.index);
+            size += crate::serialize::compact_size_length(diff)
+                + prefilled.transaction.size_with_witness();
+        }
+        size
+    }
 }
 
 impl Encode for CmpctBlock {
@@ -1614,6 +1653,15 @@ impl BlockTxn {
     pub(crate) fn transactions(&self) -> &[crate::transaction::Transaction] {
         assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
         &self.transactions
+    }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        let mut size = 32 + crate::serialize::compact_size_length(self.transactions.len());
+        for tx in &self.transactions {
+            size += tx.size_with_witness();
+        }
+        size
     }
 
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockTxnError> {
@@ -1929,6 +1977,12 @@ impl CFilter {
         })
     }
 
+    pub(crate) fn encoded_size(&self) -> usize {
+        1 + 32
+            + crate::serialize::compact_size_length(self.filter_bytes.len())
+            + self.filter_bytes.len()
+    }
+
     #[cfg(test)]
     pub(crate) const fn filter_type(&self) -> BlockFilterType {
         self.filter_type
@@ -2072,6 +2126,13 @@ impl CFHeaders {
         })
     }
 
+    pub(crate) fn encoded_size(&self) -> usize {
+        1 + 32
+            + 32
+            + crate::serialize::compact_size_length(self.filter_hashes.len())
+            + self.filter_hashes.len() * 32
+    }
+
     #[cfg(test)]
     pub(crate) const fn filter_type(&self) -> BlockFilterType {
         self.filter_type
@@ -2205,6 +2266,12 @@ impl CFCheckPt {
             stop_hash,
             filter_headers,
         })
+    }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        1 + 32
+            + crate::serialize::compact_size_length(self.filter_headers.len())
+            + self.filter_headers.len() * 32
     }
 
     #[cfg(test)]
@@ -4720,6 +4787,79 @@ mod tests {
         assert!(!super::ServiceFlags::NETWORK_WITNESS.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::BSPENT.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::ALL_BITS.is_plausible_swiftsync());
+    }
+
+    #[test]
+    fn outbound_encoded_size_matches_encoded_bytes() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis_header = network.genesis();
+        let genesis_hash = genesis_header.hash();
+        let genesis_bytes = crate::fixtures::hex(crate::fixtures::REGTEST_GENESIS_BLOCK);
+        let coinbase = crate::block::Block::decode_exact(&genesis_bytes)
+            .unwrap()
+            .transactions
+            .unwrap()
+            .first;
+
+        let headers = super::Headers::new(vec![genesis_header, genesis_header]);
+        let mut out = Vec::new();
+        headers.encode(&mut out);
+        assert_eq!(headers.encoded_size(), out.len());
+
+        let tx_entries =
+            super::TxEntries::announce([super::TxHash::Txid(genesis_hash)].into_iter());
+        out.clear();
+        tx_entries.encode(&mut out);
+        assert_eq!(tx_entries.encoded_size(), out.len());
+
+        let not_found = super::NotFound::block_spent(genesis_hash);
+        out.clear();
+        not_found.encode(&mut out);
+        assert_eq!(not_found.encoded_size(), out.len());
+
+        let cmpct = super::CmpctBlock::new(
+            genesis_header,
+            7,
+            vec![super::ShortTxId::from_bytes([1, 2, 3, 4, 5, 6])],
+            vec![super::PrefilledTransaction::new(0, coinbase.clone())],
+        )
+        .unwrap();
+        out.clear();
+        cmpct.encode(&mut out);
+        assert_eq!(cmpct.encoded_size(), out.len());
+
+        let block_txn = super::BlockTxn::new(genesis_hash, vec![coinbase]);
+        out.clear();
+        block_txn.encode(&mut out);
+        assert_eq!(block_txn.encoded_size(), out.len());
+
+        let cfilter =
+            super::CFilter::new(super::BlockFilterType::Basic, genesis_hash, vec![0xaa; 17])
+                .unwrap();
+        out.clear();
+        cfilter.encode(&mut out);
+        assert_eq!(cfilter.encoded_size(), out.len());
+
+        let cfheaders = super::CFHeaders::new(
+            super::BlockFilterType::Basic,
+            genesis_hash,
+            genesis_hash,
+            vec![genesis_hash, genesis_hash],
+        )
+        .unwrap();
+        out.clear();
+        cfheaders.encode(&mut out);
+        assert_eq!(cfheaders.encoded_size(), out.len());
+
+        let cfcheckpt = super::CFCheckPt::new(
+            super::BlockFilterType::Basic,
+            genesis_hash,
+            vec![genesis_hash],
+        )
+        .unwrap();
+        out.clear();
+        cfcheckpt.encode(&mut out);
+        assert_eq!(cfcheckpt.encoded_size(), out.len());
     }
 
     #[test]

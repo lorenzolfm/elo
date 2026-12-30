@@ -1262,11 +1262,30 @@ where
     .outcome
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    BudgetFull,
+}
+
 async fn send_filter_outbound(
+    peer_id: crate::peer_manager::PeerId,
     peer_tx: &tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
+    send_budget: &crate::net::OutboundSendBudget,
     outbound: crate::net_processing::PeerOutbound,
 ) -> FilterSendOutcome {
-    match peer_tx.send(crate::net::OwnerToConn::Send(outbound)).await {
+    let bytes = outbound.budgeted_bytes();
+    assert!(bytes > 0);
+    let Some(permit) = send_budget
+        .acquire_unless_closed(peer_id, bytes, peer_tx)
+        .await
+    else {
+        return FilterSendOutcome::Closed;
+    };
+    match peer_tx
+        .send(crate::net::OwnerToConn::Send(outbound, Some(permit)))
+        .await
+    {
         Ok(()) => FilterSendOutcome::Sent,
         Err(_) => FilterSendOutcome::Closed,
     }
@@ -1369,7 +1388,7 @@ struct BspentServeWorkerConfig {
     chain: crate::chain_owner::ChainHandle,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    send_budget: crate::net::ProofSendBudget,
+    send_budget: crate::net::OutboundSendBudget,
 }
 
 enum BspentReadStep {
@@ -1404,7 +1423,7 @@ async fn read_and_budget_bspent(
     config: &BspentServeWorkerConfig,
     block_hash: bitcoin_hashes::sha256d::Hash,
 ) -> Option<crate::net_processing::PeerOutbound> {
-    let mut held_permit: Option<crate::net::ProofQueuedPermit> = None;
+    let mut held_permit: Option<crate::net::OutboundQueuedPermit> = None;
 
     for attempt in 0..=BSPENT_BUDGET_RETRIES_MAX {
         let plan = match config.chain.block_read_plan(block_hash).await {
@@ -1509,9 +1528,22 @@ async fn run_bspent_serve_worker(
         let Some(outbound) = read_and_budget_bspent(&config, block_hash).await else {
             return;
         };
+        let bytes = outbound.budgeted_bytes();
+        let permit = if bytes > 0 {
+            let Some(permit) = config
+                .send_budget
+                .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+                .await
+            else {
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         if config
             .peer_tx
-            .send(crate::net::OwnerToConn::Send(outbound))
+            .send(crate::net::OwnerToConn::Send(outbound, permit))
             .await
             .is_err()
         {
@@ -1781,7 +1813,7 @@ struct ProofServeWorkerConfig {
     reader: crate::utreexo_bridge::UtreexoProofReader,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    send_budget: crate::net::ProofSendBudget,
+    send_budget: crate::net::OutboundSendBudget,
     counters: std::sync::Arc<crate::metrics::UtreexoServeCounters>,
 }
 
@@ -1793,7 +1825,7 @@ async fn read_and_budget_proof(
 ) -> Option<ServedProofReply> {
     let block_hash = request.block_hash();
     let max_payload_len = wire.max_payload_len(crate::protocol::UPROOF);
-    let mut held_permit: Option<crate::net::ProofQueuedPermit> = None;
+    let mut held_permit: Option<crate::net::OutboundQueuedPermit> = None;
 
     for attempt in 0..=UPROOF_BUDGET_RETRIES_MAX {
         let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
@@ -1827,7 +1859,7 @@ async fn read_and_budget_proof(
                         }
                         Some(permit) => {
                             drop(permit);
-                            match send_budget.try_acquire(peer_id, encoded_size) {
+                            match send_budget.try_acquire_uproof(peer_id, encoded_size) {
                                 Some(permit) => permit,
                                 None => {
                                     drop(proof);
@@ -1837,7 +1869,7 @@ async fn read_and_budget_proof(
                                 }
                             }
                         }
-                        None => match send_budget.try_acquire(peer_id, encoded_size) {
+                        None => match send_budget.try_acquire_uproof(peer_id, encoded_size) {
                             Some(permit) => permit,
                             None => {
                                 drop(proof);
@@ -1878,7 +1910,7 @@ async fn read_and_budget_proof(
                 }
                 let permit = config
                     .send_budget
-                    .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+                    .acquire_uproof_unless_closed(config.peer_id, bytes, &config.peer_tx)
                     .await?;
                 held_permit = Some(permit);
             }
@@ -1938,6 +1970,7 @@ async fn run_proof_serve_worker(
                     .peer_tx
                     .send(crate::net::OwnerToConn::Send(
                         crate::net_processing::PeerOutbound::UProof(queued),
+                        None,
                     ))
                     .await
                     .is_err()
@@ -1947,10 +1980,19 @@ async fn run_proof_serve_worker(
                 config.counters.record_served(config.transport, payload_len);
             }
             ServedProofReply::NotFound { not_found, reason } => {
+                let bytes = not_found.encoded_size();
+                let Some(permit) = config
+                    .send_budget
+                    .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+                    .await
+                else {
+                    return;
+                };
                 if config
                     .peer_tx
                     .send(crate::net::OwnerToConn::Send(
                         crate::net_processing::PeerOutbound::NotFound(not_found),
+                        Some(permit),
                     ))
                     .await
                     .is_err()
@@ -1963,17 +2005,33 @@ async fn run_proof_serve_worker(
     }
 }
 
-async fn run_filter_serve_worker(
-    mut rx: tokio::sync::mpsc::Receiver<FilterServeJob>,
+struct FilterServeWorkerConfig {
+    peer_id: crate::peer_manager::PeerId,
     chain: crate::chain_owner::ChainHandle,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    send_budget: crate::net::OutboundSendBudget,
     counters: std::sync::Arc<crate::metrics::FilterServeCounters>,
     error_tx: tokio::sync::mpsc::Sender<FilterServeFault>,
+}
+
+async fn run_filter_serve_worker(
+    mut rx: tokio::sync::mpsc::Receiver<FilterServeJob>,
+    config: FilterServeWorkerConfig,
 ) {
     use crate::net_processing::PeerOutbound;
     use crate::protocol::{BlockFilterType, CFCheckPt, CFHeaders, CFilter};
     use FilterReadOutcome::{Ready, Shutdown, Skip};
+
+    let FilterServeWorkerConfig {
+        peer_id,
+        chain,
+        peer_tx,
+        read_slots,
+        send_budget,
+        counters,
+        error_tx,
+    } = config;
 
     let read_context = FilterReadContext {
         chain: &chain,
@@ -2032,7 +2090,13 @@ async fn run_filter_serve_worker(
                     else {
                         break;
                     };
-                    if send_filter_outbound(&peer_tx, PeerOutbound::CFilter(cfilter)).await
+                    if send_filter_outbound(
+                        peer_id,
+                        &peer_tx,
+                        &send_budget,
+                        PeerOutbound::CFilter(cfilter),
+                    )
+                    .await
                         == FilterSendOutcome::Closed
                     {
                         return;
@@ -2066,7 +2130,13 @@ async fn run_filter_serve_worker(
                     result.filter_hashes,
                 )
                 .expect("filter headers within BIP157 limit");
-                if send_filter_outbound(&peer_tx, PeerOutbound::CFHeaders(cfheaders)).await
+                if send_filter_outbound(
+                    peer_id,
+                    &peer_tx,
+                    &send_budget,
+                    PeerOutbound::CFHeaders(cfheaders),
+                )
+                .await
                     == FilterSendOutcome::Closed
                 {
                     return;
@@ -2088,7 +2158,13 @@ async fn run_filter_serve_worker(
                 };
                 let cfcheckpt = CFCheckPt::new(BlockFilterType::Basic, stop_hash, filter_headers)
                     .expect("filter checkpoints within BIP157 limit");
-                if send_filter_outbound(&peer_tx, PeerOutbound::CFCheckPt(cfcheckpt)).await
+                if send_filter_outbound(
+                    peer_id,
+                    &peer_tx,
+                    &send_budget,
+                    PeerOutbound::CFCheckPt(cfcheckpt),
+                )
+                .await
                     == FilterSendOutcome::Closed
                 {
                     return;
@@ -2245,6 +2321,7 @@ struct BlockServeWorkerConfig {
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    send_budget: crate::net::OutboundSendBudget,
     upload_target: UploadTargetPolicy,
     upload_target_exempt: bool,
     clock: NodeClock,
@@ -2333,6 +2410,26 @@ async fn read_block_for_serve<T: Send + 'static>(
     }
 }
 
+async fn send_block_outbound(
+    config: &BlockServeWorkerConfig,
+    outbound: crate::net_processing::PeerOutbound,
+) -> bool {
+    let bytes = outbound.budgeted_bytes();
+    assert!(bytes > 0);
+    let Some(permit) = config
+        .send_budget
+        .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+        .await
+    else {
+        return false;
+    };
+    config
+        .peer_tx
+        .send(crate::net::OwnerToConn::Send(outbound, Some(permit)))
+        .await
+        .is_ok()
+}
+
 async fn disconnect_for_upload_target(config: &BlockServeWorkerConfig) {
     let _ = config
         .inbox_tx
@@ -2366,12 +2463,7 @@ async fn run_block_serve_worker(
                     .await;
                     match read {
                         BlockServeRead::Ready(Some(outbound)) => {
-                            if config
-                                .peer_tx
-                                .send(crate::net::OwnerToConn::Send(outbound))
-                                .await
-                                .is_err()
-                            {
+                            if !send_block_outbound(&config, outbound).await {
                                 return;
                             }
                         }
@@ -2388,15 +2480,13 @@ async fn run_block_serve_worker(
                 }
                 assert!(not_found.len() <= crate::protocol::INV_COUNT_MAX);
                 if !not_found.is_empty()
-                    && config
-                        .peer_tx
-                        .send(crate::net::OwnerToConn::Send(
-                            crate::net_processing::PeerOutbound::NotFound(
-                                crate::protocol::NotFound::new(not_found),
-                            ),
-                        ))
-                        .await
-                        .is_err()
+                    && !send_block_outbound(
+                        &config,
+                        crate::net_processing::PeerOutbound::NotFound(
+                            crate::protocol::NotFound::new(not_found),
+                        ),
+                    )
+                    .await
                 {
                     return;
                 }
@@ -2408,13 +2498,11 @@ async fn run_block_serve_worker(
                 .await;
                 match read {
                     BlockServeRead::Ready(BlockTxnReadOutcome::Ready(block_txn)) => {
-                        if config
-                            .peer_tx
-                            .send(crate::net::OwnerToConn::Send(
-                                crate::net_processing::PeerOutbound::BlockTxn(block_txn),
-                            ))
-                            .await
-                            .is_err()
+                        if !send_block_outbound(
+                            &config,
+                            crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                        )
+                        .await
                         {
                             return;
                         }
@@ -2665,8 +2753,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     filter_serve_error_rx: tokio::sync::mpsc::Receiver<FilterServeFault>,
     proof_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     bspent_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    proof_send_budget: crate::net::ProofSendBudget,
-    bspent_send_budget: crate::net::ProofSendBudget,
+    outbound_send_budget: crate::net::OutboundSendBudget,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     bridge_watch:
         Option<tokio::sync::watch::Receiver<crate::utreexo_bridge::UtreexoBridgeSnapshot>>,
@@ -2843,8 +2930,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             bspent_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 BSPENT_SERVE_CONCURRENCY_MAX,
             )),
-            proof_send_budget: crate::net::ProofSendBudget::new(),
-            bspent_send_budget: crate::net::ProofSendBudget::new(),
+            outbound_send_budget: crate::net::OutboundSendBudget::new(),
             utreexo_bridge: None,
             bridge_watch: None,
             network_dir,
@@ -4517,15 +4603,24 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &self,
         peer_id: crate::peer_manager::PeerId,
         outbound: crate::net_processing::PeerOutbound,
-    ) -> Result<(), crate::net::RunError> {
-        let session = self
-            .connected
-            .get(&peer_id)
-            .expect("outbound peer is connected");
+    ) -> Result<SendOutcome, crate::net::RunError> {
+        let Some(session) = self.connected.get(&peer_id) else {
+            unreachable!("outbound peer is connected");
+        };
+        let bytes = outbound.budgeted_bytes();
+        let permit = if bytes > 0 {
+            let Some(permit) = self.outbound_send_budget.try_acquire(peer_id, bytes) else {
+                return Ok(SendOutcome::BudgetFull);
+            };
+            Some(permit)
+        } else {
+            None
+        };
         session
             .meta
             .tx
-            .try_send(crate::net::OwnerToConn::Send(outbound))
+            .try_send(crate::net::OwnerToConn::Send(outbound, permit))
+            .map(|()| SendOutcome::Sent)
             .map_err(|error| {
                 let message = match error {
                     tokio::sync::mpsc::error::TrySendError::Full(_) => "peer send queue full",
@@ -4559,6 +4654,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 peer_tx: session.meta.tx.clone(),
                 inbox_tx: self.inbox_tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.block_read_slots),
+                send_budget: self.outbound_send_budget.clone(),
                 upload_target,
                 upload_target_exempt,
                 clock,
@@ -4608,11 +4704,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let (tx, rx) = tokio::sync::mpsc::channel(FILTER_SERVE_QUEUE_MAX);
             let handle = tokio::spawn(run_filter_serve_worker(
                 rx,
-                self.chain.clone(),
-                session.meta.tx.clone(),
-                std::sync::Arc::clone(&self.filter_read_slots),
-                self.metrics.filter_serve_counters(),
-                self.filter_serve_error_tx.clone(),
+                FilterServeWorkerConfig {
+                    peer_id,
+                    chain: self.chain.clone(),
+                    peer_tx: session.meta.tx.clone(),
+                    read_slots: std::sync::Arc::clone(&self.filter_read_slots),
+                    send_budget: self.outbound_send_budget.clone(),
+                    counters: self.metrics.filter_serve_counters(),
+                    error_tx: self.filter_serve_error_tx.clone(),
+                },
             ));
             FilterServeWorker { tx, handle }
         });
@@ -4873,7 +4973,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 chain: self.chain.clone(),
                 peer_tx: session.meta.tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.bspent_read_slots),
-                send_budget: self.bspent_send_budget.clone(),
+                send_budget: self.outbound_send_budget.clone(),
             };
             let handle = tokio::spawn(run_bspent_serve_worker(rx, config));
             session.meta.bspent_worker = Some(BspentServeWorker {
@@ -5603,7 +5703,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 reader,
                 peer_tx: session.meta.tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.proof_read_slots),
-                send_budget: self.proof_send_budget.clone(),
+                send_budget: self.outbound_send_budget.clone(),
                 counters: std::sync::Arc::clone(&counters),
             };
             let handle = tokio::spawn(run_proof_serve_worker(rx, config));
@@ -5725,11 +5825,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             if !self.connected.contains_key(&peer_id) {
                 continue;
             }
-            if let Err(error) = self.send_to_peer(peer_id, outbound) {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                any_dropped = true;
-            } else if let Some(session) = self.connected.get_mut(&peer_id) {
-                session.meta.last_announced_block = Some(announced);
+            match self.send_to_peer(peer_id, outbound) {
+                Ok(SendOutcome::Sent) => {
+                    if let Some(session) = self.connected.get_mut(&peer_id) {
+                        session.meta.last_announced_block = Some(announced);
+                    }
+                }
+                Ok(SendOutcome::BudgetFull) => {}
+                Err(error) => {
+                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    any_dropped = true;
+                }
             }
         }
         if any_dropped {
@@ -9355,11 +9461,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2,
                 ),
             ) {
-                Ok(()) => {
+                Ok(SendOutcome::Sent) => {
                     assert!(!self.high_bandwidth_peers.contains(&peer_id));
                     let _ = self.high_bandwidth_demoted.remove(&peer_id);
                     self.high_bandwidth_peers.push(peer_id);
                 }
+                Ok(SendOutcome::BudgetFull) => {}
                 Err(error) => {
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                     any_dropped = true;
@@ -9510,11 +9617,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 continue;
             }
             match self.send_to_peer(peer_id, outbound) {
-                Ok(()) => {
+                Ok(SendOutcome::Sent) => {
                     if let Some(session) = self.connected.get_mut(&peer_id) {
                         session.sync.record_announced_tip(tip_hash);
                     }
                 }
+                Ok(SendOutcome::BudgetFull) => {}
                 Err(error) => {
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                     any_dropped = true;
@@ -12675,7 +12783,10 @@ mod tests {
             while let Ok(cmd) = rx_a.try_recv() {
                 if matches!(
                     cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetData(_),
+                        _
+                    )
                 ) {
                     a_requested = true;
                 }
@@ -12700,7 +12811,8 @@ mod tests {
                 matches!(
                     rx_b.try_recv(),
                     Ok(crate::net::OwnerToConn::Send(
-                        crate::net_processing::PeerOutbound::GetData(_)
+                        crate::net_processing::PeerOutbound::GetData(_),
+                        _
                     ))
                 ),
                 "dropping peer A must immediately reassign its in-flight block to peer B"
@@ -14587,7 +14699,10 @@ mod tests {
             while let Ok(cmd) = rx_b.try_recv() {
                 if matches!(
                     cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetData(_),
+                        _
+                    )
                 ) {
                     b_requested_block = true;
                 }
@@ -14689,7 +14804,10 @@ mod tests {
             while let Ok(cmd) = rx_a.try_recv() {
                 if matches!(
                     cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetData(_),
+                        _
+                    )
                 ) {
                     a_requested_after_switch = true;
                 }
@@ -14722,7 +14840,10 @@ mod tests {
             while let Ok(cmd) = rx_b.try_recv() {
                 if matches!(
                     cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetData(_),
+                        _
+                    )
                 ) {
                     b_requested_parallel = true;
                 }
@@ -15913,9 +16034,11 @@ mod tests {
                     match msg {
                         crate::net::OwnerToConn::Send(
                             crate::net_processing::PeerOutbound::Ping(nonce),
+                            _,
                         ) => pongs.push(nonce),
                         crate::net::OwnerToConn::Send(
                             crate::net_processing::PeerOutbound::GetHeaders(gh),
+                            _,
                         ) => getheaders.push(gh),
                         _ => {}
                     }
@@ -21675,7 +21798,7 @@ mod tests {
                 outbox.try_recv(),
                 Ok(crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::Pong(answered)
-                )) if answered == nonce
+                , _)) if answered == nonce
             ));
             step_handle_node_until(&mut node, deadline, |node| {
                 node.downloader.buffered_count() == 1
@@ -22766,7 +22889,7 @@ mod tests {
             let sent = outbox.try_recv().unwrap();
             assert!(matches!(
                 sent,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Ping(_))
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Ping(_), _)
             ));
 
             command(node, &state, |reply| crate::peer_control::Command::Ping {
@@ -23861,7 +23984,7 @@ mod tests {
             let mut blocks_sent = 0;
             let mut notfound_count = 0;
             for _ in 0..=super::GETDATA_BLOCKS_PER_MESSAGE_MAX {
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), survivor_rx.recv())
                         .await
                         .expect("block worker response timed out")
@@ -24011,11 +24134,13 @@ mod tests {
                     match command {
                         crate::net::OwnerToConn::Send(
                             crate::net_processing::PeerOutbound::SendCmpct(sent),
+                            _,
                         ) if blocksonly => {
                             assert_ne!(sent, crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2);
                         }
                         crate::net::OwnerToConn::Send(
                             crate::net_processing::PeerOutbound::GetData(request),
+                            _,
                         ) => block_requests.push(request.is_compact()),
                         _ => {}
                     }
@@ -24116,6 +24241,7 @@ mod tests {
             while let Ok(cmd) = rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(req),
+                    _,
                 ) = cmd
                 {
                     assert!(req.is_compact());
@@ -24141,6 +24267,7 @@ mod tests {
             while let Ok(cmd) = rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(req),
+                    _,
                 ) = cmd
                 {
                     assert!(!req.is_compact());
@@ -24160,6 +24287,7 @@ mod tests {
             while let Ok(cmd) = rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(_),
+                    _,
                 ) = cmd
                 {
                     second_fallback_count += 1;
@@ -24242,6 +24370,7 @@ mod tests {
             while let Ok(cmd) = rx2.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(req),
+                    _,
                 ) = cmd
                 {
                     assert!(req.is_compact());
@@ -24274,6 +24403,7 @@ mod tests {
             while let Ok(cmd) = rx2.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(req),
+                    _,
                 ) = cmd
                 {
                     assert!(!req.is_compact());
@@ -24294,6 +24424,7 @@ mod tests {
             while let Ok(cmd) = rx2.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::GetData(_),
+                    _,
                 ) = cmd
                 {
                     ping_pong_count += 1;
@@ -24421,6 +24552,7 @@ mod tests {
             while let Ok(cmd) = blocks_only_rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::NotFound(_),
+                    _,
                 ) = cmd
                 {
                     blocks_only_notfound = true;
@@ -24599,7 +24731,7 @@ mod tests {
             let mut served_cmpct = Vec::new();
             let mut not_found_items = Vec::new();
             for _ in 0..2 {
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                         .await
                         .expect("block worker response timed out")
@@ -24658,7 +24790,7 @@ mod tests {
             let mut full_sent = 0usize;
             let mut excess_not_found = 0usize;
             for _ in 0..=super::GETDATA_BLOCKS_PER_MESSAGE_MAX {
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                         .await
                         .expect("block worker response timed out")
@@ -24768,7 +24900,7 @@ mod tests {
             .unwrap();
 
             let mut replies = Vec::new();
-            let crate::net::OwnerToConn::Send(outbound) =
+            let crate::net::OwnerToConn::Send(outbound, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), rx1.recv())
                     .await
                     .expect("blocktxn worker response timed out")
@@ -24995,7 +25127,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Pong(pong)) =
+            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Pong(pong), _) =
                 rx_b.try_recv().expect("peer B pong sent immediately")
             else {
                 panic!("expected pong for peer B");
@@ -25013,7 +25145,7 @@ mod tests {
             .await
             .unwrap();
             let mut got_headers = None;
-            while let Ok(crate::net::OwnerToConn::Send(outbound)) = rx_b.try_recv() {
+            while let Ok(crate::net::OwnerToConn::Send(outbound, _)) = rx_b.try_recv() {
                 if let crate::net_processing::PeerOutbound::Headers(headers) = outbound {
                     got_headers = Some(headers.into_vec());
                 }
@@ -25028,7 +25160,7 @@ mod tests {
 
             let mut served_blocks = 0usize;
             for _ in 0..super::GETDATA_BLOCKS_PER_MESSAGE_MAX {
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), rx_a.recv())
                         .await
                         .expect("peer A block response timed out")
@@ -25174,6 +25306,7 @@ mod tests {
             for _ in 0..excess_jobs {
                 let Ok(crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::NotFound(not_found),
+                    _,
                 )) = saturated_rx.try_recv()
                 else {
                     panic!("expected notfound for a rejected getdata");
@@ -25212,7 +25345,7 @@ mod tests {
                 let Some(rx) = rx_slot.as_mut() else {
                     continue;
                 };
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                         .await
                         .expect("remaining peer block response timed out")
@@ -25469,9 +25602,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFHeaders(
-                cfheaders_0,
-            )) = recv_outbound(&mut rx).await
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::CFHeaders(cfheaders_0),
+                _,
+            ) = recv_outbound(&mut rx).await
             else {
                 panic!("expected cfheaders");
             };
@@ -25497,9 +25631,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFHeaders(
-                cfheaders_2,
-            )) = recv_outbound(&mut rx).await
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::CFHeaders(cfheaders_2),
+                _,
+            ) = recv_outbound(&mut rx).await
             else {
                 panic!("expected cfheaders");
             };
@@ -25522,9 +25657,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFCheckPt(
-                cfcheckpt,
-            )) = recv_outbound(&mut rx).await
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::CFCheckPt(cfcheckpt),
+                _,
+            ) = recv_outbound(&mut rx).await
             else {
                 panic!("expected cfcheckpt");
             };
@@ -25546,9 +25682,10 @@ mod tests {
             .await
             .unwrap();
             for stored in &stored_filters {
-                let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFilter(
-                    cfilter,
-                )) = recv_outbound(&mut rx).await
+                let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CFilter(cfilter),
+                    _,
+                ) = recv_outbound(&mut rx).await
                 else {
                     panic!("expected cfilter");
                 };
@@ -25847,9 +25984,10 @@ mod tests {
             .expect("second peer must not be blocked by slow peer")
             .unwrap();
 
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFHeaders(
-                cfheaders,
-            )) = tokio::time::timeout(std::time::Duration::from_secs(5), fast_rx.recv())
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::CFHeaders(cfheaders),
+                _,
+            ) = tokio::time::timeout(std::time::Duration::from_secs(5), fast_rx.recv())
                 .await
                 .expect("fast peer cfheaders timed out")
                 .expect("fast peer channel closed")
@@ -25867,9 +26005,10 @@ mod tests {
             assert_eq!(cfheaders.filter_hashes(), expected_hashes.as_slice());
 
             for expected in &expected_filters {
-                let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::CFilter(
-                    cfilter,
-                )) = tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
+                let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CFilter(cfilter),
+                    _,
+                ) = tokio::time::timeout(std::time::Duration::from_secs(5), slow_rx.recv())
                     .await
                     .expect("slow peer cfilter timed out")
                     .expect("slow peer channel closed")
@@ -26128,7 +26267,7 @@ mod tests {
             let mut blocks_sent = 0usize;
             let mut notfound_count = 0usize;
             for _ in 0..=super::GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX {
-                let crate::net::OwnerToConn::Send(outbound) =
+                let crate::net::OwnerToConn::Send(outbound, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), noban_rx.recv())
                         .await
                         .expect("block worker response timed out")
@@ -26542,11 +26681,15 @@ mod tests {
 
             let worker = tokio::spawn(super::run_filter_serve_worker(
                 job_rx,
-                test_chain.handle.clone(),
-                peer_tx,
-                read_slots,
-                metrics.filter_serve_counters(),
-                error_tx,
+                super::FilterServeWorkerConfig {
+                    peer_id: crate::peer_manager::PeerId::new(1),
+                    chain: test_chain.handle.clone(),
+                    peer_tx,
+                    read_slots,
+                    send_budget: crate::net::OutboundSendBudget::new(),
+                    counters: metrics.filter_serve_counters(),
+                    error_tx,
+                },
             ));
 
             job_tx
@@ -27485,12 +27628,12 @@ mod tests {
             let outbound = rx.try_recv().expect("notfound queued immediately");
             assert!(matches!(
                 outbound,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::NotFound(nf))
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::NotFound(nf), _)
                     if nf == crate::protocol::NotFound::utreexo_proof(block_hash)
             ));
             assert!(node.connected[&peer_id].meta.proof_worker.is_none());
 
-            let budget = crate::net::ProofSendBudget::new();
+            let budget = crate::net::OutboundSendBudget::new();
             let mut blockers = Vec::new();
             let slots = crate::net::UPROOF_QUEUED_BYTES_GLOBAL_MAX
                 / crate::net::UPROOF_QUEUED_BYTES_PER_PEER_MAX;
@@ -27498,7 +27641,7 @@ mod tests {
                 let blocker_peer = crate::peer_manager::PeerId::new(100 + idx as u64);
                 let (btx, _brx) = tokio::sync::mpsc::channel(1);
                 let permit = budget
-                    .acquire_unless_closed(
+                    .acquire_uproof_unless_closed(
                         blocker_peer,
                         crate::net::UPROOF_QUEUED_BYTES_PER_PEER_MAX,
                         &btx,
@@ -28323,9 +28466,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
             {
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::NotFound(
-                    nf,
-                )) => {
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::NotFound(nf),
+                    _,
+                ) => {
                     assert_eq!(nf, crate::protocol::NotFound::block_spent(unpruned_hash));
                 }
                 other => panic!("expected notfound when serve_bspent is off, got {other:?}"),
@@ -28340,9 +28484,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
             {
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::BlockSpent(
-                    queued,
-                )) => {
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::BlockSpent(queued),
+                    _,
+                ) => {
                     let decoded =
                         crate::protocol::BlockSpent::from_bytes(queued.payload()).unwrap();
                     let (hash, coins) = decoded.into_parts();
@@ -28361,9 +28506,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
             {
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::NotFound(
-                    nf,
-                )) => {
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::NotFound(nf),
+                    _,
+                ) => {
                     assert_eq!(nf, crate::protocol::NotFound::block_spent(pruned_hash));
                 }
                 other => panic!("expected notfound for pruned block, got {other:?}"),
@@ -28373,6 +28519,182 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!node.connected.contains_key(&peer_id));
+        });
+    }
+
+    #[test]
+    fn outbound_send_budget_caps_stalled_peer_serving_and_keeps_honest_peer_served() {
+        let network = crate::chainparams::Network::Regtest;
+        let clock = 1_700_000_000_u64;
+        let chain = crate::chain::Chain::new(network);
+        let test_chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let addrman =
+                crate::addrman::AddrMan::new([15_u8; 32], network, LoopbackOctetGroup::distinct());
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let pm_config = mode
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_inbound_slots(4)
+                .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&test_chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &test_chain,
+                peer_manager,
+                DetRng(96),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let start = tokio::time::Instant::now().into_std();
+            let stalled_peer = crate::peer_manager::PeerId::new(1);
+            let honest_peer = crate::peer_manager::PeerId::new(2);
+            let stalled_sync = make_synced_on_handle(
+                &node.chain,
+                crate::pow::chain_work_min(network),
+                crate::headerssync::Salt::new([3, 4], 0),
+                clock,
+                start,
+            )
+            .await;
+            let honest_sync = make_synced_on_handle(
+                &node.chain,
+                crate::pow::chain_work_min(network),
+                crate::headerssync::Salt::new([5, 6], 0),
+                clock,
+                start,
+            )
+            .await;
+            let stalled_rx = insert_synthetic_peer(
+                &mut node,
+                stalled_peer,
+                std::net::SocketAddr::from(([127, 0, 0, 1], 18444)),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(stalled_sync),
+            );
+            let mut honest_rx = insert_synthetic_peer(
+                &mut node,
+                honest_peer,
+                std::net::SocketAddr::from(([127, 0, 0, 2], 18444)),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(honest_sync),
+            );
+
+            let block_size = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let mut sent_blocks = 0usize;
+            let mut skipped_blocks = 0usize;
+            for _ in 0..64 {
+                match node
+                    .send_to_peer(
+                        stalled_peer,
+                        crate::net_processing::PeerOutbound::Block(vec![0xab; block_size]),
+                    )
+                    .unwrap()
+                {
+                    super::SendOutcome::Sent => sent_blocks += 1,
+                    super::SendOutcome::BudgetFull => skipped_blocks += 1,
+                }
+                assert!(
+                    node.outbound_send_budget.peer_queued_bytes(stalled_peer)
+                        <= crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX
+                );
+                assert!(
+                    node.outbound_send_budget.global_queued_bytes()
+                        <= crate::net::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX
+                );
+            }
+            assert_eq!(
+                sent_blocks,
+                crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX / block_size
+            );
+            assert_eq!(sent_blocks + skipped_blocks, 64);
+
+            let remainder = crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX
+                - node.outbound_send_budget.peer_queued_bytes(stalled_peer);
+            if remainder > 0 {
+                assert_eq!(
+                    node.send_to_peer(
+                        stalled_peer,
+                        crate::net_processing::PeerOutbound::Block(vec![0xcd; remainder]),
+                    )
+                    .unwrap(),
+                    super::SendOutcome::Sent
+                );
+            }
+            assert_eq!(
+                node.outbound_send_budget.peer_queued_bytes(stalled_peer),
+                crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX
+            );
+
+            assert_eq!(
+                node.send_to_peer(
+                    stalled_peer,
+                    crate::net_processing::PeerOutbound::Headers(crate::protocol::Headers::new(
+                        vec![network.genesis()],
+                    )),
+                )
+                .unwrap(),
+                super::SendOutcome::BudgetFull
+            );
+            assert_eq!(
+                node.send_to_peer(stalled_peer, crate::net_processing::PeerOutbound::Ping(42))
+                    .unwrap(),
+                super::SendOutcome::Sent
+            );
+
+            let mut block1 = mine_regtest_chain(network.genesis(), 1, 1, 212)
+                .pop()
+                .unwrap();
+            block1.header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                time: u32::try_from(crate::net::clock()).unwrap(),
+                ..block1.header
+            });
+            let submitted = test_chain
+                .handle
+                .submit_block(encode_block_payload(&block1), crate::net::clock())
+                .await
+                .unwrap();
+            assert!(submitted.is_ok(), "{submitted:?}");
+
+            let mut on_log = |_event: &crate::logging::Event<'_>| Ok(());
+            let mut getheaders_payload = Vec::new();
+            crate::protocol::GetHeaders::new(vec![network.genesis().hash()])
+                .encode(&mut getheaders_payload);
+            node.handle_peer_message(
+                honest_peer,
+                test_message(crate::protocol::GETHEADERS, &getheaders_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let received = honest_rx.try_recv().unwrap();
+            assert!(matches!(
+                received,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::Headers(_),
+                    Some(_)
+                )
+            ));
+            drop(received);
+            assert_eq!(node.outbound_send_budget.peer_queued_bytes(honest_peer), 0);
+
+            drop(stalled_rx);
+            assert_eq!(node.outbound_send_budget.peer_queued_bytes(stalled_peer), 0);
+            assert_eq!(node.outbound_send_budget.global_queued_bytes(), 0);
         });
     }
 
@@ -28597,9 +28919,10 @@ mod tests {
                 let msg = rx_honest.try_recv().unwrap();
                 if matches!(
                     msg,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetHeaders(
-                        _
-                    ))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetHeaders(_),
+                        _,
+                    )
                 ) {
                     saw_getheaders = true;
                 }
@@ -28795,9 +29118,10 @@ mod tests {
                     .is_some()
             );
 
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(
-                get_data,
-            )) = rx.try_recv().expect("peer must receive GetData")
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::GetData(get_data),
+                _,
+            ) = rx.try_recv().expect("peer must receive GetData")
             else {
                 panic!("expected PeerOutbound::GetData");
             };
@@ -29061,9 +29385,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Headers(
-                headers,
-            )) = rx.try_recv().expect("expected headers reply after IBD")
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::Headers(headers),
+                _,
+            ) = rx.try_recv().expect("expected headers reply after IBD")
             else {
                 panic!("expected PeerOutbound::Headers");
             };
@@ -29197,9 +29522,10 @@ mod tests {
 
             let mut saw_inv = false;
             while let Ok(cmd) = rx_inv.try_recv() {
-                if let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Inv(
-                    inv,
-                )) = cmd
+                if let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::Inv(inv),
+                    _,
+                ) = cmd
                 {
                     assert_eq!(inv.hash(), block1_hash);
                     saw_inv = true;
@@ -29211,6 +29537,7 @@ mod tests {
             while let Ok(cmd) = rx_headers.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::Headers(headers),
+                    _,
                 ) = cmd
                 {
                     assert_eq!(headers.into_vec(), vec![block1.header]);
@@ -29223,6 +29550,7 @@ mod tests {
             while let Ok(cmd) = rx_cmpct.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    _,
                 ) = cmd
                 {
                     assert_eq!(cmpct.header().hash(), block1_hash);
@@ -29336,6 +29664,7 @@ mod tests {
                 while let Ok(cmd) = rx.try_recv() {
                     if let crate::net::OwnerToConn::Send(
                         crate::net_processing::PeerOutbound::SendCmpct(sc),
+                        _,
                     ) = cmd
                         && sc == crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2
                     {
@@ -29852,6 +30181,7 @@ mod tests {
             while let Ok(cmd) = outbound_rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::SendCmpct(sc),
+                    _,
                 ) = cmd
                     && sc == crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2
                 {
@@ -29863,6 +30193,7 @@ mod tests {
             while let Ok(cmd) = inbound_rxs[2].try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::SendCmpct(sc),
+                    _,
                 ) = cmd
                     && sc == crate::protocol::SendCmpct::LOW_BANDWIDTH_V2
                 {
@@ -30104,6 +30435,7 @@ mod tests {
             while let Ok(cmd) = demoted_rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::SendCmpct(sc),
+                    _,
                 ) = cmd
                     && sc == crate::protocol::SendCmpct::LOW_BANDWIDTH_V2
                 {
@@ -30145,6 +30477,7 @@ mod tests {
             while let Ok(cmd) = never_rx.try_recv() {
                 if let crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::SendCmpct(sc),
+                    _,
                 ) = cmd
                 {
                     assert_ne!(sc, crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2);
@@ -30330,9 +30663,10 @@ mod tests {
             while let Ok(cmd) = reorg_rx.try_recv() {
                 if matches!(
                     cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetHeaders(
-                        _
-                    ))
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetHeaders(_),
+                        _,
+                    )
                 ) {
                     saw_getheaders = true;
                 }
@@ -32143,7 +32477,7 @@ mod tests {
                     .expect("peer outbox closed unexpectedly");
             assert!(matches!(
                 recent_reply,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_))
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_), _)
             ));
             assert!(node.connected.contains_key(&unprivileged_id));
 
@@ -32207,7 +32541,7 @@ mod tests {
                     .expect("manual peer outbox closed");
             assert!(matches!(
                 manual_reply,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_))
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_), _)
             ));
             assert!(node.connected.contains_key(&manual_id));
 
@@ -32273,7 +32607,7 @@ mod tests {
                     .expect("download-permissioned peer outbox closed");
             assert!(matches!(
                 download_reply,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_))
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Block(_), _)
             ));
             assert!(node.connected.contains_key(&download_id));
 
@@ -32398,7 +32732,7 @@ mod tests {
                     .await
                     .expect("block response timed out")
                     .expect("peer outbox closed unexpectedly");
-                let crate::net::OwnerToConn::Send(outbound) = reply else {
+                let crate::net::OwnerToConn::Send(outbound, _) = reply else {
                     panic!("expected an outbound message");
                 };
                 if has_recent_tip {

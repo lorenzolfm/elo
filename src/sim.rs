@@ -13626,6 +13626,115 @@ mod tests {
         assert!(leaving.max_waiting_bytes <= 4_096);
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct OutboundBudgetSimOutcome {
+        stalled_blocks_queued: usize,
+        stalled_blocks_skipped: usize,
+        stalled_peak_bytes: usize,
+        global_peak_bytes: usize,
+        stalled_disconnected: bool,
+        honest_blocks_delivered: usize,
+        final_global_bytes: usize,
+    }
+
+    fn run_outbound_budget_sim(seed: u64) -> OutboundBudgetSimOutcome {
+        let mut rng = super::SimRng::new(seed);
+        let budget = crate::net::OutboundSendBudget::new();
+        let stalled_peer = super::PeerId::new(1);
+        let honest_peer = super::PeerId::new(2);
+        let block_size = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+        let send_timeout_ms = 20 * 60 * 1_000_u64;
+
+        let mut stalled_queue: std::collections::VecDeque<crate::net::OutboundQueuedPermit> =
+            std::collections::VecDeque::new();
+        let mut stalled_send_started_ms: Option<u64> = None;
+        let mut stalled_connected = true;
+        let mut stalled_blocks_queued = 0usize;
+        let mut stalled_blocks_skipped = 0usize;
+        let mut stalled_peak_bytes = 0usize;
+        let mut global_peak_bytes = 0usize;
+        let mut honest_blocks_delivered = 0usize;
+
+        let mut now_ms = 0_u64;
+        for burst in 0..4_u64 {
+            now_ms = burst * 1_000 + (rng.next_u64() % 100);
+            for _ in 0..crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX {
+                if stalled_connected {
+                    if let Some(permit) = budget.try_acquire(stalled_peer, block_size) {
+                        stalled_queue.push_back(permit);
+                        if stalled_send_started_ms.is_none() {
+                            stalled_send_started_ms = Some(now_ms);
+                        }
+                        stalled_blocks_queued += 1;
+                    } else {
+                        stalled_blocks_skipped += 1;
+                    }
+                }
+                let stalled_bytes = budget.peer_queued_bytes(stalled_peer);
+                let global_bytes = budget.global_queued_bytes();
+                assert!(stalled_bytes <= crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX);
+                assert!(global_bytes <= crate::net::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+                assert!(global_bytes <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+                stalled_peak_bytes = stalled_peak_bytes.max(stalled_bytes);
+                global_peak_bytes = global_peak_bytes.max(global_bytes);
+            }
+
+            let honest_permit = budget
+                .try_acquire(honest_peer, block_size)
+                .expect("honest peer acquires outbound budget during stall");
+            let global_bytes = budget.global_queued_bytes();
+            assert!(global_bytes <= crate::net::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+            assert!(global_bytes <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+            global_peak_bytes = global_peak_bytes.max(global_bytes);
+            drop(honest_permit);
+            assert_eq!(budget.peer_queued_bytes(honest_peer), 0);
+            honest_blocks_delivered += 1;
+        }
+
+        if let Some(started) = stalled_send_started_ms {
+            now_ms = now_ms.max(started + send_timeout_ms);
+            if now_ms >= started + send_timeout_ms {
+                stalled_queue.clear();
+                stalled_connected = false;
+            }
+        }
+        assert_eq!(budget.peer_queued_bytes(stalled_peer), 0);
+        let final_global_bytes = budget.global_queued_bytes();
+
+        OutboundBudgetSimOutcome {
+            stalled_blocks_queued,
+            stalled_blocks_skipped,
+            stalled_peak_bytes,
+            global_peak_bytes,
+            stalled_disconnected: !stalled_connected,
+            honest_blocks_delivered,
+            final_global_bytes,
+        }
+    }
+
+    #[test]
+    fn outbound_byte_budget_simulator_caps_stalled_peer_and_serves_honest_peer() {
+        let run_a = run_outbound_budget_sim(910_001);
+        let run_b = run_outbound_budget_sim(910_001);
+        assert_eq!(run_a, run_b);
+        assert_eq!(
+            run_a.stalled_blocks_queued,
+            crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX
+                / (crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize)
+        );
+        assert_eq!(
+            run_a.stalled_blocks_queued + run_a.stalled_blocks_skipped,
+            4 * crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX
+        );
+        assert!(run_a.stalled_blocks_skipped > 0);
+        assert!(run_a.stalled_peak_bytes <= crate::net::OUTBOUND_QUEUED_BYTES_PER_PEER_MAX);
+        assert!(run_a.global_peak_bytes <= crate::net::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+        assert!(run_a.global_peak_bytes <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+        assert!(run_a.stalled_disconnected);
+        assert_eq!(run_a.honest_blocks_delivered, 4);
+        assert_eq!(run_a.final_global_bytes, 0);
+    }
+
     #[test]
     fn production_tick_schedules_feelers_and_falls_back_on_ineligible_scan() {
         let mut rng = super::SimRng::new(914_001);
@@ -14418,7 +14527,7 @@ mod tests {
                     for (peer_id, is_inbound, rx) in &mut peer_rxs {
                         while let Ok(cmd) = rx.try_recv() {
                             progressed = true;
-                            if let crate::net::OwnerToConn::Send(outbound) = cmd {
+                            if let crate::net::OwnerToConn::Send(outbound, _) = cmd {
                                 match outbound {
                                     crate::net_processing::PeerOutbound::GetData(get_data) => {
                                         for hash in get_data.hashes() {
@@ -14547,7 +14656,7 @@ mod tests {
                     }
                     if let Some(cmd) = outbound_queue.pop_front() {
                         progressed = true;
-                        if let crate::net::OwnerToConn::Send(outbound) = cmd {
+                        if let crate::net::OwnerToConn::Send(outbound, _) = cmd {
                             match outbound {
                                 crate::net_processing::PeerOutbound::GetData(get_data) => {
                                     for hash in get_data.hashes() {
@@ -14610,6 +14719,7 @@ mod tests {
                         progressed = true;
                         if let crate::net::OwnerToConn::Send(
                             crate::net_processing::PeerOutbound::GetData(get_data),
+                            _,
                         ) = cmd
                         {
                             for hash in get_data.hashes() {
