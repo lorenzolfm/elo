@@ -2625,6 +2625,7 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
 
 const LIVE_PORTRAIT_MEDIA: &str = STILL_HERO_MEDIA;
 const LIVE_COLUMN_MAX_WIDTH: &str = "min(50vw, 1080px)";
+const LIVE_RIGHT_COLUMN_WIDTH: &str = "min(46vw, 960px)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveCssScope {
@@ -2758,6 +2759,24 @@ fn check_live_html_zones(html: &str) -> Result<(), String> {
         return Err("site/index.html #status .built must precede .unbuilt".to_owned());
     }
 
+    let blocks = extract_tag_inner(html, "<section id=\"blocks\"", "</section>")?;
+    let (blocks_tag, blocks_body) = blocks
+        .split_once('>')
+        .ok_or("site/index.html #blocks has unclosed <section>")?;
+    let blocks_classes = extract_html_attr(blocks_tag, "class").unwrap_or("");
+    if !blocks_classes
+        .split_ascii_whitespace()
+        .any(|class| class == "right")
+    {
+        return Err("site/index.html #blocks must carry the 'right' class".to_owned());
+    }
+    if !blocks_body.contains("<div class=\"steps\">") {
+        return Err("site/index.html #blocks is missing .steps".to_owned());
+    }
+    if !blocks_body.contains("<div class=\"tally\">") {
+        return Err("site/index.html #blocks is missing .tally".to_owned());
+    }
+
     let limits = extract_tag_inner(html, "<section id=\"limits\"", "</section>")?;
     if !limits.contains("<dl class=\"steps\">") {
         return Err("site/index.html #limits is missing .steps".to_owned());
@@ -2778,6 +2797,7 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!css.is_empty());
     const { assert!(!LIVE_COLUMN_MAX_WIDTH.is_empty()) };
+    const { assert!(!LIVE_RIGHT_COLUMN_WIDTH.is_empty()) };
     const { assert!(!LIVE_PORTRAIT_MEDIA.is_empty()) };
 
     check_live_html_zones(html)?;
@@ -2785,6 +2805,7 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     let required_base = [
         (".live .home", "background", "var(--over)"),
         (".live .top nav", "background", "var(--over)"),
+        (".live .right .steps > *", "width", LIVE_RIGHT_COLUMN_WIDTH),
         (".live #status .stage", "justify-content", "space-between"),
         (".live #status .stage", "gap", "24px"),
         ("#status .stage > div", "max-width", "min(62vw, 1080px)"),
@@ -2792,6 +2813,7 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         (".live .install footer", "max-width", LIVE_COLUMN_MAX_WIDTH),
     ];
     let required_portrait = [
+        (".live .right .steps > *", "width", "100%"),
         (".live .install", "padding-top", "34svh"),
         (".live .install .inside", "max-width", "none"),
         (".live .install footer", "max-width", "none"),
@@ -2800,6 +2822,13 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     let forbidden_anywhere = [
         (".live .home", "background-color"),
         (".live .top nav", "background-color"),
+        (".live .right .steps", "background"),
+        (".live .right .steps", "background-color"),
+        (".live .right .steps", "background-image"),
+        (".live .right .steps > *", "background"),
+        (".live .right .steps > *", "background-color"),
+        (".live .right .steps > *", "background-image"),
+        (".live .right .steps > *", "inline-size"),
         (".live #status .stage", "row-gap"),
         (".live #status .stage > div", "background"),
         (".live #status .stage > div", "background-color"),
@@ -2824,14 +2853,15 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         (".live #status .stage", "gap"),
     ];
     let forbidden_in_other_conditional = [
+        (".live .right .steps > *", "width"),
         (".live .install", "padding-top"),
         (".live .install .inside", "max-width"),
         (".live .install footer", "max-width"),
         ("#status .stage > div", "max-width"),
     ];
 
-    let mut base_actual: [Option<&str>; 7] = [None; 7];
-    let mut portrait_actual: [Option<&str>; 4] = [None; 4];
+    let mut base_actual: [Option<&str>; 8] = [None; 8];
+    let mut portrait_actual: [Option<&str>; 5] = [None; 5];
     assert_eq!(base_actual.len(), required_base.len());
     assert_eq!(portrait_actual.len(), required_portrait.len());
 
@@ -2911,6 +2941,136 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
                 "site/styles.css {LIVE_PORTRAIT_MEDIA} {selector} expected '{property}: {expected}', got {actual:?}"
             ));
         }
+    }
+
+    Ok(())
+}
+
+fn parse_js_positive_const(js: &str, name: &str) -> Result<f64, String> {
+    assert!(!js.is_empty());
+    assert!(!name.is_empty());
+    let prefix = format!("const {name} =");
+    let (_, after) = js
+        .split_once(&prefix)
+        .ok_or_else(|| format!("site/app.js is missing {name} constant"))?;
+    let (raw_value, _) = after
+        .split_once(';')
+        .ok_or_else(|| format!("site/app.js {name} constant is missing ';'"))?;
+    let value: f64 = raw_value.trim().parse().map_err(|_| {
+        format!(
+            "site/app.js {name} must be a number, got '{}'",
+            raw_value.trim()
+        )
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "site/app.js {name} must be finite and positive, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
+    assert!(!js.is_empty());
+
+    let blocks_gap = parse_js_positive_const(js, "BLOCKS_GAP")?;
+    let blocks_r_min = parse_js_positive_const(js, "BLOCKS_R_MIN")?;
+    assert!(blocks_gap > 0.0);
+    assert!(blocks_r_min > 0.0);
+
+    let wide_blocks = js_section_between(
+        js,
+        "\n  blocks: [",
+        "\n  broken: [",
+        "wide.blocks",
+        "wide.broken",
+    )?;
+    let key_count = wide_blocks.matches("{ at:").count();
+    if key_count == 0 {
+        return Err("site/app.js wide.blocks has no keyframes".to_owned());
+    }
+    let flag_count = wide_blocks.matches("clearRight: 1").count();
+    if flag_count != key_count {
+        return Err(format!(
+            "site/app.js wide.blocks expected all {key_count} keys to carry 'clearRight: 1', got {flag_count}"
+        ));
+    }
+
+    let helper_body = js_section_between(
+        js,
+        "\nconst blocksTextLeft =",
+        "\nconst blocksMaxRadius =",
+        "blocksTextLeft()",
+        "blocksMaxRadius()",
+    )?;
+    for needle in [
+        "\"#blocks .steps > *, #blocks .tally\"",
+        "if (!elements.length) return null;",
+        "getBoundingClientRect().left",
+        "Number.isFinite(left)",
+    ] {
+        if !helper_body.contains(needle) {
+            return Err(format!(
+                "site/app.js blocksTextLeft() is missing '{needle}'"
+            ));
+        }
+    }
+
+    let radius_body = js_section_between(
+        js,
+        "\nconst blocksMaxRadius =",
+        "\nconst measure =",
+        "blocksMaxRadius()",
+        "measure()",
+    )?;
+    for needle in [
+        "Math.cos(roll)",
+        "Math.cos(tilt)",
+        "cosRoll <= 0 || cosTilt <= 0 || canvasHeight <= 0",
+        "Math.tan(roll)",
+        "Math.tan(tilt)",
+        "BLOCKS_GAP",
+        "CAMERA * cosRoll",
+        "radialAvail <= 0 || scaleW <= 0",
+        "Math.hypot((CAMERA * scaleW) / cosRoll + radialAvail * tanRoll * tanTilt, radialAvail / cosTilt)",
+        "LINK_REACH",
+    ] {
+        if !radius_body.contains(needle) {
+            return Err(format!(
+                "site/app.js blocksMaxRadius() is missing '{needle}'"
+            ));
+        }
+    }
+
+    let measure_body = js_section_between(
+        js,
+        "\nconst measure =",
+        "\nconst around = (",
+        "measure()",
+        "around()",
+    )?;
+    for needle in [
+        "const textLeft = portrait ? null : blocksTextLeft();",
+        "if (key.clearRight && textLeft !== null)",
+        "blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell)",
+        "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
+    ] {
+        if !measure_body.contains(needle) {
+            return Err(format!(
+                "site/app.js measure() blocks clearance clamp is missing '{needle}'"
+            ));
+        }
+    }
+
+    let begin_body = js_section_between(
+        js,
+        "\nconst begin =",
+        "\nstillness.addEventListener(",
+        "begin()",
+        "stillness listener",
+    )?;
+    if !begin_body.contains("#blocks .tally") {
+        return Err("site/app.js begin() must observe #blocks .tally in ResizeObserver".to_owned());
     }
 
     Ok(())
@@ -3207,7 +3367,7 @@ fn check_live_stage_focusability(html: &str, css: &str, js: &str) -> Result<(), 
         "stillness listener",
     )?;
     if !begin_body.contains(
-        "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
+        "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
     ) {
         return Err(
             "site/app.js begin() must observe all .stage containers in ResizeObserver".to_owned(),
@@ -3819,6 +3979,18 @@ fn site_live_contrast_layout_detects_drift() {
     for (from, to) in [
         ("<div class=\"built\">", "<div>"),
         ("<div class=\"unbuilt\">", "<div>"),
+        (
+            "<section id=\"blocks\" class=\"pin long right\"",
+            "<section id=\"blocks\" class=\"pin long\"",
+        ),
+        (
+            "<section id=\"blocks\" class=\"pin long right\" data-field=\"blue\" data-heights=\"0:210000 0.26:210000 0.36:481824 0.62:481824 0.72:709632 1:709632\">\n  <div class=\"stage\">\n    <div class=\"steps\">",
+            "<section id=\"blocks\" class=\"pin long right\" data-field=\"blue\" data-heights=\"0:210000 0.26:210000 0.36:481824 0.62:481824 0.72:709632 1:709632\">\n  <div class=\"stage\">\n    <div>",
+        ),
+        (
+            "<div class=\"tally\">\n      <p class=\"mark\"><span data-step=\"0\">First halving</span>",
+            "<div>\n      <p class=\"mark\"><span data-step=\"0\">First halving</span>",
+        ),
         ("<dl class=\"steps\">", "<dl>"),
         ("<div class=\"inside\">", "<div>"),
         ("<footer>", "<div class=\"foot\">"),
@@ -3864,6 +4036,14 @@ fn site_live_contrast_layout_detects_drift() {
             "#status .stage > div { max-width: min(62vw, 1080px); display: grid; gap: 16px; }",
             "#status .stage > div { max-width: 80vw; display: grid; gap: 16px; }",
         ),
+        (
+            ".live .right .steps > * { inset: 0 0 auto auto; width: min(46vw, 960px); }",
+            ".live .right .steps > * { inset: 0 0 auto auto; width: 60vw; }",
+        ),
+        (
+            ".live .steps > *, .live .right .steps > * { inset: 0 auto auto 0; width: 100%; }",
+            ".live .steps > * { inset: 0 auto auto 0; width: 100%; }",
+        ),
     ] {
         let drifted = mutated(&css, from, to);
         assert!(
@@ -3873,6 +4053,15 @@ fn site_live_contrast_layout_detects_drift() {
     }
 
     for extra in [
+        ".live .right .steps { background: var(--blue); }",
+        ".live .right .steps { background-color: var(--blue); }",
+        ".live .right .steps { background-image: linear-gradient(var(--blue), var(--blue)); }",
+        ".live .right .steps > * { background: var(--blue); }",
+        ".live .right .steps > * { background-color: var(--blue); }",
+        ".live .right .steps > * { background-image: linear-gradient(var(--blue), var(--blue)); }",
+        ".live .right .steps > * { inline-size: 60vw; }",
+        "@media (max-width: 1024px) { .live .right .steps > * { width: 60vw; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .right .steps > * { width: min(46vw, 960px); } }",
         ".live .install .inside { max-width: 1100px; }",
         ".live .install .inside { MAX-WIDTH: 1100px; }",
         ".live .install .inside { max-inline-size: 1100px; }",
@@ -4302,8 +4491,8 @@ fn site_live_stage_focusability_detects_drift() {
         ("syncStage(stage)", ""),
         ("if (stage) syncStage(stage);", ""),
         (
-            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
-            "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps\")",
+            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
+            "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
         ),
         ("target.closest?.(\".live .steps > *\")", "null"),
         ("!step.contains(document.activeElement)", "false"),
@@ -4327,6 +4516,68 @@ fn site_live_stage_focusability_detects_drift() {
         let drifted = mutated(&js, from, to);
         assert!(
             check_live_stage_focusability(&html, &css, &drifted).is_err(),
+            "js '{from}' to '{to}'"
+        );
+    }
+}
+
+#[test]
+fn site_live_blocks_clamps_chain_radius() {
+    let js = manifest_file("site/app.js");
+    check_live_blocks_chain_clearance(&js).unwrap();
+}
+
+#[test]
+fn site_live_blocks_chain_clearance_detects_drift() {
+    let js = manifest_file("site/app.js");
+    check_live_blocks_chain_clearance(&js).unwrap();
+
+    for (from, to) in [
+        ("const BLOCKS_GAP = 16;", ""),
+        ("const BLOCKS_GAP = 16;", "const BLOCKS_GAP = 0;"),
+        ("const BLOCKS_GAP = 16;", "const BLOCKS_GAP = -4;"),
+        ("const BLOCKS_R_MIN = 0.022;", ""),
+        ("const BLOCKS_R_MIN = 0.022;", "const BLOCKS_R_MIN = 0;"),
+        ("pull: 52, clearRight: 1", "pull: 52"),
+        ("pull: 62, clearRight: 1", "pull: 62"),
+        ("pull: 73, clearRight: 1", "pull: 73"),
+        (
+            "    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73, clearRight: 1 },",
+            "    { at: 0.8, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73, clearRight: 1 },\n    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73 },",
+        ),
+        (
+            "\"#blocks .steps > *, #blocks .tally\"",
+            "\"#blocks .steps > *\"",
+        ),
+        ("if (!elements.length) return null;", ""),
+        ("getBoundingClientRect().left", "offsetLeft"),
+        ("Number.isFinite(left)", "true"),
+        ("cosRoll <= 0 || cosTilt <= 0 || canvasHeight <= 0", "false"),
+        ("Math.tan(roll)", "0"),
+        ("Math.tan(tilt)", "0"),
+        ("CAMERA * cosRoll", "cosRoll"),
+        ("radialAvail <= 0 || scaleW <= 0", "radialAvail <= 0"),
+        (
+            "Math.hypot((CAMERA * scaleW) / cosRoll + radialAvail * tanRoll * tanTilt, radialAvail / cosTilt)",
+            "CAMERA",
+        ),
+        (
+            "const textLeft = portrait ? null : blocksTextLeft();",
+            "const textLeft = portrait ? 0 : blocksTextLeft();",
+        ),
+        ("if (key.clearRight && textLeft !== null)", "if (false)"),
+        (
+            "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
+            "key.r = key.r",
+        ),
+        (
+            ".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally",
+            ".stage, #status .built, #status .unbuilt, #limits .steps",
+        ),
+    ] {
+        let drifted = mutated(&js, from, to);
+        assert!(
+            check_live_blocks_chain_clearance(&drifted).is_err(),
             "js '{from}' to '{to}'"
         );
     }

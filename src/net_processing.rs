@@ -243,6 +243,7 @@ pub enum PeerError {
     GetBlockTxn(crate::protocol::GetBlockTxnError),
     BlockTxn(crate::protocol::BlockTxnError),
     BlockFilter(crate::protocol::BlockFilterError),
+    GetUtreexoProof(crate::protocol::GetUtreexoProofError),
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
     ChainSyncTimeout,
@@ -304,6 +305,7 @@ impl std::fmt::Display for PeerError {
             PeerError::GetBlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockFilter(error) => write!(f, "{error}"),
+            PeerError::GetUtreexoProof(error) => write!(f, "{error}"),
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
@@ -573,10 +575,12 @@ pub(crate) enum PeerOutbound {
     Addr(crate::addr_relay::AddrReply),
     GetHeaders(crate::protocol::GetHeaders),
     Headers(crate::protocol::Headers),
+    BlockInv(bitcoin_hashes::sha256d::Hash),
     GetData(crate::protocol::GetData),
     Block(Vec<u8>),
     CmpctBlock(Box<crate::protocol::CmpctBlock>),
     NotFound(crate::protocol::NotFound),
+    UProof(crate::net::QueuedUProof),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     BlockTxn(crate::protocol::BlockTxn),
     CFilter(crate::protocol::CFilter),
@@ -1503,7 +1507,7 @@ impl Progress {
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-        assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
+        forest.counters.assert_invariants();
         if utxo.height() == 0 {
             assert_eq!(forest.nursery_bytes, 0);
         }

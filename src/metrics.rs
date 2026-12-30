@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 32 * 1024;
+const BODY_LENGTH_MAX: usize = 48 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -82,6 +82,36 @@ const UTXO_NURSERY_BYTES: Definition = Definition::gauge(
     "The estimated bytes held in the UTXO nursery.",
 );
 
+const UTXO_PREFETCHES: Definition = Definition::counter(
+    "elo_utxo_prefetches_total",
+    "The block-batch prefetches executed against the UTXO Coin Forest.",
+);
+
+const UTXO_PREFETCH_SECONDS: Definition = Definition::counter(
+    "elo_utxo_prefetch_seconds_total",
+    "The total seconds spent prefetching block batches from the UTXO Coin Forest.",
+);
+
+const UTXO_BLOCK_CONNECTS: Definition = Definition::counter(
+    "elo_utxo_block_connects_total",
+    "The block connects executed against the UTXO set, excluding prefetch and script waits.",
+);
+
+const UTXO_BLOCK_CONNECT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_block_connect_seconds_total",
+    "The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits.",
+);
+
+const UTXO_SCRIPT_WAITS: Definition = Definition::counter(
+    "elo_utxo_script_waits_total",
+    "The waits for block script verification batches to finish.",
+);
+
+const UTXO_SCRIPT_WAIT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_script_wait_seconds_total",
+    "The total seconds spent waiting for block script verification batches to finish.",
+);
+
 const UTXO_FLUSHES: Definition = Definition::counter(
     "elo_utxo_flushes_total",
     "The UTXO nursery flushes written to the Coin Forest.",
@@ -92,9 +122,49 @@ const UTXO_FLUSH_BYTES: Definition = Definition::counter(
     "The table bytes written by UTXO nursery flushes.",
 );
 
+const UTXO_FLUSH_SECONDS: Definition = Definition::counter(
+    "elo_utxo_flush_seconds_total",
+    "The total seconds spent writing UTXO nursery flushes to the Coin Forest.",
+);
+
+const UTXO_COMPACTIONS: Definition = Definition::counter(
+    "elo_utxo_compactions_total",
+    "The UTXO Coin Forest compaction steps completed.",
+);
+
 const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
     "elo_utxo_compaction_bytes_total",
     "The table bytes written by UTXO Coin Forest compactions.",
+);
+
+const UTXO_COMPACTION_SECONDS: Definition = Definition::counter(
+    "elo_utxo_compaction_seconds_total",
+    "The total seconds spent compacting the UTXO Coin Forest.",
+);
+
+const UTXO_CHECKPOINTS: Definition = Definition::counter(
+    "elo_utxo_checkpoints_total",
+    "The UTXO storage checkpoints committed to disk.",
+);
+
+const UTXO_CHECKPOINT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_checkpoint_seconds_total",
+    "The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync.",
+);
+
+const UTXO_FOREST_LOOKUPS: Definition = Definition::counter(
+    "elo_utxo_forest_lookups_total",
+    "The coins looked up in the UTXO Coin Forest.",
+);
+
+const UTXO_FOREST_GRID_READS: Definition = Definition::counter(
+    "elo_utxo_forest_grid_reads_total",
+    "The UTXO grid blocks read for Coin Forest coin lookups.",
+);
+
+const UTXO_FOREST_FILTER_FALSE_POSITIVES: Definition = Definition::counter(
+    "elo_utxo_forest_filter_false_positives_total",
+    "The Coin Forest table lookups that a filter let through but the table did not hold.",
 );
 
 const MEMPOOL_TRANSACTIONS: Definition = Definition::gauge(
@@ -156,6 +226,61 @@ const INDEX_HEIGHT: Definition = Definition::gauge(
 const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
     "elo_index_lag_blocks",
     "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
+);
+
+const UTREEXO_BRIDGE_ENABLED: Definition = Definition::gauge(
+    "elo_utreexo_bridge_enabled",
+    "Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.",
+);
+
+const UTREEXO_BRIDGE_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_height",
+    "The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis.",
+);
+
+const UTREEXO_BRIDGE_BLOCKS_PER_SECOND: Definition = Definition::gauge(
+    "elo_utreexo_bridge_blocks_per_second",
+    "The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle.",
+);
+
+const UTREEXO_BRIDGE_GRID_BLOCKS: Definition = Definition::gauge(
+    "elo_utreexo_bridge_grid_blocks",
+    "The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled.",
+);
+
+const UTREEXO_BRIDGE_LEAVES: Definition = Definition::gauge(
+    "elo_utreexo_bridge_leaves",
+    "Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.",
+);
+
+const UTREEXO_BRIDGE_PROOF_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_height",
+    "The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.",
+);
+
+const UTREEXO_BRIDGE_PROOF_FIRST_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_first_height",
+    "The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.",
+);
+
+const UTREEXO_BRIDGE_PROOF_BYTES: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_bytes",
+    "Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.",
+);
+
+const UTREEXO_BRIDGE_PROOFS_SERVED: Definition = Definition::counter(
+    "elo_utreexo_bridge_proofs_served_total",
+    "The Utreexo block proofs served to peers, by transport.",
+);
+
+const UTREEXO_BRIDGE_PROOF_BYTES_SERVED: Definition = Definition::counter(
+    "elo_utreexo_bridge_proof_bytes_served_total",
+    "The Utreexo block proof payload bytes served to peers, by transport.",
+);
+
+const UTREEXO_BRIDGE_PROOF_NOTFOUND: Definition = Definition::counter(
+    "elo_utreexo_bridge_proof_notfound_total",
+    "The notfound replies sent for Utreexo block proof requests, by transport and reason.",
 );
 
 const STORAGE_SIZE_BYTES: Definition = Definition::gauge(
@@ -311,6 +436,59 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
     "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
 );
 
+fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
+    let updated = counter.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| Some(current.saturating_add(delta)),
+    );
+    assert!(updated.is_ok());
+}
+
+#[derive(Debug)]
+pub(crate) struct UtreexoServeCounters {
+    proofs_served: [std::sync::atomic::AtomicU64; PeerTransport::ALL.len()],
+    bytes_served: [std::sync::atomic::AtomicU64; PeerTransport::ALL.len()],
+    notfound: [[std::sync::atomic::AtomicU64;
+        crate::utreexo_bridge::UProofNotFoundReason::ALL.len()];
+        PeerTransport::ALL.len()],
+}
+
+impl Default for UtreexoServeCounters {
+    fn default() -> Self {
+        Self {
+            proofs_served: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            bytes_served: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            notfound: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))
+            }),
+        }
+    }
+}
+
+impl UtreexoServeCounters {
+    pub(crate) fn record_served(&self, transport: PeerTransport, payload_bytes: usize) {
+        let max_payload = match transport {
+            PeerTransport::V1 => crate::transport::PAYLOAD_LENGTH_MAX as usize,
+            PeerTransport::V2 => crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX,
+        };
+        assert!(payload_bytes >= crate::utreexo_bridge::PROOF_RAW_SIZE_MIN as usize);
+        assert!(payload_bytes <= max_payload);
+        let idx = transport.index();
+        atomic_saturating_add(&self.proofs_served[idx], 1);
+        let bytes = u64::try_from(payload_bytes).expect("payload bytes fit in u64");
+        atomic_saturating_add(&self.bytes_served[idx], bytes);
+    }
+
+    pub(crate) fn record_notfound(
+        &self,
+        transport: PeerTransport,
+        reason: crate::utreexo_bridge::UProofNotFoundReason,
+    ) {
+        atomic_saturating_add(&self.notfound[transport.index()][reason.index()], 1);
+    }
+}
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -320,6 +498,8 @@ pub struct Metrics {
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
+    utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
+    utreexo_serve: std::sync::Arc<UtreexoServeCounters>,
     blocks_disconnected: std::cell::Cell<u64>,
     header_reorgs: std::cell::Cell<u64>,
     block_reorgs: std::cell::Cell<u64>,
@@ -360,6 +540,32 @@ pub(crate) enum PeerTransport {
     V1,
     V2,
 }
+
+impl PeerTransport {
+    const ALL: [Self; 2] = [Self::V1, Self::V2];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::V1 => 0,
+            Self::V2 => 1,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < PeerTransport::ALL.len() {
+        assert!(PeerTransport::ALL[index].index() == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PeerPoolSnapshot {
@@ -490,6 +696,8 @@ impl Metrics {
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
+            utreexo_bridge: None,
+            utreexo_serve: std::sync::Arc::new(UtreexoServeCounters::default()),
             blocks_disconnected: std::cell::Cell::new(0),
             header_reorgs: std::cell::Cell::new(0),
             block_reorgs: std::cell::Cell::new(0),
@@ -528,6 +736,19 @@ impl Metrics {
         }
     }
 
+    #[must_use]
+    pub fn with_utreexo_bridge(
+        mut self,
+        handle: crate::utreexo_bridge::UtreexoBridgeHandle,
+    ) -> Self {
+        self.utreexo_bridge = Some(handle);
+        self
+    }
+
+    pub(crate) fn utreexo_serve_counters(&self) -> std::sync::Arc<UtreexoServeCounters> {
+        std::sync::Arc::clone(&self.utreexo_serve)
+    }
+
     pub(crate) fn synced(&self) {
         let tip = self.progress.get().tip();
         assert!(tip.work() >= self.tip.get().work());
@@ -537,14 +758,7 @@ impl Metrics {
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
-        assert!(progress.forest().flushes_total >= before.forest().flushes_total);
-        assert!(progress.forest().flush_bytes_total >= before.forest().flush_bytes_total);
-        assert!(
-            progress.forest().flushes_total == before.forest().flushes_total
-                || before.forest().flush_bytes_total == u64::MAX
-                || progress.forest().flush_bytes_total > before.forest().flush_bytes_total
-        );
-        assert!(progress.forest().compaction_bytes_total >= before.forest().compaction_bytes_total);
+        progress.forest().assert_monotonic_since(before.forest());
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
         match next_height.cmp(&before_height) {
@@ -842,12 +1056,41 @@ impl Metrics {
             .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
         let forest = progress.forest();
+        let counters = forest.counters;
         text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
-        text.family(UTXO_FLUSHES).sample(forest.flushes_total);
+        text.family(UTXO_PREFETCHES)
+            .sample(counters.prefetches_total);
+        text.family(UTXO_PREFETCH_SECONDS)
+            .sample(Seconds::from_nanos(counters.prefetch_nanos_total));
+        text.family(UTXO_BLOCK_CONNECTS)
+            .sample(counters.block_connects_total);
+        text.family(UTXO_BLOCK_CONNECT_SECONDS)
+            .sample(Seconds::from_nanos(counters.block_connect_nanos_total));
+        text.family(UTXO_SCRIPT_WAITS)
+            .sample(counters.script_waits_total);
+        text.family(UTXO_SCRIPT_WAIT_SECONDS)
+            .sample(Seconds::from_nanos(counters.script_wait_nanos_total));
+        text.family(UTXO_FLUSHES).sample(counters.flushes_total);
         text.family(UTXO_FLUSH_BYTES)
-            .sample(forest.flush_bytes_total);
+            .sample(counters.flush_bytes_total);
+        text.family(UTXO_FLUSH_SECONDS)
+            .sample(Seconds::from_nanos(counters.flush_nanos_total));
+        text.family(UTXO_COMPACTIONS)
+            .sample(counters.compactions_total);
         text.family(UTXO_COMPACTION_BYTES)
-            .sample(forest.compaction_bytes_total);
+            .sample(counters.compaction_bytes_total);
+        text.family(UTXO_COMPACTION_SECONDS)
+            .sample(Seconds::from_nanos(counters.compaction_nanos_total));
+        text.family(UTXO_CHECKPOINTS)
+            .sample(counters.checkpoints_total);
+        text.family(UTXO_CHECKPOINT_SECONDS)
+            .sample(Seconds::from_nanos(counters.checkpoint_nanos_total));
+        text.family(UTXO_FOREST_LOOKUPS)
+            .sample(counters.forest_lookups_total);
+        text.family(UTXO_FOREST_GRID_READS)
+            .sample(counters.forest_grid_reads_total);
+        text.family(UTXO_FOREST_FILTER_FALSE_POSITIVES)
+            .sample(counters.forest_filter_false_positives_total);
         text.family(MEMPOOL_TRANSACTIONS)
             .sample(mempool.transactions);
         text.family(MEMPOOL_BYTES).sample(mempool.bytes);
@@ -904,6 +1147,84 @@ impl Metrics {
         for (name, height) in indexes {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
+        }
+        let (
+            bridge_enabled,
+            bridge_height,
+            bridge_bps,
+            bridge_grid_blocks,
+            bridge_leaves,
+            bridge_proof_height,
+            bridge_proof_first_height,
+            bridge_proof_bytes,
+        ) = match &self.utreexo_bridge {
+            Some(bridge) => {
+                let s = bridge.snapshot();
+                let (proof_height, proof_first, proof_bytes) = match s.proofs {
+                    Some(stats) => (
+                        stats.tip_height.get(),
+                        stats.first_height.get(),
+                        stats.bytes_stored.get(),
+                    ),
+                    None => (0u32, 0u32, 0u64),
+                };
+                (
+                    1u8,
+                    s.height,
+                    s.blocks_per_sec,
+                    s.grid_blocks_used,
+                    s.num_leaves,
+                    proof_height,
+                    proof_first,
+                    proof_bytes,
+                )
+            }
+            None => (0u8, 0u32, 0.0f64, 0u64, 0u64, 0u32, 0u32, 0u64),
+        };
+        text.family(UTREEXO_BRIDGE_ENABLED).sample(bridge_enabled);
+        text.family(UTREEXO_BRIDGE_HEIGHT)
+            .sample(u64::from(bridge_height));
+        text.family(UTREEXO_BRIDGE_BLOCKS_PER_SECOND)
+            .sample(FixedRate(bridge_bps));
+        text.family(UTREEXO_BRIDGE_GRID_BLOCKS)
+            .sample(bridge_grid_blocks);
+        text.family(UTREEXO_BRIDGE_LEAVES).sample(bridge_leaves);
+        text.family(UTREEXO_BRIDGE_PROOF_HEIGHT)
+            .sample(u64::from(bridge_proof_height));
+        text.family(UTREEXO_BRIDGE_PROOF_FIRST_HEIGHT)
+            .sample(u64::from(bridge_proof_first_height));
+        text.family(UTREEXO_BRIDGE_PROOF_BYTES)
+            .sample(bridge_proof_bytes);
+        let mut family = text.family(UTREEXO_BRIDGE_PROOFS_SERVED);
+        for transport in PeerTransport::ALL {
+            family.sample_labelled(
+                "transport",
+                transport.name(),
+                self.utreexo_serve.proofs_served[transport.index()]
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        let mut family = text.family(UTREEXO_BRIDGE_PROOF_BYTES_SERVED);
+        for transport in PeerTransport::ALL {
+            family.sample_labelled(
+                "transport",
+                transport.name(),
+                self.utreexo_serve.bytes_served[transport.index()]
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        let mut family = text.family(UTREEXO_BRIDGE_PROOF_NOTFOUND);
+        for transport in PeerTransport::ALL {
+            for reason in crate::utreexo_bridge::UProofNotFoundReason::ALL {
+                family.sample_labelled_2(
+                    "transport",
+                    transport.name(),
+                    "reason",
+                    reason.name(),
+                    self.utreexo_serve.notfound[transport.index()][reason.index()]
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
         text.family(STORAGE_SIZE_BYTES)
             .sample(snapshot.size_on_disk());
@@ -1072,10 +1393,12 @@ impl Traffic {
             .unwrap_or(COMMAND_OTHER_INDEX);
         const { assert!(usize::BITS <= u64::BITS) };
         let length = wire_length as u64;
-        assert!(
-            length <= crate::transport::WIRE_MESSAGE_LEN_MAX as u64,
-            "{length}"
-        );
+        let max_length = if msg_type == crate::protocol::UPROOF {
+            crate::transport::V2_UPROOF_WIRE_LEN_MAX as u64
+        } else {
+            crate::transport::WIRE_MESSAGE_LEN_MAX as u64
+        };
+        assert!(length <= max_length, "{length}");
         let messages = &self.messages[index];
         messages.set(messages.get().saturating_add(1));
         let bytes = &self.bytes[index];
@@ -1182,6 +1505,63 @@ impl Value for crate::pow::Decimal {
     const LENGTH_MAX: usize = crate::pow::Decimal::LENGTH_MAX;
 }
 
+struct FixedRate(f64);
+
+impl std::fmt::Display for FixedRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let clamped = if self.0.is_finite() && self.0 > 0.0 {
+            self.0.min(1_000_000_000.0)
+        } else {
+            0.0
+        };
+        write!(f, "{clamped:.3}")
+    }
+}
+
+impl Value for FixedRate {
+    const LENGTH_MAX: usize = 14;
+}
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+const SUBSEC_DIGITS_MAX: usize = 9;
+
+struct Seconds {
+    nanos: u64,
+}
+
+impl Seconds {
+    const fn from_nanos(nanos: u64) -> Seconds {
+        Seconds { nanos }
+    }
+}
+
+impl Value for Seconds {
+    const LENGTH_MAX: usize = 21;
+}
+
+impl std::fmt::Display for Seconds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.nanos / NANOS_PER_SECOND;
+        let mut subsec = self.nanos % NANOS_PER_SECOND;
+        if subsec == 0 {
+            return write!(f, "{secs}");
+        }
+        assert!(subsec < NANOS_PER_SECOND);
+        let mut width = SUBSEC_DIGITS_MAX;
+        for _ in 0..(SUBSEC_DIGITS_MAX - 1) {
+            if !subsec.is_multiple_of(10) {
+                break;
+            }
+            subsec /= 10;
+            width -= 1;
+        }
+        assert!(!subsec.is_multiple_of(10));
+        assert!((1..=SUBSEC_DIGITS_MAX).contains(&width));
+        write!(f, "{secs}.{subsec:0width$}")
+    }
+}
+
 struct Text {
     text: String,
     growth: usize,
@@ -1248,6 +1628,30 @@ impl Family<'_> {
         assert!(written.is_ok(), "{name}");
         self.text.value(value);
     }
+
+    fn sample_labelled_2(
+        &mut self,
+        label_1: &'static str,
+        value_1: &'static str,
+        label_2: &'static str,
+        value_2: &'static str,
+        value: impl Value,
+    ) {
+        let name = self.name;
+        for (label, label_value) in [(label_1, value_1), (label_2, value_2)] {
+            assert!(!label.is_empty(), "{name}");
+            assert!(!label.as_bytes()[0].is_ascii_digit(), "{name}");
+            assert!(label.bytes().all(name_byte), "{name}");
+            assert!(!label_value.contains(['"', '\\', '\n']), "{name}");
+        }
+        assert_ne!(label_1, label_2, "{name}");
+        let written = write!(
+            self.text.text,
+            "{name}{{{label_1}=\"{value_1}\",{label_2}=\"{value_2}\"}} "
+        );
+        assert!(written.is_ok(), "{name}");
+        self.text.value(value);
+    }
 }
 
 const fn name_byte(byte: u8) -> bool {
@@ -1298,15 +1702,57 @@ elo_utxo_coins 0
 # HELP elo_utxo_nursery_bytes The estimated bytes held in the UTXO nursery.
 # TYPE elo_utxo_nursery_bytes gauge
 elo_utxo_nursery_bytes 0
+# HELP elo_utxo_prefetches_total The block-batch prefetches executed against the UTXO Coin Forest.
+# TYPE elo_utxo_prefetches_total counter
+elo_utxo_prefetches_total 0
+# HELP elo_utxo_prefetch_seconds_total The total seconds spent prefetching block batches from the UTXO Coin Forest.
+# TYPE elo_utxo_prefetch_seconds_total counter
+elo_utxo_prefetch_seconds_total 0
+# HELP elo_utxo_block_connects_total The block connects executed against the UTXO set, excluding prefetch and script waits.
+# TYPE elo_utxo_block_connects_total counter
+elo_utxo_block_connects_total 0
+# HELP elo_utxo_block_connect_seconds_total The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits.
+# TYPE elo_utxo_block_connect_seconds_total counter
+elo_utxo_block_connect_seconds_total 0
+# HELP elo_utxo_script_waits_total The waits for block script verification batches to finish.
+# TYPE elo_utxo_script_waits_total counter
+elo_utxo_script_waits_total 0
+# HELP elo_utxo_script_wait_seconds_total The total seconds spent waiting for block script verification batches to finish.
+# TYPE elo_utxo_script_wait_seconds_total counter
+elo_utxo_script_wait_seconds_total 0
 # HELP elo_utxo_flushes_total The UTXO nursery flushes written to the Coin Forest.
 # TYPE elo_utxo_flushes_total counter
 elo_utxo_flushes_total 0
 # HELP elo_utxo_flush_bytes_total The table bytes written by UTXO nursery flushes.
 # TYPE elo_utxo_flush_bytes_total counter
 elo_utxo_flush_bytes_total 0
+# HELP elo_utxo_flush_seconds_total The total seconds spent writing UTXO nursery flushes to the Coin Forest.
+# TYPE elo_utxo_flush_seconds_total counter
+elo_utxo_flush_seconds_total 0
+# HELP elo_utxo_compactions_total The UTXO Coin Forest compaction steps completed.
+# TYPE elo_utxo_compactions_total counter
+elo_utxo_compactions_total 0
 # HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
 # TYPE elo_utxo_compaction_bytes_total counter
 elo_utxo_compaction_bytes_total 0
+# HELP elo_utxo_compaction_seconds_total The total seconds spent compacting the UTXO Coin Forest.
+# TYPE elo_utxo_compaction_seconds_total counter
+elo_utxo_compaction_seconds_total 0
+# HELP elo_utxo_checkpoints_total The UTXO storage checkpoints committed to disk.
+# TYPE elo_utxo_checkpoints_total counter
+elo_utxo_checkpoints_total 0
+# HELP elo_utxo_checkpoint_seconds_total The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync.
+# TYPE elo_utxo_checkpoint_seconds_total counter
+elo_utxo_checkpoint_seconds_total 0
+# HELP elo_utxo_forest_lookups_total The coins looked up in the UTXO Coin Forest.
+# TYPE elo_utxo_forest_lookups_total counter
+elo_utxo_forest_lookups_total 0
+# HELP elo_utxo_forest_grid_reads_total The UTXO grid blocks read for Coin Forest coin lookups.
+# TYPE elo_utxo_forest_grid_reads_total counter
+elo_utxo_forest_grid_reads_total 0
+# HELP elo_utxo_forest_filter_false_positives_total The Coin Forest table lookups that a filter let through but the table did not hold.
+# TYPE elo_utxo_forest_filter_false_positives_total counter
+elo_utxo_forest_filter_false_positives_total 0
 # HELP elo_mempool_transactions The unconfirmed transactions in the mempool.
 # TYPE elo_mempool_transactions gauge
 elo_mempool_transactions 0
@@ -1399,6 +1845,52 @@ elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
 elo_index_lag_blocks{name=\"electrum\"} 0
+# HELP elo_utreexo_bridge_enabled Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.
+# TYPE elo_utreexo_bridge_enabled gauge
+elo_utreexo_bridge_enabled 0
+# HELP elo_utreexo_bridge_height The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis.
+# TYPE elo_utreexo_bridge_height gauge
+elo_utreexo_bridge_height 0
+# HELP elo_utreexo_bridge_blocks_per_second The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle.
+# TYPE elo_utreexo_bridge_blocks_per_second gauge
+elo_utreexo_bridge_blocks_per_second 0.000
+# HELP elo_utreexo_bridge_grid_blocks The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled.
+# TYPE elo_utreexo_bridge_grid_blocks gauge
+elo_utreexo_bridge_grid_blocks 0
+# HELP elo_utreexo_bridge_leaves Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.
+# TYPE elo_utreexo_bridge_leaves gauge
+elo_utreexo_bridge_leaves 0
+# HELP elo_utreexo_bridge_proof_height The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_height gauge
+elo_utreexo_bridge_proof_height 0
+# HELP elo_utreexo_bridge_proof_first_height The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_first_height gauge
+elo_utreexo_bridge_proof_first_height 0
+# HELP elo_utreexo_bridge_proof_bytes Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_bytes gauge
+elo_utreexo_bridge_proof_bytes 0
+# HELP elo_utreexo_bridge_proofs_served_total The Utreexo block proofs served to peers, by transport.
+# TYPE elo_utreexo_bridge_proofs_served_total counter
+elo_utreexo_bridge_proofs_served_total{transport=\"v1\"} 0
+elo_utreexo_bridge_proofs_served_total{transport=\"v2\"} 0
+# HELP elo_utreexo_bridge_proof_bytes_served_total The Utreexo block proof payload bytes served to peers, by transport.
+# TYPE elo_utreexo_bridge_proof_bytes_served_total counter
+elo_utreexo_bridge_proof_bytes_served_total{transport=\"v1\"} 0
+elo_utreexo_bridge_proof_bytes_served_total{transport=\"v2\"} 0
+# HELP elo_utreexo_bridge_proof_notfound_total The notfound replies sent for Utreexo block proof requests, by transport and reason.
+# TYPE elo_utreexo_bridge_proof_notfound_total counter
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"unavailable\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"unknown_block\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"above_tip\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"below_first_height\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"too_large\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"busy\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unavailable\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unknown_block\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"above_tip\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"below_first_height\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"too_large\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"busy\"} 0
 # HELP elo_storage_size_bytes The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.
 # TYPE elo_storage_size_bytes gauge
 elo_storage_size_bytes 0
@@ -1556,7 +2048,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 ",
     ];
 
-    const COMMAND_NAMES: [&str; 31] = [
+    const COMMAND_NAMES: [&str; 33] = [
         "version",
         "verack",
         "ping",
@@ -1587,6 +2079,8 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         "cfheaders",
         "getcfcheckpt",
         "cfcheckpt",
+        "getuproof",
+        "uproof",
         "other",
     ];
 
@@ -1771,7 +2265,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         )
     }
 
-    fn traffic(family: usize, counts: [u64; 31]) -> String {
+    fn traffic(family: usize, counts: [u64; COMMAND_NAMES.len()]) -> String {
         let name = [
             "elo_peer_received_messages_total",
             "elo_peer_received_bytes_total",
@@ -1879,10 +2373,10 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         let expected = format!(
             "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
-            traffic(0, [0; 31]),
-            traffic(1, [0; 31]),
-            traffic(2, [0; 31]),
-            traffic(3, [0; 31]),
+            traffic(0, [0; COMMAND_NAMES.len()]),
+            traffic(1, [0; COMMAND_NAMES.len()]),
+            traffic(2, [0; COMMAND_NAMES.len()]),
+            traffic(3, [0; COMMAND_NAMES.len()]),
             rpc_failures(0, 0, 0, 0),
             rpc_denials(0, 0, 0, 0, 0),
             failures(0, 0, 0, 0)
@@ -2080,7 +2574,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
     fn text_has_each_message_and_its_bytes_with_the_header_by_its_command_and_other_for_an_unknown_one()
      {
         let metrics = metrics();
-        let none = [0; 31];
+        let none = [0; COMMAND_NAMES.len()];
         for (step, received, expected) in [
             (
                 (crate::protocol::VERSION, 126),
@@ -2088,11 +2582,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2104,11 +2598,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2120,11 +2614,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 1,
+                        0, 0, 0, 0, 0, 0, 0, 1,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 33,
+                        0, 0, 0, 0, 0, 0, 0, 0, 33,
                     ],
                     none,
                     none,
@@ -2136,11 +2630,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2152,11 +2646,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2168,19 +2662,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2190,19 +2684,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2212,19 +2706,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2458,15 +2952,15 @@ elo_electrum_failures_total{kind=\"busy\"} 0
             let mut text = super::Text::new();
             let mut family = text.family(super::Definition::gauge(
                 "elo_a",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             ));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(1_211).len() + 1_211 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(1_212));
+        assert_eq!(text(1_817).len() + 1_817 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(1_818));
         assert!(ended.is_err());
     }
 
@@ -2590,9 +3084,9 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 
         let forest = chain.forest_metrics();
         assert_eq!(forest.nursery_bytes, 0);
-        assert!(forest.flushes_total >= 4);
-        assert!(forest.flush_bytes_total > 0);
-        assert!(forest.compaction_bytes_total > 0);
+        assert!(forest.counters.flushes_total >= 4);
+        assert!(forest.counters.flush_bytes_total > 0);
+        assert!(forest.counters.compaction_bytes_total > 0);
         let text = metrics.text();
         assert!(
             text.contains(&format!(
@@ -2604,21 +3098,21 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         assert!(
             text.contains(&format!(
                 "elo_utxo_flushes_total {}\n",
-                forest.flushes_total
+                forest.counters.flushes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_flush_bytes_total {}\n",
-                forest.flush_bytes_total
+                forest.counters.flush_bytes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_compaction_bytes_total {}\n",
-                forest.compaction_bytes_total
+                forest.counters.compaction_bytes_total
             )),
             "{text}"
         );
@@ -3242,5 +3736,301 @@ elo_electrum_failures_total{kind=\"busy\"} 0
             after_text.contains(&format!("elo_prune_height {pruned_height}\n")),
             "{after_text}"
         );
+    }
+
+    #[test]
+    fn seconds_formatting_covers_zero_fractions_and_max() {
+        assert_eq!(super::Seconds::from_nanos(0).to_string(), "0");
+        assert_eq!(super::Seconds::from_nanos(1).to_string(), "0.000000001");
+        assert_eq!(super::Seconds::from_nanos(1_000).to_string(), "0.000001");
+        assert_eq!(super::Seconds::from_nanos(1_500_000_000).to_string(), "1.5");
+        assert_eq!(super::Seconds::from_nanos(2_000_000_000).to_string(), "2");
+        let max = super::Seconds::from_nanos(u64::MAX).to_string();
+        assert_eq!(max, "18446744073.709551615");
+        assert_eq!(max.len(), <super::Seconds as super::Value>::LENGTH_MAX);
+    }
+
+    #[test]
+    fn utxo_storage_timing_and_lookup_counters_for_disk_and_memory_chains() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let mut prev = genesis;
+        let mut blocks = Vec::new();
+        let mut first_coinbase_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        for height in 1..=102usize {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x01);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![
+                    crate::transaction::TxOut {
+                        value: 5_000_000_000,
+                        script_pubkey: vec![0x51],
+                    },
+                    crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: vec![0x51],
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+            if height == 1 {
+                first_coinbase_txid = coinbase.txid();
+            }
+            let rest = if height == 102 {
+                vec![
+                    crate::transaction::Transaction::new(
+                        1,
+                        vec![crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint {
+                                txid: first_coinbase_txid,
+                                vout: 0,
+                            },
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        }],
+                        vec![crate::transaction::TxOut {
+                            value: 5_000_000_000,
+                            script_pubkey: vec![0x51],
+                        }],
+                        0,
+                    )
+                    .unwrap(),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut txids = Vec::with_capacity(1 + rest.len());
+            txids.push(coinbase.txid().to_byte_array());
+            for tx in &rest {
+                txids.push(tx.txid().to_byte_array());
+            }
+            let merkle_root = crate::merkle::root(txids).hash;
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root,
+                time: prev.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let disk_chain = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                regtest,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+                std::num::NonZeroUsize::new(512).unwrap(),
+            )
+            .unwrap(),
+        );
+        let disk_metrics = super::Metrics::from_handle(&disk_chain.handle);
+        disk_chain.extend(&headers);
+        disk_metrics.progress(disk_chain.progress());
+
+        let mut prev_forest = disk_chain.forest_metrics();
+        for (index, block) in blocks.iter().enumerate() {
+            disk_chain.connect_range(index + 1, std::slice::from_ref(block));
+            disk_metrics.progress(disk_chain.progress());
+            let current = disk_chain.forest_metrics();
+            current.assert_monotonic_since(prev_forest);
+            prev_forest = current;
+        }
+        disk_chain.flush();
+        disk_metrics.progress(disk_chain.progress());
+
+        let forest = disk_chain.forest_metrics();
+        forest.assert_monotonic_since(prev_forest);
+        let counters = forest.counters;
+        assert_eq!(counters.prefetches_total, 102);
+        assert_eq!(counters.block_connects_total, 102);
+        assert_eq!(counters.script_waits_total, 102);
+        assert!(counters.flushes_total >= 4, "{counters:?}");
+        assert!(counters.compactions_total >= 1, "{counters:?}");
+        assert!(
+            counters.checkpoints_total >= counters.flushes_total,
+            "{counters:?}"
+        );
+        assert!(counters.forest_lookups_total >= 1, "{counters:?}");
+        assert!(counters.forest_grid_reads_total >= 1, "{counters:?}");
+
+        let disk_text = disk_metrics.text();
+        assert!(disk_text.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            format!("elo_utxo_prefetches_total {}\n", counters.prefetches_total),
+            format!(
+                "elo_utxo_prefetch_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.prefetch_nanos_total)
+            ),
+            format!(
+                "elo_utxo_block_connects_total {}\n",
+                counters.block_connects_total
+            ),
+            format!(
+                "elo_utxo_block_connect_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.block_connect_nanos_total)
+            ),
+            format!(
+                "elo_utxo_script_waits_total {}\n",
+                counters.script_waits_total
+            ),
+            format!(
+                "elo_utxo_script_wait_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.script_wait_nanos_total)
+            ),
+            format!("elo_utxo_flushes_total {}\n", counters.flushes_total),
+            format!(
+                "elo_utxo_flush_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.flush_nanos_total)
+            ),
+            format!(
+                "elo_utxo_compactions_total {}\n",
+                counters.compactions_total
+            ),
+            format!(
+                "elo_utxo_compaction_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.compaction_nanos_total)
+            ),
+            format!(
+                "elo_utxo_checkpoints_total {}\n",
+                counters.checkpoints_total
+            ),
+            format!(
+                "elo_utxo_checkpoint_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.checkpoint_nanos_total)
+            ),
+            format!(
+                "elo_utxo_forest_lookups_total {}\n",
+                counters.forest_lookups_total
+            ),
+            format!(
+                "elo_utxo_forest_grid_reads_total {}\n",
+                counters.forest_grid_reads_total
+            ),
+            format!(
+                "elo_utxo_forest_filter_false_positives_total {}\n",
+                counters.forest_filter_false_positives_total
+            ),
+        ] {
+            assert!(
+                disk_text.contains(&expected),
+                "missing {expected:?}\n{disk_text}"
+            );
+        }
+
+        let memory_chain = crate::chain_owner::test_support::TestChain::at(0);
+        let memory_metrics = super::Metrics::from_handle(&memory_chain.handle);
+        memory_chain.extend(&headers[..10]);
+        memory_metrics.progress(memory_chain.progress());
+        for (index, block) in blocks[..10].iter().enumerate() {
+            memory_chain.connect_range(index + 1, std::slice::from_ref(block));
+            memory_metrics.progress(memory_chain.progress());
+        }
+        memory_chain.flush();
+        memory_metrics.progress(memory_chain.progress());
+
+        let mem_counters = memory_chain.forest_metrics().counters;
+        assert_eq!(mem_counters.block_connects_total, 10);
+        assert_eq!(mem_counters.script_waits_total, 10);
+        mem_counters.assert_disk_zero();
+
+        let mem_text = memory_metrics.text();
+        assert!(mem_text.len() <= super::BODY_LENGTH_MAX);
+        for zero_line in [
+            "elo_utxo_prefetches_total 0\n",
+            "elo_utxo_prefetch_seconds_total 0\n",
+            "elo_utxo_flushes_total 0\n",
+            "elo_utxo_flush_bytes_total 0\n",
+            "elo_utxo_flush_seconds_total 0\n",
+            "elo_utxo_compactions_total 0\n",
+            "elo_utxo_compaction_bytes_total 0\n",
+            "elo_utxo_compaction_seconds_total 0\n",
+            "elo_utxo_checkpoints_total 0\n",
+            "elo_utxo_checkpoint_seconds_total 0\n",
+            "elo_utxo_forest_lookups_total 0\n",
+            "elo_utxo_forest_grid_reads_total 0\n",
+            "elo_utxo_forest_filter_false_positives_total 0\n",
+        ] {
+            assert!(
+                mem_text.contains(zero_line),
+                "missing {zero_line:?}\n{mem_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn utreexo_bridge_serve_counters_render_by_transport_and_reason() {
+        let metrics = metrics();
+        let counters = metrics.utreexo_serve_counters();
+        counters.record_served(super::PeerTransport::V1, 1_200);
+        counters.record_served(super::PeerTransport::V2, 4_016_584);
+        counters.record_served(super::PeerTransport::V2, 500);
+        counters.record_notfound(
+            super::PeerTransport::V1,
+            crate::utreexo_bridge::UProofNotFoundReason::TooLarge,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V1,
+            crate::utreexo_bridge::UProofNotFoundReason::AboveTip,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::UnknownBlock,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::BelowFirstHeight,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::Busy,
+        );
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for line in [
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v1\"} 1\n",
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v2\"} 2\n",
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v1\"} 1200\n",
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v2\"} 4017084\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"too_large\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"above_tip\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unknown_block\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"below_first_height\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unavailable\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"busy\"} 1\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?}\n{text}");
+        }
     }
 }

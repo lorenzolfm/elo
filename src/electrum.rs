@@ -54,9 +54,115 @@ const FEE_HISTOGRAM_BIN_VSIZE: usize = 50_000;
 
 const SERVER_VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
 
-pub const PROTOCOL_VERSION: &str = "1.4";
+pub const PROTOCOL_VERSION_MIN: &str = "1.4";
 
-const PROTOCOL_VERSION_TUPLE: (u32, u32, u32) = (1, 4, 0);
+pub const PROTOCOL_VERSION_MAX: &str = "1.6";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProtocolVersion((u32, u32, u32));
+
+impl ProtocolVersion {
+    const MIN: Self = Self((1, 4, 0));
+
+    const V1_6: Self = Self((1, 6, 0));
+
+    const MAX: Self = Self((1, 6, 0));
+
+    const fn is_at_least(self, other: Self) -> bool {
+        let (left_major, left_minor, left_patch) = self.0;
+        let (right_major, right_minor, right_patch) = other.0;
+        if left_major != right_major {
+            return left_major > right_major;
+        }
+        if left_minor != right_minor {
+            return left_minor > right_minor;
+        }
+        left_patch >= right_patch
+    }
+
+    const fn uses_headers_array(self) -> bool {
+        self.is_at_least(Self::V1_6)
+    }
+
+    fn from_supported(tuple: (u32, u32, u32)) -> Option<Self> {
+        if Self::MIN.0 <= tuple && tuple <= Self::MAX.0 {
+            let version = Self(tuple);
+            assert!(version >= Self::MIN);
+            assert!(version <= Self::MAX);
+            Some(version)
+        } else {
+            None
+        }
+    }
+
+    fn negotiate(value: &Value) -> Option<Self> {
+        let candidate = match value {
+            Value::Array(range) if range.len() == 2 => {
+                let min = parse_version_tuple(&range[0])?;
+                let max = parse_version_tuple(&range[1])?;
+                if min > max {
+                    return None;
+                }
+                let low = min.max(Self::MIN.0);
+                let high = max.min(Self::MAX.0);
+                if low <= high { high } else { return None }
+            }
+            other => parse_version_tuple(other)?,
+        };
+        let negotiated = Self::from_supported(candidate)?;
+        assert!(negotiated >= Self::MIN);
+        assert!(negotiated <= Self::MAX);
+        Some(negotiated)
+    }
+
+    fn format(self) -> String {
+        assert!(self >= Self::MIN);
+        assert!(self <= Self::MAX);
+        let (major, minor, patch) = self.0;
+        let formatted = if patch == 0 {
+            format!("{major}.{minor}")
+        } else {
+            format!("{major}.{minor}.{patch}")
+        };
+        assert_eq!(
+            parse_version_tuple(&Value::String(formatted.clone())),
+            Some(self.0)
+        );
+        formatted
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProtocolNegotiation {
+    #[default]
+    Unnegotiated,
+    Negotiated(ProtocolVersion),
+}
+
+impl ProtocolNegotiation {
+    fn active(self) -> ProtocolVersion {
+        let version = match self {
+            Self::Unnegotiated => ProtocolVersion::MIN,
+            Self::Negotiated(version) => version,
+        };
+        assert!(version >= ProtocolVersion::MIN);
+        assert!(version <= ProtocolVersion::MAX);
+        version
+    }
+
+    fn negotiate(&mut self, version: ProtocolVersion) -> Result<ProtocolVersion, RpcError> {
+        assert!(version >= ProtocolVersion::MIN);
+        assert!(version <= ProtocolVersion::MAX);
+        match *self {
+            Self::Unnegotiated => {
+                *self = Self::Negotiated(version);
+                assert_eq!(self.active(), version);
+                Ok(version)
+            }
+            Self::Negotiated(_) => Err(RpcError::new(ERR_ELECTRUM, "server.version already sent")),
+        }
+    }
+}
 
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -67,8 +173,19 @@ const ERR_ELECTRUM: i64 = 1;
 
 const ERROR_RESPONSE_OVERSIZED_MESSAGE: &str = "error response exceeds maximum size";
 
-const ERROR_ENVELOPE_OVERHEAD_BYTES: usize =
-    r#"{"jsonrpc":"2.0","error":{"code":,"message":""},"id":null}"#.len();
+const UNKNOWN_METHOD_NAME_BYTES_MAX: usize = 64;
+
+const ERROR_ENVELOPE_PREFIX: &str = r#"{"jsonrpc":"2.0","error":{"code":"#;
+const ERROR_ENVELOPE_MESSAGE_KEY: &str = r#","message":"#;
+const ERROR_ENVELOPE_ID_KEY: &str = r#"},"id":"#;
+const ERROR_ENVELOPE_SUFFIX: &str = "}";
+
+const ERROR_ENVELOPE_OVERHEAD_BYTES: usize = ERROR_ENVELOPE_PREFIX.len()
+    + ERROR_ENVELOPE_MESSAGE_KEY.len()
+    + 2
+    + ERROR_ENVELOPE_ID_KEY.len()
+    + 4
+    + ERROR_ENVELOPE_SUFFIX.len();
 
 const I64_DECIMAL_BYTES_MAX: usize = "-9223372036854775808".len();
 
@@ -86,7 +203,13 @@ const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX >= 1);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MIN >= STATIC_ERROR_ENVELOPE_BYTES_MAX);
+const _: () = assert!(
+    ERROR_ENVELOPE_OVERHEAD_BYTES
+        == r#"{"jsonrpc":"2.0","error":{"code":,"message":""},"id":null}"#.len()
+);
+const _: () = assert!(BATCH_REQUESTS_MAX < usize::MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= RESPONSE_BYTES_MIN);
+const _: () = assert!(UNKNOWN_METHOD_NAME_BYTES_MAX >= 4);
 const _: () = {
     let bytes = ERROR_RESPONSE_OVERSIZED_MESSAGE.as_bytes();
     let mut index = 0;
@@ -116,6 +239,12 @@ const _: () = assert!(EVENTS_PER_POLL_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
+const _: () = assert!(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
+const _: () = assert!(ProtocolVersion::V1_6.is_at_least(ProtocolVersion::MIN));
+const _: () = assert!(ProtocolVersion::MAX.is_at_least(ProtocolVersion::V1_6));
+const _: () = assert!(!ProtocolVersion::MIN.uses_headers_array());
+const _: () = assert!(ProtocolVersion::V1_6.uses_headers_array());
+const _: () = assert!(ProtocolVersion::MAX.uses_headers_array());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -201,93 +330,30 @@ impl FailureLogThrottle {
     }
 }
 
-trait MetricsSink {
-    fn set_connections(&self, count: usize);
-
-    fn record_failure(&self, failure: Failure);
-}
-
-impl MetricsSink for &crate::metrics::Metrics {
-    fn set_connections(&self, count: usize) {
-        self.set_electrum_connections(count);
-    }
-
-    fn record_failure(&self, failure: Failure) {
-        self.electrum_failed(failure);
-    }
-}
-
-trait Telemetry: MetricsSink {
-    type Error;
-
-    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error>;
-}
-
-struct NoopTelemetry;
-
-impl MetricsSink for NoopTelemetry {
-    fn set_connections(&self, _count: usize) {}
-
-    fn record_failure(&self, _failure: Failure) {}
-}
-
-impl Telemetry for NoopTelemetry {
-    type Error = std::convert::Infallible;
-
-    fn log(&mut self, _event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-struct LiveTelemetry<'a, F> {
-    metrics: &'a crate::metrics::Metrics,
-    on_log: F,
-}
-
-impl<F> MetricsSink for LiveTelemetry<'_, F> {
-    fn set_connections(&self, count: usize) {
-        self.metrics.set_electrum_connections(count);
-    }
-
-    fn record_failure(&self, failure: Failure) {
-        self.metrics.electrum_failed(failure);
-    }
-}
-
-impl<E, F> Telemetry for LiveTelemetry<'_, F>
-where
-    F: FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-{
-    type Error = E;
-
-    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
-        (self.on_log)(event)
-    }
-}
-
-fn record_accept_error<T: Telemetry>(
+fn record_accept_error<E>(
     throttle: &mut FailureLogThrottle,
-    telemetry: &mut T,
+    metrics: &crate::metrics::Metrics,
     now: tokio::time::Instant,
-) -> Result<(), T::Error> {
-    telemetry.record_failure(Failure::Accept);
+    on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    metrics.electrum_failed(Failure::Accept);
     if throttle.should_emit(now) {
-        telemetry.log(&crate::logging::Event::ElectrumFailure {
+        on_log(&crate::logging::Event::ElectrumFailure {
             kind: Failure::Accept,
         })?;
     }
     Ok(())
 }
 
-fn handle_joined<M: MetricsSink>(
+fn handle_joined(
     joined: Result<ConnectionClose, tokio::task::JoinError>,
     active_len: usize,
     is_saturated: &mut bool,
-    metrics: &M,
+    metrics: &crate::metrics::Metrics,
 ) {
     assert!(active_len < CONNECTIONS_MAX);
     match joined {
-        Ok(ConnectionClose::Failed(failure)) => metrics.record_failure(failure.into_failure()),
+        Ok(ConnectionClose::Failed(failure)) => metrics.electrum_failed(failure.into_failure()),
         Ok(ConnectionClose::Clean) => {}
         Err(error) => {
             if error.is_panic() {
@@ -295,7 +361,7 @@ fn handle_joined<M: MetricsSink>(
             }
         }
     }
-    metrics.set_connections(active_len);
+    metrics.set_electrum_connections(active_len);
     *is_saturated = false;
 }
 
@@ -376,18 +442,23 @@ impl Server {
         Runner::new(self, listener)
     }
 
-    pub async fn serve(
+    #[cfg(test)]
+    async fn serve(
         self,
         listener: tokio::net::TcpListener,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
+        let metrics = crate::metrics::Metrics::from_handle(&self.chain);
         let Ok(()) = self
             .into_runner(listener)
-            .serve_until_shutdown(shutdown, NoopTelemetry)
+            .serve_until_shutdown(shutdown, &metrics, |_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
             .await;
     }
 
-    pub async fn serve_with_telemetry<E>(
+    #[cfg(test)]
+    async fn serve_with_telemetry<E>(
         self,
         listener: tokio::net::TcpListener,
         shutdown: tokio::sync::watch::Receiver<bool>,
@@ -395,18 +466,12 @@ impl Server {
         on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.into_runner(listener)
-            .serve_until_shutdown(shutdown, LiveTelemetry { metrics, on_log })
+            .serve_until_shutdown(shutdown, metrics, on_log)
             .await
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunnerState {
-    Running,
-    Aborted,
-}
-
-pub struct Runner {
+struct ActiveRunner {
     server: Server,
     listener: tokio::net::TcpListener,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -415,70 +480,10 @@ pub struct Runner {
     accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
     is_saturated: bool,
-    state: RunnerState,
 }
 
-impl Runner {
-    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        Self {
-            server,
-            listener,
-            shutdown_tx,
-            shutdown_rx,
-            active: tokio::task::JoinSet::new(),
-            accept_wait: None,
-            accept_failure_throttle: FailureLogThrottle::default(),
-            is_saturated: false,
-            state: RunnerState::Running,
-        }
-    }
-
-    pub async fn run<E>(
-        &mut self,
-        metrics: &crate::metrics::Metrics,
-        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-    ) -> Result<std::convert::Infallible, E> {
-        let mut telemetry = LiveTelemetry { metrics, on_log };
-        self.run_with(&mut telemetry).await
-    }
-
-    pub async fn drain(self, metrics: &crate::metrics::Metrics) {
-        self.drain_with(&metrics).await;
-    }
-
-    async fn serve_until_shutdown<T: Telemetry>(
-        mut self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-        mut telemetry: T,
-    ) -> Result<(), T::Error> {
-        let outcome = race_shutdown(&mut shutdown, self.run_with(&mut telemetry)).await;
-        self.drain_with(&telemetry).await;
-        match outcome {
-            None => Ok(()),
-            Some(Ok(never)) => match never {},
-            Some(Err(error)) => Err(error),
-        }
-    }
-
-    async fn run_with<T: Telemetry>(
-        &mut self,
-        telemetry: &mut T,
-    ) -> Result<std::convert::Infallible, T::Error> {
-        assert_eq!(self.state, RunnerState::Running);
-        telemetry.set_connections(self.active.len());
-        std::future::poll_fn(|context| match self.poll_step(context, telemetry) {
-            Ok(()) => std::task::Poll::Pending,
-            Err(error) => {
-                self.active.abort_all();
-                self.state = RunnerState::Aborted;
-                std::task::Poll::Ready(Err(error))
-            }
-        })
-        .await
-    }
-
-    fn reap_completed<M: MetricsSink>(&mut self, metrics: &M) {
+impl ActiveRunner {
+    fn reap_completed(&mut self, metrics: &crate::metrics::Metrics) {
         let mut reaped = 0usize;
         while let Some(joined) = self.active.try_join_next() {
             reaped += 1;
@@ -487,19 +492,22 @@ impl Runner {
         }
     }
 
-    fn poll_step<T: Telemetry>(
+    fn poll_step<E>(
         &mut self,
         context: &mut std::task::Context<'_>,
-        telemetry: &mut T,
-    ) -> Result<(), T::Error> {
-        assert_eq!(self.state, RunnerState::Running);
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         assert!(self.active.len() <= CONNECTIONS_MAX);
+        if self.is_saturated {
+            assert_eq!(self.active.len(), CONNECTIONS_MAX);
+        }
         for _ in 0..EVENTS_PER_POLL_MAX {
-            self.reap_completed(telemetry);
+            self.reap_completed(metrics);
             if !self.active.is_empty()
                 && let std::task::Poll::Ready(Some(joined)) = self.active.poll_join_next(context)
             {
-                handle_joined(joined, self.active.len(), &mut self.is_saturated, telemetry);
+                handle_joined(joined, self.active.len(), &mut self.is_saturated, metrics);
                 continue;
             }
             if let Some(wait) = self.accept_wait.as_mut() {
@@ -515,28 +523,30 @@ impl Runner {
                 std::task::Poll::Ready(Err(_)) => {
                     record_accept_error(
                         &mut self.accept_failure_throttle,
-                        telemetry,
+                        metrics,
                         tokio::time::Instant::now(),
+                        on_log,
                     )?;
                     self.accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
                     continue;
                 }
                 std::task::Poll::Ready(Ok((stream, _peer))) => {
-                    self.reap_completed(telemetry);
+                    self.reap_completed(metrics);
                     if self.active.len() < CONNECTIONS_MAX {
+                        assert!(!self.is_saturated);
                         let server = self.server.clone();
                         let conn_shutdown = self.shutdown_rx.clone();
                         self.active
                             .spawn(serve_connection(server, stream, conn_shutdown));
                         assert!(self.active.len() <= CONNECTIONS_MAX);
-                        telemetry.set_connections(self.active.len());
+                        metrics.set_electrum_connections(self.active.len());
                     } else {
                         assert_eq!(self.active.len(), CONNECTIONS_MAX);
                         drop(stream);
-                        telemetry.record_failure(Failure::Busy);
+                        metrics.electrum_failed(Failure::Busy);
                         if !self.is_saturated {
                             self.is_saturated = true;
-                            telemetry.log(&crate::logging::Event::ElectrumSaturated {
+                            on_log(&crate::logging::Event::ElectrumSaturated {
                                 limit: CONNECTIONS_MAX_NON_ZERO,
                             })?;
                         }
@@ -547,30 +557,119 @@ impl Runner {
         context.waker().wake_by_ref();
         Ok(())
     }
+}
 
-    async fn drain_with<M: MetricsSink>(mut self, metrics: &M) {
-        if self.state == RunnerState::Aborted {
-            abort_and_join_all(&mut self.active).await;
-            metrics.set_connections(0);
-            return;
+enum RunnerState {
+    Active(Box<ActiveRunner>),
+    Aborted(tokio::task::JoinSet<ConnectionClose>),
+}
+
+pub struct Runner {
+    state: RunnerState,
+}
+
+impl Runner {
+    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        Self {
+            state: RunnerState::Active(Box::new(ActiveRunner {
+                server,
+                listener,
+                shutdown_tx,
+                shutdown_rx,
+                active: tokio::task::JoinSet::new(),
+                accept_wait: None,
+                accept_failure_throttle: FailureLogThrottle::default(),
+                is_saturated: false,
+            })),
         }
-        let sent = self.shutdown_tx.send(true);
-        assert!(sent.is_ok());
-        let active = &mut self.active;
-        let is_saturated = &mut self.is_saturated;
-        let drain = async {
-            while let Some(joined) = active.join_next().await {
-                handle_joined(joined, active.len(), is_saturated, metrics);
-            }
+    }
+
+    pub async fn run<E>(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<std::convert::Infallible, E> {
+        let RunnerState::Active(active_runner) = &self.state else {
+            panic!("electrum runner cannot run after aborting");
         };
-        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
-            abort_and_join_all(active).await;
+        assert!(active_runner.active.len() <= CONNECTIONS_MAX);
+        metrics.set_electrum_connections(active_runner.active.len());
+        std::future::poll_fn(|context| match &mut self.state {
+            RunnerState::Active(active_runner) => {
+                match active_runner.poll_step(context, metrics, &mut on_log) {
+                    Ok(()) => std::task::Poll::Pending,
+                    Err(error) => {
+                        let mut active = std::mem::take(&mut active_runner.active);
+                        active.abort_all();
+                        self.state = RunnerState::Aborted(active);
+                        std::task::Poll::Ready(Err(error))
+                    }
+                }
+            }
+            RunnerState::Aborted(_) => panic!("electrum runner polled after aborting"),
+        })
+        .await
+    }
+
+    pub async fn drain(self, metrics: &crate::metrics::Metrics) {
+        match self.state {
+            RunnerState::Aborted(mut active) => {
+                assert!(active.len() <= CONNECTIONS_MAX);
+                abort_and_join_all(&mut active).await;
+                metrics.set_electrum_connections(0);
+            }
+            RunnerState::Active(active_runner) => {
+                let ActiveRunner {
+                    listener,
+                    shutdown_tx,
+                    shutdown_rx,
+                    mut active,
+                    mut is_saturated,
+                    ..
+                } = *active_runner;
+                assert!(active.len() <= CONNECTIONS_MAX);
+                if is_saturated {
+                    assert_eq!(active.len(), CONNECTIONS_MAX);
+                }
+                drop(listener);
+                let sent = shutdown_tx.send(true);
+                assert!(sent.is_ok());
+                drop(shutdown_rx);
+                let drain = async {
+                    let mut drained = 0usize;
+                    while let Some(joined) = active.join_next().await {
+                        drained += 1;
+                        assert!(drained <= CONNECTIONS_MAX);
+                        handle_joined(joined, active.len(), &mut is_saturated, metrics);
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+                    .await
+                    .is_err()
+                {
+                    abort_and_join_all(&mut active).await;
+                }
+                assert!(active.is_empty());
+                metrics.set_electrum_connections(0);
+            }
         }
-        assert!(self.active.is_empty());
-        metrics.set_connections(0);
+    }
+
+    #[cfg(test)]
+    async fn serve_until_shutdown<E>(
+        mut self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        metrics: &crate::metrics::Metrics,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let outcome = race_shutdown(&mut shutdown, self.run(metrics, on_log)).await;
+        self.drain(metrics).await;
+        match outcome {
+            None => Ok(()),
+            Some(Ok(never)) => match never {},
+            Some(Err(error)) => Err(error),
+        }
     }
 }
 
@@ -623,6 +722,7 @@ impl ElectrumSnapshotState {
 
 #[derive(Debug, Default)]
 struct ConnectionState {
+    protocol: ProtocolNegotiation,
     header_subscription: Option<(usize, bitcoin_hashes::sha256d::Hash)>,
     last_electrum_state: Option<ElectrumSnapshotState>,
     script_subscriptions: std::collections::BTreeMap<
@@ -799,9 +899,9 @@ async fn process_buffered_lines(
         }
         if line.len() > REQUEST_LINE_BYTES_MAX {
             let error = error_response(
-                &Value::Null,
+                RequestId::Null,
                 ERR_INVALID_REQUEST,
-                "request line exceeds maximum length",
+                &request_line_length_exceeded_message(),
                 server.response_bytes_max,
             );
             let close = match write_line(stream, &error).await {
@@ -826,9 +926,9 @@ async fn process_buffered_lines(
     };
     if incomplete_len > REQUEST_LINE_BYTES_MAX {
         let error = error_response(
-            &Value::Null,
+            RequestId::Null,
             ERR_INVALID_REQUEST,
-            "request line exceeds maximum length",
+            &request_line_length_exceeded_message(),
             server.response_bytes_max,
         );
         let close = match write_line(stream, &error).await {
@@ -1057,7 +1157,50 @@ impl RpcError {
     }
 }
 
-static NULL_VALUE: Value = Value::Null;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestId<'a> {
+    Null,
+    Number(&'a crate::json::Number),
+    String(&'a str),
+}
+
+impl<'a> RequestId<'a> {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Null => Some(Self::Null),
+            Value::Number(number) => Some(Self::Number(number)),
+            Value::String(text) => Some(Self::String(text.as_str())),
+            Value::Bool(_) | Value::Array(_) | Value::HexArray(_) | Value::Object(_) => None,
+        }
+    }
+
+    fn from_request_value(value: &'a Value) -> Self {
+        let Value::Object(fields) = value else {
+            return Self::Null;
+        };
+        find_field(fields, "id")
+            .and_then(Self::from_value)
+            .unwrap_or(Self::Null)
+    }
+
+    fn encoded_len(self) -> usize {
+        let len = match self {
+            Self::Null => "null".len(),
+            Self::Number(number) => number.as_str().len(),
+            Self::String(text) => crate::json::escaped_string_len(text),
+        };
+        assert!(len >= 1);
+        len
+    }
+
+    fn write_to(self, out: &mut crate::json::Writer) -> std::fmt::Result {
+        match self {
+            Self::Null => out.write_str("null"),
+            Self::Number(number) => out.write_str(number.as_str()),
+            Self::String(text) => crate::json::write_escaped_string(text, out),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct TransactionPackage(Vec<crate::transaction::Transaction>);
@@ -1078,7 +1221,9 @@ impl TransactionPackage {
 
 #[derive(Debug)]
 enum Request {
-    ServerVersion,
+    ServerVersion {
+        protocol_version: ProtocolVersion,
+    },
     ServerBanner,
     ServerDonationAddress,
     ServerPeersSubscribe,
@@ -1120,42 +1265,46 @@ enum Request {
     },
     EstimateFee {
         target: usize,
+        mode: crate::fee_estimator::Mode,
     },
     RelayFee,
     MempoolGetFeeHistogram,
+    MempoolGetInfo,
 }
 
-fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> {
+fn parse_request(value: &Value) -> Result<(RequestId<'_>, Request), (RequestId<'_>, RpcError)> {
     let Value::Object(fields) = value else {
         return Err((
-            Value::Null,
+            RequestId::Null,
             RpcError::new(ERR_INVALID_REQUEST, "request must be a JSON object"),
         ));
     };
-    let id = find_field(fields, "id").unwrap_or(&NULL_VALUE);
-    if !matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
-        return Err((
-            Value::Null,
-            RpcError::new(ERR_INVALID_REQUEST, "id must be a string, number, or null"),
-        ));
-    }
+    let id = match find_field(fields, "id") {
+        None => RequestId::Null,
+        Some(raw_id) => match RequestId::from_value(raw_id) {
+            Some(id) => id,
+            None => {
+                return Err((
+                    RequestId::Null,
+                    RpcError::new(ERR_INVALID_REQUEST, "id must be a string, number, or null"),
+                ));
+            }
+        },
+    };
     if let Some(version) = find_field(fields, "jsonrpc")
         && version.as_str() != Some("2.0")
     {
         return Err((
-            id.clone(),
+            id,
             RpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\""),
         ));
     }
     let Some(method_value) = find_field(fields, "method") else {
-        return Err((
-            id.clone(),
-            RpcError::new(ERR_INVALID_REQUEST, "missing method"),
-        ));
+        return Err((id, RpcError::new(ERR_INVALID_REQUEST, "missing method")));
     };
     let Some(method) = method_value.as_str() else {
         return Err((
-            id.clone(),
+            id,
             RpcError::new(ERR_INVALID_REQUEST, "method must be a string"),
         ));
     };
@@ -1164,14 +1313,14 @@ fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> 
         Some(Value::Array(items)) => items.as_slice(),
         Some(_) => {
             return Err((
-                id.clone(),
+                id,
                 RpcError::new(ERR_INVALID_PARAMS, "params must be an array"),
             ));
         }
     };
     match parse_method_request(method, params) {
         Ok(request) => Ok((id, request)),
-        Err(error) => Err((id.clone(), error)),
+        Err(error) => Err((id, error)),
     }
 }
 
@@ -1200,10 +1349,11 @@ pub enum Method {
     BlockchainEstimateFee,
     BlockchainRelayFee,
     MempoolGetFeeHistogram,
+    MempoolGetInfo,
 }
 
 impl Method {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ServerVersion,
         Self::ServerBanner,
         Self::ServerDonationAddress,
@@ -1227,6 +1377,7 @@ impl Method {
         Self::BlockchainEstimateFee,
         Self::BlockchainRelayFee,
         Self::MempoolGetFeeHistogram,
+        Self::MempoolGetInfo,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1256,6 +1407,7 @@ impl Method {
             Self::BlockchainEstimateFee => "blockchain.estimatefee",
             Self::BlockchainRelayFee => "blockchain.relayfee",
             Self::MempoolGetFeeHistogram => "mempool.get_fee_histogram",
+            Self::MempoolGetInfo => "mempool.get_info",
         }
     }
 
@@ -1286,6 +1438,7 @@ impl Method {
             "blockchain.estimatefee" => Some(Self::BlockchainEstimateFee),
             "blockchain.relayfee" => Some(Self::BlockchainRelayFee),
             "mempool.get_fee_histogram" => Some(Self::MempoolGetFeeHistogram),
+            "mempool.get_info" => Some(Self::MempoolGetInfo),
             _ => None,
         }
     }
@@ -1304,13 +1457,29 @@ const _: () = {
     }
 };
 
+fn unknown_method_message(method: &str) -> String {
+    if method.len() <= UNKNOWN_METHOD_NAME_BYTES_MAX {
+        let message = format!("unknown method: {method}");
+        assert!(!message.is_empty());
+        return message;
+    }
+    let end = method.floor_char_boundary(UNKNOWN_METHOD_NAME_BYTES_MAX);
+    assert!(end > 0);
+    assert!(end <= UNKNOWN_METHOD_NAME_BYTES_MAX);
+    let message = format!("unknown method: {}...", &method[..end]);
+    assert!(message.ends_with("..."));
+    message
+}
+
 fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcError> {
     let Some(method) = Method::parse(method) else {
-        return Err(RpcError::new(ERR_METHOD_NOT_FOUND, "unknown method"));
+        return Err(RpcError::new(
+            ERR_METHOD_NOT_FOUND,
+            unknown_method_message(method),
+        ));
     };
     match method {
         Method::ServerVersion => {
-            check_params_range(params, 0, 2)?;
             if let Some(client) = params.first()
                 && client.as_str().is_none()
             {
@@ -1319,15 +1488,16 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                     "client_name must be a string",
                 ));
             }
-            if let Some(version) = params.get(1)
-                && !protocol_supports_1_4(version)
-            {
-                return Err(RpcError::new(
-                    ERR_ELECTRUM,
-                    "unsupported protocol version; only 1.4 is supported",
-                ));
-            }
-            Ok(Request::ServerVersion)
+            let protocol_version = match params.get(1) {
+                Some(version) => ProtocolVersion::negotiate(version).ok_or_else(|| {
+                    RpcError::new(
+                        ERR_ELECTRUM,
+                        "unsupported protocol version; supported range is 1.4 to 1.6",
+                    )
+                })?,
+                None => ProtocolVersion::MIN,
+            };
+            Ok(Request::ServerVersion { protocol_version })
         }
         Method::ServerBanner => {
             check_params_range(params, 0, 0)?;
@@ -1470,9 +1640,13 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             Ok(Request::TransactionBroadcastPackage { package, verbose })
         }
         Method::BlockchainEstimateFee => {
-            check_params_range(params, 1, 1)?;
+            check_params_range(params, 1, 2)?;
             let target = parse_usize_param(&params[0], "number")?;
-            Ok(Request::EstimateFee { target })
+            let mode = match params.get(1) {
+                Some(value) => parse_estimate_mode(value)?,
+                None => crate::fee_estimator::Mode::Economical,
+            };
+            Ok(Request::EstimateFee { target, mode })
         }
         Method::BlockchainRelayFee => {
             check_params_range(params, 0, 0)?;
@@ -1481,6 +1655,10 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         Method::MempoolGetFeeHistogram => {
             check_params_range(params, 0, 0)?;
             Ok(Request::MempoolGetFeeHistogram)
+        }
+        Method::MempoolGetInfo => {
+            check_params_range(params, 0, 0)?;
+            Ok(Request::MempoolGetInfo)
         }
     }
 }
@@ -1491,6 +1669,205 @@ fn find_field<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value>
         .rev()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value)
+}
+
+fn request_line_length_exceeded_message() -> String {
+    format!("request line exceeds maximum length (max {REQUEST_LINE_BYTES_MAX} bytes)")
+}
+
+fn response_size_exceeded_message(bytes_max: usize) -> String {
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    let message = format!("response exceeds maximum size (max {bytes_max} bytes)");
+    assert!(!message.is_empty());
+    message
+}
+
+fn i64_decimal_len(value: i64) -> usize {
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = 1usize;
+    while magnitude >= 10 {
+        magnitude /= 10;
+        digits += 1;
+    }
+    let len = digits + usize::from(value < 0);
+    assert!(len >= 1);
+    assert!(len <= I64_DECIMAL_BYTES_MAX);
+    len
+}
+
+fn error_envelope_len(id: RequestId<'_>, code: i64, message: &str) -> Option<usize> {
+    ERROR_ENVELOPE_PREFIX
+        .len()
+        .checked_add(i64_decimal_len(code))?
+        .checked_add(ERROR_ENVELOPE_MESSAGE_KEY.len())?
+        .checked_add(crate::json::escaped_string_len(message))?
+        .checked_add(ERROR_ENVELOPE_ID_KEY.len())?
+        .checked_add(id.encoded_len())?
+        .checked_add(ERROR_ENVELOPE_SUFFIX.len())
+}
+
+fn error_response_len(id: RequestId<'_>, code: i64, message: &str, bytes_max: usize) -> usize {
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    let len = [
+        error_envelope_len(id, code, message),
+        error_envelope_len(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE),
+        error_envelope_len(RequestId::Null, code, message),
+        error_envelope_len(RequestId::Null, code, ERROR_RESPONSE_OVERSIZED_MESSAGE),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&candidate| candidate <= bytes_max)
+    .expect("static null-id error response fits in minimum response budget");
+    assert!(len > 0);
+    assert!(len <= bytes_max);
+    len
+}
+
+fn plan_batch_fallback_lens(
+    items: &[Value],
+    overflow_message: &str,
+    response_bytes_max: usize,
+) -> Option<(Vec<usize>, usize)> {
+    assert!(!items.is_empty());
+    assert!(items.len() <= BATCH_REQUESTS_MAX);
+    assert!(response_bytes_max >= RESPONSE_BYTES_MIN);
+    let framing_bytes = items.len() + 1;
+    let mut fallback_lens = Vec::with_capacity(items.len());
+    let mut total_fallback_bytes = 0usize;
+    for item in items {
+        let fallback_len = error_response_len(
+            RequestId::from_request_value(item),
+            ERR_ELECTRUM,
+            overflow_message,
+            response_bytes_max,
+        );
+        total_fallback_bytes = total_fallback_bytes.checked_add(fallback_len)?;
+        let minimum_bytes = framing_bytes.checked_add(total_fallback_bytes)?;
+        if minimum_bytes > response_bytes_max {
+            return None;
+        }
+        fallback_lens.push(fallback_len);
+    }
+    assert_eq!(fallback_lens.len(), items.len());
+    assert!(framing_bytes + total_fallback_bytes <= response_bytes_max);
+    Some((fallback_lens, total_fallback_bytes))
+}
+
+#[derive(Clone, Copy)]
+enum ResponseBudget<'a> {
+    Single {
+        bytes_max: usize,
+    },
+    BatchItem {
+        bytes_max: usize,
+        fallback_len: usize,
+        overflow_message: &'a str,
+        response_bytes_max: usize,
+    },
+}
+
+impl<'a> ResponseBudget<'a> {
+    fn single(bytes_max: usize) -> Self {
+        assert!(bytes_max >= RESPONSE_BYTES_MIN);
+        Self::Single { bytes_max }
+    }
+
+    fn batch_item(
+        bytes_max: usize,
+        fallback_len: usize,
+        overflow_message: &'a str,
+        response_bytes_max: usize,
+    ) -> Self {
+        assert!(response_bytes_max >= RESPONSE_BYTES_MIN);
+        assert!(bytes_max <= response_bytes_max);
+        assert!(fallback_len > 0);
+        assert!(bytes_max >= fallback_len);
+        Self::BatchItem {
+            bytes_max,
+            fallback_len,
+            overflow_message,
+            response_bytes_max,
+        }
+    }
+
+    fn bytes_max(self) -> usize {
+        match self {
+            Self::Single { bytes_max } | Self::BatchItem { bytes_max, .. } => bytes_max,
+        }
+    }
+
+    fn encode_oversized(self, id: RequestId<'_>) -> String {
+        let encoded = match self {
+            Self::Single { bytes_max } => error_response(
+                id,
+                ERR_ELECTRUM,
+                &response_size_exceeded_message(bytes_max),
+                bytes_max,
+            ),
+            Self::BatchItem {
+                bytes_max,
+                fallback_len,
+                overflow_message,
+                response_bytes_max,
+            } => {
+                let fallback =
+                    error_response(id, ERR_ELECTRUM, overflow_message, response_bytes_max);
+                assert_eq!(fallback.len(), fallback_len);
+                assert!(fallback.len() <= bytes_max);
+                fallback
+            }
+        };
+        assert!(!encoded.is_empty());
+        assert!(encoded.len() <= self.bytes_max());
+        encoded
+    }
+
+    fn encode_error(self, id: RequestId<'_>, code: i64, message: &str) -> String {
+        let encoded = match self {
+            Self::Single { bytes_max } => error_response(id, code, message, bytes_max),
+            Self::BatchItem {
+                bytes_max,
+                fallback_len,
+                overflow_message,
+                response_bytes_max,
+            } => {
+                assert!(bytes_max >= fallback_len);
+                encode_error_envelope(id, code, message, bytes_max)
+                    .or_else(|_| {
+                        encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, bytes_max)
+                    })
+                    .or_else(|_| encode_error_envelope(RequestId::Null, code, message, bytes_max))
+                    .or_else(|_| {
+                        encode_error_envelope(
+                            RequestId::Null,
+                            code,
+                            ERROR_RESPONSE_OVERSIZED_MESSAGE,
+                            bytes_max,
+                        )
+                    })
+                    .unwrap_or_else(|_| {
+                        let fallback =
+                            error_response(id, ERR_ELECTRUM, overflow_message, response_bytes_max);
+                        assert_eq!(fallback.len(), fallback_len);
+                        fallback
+                    })
+            }
+        };
+        assert!(!encoded.is_empty());
+        assert!(encoded.len() <= self.bytes_max());
+        encoded
+    }
+}
+
+enum ExecuteError {
+    Rpc(RpcError),
+    ResponseOversized,
+}
+
+impl From<RpcError> for ExecuteError {
+    fn from(error: RpcError) -> Self {
+        Self::Rpc(error)
+    }
 }
 
 async fn handle_request_line(
@@ -1504,7 +1881,7 @@ async fn handle_request_line(
         Ok(value) => value,
         Err(_) => {
             return error_response(
-                &Value::Null,
+                RequestId::Null,
                 ERR_PARSE,
                 "parse error",
                 server.response_bytes_max,
@@ -1515,7 +1892,7 @@ async fn handle_request_line(
         Value::Array(items) => {
             if items.is_empty() {
                 return error_response(
-                    &Value::Null,
+                    RequestId::Null,
                     ERR_INVALID_REQUEST,
                     "empty batch",
                     server.response_bytes_max,
@@ -1523,51 +1900,70 @@ async fn handle_request_line(
             }
             if items.len() > BATCH_REQUESTS_MAX {
                 return error_response(
-                    &Value::Null,
+                    RequestId::Null,
                     ERR_INVALID_REQUEST,
-                    "batch exceeds maximum length",
+                    &format!("batch exceeds maximum length (max {BATCH_REQUESTS_MAX} requests)"),
                     server.response_bytes_max,
                 );
             }
+            assert!(items.len() <= BATCH_REQUESTS_MAX);
+            let overflow_message = response_size_exceeded_message(server.response_bytes_max);
+            let Some((fallback_lens, mut remaining_fallback_bytes)) =
+                plan_batch_fallback_lens(items, &overflow_message, server.response_bytes_max)
+            else {
+                return error_response(
+                    RequestId::Null,
+                    ERR_ELECTRUM,
+                    &overflow_message,
+                    server.response_bytes_max,
+                );
+            };
             let mut out = crate::json::Writer::new(server.response_bytes_max);
-            if out.write_str("[").is_err() {
-                return error_response(
-                    &Value::Null,
-                    ERR_ELECTRUM,
-                    "response exceeds maximum size",
+            out.write_str("[")
+                .expect("batch opening bracket fits in pre-checked budget");
+            let mut written_bytes = 1usize;
+            for (index, (item, fallback_len)) in items.iter().zip(fallback_lens).enumerate() {
+                if index > 0 {
+                    out.write_str(",")
+                        .expect("batch separator fits in pre-checked budget");
+                    written_bytes += 1;
+                }
+                assert!(remaining_fallback_bytes >= fallback_len);
+                remaining_fallback_bytes -= fallback_len;
+                let reserved_after_bytes = (items.len() - index) + remaining_fallback_bytes;
+                assert!(written_bytes + reserved_after_bytes <= server.response_bytes_max);
+                let item_budget = server.response_bytes_max - written_bytes - reserved_after_bytes;
+                let budget = ResponseBudget::batch_item(
+                    item_budget,
+                    fallback_len,
+                    &overflow_message,
                     server.response_bytes_max,
                 );
+                let encoded = dispatch_single(server, state, deltas_rx, item, budget).await;
+                assert!(encoded.len() <= item_budget);
+                out.write_str(&encoded)
+                    .expect("batch item fits in reserved budget");
+                written_bytes += encoded.len();
             }
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 && out.write_str(",").is_err() {
-                    return error_response(
-                        &Value::Null,
-                        ERR_ELECTRUM,
-                        "response exceeds maximum size",
-                        server.response_bytes_max,
-                    );
-                }
-                let encoded = dispatch_single(server, state, deltas_rx, item).await;
-                if out.write_str(&encoded).is_err() {
-                    return error_response(
-                        &Value::Null,
-                        ERR_ELECTRUM,
-                        "response exceeds maximum size",
-                        server.response_bytes_max,
-                    );
-                }
-            }
-            if out.write_str("]").is_err() {
-                return error_response(
-                    &Value::Null,
-                    ERR_ELECTRUM,
-                    "response exceeds maximum size",
-                    server.response_bytes_max,
-                );
-            }
-            out.into_string()
+            assert_eq!(remaining_fallback_bytes, 0);
+            out.write_str("]")
+                .expect("batch closing bracket fits in pre-checked budget");
+            written_bytes += 1;
+            let encoded = out.into_string();
+            assert_eq!(encoded.len(), written_bytes);
+            assert!(encoded.len() <= server.response_bytes_max);
+            encoded
         }
-        _ => dispatch_single(server, state, deltas_rx, &parsed).await,
+        _ => {
+            dispatch_single(
+                server,
+                state,
+                deltas_rx,
+                &parsed,
+                ResponseBudget::single(server.response_bytes_max),
+            )
+            .await
+        }
     }
 }
 
@@ -1576,54 +1972,40 @@ async fn dispatch_single(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     value: &Value,
+    budget: ResponseBudget<'_>,
 ) -> String {
+    let expected_id = RequestId::from_request_value(value);
     let (id, request) = match parse_request(value) {
         Ok(parsed) => parsed,
         Err((id, error)) => {
-            return error_response(&id, error.code, &error.message, server.response_bytes_max);
+            assert_eq!(id, expected_id);
+            let encoded = budget.encode_error(id, error.code, &error.message);
+            assert!(!encoded.is_empty());
+            assert!(encoded.len() <= budget.bytes_max());
+            return encoded;
         }
     };
-    match execute_request(server, state, deltas_rx, request).await {
-        Ok(result) => encode_result_response(id, &result, server.response_bytes_max),
-        Err(error) => error_response(id, error.code, &error.message, server.response_bytes_max),
-    }
+    assert_eq!(id, expected_id);
+    let encoded =
+        match execute_request(server, state, deltas_rx, id, budget.bytes_max(), request).await {
+            Ok(encoded) => encoded,
+            Err(ExecuteError::Rpc(error)) => budget.encode_error(id, error.code, &error.message),
+            Err(ExecuteError::ResponseOversized) => budget.encode_oversized(id),
+        };
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= budget.bytes_max());
+    encoded
 }
 
-fn encode_result_response(id: &Value, result: &Value, bytes_max: usize) -> String {
-    assert!(bytes_max >= RESPONSE_BYTES_MIN);
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
-    let envelope = Value::Object(vec![
-        (String::from("jsonrpc"), Value::String(String::from("2.0"))),
-        (String::from("result"), result.clone()),
-        (String::from("id"), id.clone()),
-    ]);
-    match crate::json::Encoded::from_value(&envelope, bytes_max) {
-        Ok(encoded) => encoded.into_string(),
-        Err(_) => error_response(id, ERR_ELECTRUM, "response exceeds maximum size", bytes_max),
-    }
-}
-
-fn encode_error_envelope(
-    id: &Value,
-    code: i64,
-    message: &str,
+fn encode_result_envelope(
+    id: RequestId<'_>,
+    result: &Value,
     bytes_max: usize,
 ) -> Result<String, std::fmt::Error> {
-    assert!(bytes_max >= RESPONSE_BYTES_MIN);
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
     let mut out = crate::json::Writer::new(bytes_max);
-    write!(
-        out,
-        r#"{{"jsonrpc":"2.0","error":{{"code":{code},"message":"#
-    )?;
-    Value::String(String::from(message)).write_to(&mut out)?;
-    out.write_str(r#"},"id":"#)?;
+    out.write_str(r#"{"jsonrpc":"2.0","result":"#)?;
+    result.write_to(&mut out)?;
+    out.write_str(r#","id":"#)?;
     id.write_to(&mut out)?;
     out.write_str("}")?;
     let encoded = out.into_string();
@@ -1632,18 +2014,43 @@ fn encode_error_envelope(
     Ok(encoded)
 }
 
-fn error_response(id: &Value, code: i64, message: &str, bytes_max: usize) -> String {
+#[cfg(any(test, fuzzing))]
+fn encode_result_response(id: RequestId<'_>, result: &Value, bytes_max: usize) -> String {
+    let budget = ResponseBudget::single(bytes_max);
+    match encode_result_envelope(id, result, budget.bytes_max()) {
+        Ok(encoded) => encoded,
+        Err(_) => budget.encode_oversized(id),
+    }
+}
+
+fn encode_error_envelope(
+    id: RequestId<'_>,
+    code: i64,
+    message: &str,
+    bytes_max: usize,
+) -> Result<String, std::fmt::Error> {
+    let mut out = crate::json::Writer::new(bytes_max);
+    out.write_str(ERROR_ENVELOPE_PREFIX)?;
+    write!(out, "{code}")?;
+    out.write_str(ERROR_ENVELOPE_MESSAGE_KEY)?;
+    crate::json::write_escaped_string(message, &mut out)?;
+    out.write_str(ERROR_ENVELOPE_ID_KEY)?;
+    id.write_to(&mut out)?;
+    out.write_str(ERROR_ENVELOPE_SUFFIX)?;
+    let encoded = out.into_string();
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= bytes_max);
+    Ok(encoded)
+}
+
+fn error_response(id: RequestId<'_>, code: i64, message: &str, bytes_max: usize) -> String {
     assert!(bytes_max >= RESPONSE_BYTES_MIN);
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
     let encoded = encode_error_envelope(id, code, message, bytes_max)
         .or_else(|_| encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, bytes_max))
-        .or_else(|_| encode_error_envelope(&Value::Null, code, message, bytes_max))
+        .or_else(|_| encode_error_envelope(RequestId::Null, code, message, bytes_max))
         .or_else(|_| {
             encode_error_envelope(
-                &Value::Null,
+                RequestId::Null,
                 code,
                 ERROR_RESPONSE_OVERSIZED_MESSAGE,
                 bytes_max,
@@ -1659,69 +2066,100 @@ async fn execute_request(
     server: &Server,
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    id: RequestId<'_>,
+    item_budget: usize,
     request: Request,
-) -> Result<Value, RpcError> {
-    match request {
-        Request::ServerVersion => Ok(Value::Array(vec![
-            Value::String(String::from(SERVER_VERSION)),
-            Value::String(String::from(PROTOCOL_VERSION)),
-        ])),
-        Request::ServerBanner => Ok(Value::String(format!("Welcome to {SERVER_VERSION}"))),
-        Request::ServerDonationAddress => Ok(Value::String(String::new())),
-        Request::ServerPeersSubscribe => Ok(Value::Array(Vec::new())),
-        Request::ServerPing => Ok(Value::Null),
-        Request::ServerFeatures => Ok(server_features_json(server)),
-        Request::HeadersSubscribe => handle_headers_subscribe(server, state).await,
+) -> Result<String, ExecuteError> {
+    let result = match request {
+        Request::ServerVersion { protocol_version } => {
+            let mut next_protocol = state.protocol;
+            let negotiated = next_protocol.negotiate(protocol_version)?;
+            let result = Value::Array(vec![
+                Value::String(String::from(SERVER_VERSION)),
+                Value::String(negotiated.format()),
+            ]);
+            let encoded = encode_result_envelope(id, &result, item_budget)
+                .map_err(|_| ExecuteError::ResponseOversized)?;
+            state.protocol = next_protocol;
+            return Ok(encoded);
+        }
+        Request::ServerBanner => Value::String(format!("Welcome to {SERVER_VERSION}")),
+        Request::ServerDonationAddress => Value::String(String::new()),
+        Request::ServerPeersSubscribe => Value::Array(Vec::new()),
+        Request::ServerPing => Value::Null,
+        Request::ServerFeatures => server_features_json(server),
+        Request::HeadersSubscribe => {
+            return handle_headers_subscribe(server, state, id, item_budget).await;
+        }
         Request::BlockHeader { height, checkpoint } => {
-            handle_block_header(server, height, checkpoint).await
+            handle_block_header(server, height, checkpoint).await?
         }
         Request::BlockHeaders {
             start_height,
             count,
             checkpoint,
-        } => handle_block_headers(server, start_height, count, checkpoint).await,
+        } => {
+            handle_block_headers(
+                server,
+                state.protocol.active(),
+                start_height,
+                count,
+                checkpoint,
+            )
+            .await?
+        }
         Request::ScriptHashGetHistory(script_hash) => {
-            handle_scripthash_get_history(server, script_hash).await
+            handle_scripthash_get_history(server, script_hash).await?
         }
         Request::ScriptHashGetBalance(script_hash) => {
-            handle_scripthash_get_balance(server, script_hash).await
+            handle_scripthash_get_balance(server, script_hash).await?
         }
         Request::ScriptHashListUnspent(script_hash) => {
-            handle_scripthash_listunspent(server, script_hash).await
+            handle_scripthash_listunspent(server, script_hash).await?
         }
         Request::ScriptHashGetMempool(script_hash) => {
-            handle_scripthash_get_mempool(server, script_hash).await
+            handle_scripthash_get_mempool(server, script_hash).await?
         }
         Request::ScriptHashSubscribe(script_hash) => {
-            handle_scripthash_subscribe(server, state, deltas_rx, script_hash).await
+            return handle_scripthash_subscribe(
+                server,
+                state,
+                deltas_rx,
+                script_hash,
+                id,
+                item_budget,
+            )
+            .await;
         }
         Request::ScriptHashUnsubscribe(script_hash) => {
-            Ok(handle_scripthash_unsubscribe(state, deltas_rx, script_hash))
+            return handle_scripthash_unsubscribe(state, deltas_rx, script_hash, id, item_budget);
         }
         Request::TransactionGet { txid, verbose } => {
-            handle_transaction_get(server, txid, verbose).await
+            handle_transaction_get(server, txid, verbose).await?
         }
         Request::TransactionGetMerkle { txid, height } => {
-            handle_transaction_get_merkle(server, txid, height).await
+            handle_transaction_get_merkle(server, txid, height).await?
         }
         Request::TransactionIdFromPos {
             height,
             tx_pos,
             merkle,
-        } => handle_transaction_id_from_pos(server, height, tx_pos, merkle).await,
+        } => handle_transaction_id_from_pos(server, height, tx_pos, merkle).await?,
         Request::TransactionBroadcast(transaction) => {
-            handle_transaction_broadcast(server, transaction).await
+            return handle_transaction_broadcast(server, transaction, id, item_budget).await;
         }
         Request::TransactionBroadcastPackage { package, verbose } => {
-            handle_transaction_broadcast_package(server, package, verbose).await
+            handle_transaction_broadcast_package(server, package, verbose).await?
         }
-        Request::EstimateFee { target } => handle_estimatefee(server, target).await,
-        Request::RelayFee => Ok(Value::btc_amount(
-            i64::try_from(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
-                .expect("min relay fee fits in i64"),
-        )),
-        Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await,
-    }
+        Request::EstimateFee { target, mode } => handle_estimatefee(server, target, mode).await?,
+        Request::RelayFee => sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+        Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await?,
+        Request::MempoolGetInfo => handle_mempool_get_info(server).await?,
+    };
+    let encoded = encode_result_envelope(id, &result, item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 fn check_params_range(params: &[Value], min: usize, max: usize) -> Result<(), RpcError> {
@@ -1764,35 +2202,56 @@ fn parse_version_tuple(value: &Value) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-fn protocol_supports_1_4(value: &Value) -> bool {
-    let target = PROTOCOL_VERSION_TUPLE;
-    match value {
-        Value::Array(range) if range.len() == 2 => {
-            let Some(min) = parse_version_tuple(&range[0]) else {
-                return false;
-            };
-            let Some(max) = parse_version_tuple(&range[1]) else {
-                return false;
-            };
-            min <= target && target <= max
-        }
-        other => parse_version_tuple(other).is_some_and(|version| version == target),
+fn parse_estimate_mode(value: &Value) -> Result<crate::fee_estimator::Mode, RpcError> {
+    if value.is_null() {
+        return Ok(crate::fee_estimator::Mode::Economical);
     }
+    let Some(mode) = value.as_str() else {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            "mode must be \"ECONOMICAL\" or \"CONSERVATIVE\"",
+        ));
+    };
+    if mode.eq_ignore_ascii_case("ECONOMICAL") {
+        Ok(crate::fee_estimator::Mode::Economical)
+    } else if mode.eq_ignore_ascii_case("CONSERVATIVE") {
+        Ok(crate::fee_estimator::Mode::Conservative)
+    } else {
+        Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            "mode must be \"ECONOMICAL\" or \"CONSERVATIVE\"",
+        ))
+    }
+}
+
+fn sat_per_kvb_value(sat_per_kvb: u64) -> Value {
+    let clamped = i64::try_from(sat_per_kvb).unwrap_or(i64::MAX);
+    assert!(clamped >= 0);
+    Value::btc_amount(clamped)
 }
 
 fn handle_scripthash_unsubscribe(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
-) -> Value {
-    let removed = state.script_subscriptions.remove(&script_hash).is_some();
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+    let removed = state.script_subscriptions.contains_key(&script_hash);
+    let encoded = encode_result_envelope(id, &Value::Bool(removed), item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
+    let was_removed = state.script_subscriptions.remove(&script_hash).is_some();
+    assert_eq!(was_removed, removed);
     state.dirty_scripts.remove(&script_hash);
     if state.script_subscriptions.is_empty() {
         *deltas_rx = None;
         state.last_electrum_state = None;
         state.dirty_scripts.clear();
     }
-    Value::Bool(removed)
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 fn server_features_json(server: &Server) -> Value {
@@ -1805,11 +2264,11 @@ fn server_features_json(server: &Server) -> Value {
         (String::from("hosts"), Value::Object(Vec::new())),
         (
             String::from("protocol_max"),
-            Value::String(String::from(PROTOCOL_VERSION)),
+            Value::String(String::from(PROTOCOL_VERSION_MAX)),
         ),
         (
             String::from("protocol_min"),
-            Value::String(String::from(PROTOCOL_VERSION)),
+            Value::String(String::from(PROTOCOL_VERSION_MIN)),
         ),
         (String::from("pruning"), Value::Null),
         (
@@ -1846,15 +2305,22 @@ fn header_notification_value(height: usize, header: &crate::block::BlockHeader) 
 async fn handle_headers_subscribe(
     server: &Server,
     state: &mut ConnectionState,
-) -> Result<Value, RpcError> {
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
     let (tip_height, header) = server
         .chain
         .connected_tip_header()
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+    let result = header_notification_value(tip_height, &header);
+    let encoded = encode_result_envelope(id, &result, item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
     let tip_hash = header.hash();
     state.header_subscription = Some((tip_height, tip_hash));
-    Ok(header_notification_value(tip_height, &header))
+    assert_eq!(state.header_subscription, Some((tip_height, tip_hash)));
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 fn parse_usize_param(value: &Value, name: &str) -> Result<usize, RpcError> {
@@ -2022,10 +2488,13 @@ async fn handle_block_header(
 
 async fn handle_block_headers(
     server: &Server,
+    protocol_version: ProtocolVersion,
     start_height: usize,
     count: usize,
     checkpoint: Option<std::num::NonZeroUsize>,
 ) -> Result<Value, RpcError> {
+    assert!(protocol_version >= ProtocolVersion::MIN);
+    assert!(protocol_version <= ProtocolVersion::MAX);
     assert!(count <= BLOCK_HEADERS_COUNT_MAX);
     let Some(fetched) = server
         .chain
@@ -2040,17 +2509,27 @@ async fn handle_block_headers(
     };
     let actual_count = fetched.headers.len();
     assert!(actual_count <= BLOCK_HEADERS_COUNT_MAX);
-    let mut raw = Vec::with_capacity(actual_count * crate::block::BLOCK_HEADER_SIZE);
-    for header in &fetched.headers {
-        header.encode(&mut raw);
-    }
-    let hex = hex_lower(&raw);
+    let (headers_key, headers_value) = if protocol_version.uses_headers_array() {
+        let mut headers = Vec::with_capacity(actual_count);
+        for header in &fetched.headers {
+            headers.push(Value::String(encode_header_hex(header)));
+        }
+        assert_eq!(headers.len(), actual_count);
+        ("headers", Value::Array(headers))
+    } else {
+        let mut raw = Vec::with_capacity(actual_count * crate::block::BLOCK_HEADER_SIZE);
+        for header in &fetched.headers {
+            header.encode(&mut raw);
+        }
+        assert_eq!(raw.len(), actual_count * crate::block::BLOCK_HEADER_SIZE);
+        ("hex", Value::String(hex_lower(&raw)))
+    };
     let mut fields = vec![
         (
             String::from("count"),
             Value::unsigned(usize_to_u64(actual_count)),
         ),
-        (String::from("hex"), Value::String(hex)),
+        (String::from(headers_key), headers_value),
         (
             String::from("max"),
             Value::unsigned(usize_to_u64(BLOCK_HEADERS_COUNT_MAX)),
@@ -2146,11 +2625,15 @@ struct CombinedScriptHash {
 
 fn sort_mempool_txs(mempool: &mut [crate::mempool::ScriptHashTx]) {
     mempool.sort_unstable_by(|left, right| {
-        let left_height = if left.has_unconfirmed_parent { -1 } else { 0 };
-        let right_height = if right.has_unconfirmed_parent { -1 } else { 0 };
-        right_height
-            .cmp(&left_height)
-            .then_with(|| left.txid.cmp(&right.txid))
+        left.has_unconfirmed_parent
+            .cmp(&right.has_unconfirmed_parent)
+            .then_with(|| {
+                left.txid
+                    .as_byte_array()
+                    .iter()
+                    .rev()
+                    .cmp(right.txid.as_byte_array().iter().rev())
+            })
     });
 }
 
@@ -2369,32 +2852,30 @@ async fn handle_scripthash_subscribe(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
-) -> Result<Value, RpcError> {
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     if !state.script_subscriptions.contains_key(&script_hash)
         && state.script_subscriptions.len() >= server.subscriptions_max
     {
-        return Err(RpcError::new(
-            ERR_ELECTRUM,
-            "subscription limit reached for connection",
-        ));
+        return Err(
+            RpcError::new(ERR_ELECTRUM, "subscription limit reached for connection").into(),
+        );
     }
-    let installed_deltas = deltas_rx.is_none();
-    if installed_deltas {
-        *deltas_rx = Some(server.chain.watch_mempool_deltas());
-    }
-    let snapshot_before = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
-    let combined = match load_combined_script_hash(server, script_hash).await {
-        Ok(combined) => combined,
-        Err(error) => {
-            if installed_deltas {
-                *deltas_rx = None;
-            }
-            assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-            return Err(error);
-        }
+    let pending_deltas_rx = if deltas_rx.is_none() {
+        Some(server.chain.watch_mempool_deltas())
+    } else {
+        None
     };
+    let snapshot_before = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
+    let combined = load_combined_script_hash(server, script_hash).await?;
     let status = script_hash_status(&combined);
+    let encoded = encode_result_envelope(id, &status_to_json(status), item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
+    if let Some(rx) = pending_deltas_rx {
+        *deltas_rx = Some(rx);
+    }
     state.script_subscriptions.insert(script_hash, status);
     state.dirty_scripts.remove(&script_hash);
     if state.last_electrum_state.is_none() {
@@ -2402,7 +2883,7 @@ async fn handle_scripthash_subscribe(
     }
     assert!(state.script_subscriptions.len() <= server.subscriptions_max);
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    Ok(status_to_json(status))
+    Ok(encoded)
 }
 
 async fn handle_transaction_get(
@@ -2555,8 +3036,13 @@ async fn handle_transaction_id_from_pos(
 async fn handle_transaction_broadcast(
     server: &Server,
     transaction: Box<crate::transaction::Transaction>,
-) -> Result<Value, RpcError> {
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
     let txid = transaction.txid();
+    let result = Value::String(crate::chain::hash_display(txid).to_string());
+    let encoded = encode_result_envelope(id, &result, item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
     let now = (server.clock)();
     let _sent = server
         .chain
@@ -2564,7 +3050,8 @@ async fn handle_transaction_broadcast(
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
         .map_err(map_send_error)?;
-    Ok(Value::String(crate::chain::hash_display(txid).to_string()))
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 async fn handle_transaction_broadcast_package(
@@ -2638,18 +3125,24 @@ fn map_send_error(error: crate::mempool_accept::SendError) -> RpcError {
     }
 }
 
-async fn handle_estimatefee(server: &Server, target: usize) -> Result<Value, RpcError> {
+async fn handle_estimatefee(
+    server: &Server,
+    target: usize,
+    mode: crate::fee_estimator::Mode,
+) -> Result<Value, RpcError> {
     if target == 0 || target > crate::fee_estimator::TARGET_MAX {
         return Ok(Value::integer(-1));
     }
+    assert!(target >= 1);
+    assert!(target <= crate::fee_estimator::TARGET_MAX);
     let now = (server.clock)();
     let estimate = server
         .chain
-        .estimate_fee(target, crate::fee_estimator::Mode::Economical, now)
+        .estimate_fee(target, mode, now)
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
     Ok(match estimate.sat_per_kvb {
-        Some(rate) => Value::btc_amount(i64::try_from(rate.get()).unwrap_or(i64::MAX)),
+        Some(rate) => sat_per_kvb_value(rate.get()),
         None => Value::integer(-1),
     })
 }
@@ -2717,6 +3210,30 @@ async fn handle_mempool_fee_histogram(server: &Server) -> Result<Value, RpcError
     ))
 }
 
+async fn handle_mempool_get_info(server: &Server) -> Result<Value, RpcError> {
+    let now = (server.clock)();
+    let info = server
+        .chain
+        .mempool_info(now)
+        .await
+        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+    assert!(info.min_sat_per_kvb >= crate::policy::MIN_RELAY_FEE_SAT_PER_KVB);
+    Ok(Value::Object(vec![
+        (
+            String::from("mempoolminfee"),
+            sat_per_kvb_value(info.min_sat_per_kvb),
+        ),
+        (
+            String::from("minrelaytxfee"),
+            sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+        ),
+        (
+            String::from("incrementalrelayfee"),
+            sat_per_kvb_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB),
+        ),
+    ]))
+}
+
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub mod fuzz {
@@ -2735,13 +3252,22 @@ pub mod fuzz {
                 continue;
             }
             let Ok(parsed) = crate::json::parse(line) else {
-                let encoded =
-                    error_response(&Value::Null, ERR_PARSE, "parse error", RESPONSE_BYTES_MAX);
+                let encoded = error_response(
+                    RequestId::Null,
+                    ERR_PARSE,
+                    "parse error",
+                    RESPONSE_BYTES_MAX,
+                );
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
                 continue;
             };
             match &parsed {
                 Value::Array(items) => {
+                    if !items.is_empty() && items.len() <= BATCH_REQUESTS_MAX {
+                        for response_bytes_max in [RESPONSE_BYTES_MIN, 256, RESPONSE_BYTES_MAX] {
+                            fuzz_batch_budgets(items, response_bytes_max);
+                        }
+                    }
                     for item in items.iter().take(BATCH_REQUESTS_MAX) {
                         fuzz_request(item);
                     }
@@ -2758,13 +3284,50 @@ pub mod fuzz {
         let _ = build_fee_histogram(&entries);
     }
 
+    fn fuzz_batch_budgets(items: &[Value], response_bytes_max: usize) {
+        let overflow_message = response_size_exceeded_message(response_bytes_max);
+        let Some((fallback_lens, mut remaining_fallback_bytes)) =
+            plan_batch_fallback_lens(items, &overflow_message, response_bytes_max)
+        else {
+            return;
+        };
+        let mut written_bytes = 1usize;
+        for (index, (item, fallback_len)) in items.iter().zip(fallback_lens).enumerate() {
+            if index > 0 {
+                written_bytes += 1;
+            }
+            assert!(remaining_fallback_bytes >= fallback_len);
+            remaining_fallback_bytes -= fallback_len;
+            let reserved_after_bytes = (items.len() - index) + remaining_fallback_bytes;
+            assert!(written_bytes + reserved_after_bytes <= response_bytes_max);
+            let item_budget = response_bytes_max - written_bytes - reserved_after_bytes;
+            let budget = ResponseBudget::batch_item(
+                item_budget,
+                fallback_len,
+                &overflow_message,
+                response_bytes_max,
+            );
+            let encoded = match parse_request(item) {
+                Ok((id, _)) => encode_result_envelope(id, &Value::Null, budget.bytes_max())
+                    .unwrap_or_else(|_| budget.encode_oversized(id)),
+                Err((id, error)) => budget.encode_error(id, error.code, &error.message),
+            };
+            assert!(!encoded.is_empty());
+            assert!(encoded.len() <= item_budget);
+            written_bytes += encoded.len();
+        }
+        assert_eq!(remaining_fallback_bytes, 0);
+        written_bytes += 1;
+        assert!(written_bytes <= response_bytes_max);
+    }
+
     fn fuzz_request(value: &Value) {
         match parse_request(value) {
             Ok((id, request)) => {
                 let preview = match request {
-                    Request::ServerVersion => Value::Array(vec![
+                    Request::ServerVersion { protocol_version } => Value::Array(vec![
                         Value::String(String::from(SERVER_VERSION)),
-                        Value::String(String::from(PROTOCOL_VERSION)),
+                        Value::String(protocol_version.format()),
                     ]),
                     Request::ScriptHashGetHistory(hash)
                     | Request::ScriptHashGetBalance(hash)
@@ -2796,7 +3359,11 @@ pub mod fuzz {
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
             }
             Err((id, error)) => {
-                let encoded = error_response(&id, error.code, &error.message, RESPONSE_BYTES_MAX);
+                let encoded = error_response(id, error.code, &error.message, RESPONSE_BYTES_MAX);
+                assert_eq!(
+                    encoded.len(),
+                    error_response_len(id, error.code, &error.message, RESPONSE_BYTES_MAX)
+                );
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
             }
         }
@@ -2842,40 +3409,320 @@ mod tests {
 
     #[test]
     fn protocol_version_negotiation_handles_strings_patches_and_ranges() {
-        assert!(protocol_supports_1_4(&Value::String(String::from("1.4"))));
-        assert!(protocol_supports_1_4(&Value::String(String::from("1.4.0"))));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.2")),
-            Value::String(String::from("1.4")),
-        ])));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4")),
-            Value::String(String::from("1.4.2")),
-        ])));
-        assert!(protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4")),
-            Value::String(String::from("1.6")),
-        ])));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("1.3"))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from(
-            "1.4.2"
-        ))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("+1.4"))));
-        assert!(!protocol_supports_1_4(&Value::String(String::from("1.5"))));
-        assert!(!protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.5")),
-            Value::String(String::from("1.6")),
-        ])));
-        assert!(!protocol_supports_1_4(&Value::Array(vec![
-            Value::String(String::from("1.4.2")),
-            Value::String(String::from("1.2")),
-        ])));
+        let v140 = ProtocolVersion::from_supported((1, 4, 0)).unwrap();
+        let v142 = ProtocolVersion::from_supported((1, 4, 2)).unwrap();
+        let v150 = ProtocolVersion::from_supported((1, 5, 0)).unwrap();
+        let v160 = ProtocolVersion::from_supported((1, 6, 0)).unwrap();
+
+        assert_eq!(ProtocolVersion::MIN.format(), PROTOCOL_VERSION_MIN);
+        assert_eq!(ProtocolVersion::MAX.format(), PROTOCOL_VERSION_MAX);
+        assert!(!v140.uses_headers_array());
+        assert!(!v142.uses_headers_array());
+        assert!(!v150.uses_headers_array());
+        assert!(v160.uses_headers_array());
+        assert_eq!(ProtocolVersion::from_supported((1, 3, 9)), None);
+        assert_eq!(ProtocolVersion::from_supported((1, 6, 1)), None);
+
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.4"))),
+            Some(v140)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.4.0"))),
+            Some(v140)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.4.2"))),
+            Some(v142)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.5"))),
+            Some(v150)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.6"))),
+            Some(v160)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.4")),
+            ])),
+            Some(v140)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.4")),
+                Value::String(String::from("1.4.2")),
+            ])),
+            Some(v142)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.4")),
+                Value::String(String::from("1.6")),
+            ])),
+            Some(v160)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.5")),
+                Value::String(String::from("1.9")),
+            ])),
+            Some(v160)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.9")),
+            ])),
+            Some(v160)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.3"))),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.6.1"))),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.9"))),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("+1.4"))),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.7")),
+                Value::String(String::from("1.9")),
+            ])),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.2")),
+                Value::String(String::from("1.3.9")),
+            ])),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.4.2")),
+                Value::String(String::from("1.2")),
+            ])),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![Value::String(String::from("1.4"))])),
+            None
+        );
+
+        assert_eq!(v140.format(), "1.4");
+        assert_eq!(v142.format(), "1.4.2");
+        assert_eq!(v160.format(), "1.6");
+
+        let mut negotiation = ProtocolNegotiation::default();
+        assert_eq!(negotiation.active(), v140);
+        assert_eq!(negotiation.negotiate(v160).unwrap(), v160);
+        assert_eq!(negotiation.active(), v160);
+        assert_eq!(negotiation.negotiate(v140).unwrap_err().code, ERR_ELECTRUM);
+        assert_eq!(negotiation.active(), v160);
+
+        assert!(matches!(
+            parse_method_request("server.version", &[]),
+            Ok(Request::ServerVersion { protocol_version }) if protocol_version == v140
+        ));
+        assert!(matches!(
+            parse_method_request("server.version", &[Value::String(String::from("wallet"))]),
+            Ok(Request::ServerVersion { protocol_version }) if protocol_version == v140
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "server.version",
+                &[
+                    Value::String(String::from("wallet")),
+                    Value::Array(vec![
+                        Value::String(String::from("1.4")),
+                        Value::String(String::from("1.6")),
+                    ]),
+                    Value::String(String::from("extra")),
+                    Value::integer(7),
+                ]
+            ),
+            Ok(Request::ServerVersion { protocol_version }) if protocol_version == v160
+        ));
+        assert_eq!(
+            parse_method_request("server.version", &[Value::integer(1)])
+                .unwrap_err()
+                .code,
+            ERR_INVALID_PARAMS
+        );
+
+        assert!(matches!(
+            parse_method_request("blockchain.estimatefee", &[Value::integer(6)]),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request("blockchain.estimatefee", &[Value::integer(6), Value::Null]),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::String(String::from("ECONOMICAL"))]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::String(String::from("economical"))]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Economical,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[
+                    Value::integer(6),
+                    Value::String(String::from("CONSERVATIVE"))
+                ]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Conservative,
+            })
+        ));
+        assert!(matches!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[
+                    Value::integer(6),
+                    Value::String(String::from("conservative"))
+                ]
+            ),
+            Ok(Request::EstimateFee {
+                target: 6,
+                mode: crate::fee_estimator::Mode::Conservative,
+            })
+        ));
+        assert_eq!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::String(String::from("INVALID"))]
+            )
+            .unwrap_err()
+            .code,
+            ERR_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[Value::integer(6), Value::integer(1)]
+            )
+            .unwrap_err()
+            .code,
+            ERR_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_method_request(
+                "blockchain.estimatefee",
+                &[
+                    Value::integer(6),
+                    Value::String(String::from("ECONOMICAL")),
+                    Value::String(String::from("extra")),
+                ]
+            )
+            .unwrap_err()
+            .code,
+            ERR_INVALID_PARAMS
+        );
+
+        assert!(matches!(
+            parse_method_request("mempool.get_info", &[]),
+            Ok(Request::MempoolGetInfo)
+        ));
+        assert_eq!(
+            parse_method_request("mempool.get_info", &[Value::integer(1)])
+                .unwrap_err()
+                .code,
+            ERR_INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn sort_mempool_txs_uses_canonical_electrum_1_6_display_txid_order() {
+        let mut display_low_bytes = [0u8; 32];
+        display_low_bytes[0] = 0xff;
+        display_low_bytes[31] = 0x01;
+        let display_low = bitcoin_hashes::sha256d::Hash::from_byte_array(display_low_bytes);
+
+        let mut display_high_bytes = [0u8; 32];
+        display_high_bytes[0] = 0x00;
+        display_high_bytes[31] = 0x02;
+        let display_high = bitcoin_hashes::sha256d::Hash::from_byte_array(display_high_bytes);
+
+        assert!(display_low > display_high);
+        assert!(
+            crate::chain::hash_display(display_low).to_string()
+                < crate::chain::hash_display(display_high).to_string()
+        );
+
+        let child_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x00; 32]);
+        let mut entries = vec![
+            crate::mempool::ScriptHashTx {
+                txid: child_txid,
+                fee_sats: 100,
+                has_unconfirmed_parent: true,
+                outputs: Vec::new(),
+                spent_inputs: Vec::new(),
+            },
+            crate::mempool::ScriptHashTx {
+                txid: display_high,
+                fee_sats: 200,
+                has_unconfirmed_parent: false,
+                outputs: Vec::new(),
+                spent_inputs: Vec::new(),
+            },
+            crate::mempool::ScriptHashTx {
+                txid: display_low,
+                fee_sats: 300,
+                has_unconfirmed_parent: false,
+                outputs: Vec::new(),
+                spent_inputs: Vec::new(),
+            },
+        ];
+
+        sort_mempool_txs(&mut entries);
+        assert_eq!(entries[0].txid, display_low);
+        assert_eq!(entries[1].txid, display_high);
+        assert_eq!(entries[2].txid, child_txid);
     }
 
     #[test]
     fn error_response_bounds_oversized_ids() {
         let huge_id = Value::String("x".repeat(512));
-        let encoded = error_response(&huge_id, ERR_INVALID_REQUEST, "too big", 256);
+        let huge_req_id = RequestId::from_value(&huge_id).unwrap();
+        let encoded = error_response(huge_req_id, ERR_INVALID_REQUEST, "too big", 256);
+        assert_eq!(
+            encoded.len(),
+            error_response_len(huge_req_id, ERR_INVALID_REQUEST, "too big", 256)
+        );
         assert!(encoded.len() <= 256, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
         assert!(field(&parsed, "id").is_null());
@@ -2892,11 +3739,22 @@ mod tests {
     #[test]
     fn error_response_bounds_oversized_messages() {
         let huge_message = "m".repeat(512);
+        let one_value = Value::integer(1);
+        let one_id = RequestId::from_value(&one_value).unwrap();
         let encoded = error_response(
-            &Value::integer(1),
+            one_id,
             ERR_METHOD_NOT_FOUND,
             &huge_message,
             RESPONSE_BYTES_MIN,
+        );
+        assert_eq!(
+            encoded.len(),
+            error_response_len(
+                one_id,
+                ERR_METHOD_NOT_FOUND,
+                &huge_message,
+                RESPONSE_BYTES_MIN
+            )
         );
         assert!(encoded.len() <= RESPONSE_BYTES_MIN, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
@@ -2911,10 +3769,19 @@ mod tests {
         );
 
         let null_id_oversized = error_response(
-            &Value::Null,
+            RequestId::Null,
             ERR_METHOD_NOT_FOUND,
             &huge_message,
             RESPONSE_BYTES_MIN,
+        );
+        assert_eq!(
+            null_id_oversized.len(),
+            error_response_len(
+                RequestId::Null,
+                ERR_METHOD_NOT_FOUND,
+                &huge_message,
+                RESPONSE_BYTES_MIN
+            )
         );
         assert!(
             null_id_oversized.len() <= RESPONSE_BYTES_MIN,
@@ -2933,8 +3800,13 @@ mod tests {
         );
 
         let medium_id = Value::String("i".repeat(50));
+        let medium_req_id = RequestId::from_value(&medium_id).unwrap();
         let medium_message = "m".repeat(60);
-        let borderline = error_response(&medium_id, ERR_METHOD_NOT_FOUND, &medium_message, 160);
+        let borderline = error_response(medium_req_id, ERR_METHOD_NOT_FOUND, &medium_message, 160);
+        assert_eq!(
+            borderline.len(),
+            error_response_len(medium_req_id, ERR_METHOD_NOT_FOUND, &medium_message, 160)
+        );
         assert!(borderline.len() <= 160, "len={}", borderline.len());
         let parsed_borderline = crate::json::parse(borderline.as_bytes()).unwrap();
         assert_eq!(field(&parsed_borderline, "id"), &medium_id);
@@ -2948,7 +3820,13 @@ mod tests {
         );
 
         let huge_id = Value::String("x".repeat(512));
-        let both_oversized = error_response(&huge_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN);
+        let huge_req_id = RequestId::from_value(&huge_id).unwrap();
+        let both_oversized =
+            error_response(huge_req_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN);
+        assert_eq!(
+            both_oversized.len(),
+            error_response_len(huge_req_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN)
+        );
         assert_eq!(both_oversized.len(), STATIC_ERROR_ENVELOPE_BYTES_MAX);
         assert!(
             both_oversized.len() <= RESPONSE_BYTES_MIN,
@@ -3002,9 +3880,13 @@ mod tests {
                 field(field(&parsed, "error"), "code").as_i64(),
                 Some(ERR_METHOD_NOT_FOUND)
             );
+            let expected_message = format!(
+                "unknown method: {}...",
+                "\x7f".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX)
+            );
             assert_eq!(
                 field(field(&parsed, "error"), "message").as_str(),
-                Some("unknown method")
+                Some(expected_message.as_str())
             );
 
             owner.shutdown_without_flush().await.unwrap();
@@ -3035,7 +3917,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3050,7 +3933,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock).with_limits(16, 2, 1024 * 1024);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3066,7 +3949,7 @@ mod tests {
                 field(&version, "result"),
                 &Value::Array(vec![
                     Value::String(String::from(SERVER_VERSION)),
-                    Value::String(String::from("1.4")),
+                    Value::String(String::from("1.4.2")),
                 ])
             );
 
@@ -3101,7 +3984,7 @@ mod tests {
                 Some("sha256")
             );
             assert_eq!(field(features_result, "protocol_min").as_str(), Some("1.4"));
-            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.4"));
+            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.6"));
 
             let sub_headers = send_rpc(
                 &mut reader,
@@ -3471,7 +4354,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3486,7 +4370,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3605,7 +4489,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3634,7 +4519,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3673,7 +4558,7 @@ mod tests {
             );
             assert_eq!(
                 field(field(&over_max, "error"), "message").as_str(),
-                Some("batch exceeds maximum length")
+                Some("batch exceeds maximum length (max 4096 requests)")
             );
 
             shutdown_tx
@@ -3690,7 +4575,7 @@ mod tests {
             let (small_shutdown_tx, small_shutdown_rx) = tokio::sync::watch::channel(false);
             let small_server = Server::new(handle.clone(), test_clock).with_limits(16, 16, 512);
             let small_serve_task =
-                tokio::spawn(small_server.serve(small_listener, small_shutdown_rx));
+                tokio::task::spawn_local(small_server.serve(small_listener, small_shutdown_rx));
 
             let small_stream = tokio::net::TcpStream::connect(small_bound).await.unwrap();
             let (small_read_half, mut small_writer) = small_stream.into_split();
@@ -3704,7 +4589,7 @@ mod tests {
             );
             assert_eq!(
                 field(field(&oversized_response, "error"), "message").as_str(),
-                Some("response exceeds maximum size")
+                Some("response exceeds maximum size (max 512 bytes)")
             );
 
             small_shutdown_tx
@@ -3725,7 +4610,13 @@ mod tests {
         fuzz::electrum(b"");
         fuzz::electrum(b"not json\n");
         fuzz::electrum(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.version\",\"params\":[\"c\",[\"1.4\",\"1.4.2\"]]}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.version\",\"params\":[\"c\",[\"1.4\",\"1.6\"],\"extra\"]}\n",
+        );
+        fuzz::electrum(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"mempool.get_info\",\"params\":[]}\n",
+        );
+        fuzz::electrum(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blockchain.estimatefee\",\"params\":[6,\"conservative\"]}\n",
         );
         fuzz::electrum(
             b"[{\"id\":1,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"abcd\"]}]\n",
@@ -3767,7 +4658,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3782,7 +4674,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let start = tokio::time::Instant::now();
             let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
@@ -3813,7 +4705,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3828,7 +4721,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3884,7 +4777,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3899,7 +4793,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let mut idle_clients = Vec::with_capacity(CONNECTIONS_MAX);
             for _ in 0..CONNECTIONS_MAX {
@@ -3955,7 +4849,7 @@ mod tests {
                 field(&version, "result"),
                 &Value::Array(vec![
                     Value::String(String::from(SERVER_VERSION)),
-                    Value::String(String::from(PROTOCOL_VERSION)),
+                    Value::String(String::from(PROTOCOL_VERSION_MIN)),
                 ])
             );
 
@@ -3979,7 +4873,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3994,7 +4889,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream_a = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_a, mut writer_a) = stream_a.into_split();
@@ -4229,9 +5124,18 @@ mod tests {
             let server = Server::new(handle, test_clock);
             let mut state = ConnectionState::default();
             let mut deltas_rx = None;
-            let error = handle_scripthash_subscribe(&server, &mut state, &mut deltas_rx, sh_a_hash)
-                .await
-                .unwrap_err();
+            let Err(ExecuteError::Rpc(error)) = handle_scripthash_subscribe(
+                &server,
+                &mut state,
+                &mut deltas_rx,
+                sh_a_hash,
+                RequestId::Null,
+                server.response_bytes_max,
+            )
+            .await
+            else {
+                panic!("expected rpc error while electrum index is syncing");
+            };
             assert_eq!(error.code, ERR_INTERNAL);
             assert_eq!(error.message, "electrum index is syncing");
             assert!(state.script_subscriptions.is_empty());
@@ -4306,7 +5210,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let network = crate::chainparams::Network::Regtest;
             let genesis = network.genesis();
             let script_a = vec![0x51, 0x01, 0xaa];
@@ -4354,7 +5259,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -4672,27 +5577,30 @@ mod tests {
             .unwrap();
             let metrics = crate::metrics::Metrics::from_handle(&handle);
             let mut logs = Vec::new();
-            let mut telemetry = LiveTelemetry {
-                metrics: &metrics,
-                on_log: |event: &crate::logging::Event<'_>| -> Result<(), std::io::Error> {
-                    let mut out = Vec::new();
-                    event.write(&mut out)?;
-                    logs.push(String::from_utf8(out).unwrap());
-                    Ok(())
-                },
+            let mut on_log = |event: &crate::logging::Event<'_>| -> Result<(), std::io::Error> {
+                let mut out = Vec::new();
+                event.write(&mut out)?;
+                logs.push(String::from_utf8(out).unwrap());
+                Ok(())
             };
             let mut throttle = FailureLogThrottle::default();
             let start = tokio::time::Instant::now();
 
-            record_accept_error(&mut throttle, &mut telemetry, start).unwrap();
+            record_accept_error(&mut throttle, &metrics, start, &mut on_log).unwrap();
             record_accept_error(
                 &mut throttle,
-                &mut telemetry,
+                &metrics,
                 start + std::time::Duration::from_secs(4),
+                &mut on_log,
             )
             .unwrap();
-            record_accept_error(&mut throttle, &mut telemetry, start + FAILURE_LOG_INTERVAL)
-                .unwrap();
+            record_accept_error(
+                &mut throttle,
+                &metrics,
+                start + FAILURE_LOG_INTERVAL,
+                &mut on_log,
+            )
+            .unwrap();
 
             assert_eq!(
                 logs,
@@ -5058,7 +5966,10 @@ mod tests {
                         .await;
                 assert!(first_poll.is_pending());
             }
-            let accepted_after_one_poll = runner.active.len();
+            let accepted_after_one_poll = match &runner.state {
+                RunnerState::Active(active_runner) => active_runner.active.len(),
+                RunnerState::Aborted(_) => panic!("expected active runner after first poll"),
+            };
             assert!(accepted_after_one_poll <= EVENTS_PER_POLL_MAX);
             assert!(accepted_after_one_poll > 0);
 
@@ -5075,7 +5986,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-            assert_eq!(runner.state, RunnerState::Aborted);
+            assert!(matches!(runner.state, RunnerState::Aborted(_)));
+            let connect_after_abort = tokio::net::TcpStream::connect(bound).await.unwrap_err();
+            assert_eq!(
+                connect_after_abort.kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
 
             runner.drain(&metrics).await;
             let text = metrics.text();
@@ -5085,6 +6001,754 @@ mod tests {
                 "{text}"
             );
             drop(clients);
+        });
+    }
+
+    #[test]
+    fn electrum_protocol_1_6_negotiation_headers_estimatefee_and_mempool_info() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let script = vec![0x51];
+            let (block1, raw1) = mine_regtest_coinbase_block(genesis, 1, script.clone(), 1);
+            let (_, raw2) = mine_regtest_coinbase_block(block1.header, 2, script, 2);
+            let submit_clock = u64::from(genesis.time) + 600;
+            handle
+                .submit_block(raw1, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+            handle
+                .submit_block(raw2, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
+
+            let stream_v14 = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_v14, mut writer_v14) = stream_v14.into_split();
+            let mut reader_v14 = tokio::io::BufReader::new(read_v14);
+
+            let pre_handshake_headers = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":1,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            let pre_result = field(&pre_handshake_headers, "result");
+            assert_eq!(field(pre_result, "count").as_i64(), Some(3));
+            let concat_hex = field(pre_result, "hex").as_str().unwrap().to_owned();
+            assert_eq!(concat_hex.len(), 3 * crate::block::BLOCK_HEADER_SIZE * 2);
+
+            let v14 = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.version","params":["legacy","1.4"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&v14, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from("1.4")),
+                ])
+            );
+
+            let v14_headers = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":3,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            let v14_headers_result = field(&v14_headers, "result");
+            assert_eq!(
+                field(v14_headers_result, "hex").as_str(),
+                Some(concat_hex.as_str())
+            );
+            let Value::Object(v14_fields) = v14_headers_result else {
+                panic!("expected object for protocol 1.4 headers");
+            };
+            assert!(find_field(v14_fields, "headers").is_none());
+
+            let v14_empty = send_rpc(
+                &mut reader_v14,
+                &mut writer_v14,
+                r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.headers","params":[10,3]}"#,
+            )
+            .await;
+            assert_eq!(field(field(&v14_empty, "result"), "count").as_i64(), Some(0));
+            assert_eq!(field(field(&v14_empty, "result"), "hex").as_str(), Some(""));
+
+            let stream_v16 = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_v16, mut writer_v16) = stream_v16.into_split();
+            let mut reader_v16 = tokio::io::BufReader::new(read_v16);
+
+            let v16 = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.version","params":["electrum-4.9",["1.4","1.6"],"extra",123]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&v16, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from("1.6")),
+                ])
+            );
+
+            let bad_v = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.version","params":["electrum-4.9","1.9"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&bad_v, "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+
+            let duplicate_v = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":21,"method":"server.version","params":["electrum-4.9","1.4"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&duplicate_v, "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+
+            let v16_headers = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":3,"method":"blockchain.block.headers","params":[0,3]}"#,
+            )
+            .await;
+            let v16_result = field(&v16_headers, "result");
+            assert_eq!(field(v16_result, "count").as_i64(), Some(3));
+            let Value::Object(v16_fields) = v16_result else {
+                panic!("expected object for protocol 1.6 headers");
+            };
+            assert!(find_field(v16_fields, "hex").is_none());
+            let Value::Array(header_items) = field(v16_result, "headers") else {
+                panic!("expected headers array for protocol 1.6");
+            };
+            assert_eq!(header_items.len(), 3);
+            let joined: String = header_items
+                .iter()
+                .map(|item| {
+                    let s = item.as_str().unwrap();
+                    assert_eq!(s.len(), crate::block::BLOCK_HEADER_SIZE * 2);
+                    s
+                })
+                .collect();
+            assert_eq!(joined, concat_hex);
+
+            let v16_cp_headers = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":31,"method":"blockchain.block.headers","params":[0,2,2]}"#,
+            )
+            .await;
+            let v16_cp_result = field(&v16_cp_headers, "result");
+            assert_eq!(field(v16_cp_result, "count").as_i64(), Some(2));
+            let Value::Array(cp_items) = field(v16_cp_result, "headers") else {
+                panic!("expected headers array for protocol 1.6 checkpoint response");
+            };
+            assert_eq!(cp_items.len(), 2);
+            assert!(field(v16_cp_result, "root").as_str().is_some());
+            assert!(matches!(field(v16_cp_result, "branch"), Value::Array(_)));
+
+            let v16_empty = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.headers","params":[10,3]}"#,
+            )
+            .await;
+            assert_eq!(field(field(&v16_empty, "result"), "count").as_i64(), Some(0));
+            assert_eq!(
+                field(field(&v16_empty, "result"), "headers"),
+                &Value::Array(Vec::new())
+            );
+
+            let mempool_info = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":5,"method":"mempool.get_info","params":[]}"#,
+            )
+            .await;
+            let info_result = field(&mempool_info, "result");
+            assert_eq!(
+                field(info_result, "mempoolminfee"),
+                &sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
+            );
+            assert_eq!(
+                field(info_result, "minrelaytxfee"),
+                &sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
+            );
+            assert_eq!(
+                field(info_result, "incrementalrelayfee"),
+                &sat_per_kvb_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB)
+            );
+
+            let est_econ = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":6,"method":"blockchain.estimatefee","params":[6,"ECONOMICAL"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_econ, "result").as_i64(), Some(-1));
+
+            let est_econ_lower = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":61,"method":"blockchain.estimatefee","params":[6,"economical"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_econ_lower, "result").as_i64(), Some(-1));
+
+            let est_null = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":62,"method":"blockchain.estimatefee","params":[6,null]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_null, "result").as_i64(), Some(-1));
+
+            let est_cons = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":7,"method":"blockchain.estimatefee","params":[6,"CONSERVATIVE"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_cons, "result").as_i64(), Some(-1));
+
+            let est_cons_lower = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":71,"method":"blockchain.estimatefee","params":[6,"conservative"]}"#,
+            )
+            .await;
+            assert_eq!(field(&est_cons_lower, "result").as_i64(), Some(-1));
+
+            let est_bad = send_rpc(
+                &mut reader_v16,
+                &mut writer_v16,
+                r#"{"jsonrpc":"2.0","id":8,"method":"blockchain.estimatefee","params":[6,"FAST"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&est_bad, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+
+            drop(reader_v14);
+            drop(writer_v14);
+            drop(reader_v16);
+            drop(writer_v16);
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn unknown_method_message_echoes_and_truncates_on_utf8_boundaries() {
+        let short = parse_method_request("blockchain.unknown", &[]).unwrap_err();
+        assert_eq!(short.code, ERR_METHOD_NOT_FOUND);
+        assert_eq!(short.message, "unknown method: blockchain.unknown");
+
+        let exact = "a".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX);
+        let exact_err = parse_method_request(&exact, &[]).unwrap_err();
+        assert_eq!(exact_err.code, ERR_METHOD_NOT_FOUND);
+        assert_eq!(exact_err.message, format!("unknown method: {exact}"));
+
+        let ascii_over = "b".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX + 5);
+        let ascii_err = parse_method_request(&ascii_over, &[]).unwrap_err();
+        assert_eq!(ascii_err.code, ERR_METHOD_NOT_FOUND);
+        assert_eq!(
+            ascii_err.message,
+            format!(
+                "unknown method: {}...",
+                "b".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX)
+            )
+        );
+
+        let mut utf8_split = "c".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX - 1);
+        utf8_split.push('é');
+        assert_eq!(utf8_split.len(), UNKNOWN_METHOD_NAME_BYTES_MAX + 1);
+        let utf8_err = parse_method_request(&utf8_split, &[]).unwrap_err();
+        assert_eq!(utf8_err.code, ERR_METHOD_NOT_FOUND);
+        assert_eq!(
+            utf8_err.message,
+            format!(
+                "unknown method: {}...",
+                "c".repeat(UNKNOWN_METHOD_NAME_BYTES_MAX - 1)
+            )
+        );
+
+        let emoji_over = "🚀".repeat(20);
+        let emoji_err = parse_method_request(&emoji_over, &[]).unwrap_err();
+        assert_eq!(emoji_err.code, ERR_METHOD_NOT_FOUND);
+        assert_eq!(
+            emoji_err.message,
+            format!("unknown method: {}...", "🚀".repeat(16))
+        );
+    }
+
+    #[test]
+    fn batch_reserves_per_item_budgets_and_guards_subscription_mutations() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let sh_hex = hex_lower_reversed(&[0x11; 32]);
+            let sh_hash = crate::mempool::ScriptHash::from_byte_array([0x11; 32]);
+
+            let server = Server::new(handle.clone(), test_clock).with_limits(16, 16, 250);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let batch_a = format!(
+                r#"[{{"id":1,"method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}},{{"id":2,"method":"blockchain.headers.subscribe"}}]"#
+            );
+            let encoded_a =
+                handle_request_line(&server, &mut state, &mut deltas_rx, batch_a.as_bytes()).await;
+            assert!(encoded_a.len() <= 250, "len={}", encoded_a.len());
+            let parsed_a = crate::json::parse(encoded_a.as_bytes()).unwrap();
+            let Value::Array(ref replies_a) = parsed_a else {
+                panic!("expected batch array reply");
+            };
+            assert_eq!(replies_a.len(), 2);
+            assert_eq!(field(&replies_a[0], "id").as_i64(), Some(1));
+            assert!(field(&replies_a[0], "result").is_null());
+            assert_eq!(field(&replies_a[1], "id").as_i64(), Some(2));
+            assert_eq!(
+                field(field(&replies_a[1], "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&replies_a[1], "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 250 bytes)")
+            );
+            assert!(state.script_subscriptions.contains_key(&sh_hash));
+            assert!(deltas_rx.is_some());
+            assert!(state.header_subscription.is_none());
+
+            let long_id = "u".repeat(260);
+            let batch_unsub = format!(
+                r#"[{{"id":3,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.scripthash.unsubscribe","params":["{sh_hex}"]}}]"#
+            );
+            let server_unsub = Server::new(handle.clone(), test_clock).with_limits(16, 16, 350);
+            let encoded_unsub = handle_request_line(
+                &server_unsub,
+                &mut state,
+                &mut deltas_rx,
+                batch_unsub.as_bytes(),
+            )
+            .await;
+            assert!(encoded_unsub.len() <= 350, "len={}", encoded_unsub.len());
+            let parsed_unsub = crate::json::parse(encoded_unsub.as_bytes()).unwrap();
+            let Value::Array(ref replies_unsub) = parsed_unsub else {
+                panic!("expected batch array reply");
+            };
+            assert_eq!(replies_unsub.len(), 2);
+            assert_eq!(field(&replies_unsub[0], "id").as_i64(), Some(3));
+            assert_eq!(
+                field(field(&replies_unsub[0], "result"), "height").as_i64(),
+                Some(0)
+            );
+            assert_eq!(
+                field(field(&replies_unsub[1], "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&replies_unsub[1], "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 350 bytes)")
+            );
+            assert!(state.header_subscription.is_some());
+            assert!(state.script_subscriptions.contains_key(&sh_hash));
+            assert!(deltas_rx.is_some());
+
+            let mut fresh_state = ConnectionState::default();
+            let mut fresh_deltas_rx = None;
+            let batch_sub_overflow = format!(
+                r#"[{{"id":10,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}}]"#
+            );
+            let encoded_sub_overflow = handle_request_line(
+                &server_unsub,
+                &mut fresh_state,
+                &mut fresh_deltas_rx,
+                batch_sub_overflow.as_bytes(),
+            )
+            .await;
+            assert!(
+                encoded_sub_overflow.len() <= 350,
+                "len={}",
+                encoded_sub_overflow.len()
+            );
+            let parsed_sub_overflow = crate::json::parse(encoded_sub_overflow.as_bytes()).unwrap();
+            let Value::Array(ref replies_sub_overflow) = parsed_sub_overflow else {
+                panic!("expected batch array reply");
+            };
+            assert_eq!(replies_sub_overflow.len(), 2);
+            assert_eq!(field(&replies_sub_overflow[0], "id").as_i64(), Some(10));
+            assert_eq!(
+                field(field(&replies_sub_overflow[0], "result"), "height").as_i64(),
+                Some(0)
+            );
+            assert_eq!(
+                field(field(&replies_sub_overflow[1], "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&replies_sub_overflow[1], "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 350 bytes)")
+            );
+            assert!(fresh_state.header_subscription.is_some());
+            assert!(fresh_state.script_subscriptions.is_empty());
+            assert!(fresh_deltas_rx.is_none());
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn batch_upfront_tiny_cap_rejects_with_zero_side_effects() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let server = Server::new(handle, test_clock).with_limits(16, 16, 256);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let sh_hex = hex_lower_reversed(&[0x22; 32]);
+            let batch = format!(
+                r#"[{{"id":1,"method":"blockchain.headers.subscribe"}},{{"id":2,"method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}},{{"id":3,"method":"server.ping"}}]"#
+            );
+            let encoded =
+                handle_request_line(&server, &mut state, &mut deltas_rx, batch.as_bytes()).await;
+            assert!(encoded.len() <= 256, "len={}", encoded.len());
+            let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
+            assert!(field(&parsed, "id").is_null());
+            assert_eq!(
+                field(field(&parsed, "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&parsed, "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 256 bytes)")
+            );
+            assert!(state.header_subscription.is_none());
+            assert!(state.script_subscriptions.is_empty());
+            assert!(deltas_rx.is_none());
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn oversized_request_line_and_single_response_report_exact_limits() {
+        let seven_value = Value::unsigned(7);
+        let single_overflow = encode_result_response(
+            RequestId::from_value(&seven_value).unwrap(),
+            &Value::String("x".repeat(200)),
+            128,
+        );
+        assert!(single_overflow.len() <= 128);
+        let parsed_single = crate::json::parse(single_overflow.as_bytes()).unwrap();
+        assert_eq!(field(&parsed_single, "id").as_i64(), Some(7));
+        assert_eq!(
+            field(field(&parsed_single, "error"), "code").as_i64(),
+            Some(ERR_ELECTRUM)
+        );
+        assert_eq!(
+            field(field(&parsed_single, "error"), "message").as_str(),
+            Some("response exceeds maximum size (max 128 bytes)")
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle, test_clock);
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
+
+            for with_newline in [true, false] {
+                let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+                let (read_half, mut writer) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut payload = vec![b' '; REQUEST_LINE_BYTES_MAX + 1];
+                if with_newline {
+                    payload.push(b'\n');
+                }
+                writer.write_all(&payload).await.unwrap();
+                writer.flush().await.unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let parsed = crate::json::parse(line.trim().as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&parsed, "error"), "code").as_i64(),
+                    Some(ERR_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&parsed, "error"), "message").as_str(),
+                    Some("request line exceeds maximum length (max 1048576 bytes)")
+                );
+            }
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn error_response_len_matches_encoded_bytes_across_ids_codes_and_escapes() {
+        let id_values = [
+            Value::Null,
+            Value::integer(0),
+            Value::integer(-1),
+            Value::integer(i64::MIN),
+            Value::unsigned(u64::MAX),
+            Value::String(String::new()),
+            Value::String(String::from("abc\"\\\n\r\t\x00\x1f\x7f🚀")),
+            Value::String("\x7f".repeat(40)),
+            Value::String("z".repeat(400)),
+        ];
+        let codes = [
+            ERR_PARSE,
+            ERR_INVALID_REQUEST,
+            ERR_METHOD_NOT_FOUND,
+            ERR_INVALID_PARAMS,
+            ERR_INTERNAL,
+            ERR_ELECTRUM,
+            0,
+            i64::MIN,
+            i64::MAX,
+        ];
+        let messages = [
+            "",
+            "short",
+            "line\n\"quote\"\\slash\x00\x7f🚀",
+            &response_size_exceeded_message(RESPONSE_BYTES_MIN),
+            &response_size_exceeded_message(RESPONSE_BYTES_MAX),
+            &"m".repeat(300),
+        ];
+        let caps = [RESPONSE_BYTES_MIN, 160, 256, 512, RESPONSE_BYTES_MAX];
+
+        for id_value in &id_values {
+            let id = RequestId::from_value(id_value).unwrap();
+            for &code in &codes {
+                for &message in &messages {
+                    for &cap in &caps {
+                        let encoded = error_response(id, code, message, cap);
+                        let predicted = error_response_len(id, code, message, cap);
+                        assert_eq!(
+                            predicted,
+                            encoded.len(),
+                            "id={id:?} code={code} cap={cap} encoded={encoded}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_broadcast_oversized_reply_does_not_admit_transaction_to_mempool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+
+            let witness_script = vec![0x51];
+            let script_hash = bitcoin_hashes::sha256::Hash::hash(&witness_script);
+            let mut p2wsh = Vec::with_capacity(34);
+            p2wsh.extend_from_slice(&[0x00, 0x20]);
+            p2wsh.extend_from_slice(script_hash.as_byte_array());
+
+            let mut prev = crate::chainparams::Network::Regtest.genesis();
+            let mut first_coinbase_txid = None;
+            for height in 1..=101 {
+                let (block, raw) = mine_regtest_coinbase_block(prev, height, p2wsh.clone(), 0);
+                if height == 1 {
+                    first_coinbase_txid = Some(block.transactions.as_ref().unwrap().first.txid());
+                }
+                prev = block.header;
+                handle
+                    .submit_block(raw, u64::from(block.header.time))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let spend = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: first_coinbase_txid.unwrap(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::decode(&mut &[0x01, 0x01, 0x51][..])
+                        .unwrap(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 4_999_990_000,
+                    script_pubkey: p2wsh,
+                }],
+                0,
+            )
+            .unwrap();
+            let spend_txid = spend.txid();
+            let mut raw_spend = Vec::new();
+            spend.encode(&mut raw_spend);
+            let spend_hex = hex_lower(&raw_spend);
+
+            let long_id = "b".repeat(260);
+            let batch = format!(
+                r#"[{{"id":1,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.transaction.broadcast","params":["{spend_hex}"]}}]"#
+            );
+            let server_tight = Server::new(handle.clone(), test_clock).with_limits(16, 16, 350);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let encoded = handle_request_line(
+                &server_tight,
+                &mut state,
+                &mut deltas_rx,
+                batch.as_bytes(),
+            )
+            .await;
+            assert!(encoded.len() <= 350, "len={}", encoded.len());
+            let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
+            let Value::Array(ref replies) = parsed else {
+                panic!("expected batch array reply");
+            };
+            assert_eq!(replies.len(), 2);
+            assert_eq!(field(&replies[0], "id").as_i64(), Some(1));
+            assert_eq!(field(field(&replies[0], "result"), "height").as_i64(), Some(101));
+            assert_eq!(
+                field(field(&replies[1], "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&replies[1], "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 350 bytes)")
+            );
+            assert!(
+                handle
+                    .raw_mempool_transaction(spend_txid)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let server_full = Server::new(handle.clone(), test_clock);
+            let single = format!(
+                r#"{{"id":2,"method":"blockchain.transaction.broadcast","params":["{spend_hex}"]}}"#
+            );
+            let ok_encoded = handle_request_line(
+                &server_full,
+                &mut state,
+                &mut deltas_rx,
+                single.as_bytes(),
+            )
+            .await;
+            let ok_parsed = crate::json::parse(ok_encoded.as_bytes()).unwrap();
+            assert_eq!(
+                field(&ok_parsed, "result").as_str(),
+                Some(crate::chain::hash_display(spend_txid).to_string().as_str())
+            );
+            assert!(
+                handle
+                    .raw_mempool_transaction(spend_txid)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            owner.shutdown_without_flush().await.unwrap();
         });
     }
 }

@@ -400,6 +400,17 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Number(number) => {
+                let text = number.as_str();
+                assert!(!text.starts_with('+'));
+                text.parse().ok()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(text) => Some(text.as_str()),
@@ -472,7 +483,26 @@ impl Value {
     }
 }
 
-fn write_escaped_string(text: &str, out: &mut Writer) -> std::fmt::Result {
+pub(crate) fn escaped_string_len(text: &str) -> usize {
+    let mut len = 2usize;
+    for &byte in text.as_bytes() {
+        let byte_len = if byte >= 0x20 && byte != b'"' && byte != b'\\' && byte != 0x7f {
+            1
+        } else {
+            match byte {
+                b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                _ => 6,
+            }
+        };
+        len = len
+            .checked_add(byte_len)
+            .expect("escaped string length fits in usize");
+    }
+    assert!(len >= 2);
+    len
+}
+
+pub(crate) fn write_escaped_string(text: &str, out: &mut Writer) -> std::fmt::Result {
     out.reserve(text.len() + 2)?;
     out.write_char('"')?;
     let mut start = 0;
@@ -1050,6 +1080,19 @@ mod tests {
             None
         );
         assert_eq!(super::Value::String(String::from("7")).as_i64(), None);
+        assert_eq!(super::Value::unsigned(0).as_u64(), Some(0));
+        assert_eq!(super::Value::unsigned(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(
+            super::parse(b"18446744073709551616").unwrap().as_u64(),
+            None
+        );
+        assert_eq!(super::Value::integer(-1).as_u64(), None);
+        assert_eq!(super::parse(b"-0").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1.0").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1e2").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1E2").unwrap().as_u64(), None);
+        assert_eq!(super::Value::String(String::from("7")).as_u64(), None);
+        assert_eq!(super::Value::Null.as_u64(), None);
         assert_eq!(
             super::Value::String(String::from("hi")).as_str(),
             Some("hi")
@@ -1153,15 +1196,26 @@ mod tests {
             encoded_mixed,
             "\"\\n \u{00e9}\\\"\u{20bf}\\\\\u{1f680}\\t\\u007f\u{1d161}\\u0000\""
         );
+        assert_eq!(super::escaped_string_len(&mixed), encoded_mixed.len());
         assert_eq!(
             super::parse(encoded_mixed.as_bytes()),
             Ok(super::Value::String(mixed))
+        );
+
+        let mut all_ascii = String::new();
+        for code in 0x00_u8..=0x7f_u8 {
+            all_ascii.push(char::from(code));
+        }
+        assert_eq!(
+            super::escaped_string_len(&all_ascii),
+            super::Value::String(all_ascii).to_json().len()
         );
 
         let mut reserved = super::Writer::new(usize::MAX);
         super::write_escaped_string(&"a".repeat(1024), &mut reserved).unwrap();
         let reserved = reserved.into_string();
         assert_eq!(reserved.len(), 1026);
+        assert_eq!(super::escaped_string_len(&"a".repeat(1024)), 1026);
         assert!(reserved.capacity() >= 1026 && reserved.capacity() < 2048);
     }
 

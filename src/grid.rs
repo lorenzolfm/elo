@@ -1619,7 +1619,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         matches!(self.state, GridState::NeedsRecovery)
     }
 
-    #[cfg(test)]
     pub(crate) fn into_storage(self) -> S {
         self.storage
     }
@@ -1647,6 +1646,10 @@ impl<S: crate::storage::Storage> Grid<S> {
 
     pub(crate) fn storage(&self) -> &S {
         &self.storage
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     pub(crate) fn write_block(

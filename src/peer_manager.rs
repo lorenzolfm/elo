@@ -731,6 +731,18 @@ enum RuntimePolicy {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnbanResult {
+    pub(crate) was_banned: bool,
+    pub(crate) was_discouraged: bool,
+}
+
+impl UnbanResult {
+    pub(crate) fn any(self) -> bool {
+        self.was_banned || self.was_discouraged
+    }
+}
+
 pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     policy: RuntimePolicy,
     inbound_slots: usize,
@@ -798,6 +810,15 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         };
         manager.assert_invariants();
         manager
+    }
+
+    pub fn with_bans(mut self, bans: crate::ban::BanList) -> Self {
+        assert!(self.peers.is_empty());
+        assert!(self.pending_dials.is_empty());
+        bans.assert_invariants();
+        self.bans = bans;
+        self.assert_invariants();
+        self
     }
 
     pub fn handle(
@@ -1085,12 +1106,27 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.bans.add(target, time, now_secs)
     }
 
-    pub(crate) fn unban(&mut self, target: crate::ban::BanTarget, now_secs: u64) -> bool {
+    pub(crate) fn unban_result(
+        &mut self,
+        target: crate::ban::BanTarget,
+        now_secs: u64,
+    ) -> UnbanResult {
+        self.assert_invariants();
         self.bans.drop_expired(now_secs);
         let subnet = target.subnet();
         let was_banned = self.bans.remove(subnet);
         let was_discouraged = self.discouraged.remove_within(subnet);
-        was_banned || was_discouraged
+        assert!(!self.bans.contains_subnet(subnet));
+        self.assert_invariants();
+        UnbanResult {
+            was_banned,
+            was_discouraged,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unban(&mut self, target: crate::ban::BanTarget, now_secs: u64) -> bool {
+        self.unban_result(target, now_secs).any()
     }
 
     pub(crate) fn clear_bans(&mut self) {
@@ -2204,6 +2240,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     fn assert_invariants(&self) {
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
         assert!(self.pending_dials.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        self.bans.assert_invariants();
         if let RuntimePolicy::Automatic {
             pending_anchors, ..
         } = &self.policy

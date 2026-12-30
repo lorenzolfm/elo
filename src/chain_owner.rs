@@ -150,6 +150,12 @@ pub(crate) enum DumpTxOutSetCallError {
     Dump(crate::utxo::DumpSnapshotError),
 }
 
+#[derive(Debug)]
+pub(crate) enum DumpSwiftSyncHintsCallError {
+    Scan(crate::chain::HintsScanError),
+    Dump(crate::utxo::DumpHintsError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionState {
     Idle,
@@ -294,6 +300,15 @@ enum ChainCommand {
             Result<(crate::utxo::UtxoScan, u64), crate::chain::ReadUtxoError>,
         >,
     },
+    HintsScan {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::HintsScan, crate::chain::HintsScanError>,
+        >,
+    },
+    HintsScanVersion {
+        reply: tokio::sync::oneshot::Sender<crate::chain::HintsScanVersion>,
+    },
     ChainStates {
         clock: u64,
         reply: tokio::sync::oneshot::Sender<crate::chain::ChainStatesInfo>,
@@ -349,6 +364,16 @@ enum ChainCommand {
             Result<Option<crate::chain::FilterHeadersReadPlan>, crate::chain::FilterRangeError>,
         >,
     },
+    ConnectedFilterHeadersReadPlan {
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                Option<crate::chain::ConnectedFilterHeadersReadPlan>,
+                crate::chain::ReadIndexError,
+            >,
+        >,
+    },
     FilterCheckpointsReadPlan {
         stop_hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::FilterCheckpointsReadPlan>>,
@@ -392,6 +417,23 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<
             Result<Option<crate::index::PlannedBatch>, crate::index::IndexError>,
         >,
+    },
+    CheckUtreexoBridgeStartup {
+        tip_height: u32,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::utreexo_bridge::UtreexoBridgeError>>,
+    },
+    PlanUtreexoBridgeBatch {
+        request: crate::utreexo_bridge::BridgePlanRequest,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                Option<crate::utreexo_bridge::PlannedBridgeBatch>,
+                crate::utreexo_bridge::UtreexoBridgeError,
+            >,
+        >,
+    },
+    ActiveBlockHeight {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<u32>>,
     },
     PublishSnapshot {
         reply: tokio::sync::oneshot::Sender<()>,
@@ -576,6 +618,7 @@ impl ChainCommand {
             | ChainCommand::FilterHeight { .. }
             | ChainCommand::BlockFilterReadPlan { .. }
             | ChainCommand::ForestVersion { .. }
+            | ChainCommand::HintsScanVersion { .. }
             | ChainCommand::TxposHeight { .. }
             | ChainCommand::TxidHeight { .. }
             | ChainCommand::ReadTransactionByTxid { .. }
@@ -583,6 +626,7 @@ impl ChainCommand {
             | ChainCommand::FilterReadEpoch { .. }
             | ChainCommand::FilterRangeReadPlan { .. }
             | ChainCommand::FilterHeadersReadPlan { .. }
+            | ChainCommand::ConnectedFilterHeadersReadPlan { .. }
             | ChainCommand::FilterCheckpointsReadPlan { .. }
             | ChainCommand::TxIndexLookupPlan { .. }
             | ChainCommand::ElectrumLookupPlan { .. }
@@ -591,6 +635,9 @@ impl ChainCommand {
             | ChainCommand::TxIndexReadEpoch { .. }
             | ChainCommand::OpenIndexes { .. }
             | ChainCommand::PlanIndexBatch { .. }
+            | ChainCommand::CheckUtreexoBridgeStartup { .. }
+            | ChainCommand::PlanUtreexoBridgeBatch { .. }
+            | ChainCommand::ActiveBlockHeight { .. }
             | ChainCommand::PublishSnapshot { .. }
             | ChainCommand::AttachZmq { .. }
             | ChainCommand::NodeNewSyncing { .. }
@@ -602,6 +649,7 @@ impl ChainCommand {
             | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
+            | ChainCommand::HintsScan { .. }
             | ChainCommand::MiningBase { .. }
             | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
@@ -623,6 +671,7 @@ impl ChainCommand {
             ChainCommand::Mempool(command) => match command {
                 crate::mempool_desk::MempoolCommand::Info { .. }
                 | crate::mempool_desk::MempoolCommand::Txids { .. }
+                | crate::mempool_desk::MempoolCommand::TxidsWithSequence { .. }
                 | crate::mempool_desk::MempoolCommand::Entry { .. }
                 | crate::mempool_desk::MempoolCommand::Entries { .. }
                 | crate::mempool_desk::MempoolCommand::Ancestors { .. }
@@ -643,7 +692,8 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::Prioritise { .. }
                 | crate::mempool_desk::MempoolCommand::Prioritised { .. } => CommandAccess::Anytime,
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
-                | crate::mempool_desk::MempoolCommand::Unspent { .. } => {
+                | crate::mempool_desk::MempoolCommand::Unspent { .. }
+                | crate::mempool_desk::MempoolCommand::UnspentBatch { .. } => {
                     CommandAccess::CommittedTip
                 }
                 crate::mempool_desk::MempoolCommand::Accept { .. }
@@ -718,6 +768,7 @@ async fn spawn_index_read<T: Send + 'static>(
 pub struct ChainHandle {
     pub(crate) peers: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) utreexo_bridge: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) utxo_scans: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
@@ -833,6 +884,7 @@ impl ChainOwner {
             prune_events,
             peers: Default::default(),
             indexes: Default::default(),
+            utreexo_bridge: Default::default(),
             utxo_scans: Default::default(),
         };
         (Self { tx, join }, handle)
@@ -1431,6 +1483,67 @@ impl ChainHandle {
         )))
     }
 
+    pub(crate) async fn dump_swiftsync_hints(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<
+        Result<crate::utxo::DumpSwiftSyncHintsInfo, DumpSwiftSyncHintsCallError>,
+        ChainCallError,
+    > {
+        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        let slot = std::sync::Arc::new(slot);
+        let stop = StopOnDrop::default();
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            let scan_result = self
+                .call(|reply| ChainCommand::HintsScan {
+                    stop: std::sync::Arc::clone(&stop.0),
+                    reply,
+                })
+                .await?;
+            let scan = match scan_result {
+                Ok(scan) => scan,
+                Err(error) => return Ok(Err(DumpSwiftSyncHintsCallError::Scan(error))),
+            };
+            let version = scan.version();
+            let slot = std::sync::Arc::clone(&slot);
+            let path_clone = path.clone();
+            let stop_flag = std::sync::Arc::clone(&stop.0);
+            let dumped = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                scan.dump_to_file(&path_clone, &stop_flag)
+            })
+            .await;
+            let error = match dumped {
+                Ok(Ok(info)) => return Ok(Ok(info)),
+                Ok(Err(error)) => error,
+                Err(_) => {
+                    return Ok(Err(DumpSwiftSyncHintsCallError::Scan(
+                        crate::chain::HintsScanError::ReadUtxo(
+                            crate::chain::ReadUtxoError::ScanTaskFailed,
+                        ),
+                    )));
+                }
+            };
+            if matches!(
+                error,
+                crate::utxo::DumpHintsError::FileExists
+                    | crate::utxo::DumpHintsError::Interrupted
+                    | crate::utxo::DumpHintsError::Io(_)
+            ) {
+                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
+            }
+            let current = self
+                .call(|reply| ChainCommand::HintsScanVersion { reply })
+                .await?;
+            if !version.is_stale(&current) {
+                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
+            }
+        }
+        Ok(Err(DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::ReadUtxo(crate::chain::ReadUtxoError::ChangedDuringScan),
+        )))
+    }
+
     pub(crate) async fn load_tx_out_set(
         &self,
         path: std::path::PathBuf,
@@ -1480,6 +1593,24 @@ impl ChainHandle {
     > {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Unspent {
             outpoint,
+            view,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn unspent_outputs(
+        &self,
+        outpoints: Vec<crate::transaction::OutPoint>,
+        view: crate::mempool_desk::CoinView,
+    ) -> Result<
+        Result<crate::mempool_desk::UnspentBatch, crate::chain::ReadUtxoError>,
+        ChainCallError,
+    > {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= crate::mempool_desk::UNSPENT_BATCH_MAX);
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::UnspentBatch {
+            outpoints,
             view,
             reply,
         })
@@ -1714,6 +1845,57 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn read_connected_filter_headers(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<
+        Result<Vec<bitcoin_hashes::sha256d::Hash>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        assert!(count_max >= 1);
+        assert!(count_max <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        retry_index_read(|| async {
+            let plan = match self
+                .call(|reply| ChainCommand::ConnectedFilterHeadersReadPlan {
+                    first,
+                    count_max,
+                    reply,
+                })
+                .await?
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Ok(IndexReadAttempt::Settled(Ok(Vec::new()))),
+                Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+            };
+            let epoch = plan.epoch();
+            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
+            match result {
+                Ok(Some(headers)) => Ok(IndexReadAttempt::Settled(Ok(headers))),
+                Ok(None) => {
+                    if self.filter_read_epoch().await? != Some(epoch) {
+                        Ok(IndexReadAttempt::Stale)
+                    } else {
+                        Ok(IndexReadAttempt::Settled(Err(
+                            crate::chain::ReadIndexError::FilterNotFound,
+                        )))
+                    }
+                }
+                Err(error) => {
+                    if error.is_corrupt() && self.filter_read_epoch().await? != Some(epoch) {
+                        Ok(IndexReadAttempt::Stale)
+                    } else {
+                        Ok(IndexReadAttempt::Settled(Err(
+                            crate::chain::ReadIndexError::Index(error),
+                        )))
+                    }
+                }
+            }
+        })
+        .await
+    }
+
     pub(crate) async fn read_indexed_transaction<T: Send + 'static>(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1924,6 +2106,30 @@ impl ChainHandle {
         request: crate::index::IndexPlanRequest,
     ) -> Result<crate::index::IndexPlanReply, ChainCallError> {
         self.start_call(|reply| ChainCommand::PlanIndexBatch { request, reply })
+            .await
+    }
+
+    pub(crate) async fn check_utreexo_bridge_startup(
+        &self,
+        tip_height: u32,
+    ) -> Result<Result<(), crate::utreexo_bridge::UtreexoBridgeError>, ChainCallError> {
+        self.call(|reply| ChainCommand::CheckUtreexoBridgeStartup { tip_height, reply })
+            .await
+    }
+
+    pub(crate) async fn start_plan_utreexo_bridge_batch(
+        &self,
+        request: crate::utreexo_bridge::BridgePlanRequest,
+    ) -> Result<crate::utreexo_bridge::BridgePlanReply, ChainCallError> {
+        self.start_call(|reply| ChainCommand::PlanUtreexoBridgeBatch { request, reply })
+            .await
+    }
+
+    pub(crate) async fn active_block_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<u32>, ChainCallError> {
+        self.call(|reply| ChainCommand::ActiveBlockHeight { hash, reply })
             .await
     }
 
@@ -2153,6 +2359,16 @@ impl ChainHandle {
         &self,
     ) -> Result<Result<Vec<crate::mempool::Hash>, crate::mempool::Error>, ChainCallError> {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Txids { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_txids_with_sequence(
+        &self,
+    ) -> Result<
+        Result<(Vec<crate::mempool::Hash>, std::num::NonZeroU64), crate::mempool::Error>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::TxidsWithSequence { reply })
             .await
     }
 
@@ -3073,6 +3289,13 @@ impl Owner {
             } => {
                 let _ = reply.send(inner.filter_headers_read_plan(start_height, stop_hash));
             }
+            ChainCommand::ConnectedFilterHeadersReadPlan {
+                first,
+                count_max,
+                reply,
+            } => {
+                let _ = reply.send(inner.connected_filter_headers_read_plan(first, count_max));
+            }
             ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply } => {
                 let _ = reply.send(inner.filter_checkpoints_read_plan(stop_hash));
             }
@@ -3082,6 +3305,12 @@ impl Owner {
             ChainCommand::DumpUtxoScan { stop, reply } => {
                 let nchaintx = inner.connected_tx_total();
                 let _ = reply.send(inner.utxo_scan(&stop).map(|scan| (scan, nchaintx)));
+            }
+            ChainCommand::HintsScan { stop, reply } => {
+                let _ = reply.send(inner.hints_scan(&stop));
+            }
+            ChainCommand::HintsScanVersion { reply } => {
+                let _ = reply.send(inner.hints_scan_version());
             }
             ChainCommand::ChainStates { clock, reply } => {
                 let _ = reply.send(inner.chain_states(clock));
@@ -3173,6 +3402,22 @@ impl Owner {
                     request.batch_max(),
                 );
                 let _ = reply.send(result);
+            }
+            ChainCommand::CheckUtreexoBridgeStartup { tip_height, reply } => {
+                let result =
+                    crate::utreexo_bridge::check_bridge_startup_on_inner(inner, tip_height);
+                let _ = reply.send(result);
+            }
+            ChainCommand::PlanUtreexoBridgeBatch { request, reply } => {
+                let result = crate::utreexo_bridge::prepare_bridge_batch_on_inner(inner, request);
+                let _ = reply.send(result);
+            }
+            ChainCommand::ActiveBlockHeight { hash, reply } => {
+                let height = inner
+                    .height_of(hash)
+                    .filter(|&height| height > 0 && height <= inner.connected_height())
+                    .and_then(|height| u32::try_from(height).ok());
+                let _ = reply.send(height);
             }
             ChainCommand::PublishSnapshot { reply } => {
                 let prune_result = if self.running_job.is_none() {
@@ -3625,7 +3870,7 @@ pub(crate) mod test_support {
                 )
                 .unwrap();
             for block in &blocks[..height_max] {
-                if chain.forest_metrics().compaction_bytes_total > 0 {
+                if chain.forest_metrics().counters.compaction_bytes_total > 0 {
                     break;
                 }
                 let height = std::num::NonZeroUsize::new(chain.connected_height() + 1).unwrap();
@@ -3645,7 +3890,7 @@ pub(crate) mod test_support {
         assert!(compacted_height < blocks.len());
         let (storage, chain) = connect_until_compaction(compacted_height - 1);
         assert_eq!(chain.connected_height(), compacted_height - 1);
-        assert_eq!(chain.forest_metrics().compaction_bytes_total, 0);
+        assert_eq!(chain.forest_metrics().counters.compaction_bytes_total, 0);
         (storage, chain)
     }
 
@@ -4305,7 +4550,10 @@ mod tests {
                 .await;
             }
 
-            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
+            assert_batched_flushes(
+                handle.snapshot().forest().counters.flushes_total,
+                blocks.len(),
+            );
 
             owner.shutdown().await.unwrap();
         });
@@ -4668,7 +4916,10 @@ mod tests {
                 .await;
             }
             assert_eq!(handle.snapshot().block_count(), 12);
-            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
+            assert_batched_flushes(
+                handle.snapshot().forest().counters.flushes_total,
+                blocks.len(),
+            );
             node.shutdown(None).await.unwrap();
             owner.shutdown().await.unwrap();
         });
@@ -5486,7 +5737,7 @@ mod tests {
             assert_eq!(*compaction.borrow(), super::CompactionState::Running);
             let connected = sim.handle.snapshot();
             assert_eq!(connected.block_count(), sim.next_height);
-            assert_eq!(connected.forest().compaction_bytes_total, 0);
+            assert_eq!(connected.forest().counters.compaction_bytes_total, 0);
             sim.assert_reads_are_served().await;
             let mining = sim.handle.mining_base(crate::fixtures::CLOCK).await;
             assert_eq!(mining.unwrap().prev_hash, connecting_hash);
@@ -5495,7 +5746,14 @@ mod tests {
                 .wait_for(|state| *state == super::CompactionState::Idle)
                 .await
                 .unwrap();
-            assert!(sim.handle.snapshot().forest().compaction_bytes_total > 0);
+            assert!(
+                sim.handle
+                    .snapshot()
+                    .forest()
+                    .counters
+                    .compaction_bytes_total
+                    > 0
+            );
             sim.shutdown().await.unwrap();
         });
         let reopened = reopened_after_power_loss(&sim.storage);
@@ -6649,9 +6907,9 @@ mod tests {
                     .unwrap();
                 let end = std::time::Instant::now();
                 let after = handle.snapshot().forest();
-                if after.compaction_bytes_total > before.compaction_bytes_total {
+                if after.counters.compaction_bytes_total > before.counters.compaction_bytes_total {
                     compactions.push((start, end));
-                } else if after.flushes_total > before.flushes_total {
+                } else if after.counters.flushes_total > before.counters.flushes_total {
                     flushes.push((start, end));
                 }
             }

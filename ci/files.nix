@@ -48,6 +48,10 @@
     elo-garimpo = fileset.unions [../ci.toml ../fuzz/Cargo.toml ../garimpo.toml];
     elo-mutants = fileset.unions [reads.elo-test reads.elo-test-docs ../.cargo/mutants.toml];
     elo-nix-fmt = fileset.fileFilter (file: file.hasExt "nix") root;
+    elo-sync-bench-smoke = fileset.unions [
+      ../bench/sync_bench.py
+      ../bench/test_sync_bench.py
+    ];
     elo-test = fileset.unions [
       compiledTests
       ../.config/nextest.toml
@@ -66,6 +70,7 @@
       ../site/index.html
       ../site/styles.css
     ];
+    sync-bench = fileset.unions [../bench/sync_bench.py];
   };
 
   readElsewhere = fileset.unions [

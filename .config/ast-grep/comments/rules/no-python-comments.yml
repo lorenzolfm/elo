@@ -1,0 +1,7 @@
+id: no-python-comments
+language: python
+severity: error
+message: >-
+  No comments. Say it in the code: a name, a type, a test.
+rule:
+  kind: comment

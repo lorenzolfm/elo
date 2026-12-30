@@ -552,14 +552,14 @@ fn proxy_routing_validation_and_startup_events() {
         lines[1],
         "level=info event=proxy onlynet=onion onion=127.0.0.1:9050"
     );
-    assert!(lines[2].starts_with("level=info event=ready "), "{lines:?}");
     assert!(
-        lines[3].starts_with("level=warn event=bootstrap reason="),
+        lines[2].starts_with("level=warn event=bootstrap reason="),
         "{lines:?}"
     );
-    assert!(lines[3].contains("--peer"), "{lines:?}");
-    assert!(lines[3].contains("--connect"), "{lines:?}");
-    assert!(lines[3].contains("addrman.dat"), "{lines:?}");
+    assert!(lines[2].contains("--peer"), "{lines:?}");
+    assert!(lines[2].contains("--connect"), "{lines:?}");
+    assert!(lines[2].contains("addrman.dat"), "{lines:?}");
+    assert!(lines[3].starts_with("level=info event=ready "), "{lines:?}");
 }
 
 #[test]
@@ -577,7 +577,7 @@ fn standalone_regtest_without_rpc_exits_with_code_2() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            "elo: standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            "elo: standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), '--listen'/'--bind', or '--peer'/'--connect' to dial a peer"
         ),
         "{stderr}"
     );
@@ -605,7 +605,7 @@ fn standalone_regtest_without_rpc_exits_with_code_2() {
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
     assert!(
         stderr.contains(&format!(
-            "elo: {}:4: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer",
+            "elo: {}:4: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), 'listen'/'bind', or 'peer'/'connect' to dial a peer",
             conf.display()
         )),
         "{stderr}"
@@ -753,15 +753,15 @@ fn p2p_listen_validation_exits_with_code_2_and_active_listener_logs_event() {
     child.wait().unwrap();
 
     assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
-    assert!(lines[1].starts_with("level=info event=ready "), "{lines:?}");
     assert!(
-        lines[2].starts_with("level=info event=p2p_listen address=127.0.0.1:"),
+        lines[1].starts_with("level=info event=p2p_listen address=127.0.0.1:"),
         "{lines:?}"
     );
     assert!(
-        lines[2].ends_with(" inbound_slots=127 max_connections=135"),
+        lines[1].ends_with(" inbound_slots=127 max_connections=135"),
         "{lines:?}"
     );
+    assert!(lines[2].starts_with("level=info event=ready "), "{lines:?}");
 
     let dir = temp_dir("no-listen-override");
     let conf = dir.join("elo.toml");
@@ -819,11 +819,292 @@ fn p2p_listen_validation_exits_with_code_2_and_active_listener_logs_event() {
     assert_eq!(exit_status.code(), Some(0), "{lines:?}");
 
     assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
-    assert!(lines[1].starts_with("level=info event=ready "), "{lines:?}");
-    assert!(lines[2].starts_with("level=info event=rpc "), "{lines:?}");
+    assert!(lines[1].starts_with("level=info event=rpc "), "{lines:?}");
+    assert!(lines[2].starts_with("level=info event=ready "), "{lines:?}");
     assert!(
         !lines.iter().any(|l| l.contains("event=p2p_listen")),
         "{lines:?}"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn occupied_listener_ports_fail_before_opening_storage() {
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = blocker.local_addr().unwrap().to_string();
+
+    let cases: &[(&str, Vec<&str>, &str)] = &[
+        (
+            "p2p",
+            vec!["--listen", "--bind", &occupied],
+            "level=error event=exit reason=\"p2p: ",
+        ),
+        (
+            "metrics",
+            vec!["--metrics", &occupied, "--connect", "127.0.0.1:1"],
+            "level=error event=exit reason=\"metrics: ",
+        ),
+        (
+            "electrum",
+            vec![
+                "--electrum",
+                &occupied,
+                "--electrumindex",
+                "--txindex",
+                "--connect",
+                "127.0.0.1:1",
+            ],
+            "level=error event=exit reason=\"electrum: ",
+        ),
+        (
+            "zmq",
+            vec!["--zmqpubhashblock", &occupied, "--connect", "127.0.0.1:1"],
+            "level=error event=exit reason=\"zmq: ",
+        ),
+        (
+            "rpc",
+            vec!["--rpc", &occupied],
+            "level=error event=exit reason=\"rpc: ",
+        ),
+    ];
+
+    for (name, extra_args, expected_exit_prefix) in cases {
+        let dir = temp_dir(&format!("port-conflict-{name}"));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(&dir)
+            .args(["--no-asmap", "--script-threads", "1"])
+            .args(extra_args)
+            .arg("regtest")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert!(
+            lines.len() == 2,
+            "{name}: expected start and exit lines only, got {lines:?}"
+        );
+        assert!(
+            lines[0].starts_with("level=info event=start "),
+            "{name}: {lines:?}"
+        );
+        assert!(
+            lines[1].starts_with(expected_exit_prefix),
+            "{name}: {lines:?}"
+        );
+        assert!(!stdout.contains("event=ready"), "{name}: {stdout}");
+        assert!(
+            !dir.join("regtest").exists(),
+            "{name}: storage directory was created despite port conflict"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    drop(blocker);
+}
+
+#[test]
+fn ready_event_logs_after_all_listeners_and_rpc_cookie() {
+    use std::io::BufRead;
+
+    let dir = temp_dir("ready-after-listeners");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--listen",
+            "--bind",
+            "127.0.0.1:0",
+            "--metrics",
+            "127.0.0.1:0",
+            "--rpc",
+            "127.0.0.1:0",
+            "--electrum",
+            "127.0.0.1:0",
+            "--electrumindex",
+            "--txindex",
+            "--zmqpubhashblock",
+            "127.0.0.1:0",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    const STARTUP_LINES_MAX: usize = 32;
+    let mut saw_ready = false;
+    for _ in 0..STARTUP_LINES_MAX {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(
+            read > 0,
+            "elo exited before emitting event=ready: {lines:?}"
+        );
+        let trimmed = line.trim_end().to_owned();
+        let is_ready = trimmed.starts_with("level=info event=ready ");
+        lines.push(trimmed);
+        if is_ready {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready, "did not observe event=ready: {lines:?}");
+
+    let cookie_path = dir.join("regtest").join(".cookie");
+    let cookie = std::fs::read_to_string(&cookie_path)
+        .unwrap_or_else(|error| panic!("RPC cookie missing at event=ready: {error}"));
+    assert!(cookie.starts_with("__cookie__:"), "{cookie:?}");
+
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+    let exit_status = child.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0), "{lines:?}");
+
+    assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
+    assert!(
+        lines.last().unwrap().starts_with("level=info event=ready "),
+        "{lines:?}"
+    );
+    let ready_index = lines.len() - 1;
+    for expected in [
+        "level=info event=metrics address=127.0.0.1:",
+        "level=info event=rpc address=127.0.0.1:",
+        "level=info event=zmq topic=hashblock address=127.0.0.1:",
+        "level=info event=electrum address=127.0.0.1:",
+        "level=info event=p2p_listen address=127.0.0.1:",
+    ] {
+        let position = lines
+            .iter()
+            .position(|line| line.starts_with(expected))
+            .unwrap_or_else(|| panic!("missing {expected} in {lines:?}"));
+        assert!(
+            position < ready_index,
+            "{expected} was not before ready: {lines:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn post_open_startup_failure_skips_utxo_flush_and_ready_event() {
+    let dir = temp_dir("post-open-startup-failure");
+    let blocked_cookie = dir.join("blocked-cookie");
+    std::fs::create_dir(&blocked_cookie).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--rpc-cookie",
+            blocked_cookie.to_str().unwrap(),
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
+    assert!(
+        lines[1].starts_with("level=error event=exit reason=\"rpc: "),
+        "{lines:?}"
+    );
+    assert!(!stdout.contains("event=ready"), "{stdout}");
+    assert!(!stdout.contains("utxo_flush"), "{stdout}");
+    assert!(dir.join("regtest").exists());
+    assert!(!dir.join("regtest").join("mempool.dat").exists());
+    assert!(!dir.join("regtest").join("fee_estimates.dat").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn locked_datadir_with_different_ports_preserves_running_cookie() {
+    use std::io::BufRead;
+
+    let dir = temp_dir("locked-datadir-cookie");
+    let mut first = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(first.stdout.take().unwrap());
+    const STARTUP_LINES_MAX: usize = 16;
+    let mut saw_ready = false;
+    for _ in 0..STARTUP_LINES_MAX {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(read > 0, "first elo exited before event=ready");
+        if line.starts_with("level=info event=ready ") {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready);
+
+    let cookie_path = dir.join("regtest").join(".cookie");
+    let cookie_before = std::fs::read_to_string(&cookie_path).unwrap();
+
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--listen",
+            "--bind",
+            "127.0.0.1:0",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    let second_stdout = String::from_utf8(second.stdout).unwrap();
+    assert!(
+        second_stdout.contains("level=error event=exit reason=\"storage: "),
+        "{second_stdout}"
+    );
+    assert!(!second_stdout.contains("event=ready"), "{second_stdout}");
+
+    let cookie_after = std::fs::read_to_string(&cookie_path).unwrap();
+    assert_eq!(cookie_before, cookie_after);
+
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(first.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+    let exit_status = first.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0));
     std::fs::remove_dir_all(&dir).unwrap();
 }

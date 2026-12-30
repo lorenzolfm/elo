@@ -1,0 +1,8 @@
+id: no-python-comments
+valid:
+  - 'url = "https://elo.lorenzo.sh#sync-benchmark"'
+  - 'text = "# not a comment"'
+invalid:
+  - "# a\nx = 1"
+  - "x = 1  # a"
+  - "#!/usr/bin/env python3\nx = 1"

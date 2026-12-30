@@ -143,12 +143,196 @@ impl UtxoSummary {
     }
 }
 
+fn duration_nanos(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UtxoForestCounters {
+    pub(crate) prefetches_total: u64,
+    pub(crate) prefetch_nanos_total: u64,
+    pub(crate) block_connects_total: u64,
+    pub(crate) block_connect_nanos_total: u64,
+    pub(crate) script_waits_total: u64,
+    pub(crate) script_wait_nanos_total: u64,
+    pub(crate) flushes_total: u64,
+    pub(crate) flush_bytes_total: u64,
+    pub(crate) flush_nanos_total: u64,
+    pub(crate) compactions_total: u64,
+    pub(crate) compaction_bytes_total: u64,
+    pub(crate) compaction_nanos_total: u64,
+    pub(crate) checkpoints_total: u64,
+    pub(crate) checkpoint_nanos_total: u64,
+    pub(crate) forest_lookups_total: u64,
+    pub(crate) forest_grid_reads_total: u64,
+    pub(crate) forest_filter_false_positives_total: u64,
+}
+
+impl UtxoForestCounters {
+    pub(crate) fn assert_invariants(self) {
+        assert_eq!(self.flushes_total == 0, self.flush_bytes_total == 0);
+        if self.flushes_total == 0 {
+            assert_eq!(self.flush_nanos_total, 0);
+        }
+        if self.prefetches_total == 0 {
+            assert_eq!(self.prefetch_nanos_total, 0);
+            assert_eq!(self.forest_lookups_total, 0);
+            assert_eq!(self.forest_grid_reads_total, 0);
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+        if self.block_connects_total == 0 {
+            assert_eq!(self.block_connect_nanos_total, 0);
+        }
+        if self.script_waits_total == 0 {
+            assert_eq!(self.script_wait_nanos_total, 0);
+        }
+        if self.compactions_total == 0 {
+            assert_eq!(self.compaction_bytes_total, 0);
+            assert_eq!(self.compaction_nanos_total, 0);
+        }
+        if self.checkpoints_total == 0 {
+            assert_eq!(self.checkpoint_nanos_total, 0);
+        }
+        if self.forest_lookups_total == 0 {
+            assert_eq!(self.forest_grid_reads_total, 0);
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+        if self.forest_grid_reads_total == 0 {
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+    }
+
+    pub(crate) fn assert_disk_zero(self) {
+        assert_eq!(self.prefetches_total, 0);
+        assert_eq!(self.prefetch_nanos_total, 0);
+        assert_eq!(self.flushes_total, 0);
+        assert_eq!(self.flush_bytes_total, 0);
+        assert_eq!(self.flush_nanos_total, 0);
+        assert_eq!(self.compactions_total, 0);
+        assert_eq!(self.compaction_bytes_total, 0);
+        assert_eq!(self.compaction_nanos_total, 0);
+        assert_eq!(self.checkpoints_total, 0);
+        assert_eq!(self.checkpoint_nanos_total, 0);
+        assert_eq!(self.forest_lookups_total, 0);
+        assert_eq!(self.forest_grid_reads_total, 0);
+        assert_eq!(self.forest_filter_false_positives_total, 0);
+    }
+
+    pub(crate) fn assert_monotonic_since(self, before: UtxoForestCounters) {
+        assert!(self.prefetches_total >= before.prefetches_total);
+        assert!(self.prefetch_nanos_total >= before.prefetch_nanos_total);
+        assert!(self.block_connects_total >= before.block_connects_total);
+        assert!(self.block_connect_nanos_total >= before.block_connect_nanos_total);
+        assert!(self.script_waits_total >= before.script_waits_total);
+        assert!(self.script_wait_nanos_total >= before.script_wait_nanos_total);
+        assert!(self.flushes_total >= before.flushes_total);
+        assert!(self.flush_bytes_total >= before.flush_bytes_total);
+        assert!(
+            self.flushes_total == before.flushes_total
+                || before.flush_bytes_total == u64::MAX
+                || self.flush_bytes_total > before.flush_bytes_total
+        );
+        assert!(self.flush_nanos_total >= before.flush_nanos_total);
+        assert!(self.compactions_total >= before.compactions_total);
+        assert!(self.compaction_bytes_total >= before.compaction_bytes_total);
+        assert!(self.compaction_nanos_total >= before.compaction_nanos_total);
+        assert!(self.checkpoints_total >= before.checkpoints_total);
+        assert!(self.checkpoint_nanos_total >= before.checkpoint_nanos_total);
+        assert!(self.forest_lookups_total >= before.forest_lookups_total);
+        assert!(self.forest_grid_reads_total >= before.forest_grid_reads_total);
+        assert!(
+            self.forest_filter_false_positives_total >= before.forest_filter_false_positives_total
+        );
+    }
+
+    pub(crate) fn saturating_add(self, other: UtxoForestCounters) -> UtxoForestCounters {
+        UtxoForestCounters {
+            prefetches_total: self.prefetches_total.saturating_add(other.prefetches_total),
+            prefetch_nanos_total: self
+                .prefetch_nanos_total
+                .saturating_add(other.prefetch_nanos_total),
+            block_connects_total: self
+                .block_connects_total
+                .saturating_add(other.block_connects_total),
+            block_connect_nanos_total: self
+                .block_connect_nanos_total
+                .saturating_add(other.block_connect_nanos_total),
+            script_waits_total: self
+                .script_waits_total
+                .saturating_add(other.script_waits_total),
+            script_wait_nanos_total: self
+                .script_wait_nanos_total
+                .saturating_add(other.script_wait_nanos_total),
+            flushes_total: self.flushes_total.saturating_add(other.flushes_total),
+            flush_bytes_total: self
+                .flush_bytes_total
+                .saturating_add(other.flush_bytes_total),
+            flush_nanos_total: self
+                .flush_nanos_total
+                .saturating_add(other.flush_nanos_total),
+            compactions_total: self
+                .compactions_total
+                .saturating_add(other.compactions_total),
+            compaction_bytes_total: self
+                .compaction_bytes_total
+                .saturating_add(other.compaction_bytes_total),
+            compaction_nanos_total: self
+                .compaction_nanos_total
+                .saturating_add(other.compaction_nanos_total),
+            checkpoints_total: self
+                .checkpoints_total
+                .saturating_add(other.checkpoints_total),
+            checkpoint_nanos_total: self
+                .checkpoint_nanos_total
+                .saturating_add(other.checkpoint_nanos_total),
+            forest_lookups_total: self
+                .forest_lookups_total
+                .saturating_add(other.forest_lookups_total),
+            forest_grid_reads_total: self
+                .forest_grid_reads_total
+                .saturating_add(other.forest_grid_reads_total),
+            forest_filter_false_positives_total: self
+                .forest_filter_false_positives_total
+                .saturating_add(other.forest_filter_false_positives_total),
+        }
+    }
+
+    pub(crate) fn delta_since(self, earlier: UtxoForestCounters) -> UtxoForestCounters {
+        self.assert_monotonic_since(earlier);
+        UtxoForestCounters {
+            prefetches_total: self.prefetches_total - earlier.prefetches_total,
+            prefetch_nanos_total: self.prefetch_nanos_total - earlier.prefetch_nanos_total,
+            block_connects_total: self.block_connects_total - earlier.block_connects_total,
+            block_connect_nanos_total: self.block_connect_nanos_total
+                - earlier.block_connect_nanos_total,
+            script_waits_total: self.script_waits_total - earlier.script_waits_total,
+            script_wait_nanos_total: self.script_wait_nanos_total - earlier.script_wait_nanos_total,
+            flushes_total: self.flushes_total - earlier.flushes_total,
+            flush_bytes_total: self.flush_bytes_total - earlier.flush_bytes_total,
+            flush_nanos_total: self.flush_nanos_total - earlier.flush_nanos_total,
+            compactions_total: self.compactions_total - earlier.compactions_total,
+            compaction_bytes_total: self.compaction_bytes_total - earlier.compaction_bytes_total,
+            compaction_nanos_total: self.compaction_nanos_total - earlier.compaction_nanos_total,
+            checkpoints_total: self.checkpoints_total - earlier.checkpoints_total,
+            checkpoint_nanos_total: self.checkpoint_nanos_total - earlier.checkpoint_nanos_total,
+            forest_lookups_total: self.forest_lookups_total - earlier.forest_lookups_total,
+            forest_grid_reads_total: self.forest_grid_reads_total - earlier.forest_grid_reads_total,
+            forest_filter_false_positives_total: self.forest_filter_false_positives_total
+                - earlier.forest_filter_false_positives_total,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UtxoForestMetrics {
     pub(crate) nursery_bytes: usize,
-    pub(crate) flushes_total: u64,
-    pub(crate) flush_bytes_total: u64,
-    pub(crate) compaction_bytes_total: u64,
+    pub(crate) counters: UtxoForestCounters,
+}
+
+impl UtxoForestMetrics {
+    pub(crate) fn assert_monotonic_since(self, before: UtxoForestMetrics) {
+        self.counters.assert_monotonic_since(before.counters);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +460,7 @@ pub(crate) struct UtxoScan {
     height: usize,
     best_block: bitcoin_hashes::sha256d::Hash,
     coins_count: u64,
+    next_out_num: u64,
     coins: crate::utxo_forest::CoinScan,
 }
 
@@ -289,6 +474,16 @@ pub(crate) struct DumpTxOutSetInfo {
     pub(crate) nchaintx: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DumpSwiftSyncHintsInfo {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) height: u32,
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) unspent_outputs: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
 #[derive(Debug)]
 pub(crate) enum DumpSnapshotError {
     FileExists,
@@ -297,22 +492,76 @@ pub(crate) enum DumpSnapshotError {
     Snapshot(crate::swiftsync::SnapshotIoError),
 }
 
-struct TempSnapshotFile {
+#[derive(Debug)]
+pub(crate) enum DumpHintsError {
+    FileExists,
+    Interrupted,
+    UtxoStorage(crate::storage::StorageError),
+    BlockMetaStorage(crate::storage::StorageError),
+    CorruptBlockMeta,
+    Io(std::io::Error),
+}
+
+#[derive(Debug)]
+pub(crate) enum BlockOutRangeSource {
+    InMemory(Vec<crate::swiftsync::BlockOutRange>),
+    Persistent(crate::storage::BlockOutRangeScan),
+}
+
+impl BlockOutRangeSource {
+    pub(crate) fn reorg_epoch(&self) -> Option<u64> {
+        match self {
+            BlockOutRangeSource::InMemory(_) => None,
+            BlockOutRangeSource::Persistent(scan) => Some(scan.reorg_epoch()),
+        }
+    }
+
+    pub(crate) fn stop_height(&self) -> usize {
+        match self {
+            BlockOutRangeSource::InMemory(ranges) => ranges.len(),
+            BlockOutRangeSource::Persistent(scan) => scan.stop_height(),
+        }
+    }
+
+    fn try_for_each_range<E>(
+        &self,
+        mut visit: impl FnMut(crate::swiftsync::BlockOutRange) -> Result<(), E>,
+    ) -> Result<(), crate::storage::BlockOutRangeVisitError<E>> {
+        match self {
+            BlockOutRangeSource::InMemory(ranges) => {
+                for &range in ranges {
+                    visit(range).map_err(crate::storage::BlockOutRangeVisitError::Visit)?;
+                }
+                Ok(())
+            }
+            BlockOutRangeSource::Persistent(scan) => scan.try_for_each_range(visit),
+        }
+    }
+}
+
+enum TempFileError {
+    FileExists,
+    Io(std::io::Error),
+}
+
+struct TempOutputFile {
     path: std::path::PathBuf,
     keep: bool,
 }
 
-impl TempSnapshotFile {
-    fn new(path: std::path::PathBuf) -> TempSnapshotFile {
-        TempSnapshotFile { path, keep: false }
+impl TempOutputFile {
+    fn new(path: std::path::PathBuf) -> TempOutputFile {
+        assert!(!path.as_os_str().is_empty());
+        TempOutputFile { path, keep: false }
     }
 
-    fn disarmed(&mut self) {
+    fn disarm(&mut self) {
+        assert!(!self.keep);
         self.keep = true;
     }
 }
 
-impl Drop for TempSnapshotFile {
+impl Drop for TempOutputFile {
     fn drop(&mut self) {
         if !self.keep {
             let _ = std::fs::remove_file(&self.path);
@@ -325,7 +574,7 @@ const _: () = assert!(SNAPSHOT_FILE_MODE == 0o600);
 
 static DUMP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
+fn temp_output_path(dest: &std::path::Path) -> std::path::PathBuf {
     let seq = DUMP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = dest
@@ -337,6 +586,62 @@ fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => std::path::PathBuf::from(tmp_name),
     }
+}
+
+fn check_dest_absent(dest_path: &std::path::Path) -> Result<(), TempFileError> {
+    assert!(!dest_path.as_os_str().is_empty());
+    match std::fs::symlink_metadata(dest_path) {
+        Ok(_) => Err(TempFileError::FileExists),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(TempFileError::Io(error)),
+    }
+}
+
+fn create_temp_output_file(
+    dest_path: &std::path::Path,
+) -> Result<(std::fs::File, TempOutputFile), std::io::Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    assert!(!dest_path.as_os_str().is_empty());
+    let tmp_path = temp_output_path(dest_path);
+    assert_ne!(tmp_path, dest_path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(SNAPSHOT_FILE_MODE)
+        .open(&tmp_path)?;
+    let guard = TempOutputFile::new(tmp_path);
+    file.set_permissions(std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))?;
+    Ok((file, guard))
+}
+
+fn install_temp_output_file(
+    file: std::fs::File,
+    dest_path: &std::path::Path,
+    mut guard: TempOutputFile,
+) -> Result<(), TempFileError> {
+    assert!(!dest_path.as_os_str().is_empty());
+    assert_ne!(guard.path, dest_path);
+    assert!(!guard.keep);
+    file.sync_all().map_err(TempFileError::Io)?;
+    drop(file);
+    match std::fs::hard_link(&guard.path, dest_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&guard.path);
+            guard.disarm();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(TempFileError::FileExists);
+        }
+        Err(error) => return Err(TempFileError::Io(error)),
+    }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 impl UtxoScan {
@@ -367,24 +672,11 @@ impl UtxoScan {
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<DumpTxOutSetInfo, DumpSnapshotError> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        assert!(!dest_path.as_os_str().is_empty());
-        match std::fs::symlink_metadata(dest_path) {
-            Ok(_) => return Err(DumpSnapshotError::FileExists),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(DumpSnapshotError::Snapshot(error.into())),
-        }
-        let tmp_path = temp_snapshot_path(dest_path);
-        assert_ne!(tmp_path, dest_path);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(SNAPSHOT_FILE_MODE)
-            .open(&tmp_path)
-            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
-        let mut guard = TempSnapshotFile::new(tmp_path.clone());
-        file.set_permissions(std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))
+        check_dest_absent(dest_path).map_err(|error| match error {
+            TempFileError::FileExists => DumpSnapshotError::FileExists,
+            TempFileError::Io(io) => DumpSnapshotError::Snapshot(io.into()),
+        })?;
+        let (file, guard) = create_temp_output_file(dest_path)
             .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let header =
             crate::swiftsync::SnapshotHeader::new(network, self.best_block, self.coins_count)
@@ -426,27 +718,10 @@ impl UtxoScan {
         let file = buffered
             .into_inner()
             .map_err(|error| DumpSnapshotError::Snapshot(error.into_error().into()))?;
-        file.sync_all()
-            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
-        drop(file);
-        match std::fs::hard_link(&tmp_path, dest_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                guard.disarmed();
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(DumpSnapshotError::FileExists);
-            }
-            Err(error) => {
-                return Err(DumpSnapshotError::Snapshot(error.into()));
-            }
-        }
-        if let Some(parent) = dest_path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+        install_temp_output_file(file, dest_path, guard).map_err(|error| match error {
+            TempFileError::FileExists => DumpSnapshotError::FileExists,
+            TempFileError::Io(io) => DumpSnapshotError::Snapshot(io.into()),
+        })?;
         let txoutset_hash = tally
             .finish_hash()
             .expect("Serialized3 tally produces a hash");
@@ -457,6 +732,110 @@ impl UtxoScan {
             path: dest_path.to_path_buf(),
             txoutset_hash,
             nchaintx,
+        })
+    }
+
+    pub(crate) fn dump_swiftsync_hints(
+        self,
+        block_ranges: BlockOutRangeSource,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<DumpSwiftSyncHintsInfo, DumpHintsError> {
+        check_dest_absent(dest_path).map_err(|error| match error {
+            TempFileError::FileExists => DumpHintsError::FileExists,
+            TempFileError::Io(io) => DumpHintsError::Io(io),
+        })?;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DumpHintsError::Interrupted);
+        }
+        let height = self.height;
+        let block_hash = self.best_block;
+        let coins_count = self.coins_count;
+        let next_out_num = self.next_out_num;
+        let stop_height = u32::try_from(height).expect("validated hintsfile height fits in u32");
+        assert!(stop_height <= crate::swiftsync::HINTSFILE_HEIGHT_MAX);
+        assert!(coins_count <= next_out_num);
+        assert_eq!(block_ranges.stop_height(), height);
+
+        let mut bitset = crate::swiftsync::SpentBitset::all_spent(next_out_num);
+        let scan_result = self.coins.try_for_each_coin(|_, coin| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DumpHintsError::Interrupted);
+            }
+            bitset.mark_unspent(coin.out_num());
+            Ok(())
+        });
+        if let Err(error) = scan_result {
+            return Err(match error {
+                crate::utxo_forest::CoinVisitError::Visit(error) => error,
+                crate::utxo_forest::CoinVisitError::Forest(_)
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    DumpHintsError::Interrupted
+                }
+                crate::utxo_forest::CoinVisitError::Forest(error) => {
+                    DumpHintsError::UtxoStorage(error.to_storage_error())
+                }
+            });
+        }
+        assert_eq!(bitset.len(), next_out_num);
+        assert_eq!(bitset.unspent_count(), coins_count);
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DumpHintsError::Interrupted);
+        }
+
+        let (file, guard) = create_temp_output_file(dest_path).map_err(DumpHintsError::Io)?;
+        let mut writer = crate::swiftsync::HintsfileFileWriter::new(file, stop_height)
+            .map_err(DumpHintsError::Io)?;
+        let range_result = block_ranges.try_for_each_range(|block_range| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DumpHintsError::Interrupted);
+            }
+            writer
+                .push_block(&bitset, block_range)
+                .map_err(|error| match error {
+                    crate::swiftsync::HintsfileWriteError::Io(io) => DumpHintsError::Io(io),
+                    crate::swiftsync::HintsfileWriteError::RangeMismatch => {
+                        DumpHintsError::CorruptBlockMeta
+                    }
+                })
+        });
+        if let Err(error) = range_result {
+            return Err(match error {
+                crate::storage::BlockOutRangeVisitError::Visit(error) => error,
+                crate::storage::BlockOutRangeVisitError::Read(
+                    crate::storage::ReadBlockError::Io(io),
+                ) => DumpHintsError::BlockMetaStorage(io),
+                crate::storage::BlockOutRangeVisitError::Read(
+                    crate::storage::ReadBlockError::Corrupt,
+                ) => DumpHintsError::CorruptBlockMeta,
+            });
+        }
+        let summary = writer.finish(&bitset).map_err(|error| match error {
+            crate::swiftsync::HintsfileWriteError::Io(io) => DumpHintsError::Io(io),
+            crate::swiftsync::HintsfileWriteError::RangeMismatch => {
+                DumpHintsError::CorruptBlockMeta
+            }
+        })?;
+        assert_eq!(summary.unspent_outputs, coins_count);
+        assert!(
+            summary.bytes_written
+                >= u64::try_from(crate::swiftsync::HINTSFILE_HEADER_SIZE)
+                    .expect("usize fits in u64")
+        );
+        install_temp_output_file(summary.writer, dest_path, guard).map_err(
+            |error| match error {
+                TempFileError::FileExists => DumpHintsError::FileExists,
+                TempFileError::Io(io) => DumpHintsError::Io(io),
+            },
+        )?;
+        Ok(DumpSwiftSyncHintsInfo {
+            path: dest_path.to_path_buf(),
+            height: stop_height,
+            block_hash,
+            unspent_outputs: summary.unspent_outputs,
+            bytes_written: summary.bytes_written,
+            sha256: summary.sha256,
         })
     }
 }
@@ -513,13 +892,6 @@ impl UtxoSetStats {
 pub(crate) struct DisconnectTip {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UtxoForestCounters {
-    flushes_total: u64,
-    flush_bytes_total: u64,
-    compaction_bytes_total: u64,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -1118,7 +1490,6 @@ impl UtxoSet {
         Ok(bitset)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn nursery_out_ranges(&self) -> Option<Vec<crate::swiftsync::BlockOutRange>> {
         match &self.backend {
             CoinBackend::NurseryOnly { undo, .. } => {
@@ -1142,12 +1513,20 @@ impl UtxoSet {
     }
 
     pub(crate) fn forest_metrics(&self) -> UtxoForestMetrics {
+        self.counters.assert_invariants();
         UtxoForestMetrics {
             nursery_bytes: self.nursery().bytes_used(),
-            flushes_total: self.counters.flushes_total,
-            flush_bytes_total: self.counters.flush_bytes_total,
-            compaction_bytes_total: self.counters.compaction_bytes_total,
+            counters: self.counters,
         }
+    }
+
+    pub(crate) fn carry_over_counters(&mut self, prior: UtxoForestCounters) {
+        assert_eq!(self.counters, UtxoForestCounters::default());
+        prior.assert_invariants();
+        if matches!(self.backend, CoinBackend::NurseryOnly { .. }) {
+            prior.assert_disk_zero();
+        }
+        self.counters = self.counters.saturating_add(prior);
     }
 
     pub(crate) fn nursery(&self) -> &crate::utxo_forest::Nursery {
@@ -1187,21 +1566,101 @@ impl UtxoSet {
         }
     }
 
-    pub(crate) fn record_flush(&mut self, flushes: u64, flush_bytes: u64) {
+    pub(crate) fn record_prefetch(
+        &mut self,
+        elapsed: std::time::Duration,
+        stats: crate::utxo_forest::ForestLookupStats,
+    ) {
+        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        if stats.lookups == 0 {
+            assert_eq!(stats.grid_reads, 0);
+            assert_eq!(stats.filter_false_positives, 0);
+        }
+        if stats.grid_reads == 0 {
+            assert_eq!(stats.filter_false_positives, 0);
+        }
+        self.counters.prefetches_total = self.counters.prefetches_total.saturating_add(1);
+        self.counters.prefetch_nanos_total = self
+            .counters
+            .prefetch_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+        self.counters.forest_lookups_total = self
+            .counters
+            .forest_lookups_total
+            .saturating_add(stats.lookups);
+        self.counters.forest_grid_reads_total = self
+            .counters
+            .forest_grid_reads_total
+            .saturating_add(stats.grid_reads);
+        self.counters.forest_filter_false_positives_total = self
+            .counters
+            .forest_filter_false_positives_total
+            .saturating_add(stats.filter_false_positives);
+    }
+
+    pub(crate) fn record_block_connect(&mut self, elapsed: std::time::Duration) {
+        self.counters.block_connects_total = self.counters.block_connects_total.saturating_add(1);
+        self.counters.block_connect_nanos_total = self
+            .counters
+            .block_connect_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_script_wait(&mut self, elapsed: std::time::Duration) {
+        self.counters.script_waits_total = self.counters.script_waits_total.saturating_add(1);
+        self.counters.script_wait_nanos_total = self
+            .counters
+            .script_wait_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_flush(
+        &mut self,
+        flushes: u64,
+        flush_bytes: u64,
+        elapsed: std::time::Duration,
+    ) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
         assert!(self.nursery().is_empty());
         assert_eq!(flushes == 0, flush_bytes == 0);
+        if flushes == 0 {
+            return;
+        }
         self.counters.flushes_total = self.counters.flushes_total.saturating_add(flushes);
         self.counters.flush_bytes_total =
             self.counters.flush_bytes_total.saturating_add(flush_bytes);
+        self.counters.flush_nanos_total = self
+            .counters
+            .flush_nanos_total
+            .saturating_add(duration_nanos(elapsed));
     }
 
-    pub(crate) fn record_compaction(&mut self, compaction_bytes: u64) {
+    pub(crate) fn record_compaction(
+        &mut self,
+        steps: std::num::NonZeroU64,
+        compaction_bytes: u64,
+        elapsed: std::time::Duration,
+    ) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        self.counters.compactions_total =
+            self.counters.compactions_total.saturating_add(steps.get());
         self.counters.compaction_bytes_total = self
             .counters
             .compaction_bytes_total
             .saturating_add(compaction_bytes);
+        self.counters.compaction_nanos_total = self
+            .counters
+            .compaction_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_checkpoint(&mut self, elapsed: std::time::Duration) {
+        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        self.counters.checkpoints_total = self.counters.checkpoints_total.saturating_add(1);
+        self.counters.checkpoint_nanos_total = self
+            .counters
+            .checkpoint_nanos_total
+            .saturating_add(duration_nanos(elapsed));
     }
 
     pub(crate) fn set_tip_after_reorg(
@@ -1352,7 +1811,7 @@ impl UtxoSet {
     }
 
     #[cfg(any(test, fuzzing))]
-    fn nursery_live_coins(&self) -> crate::undo::UndoCoins {
+    pub(crate) fn nursery_live_coins(&self) -> crate::undo::UndoCoins {
         self.nursery()
             .sorted_entries()
             .into_iter()
@@ -1468,6 +1927,7 @@ impl UtxoSet {
             height: self.height,
             best_block: self.best_block,
             coins_count: self.coins_count,
+            next_out_num: self.next_out_num,
             coins,
         })
     }
@@ -1699,13 +2159,6 @@ impl UtxoSet {
             }
         }
 
-        let enforce_bip68 = height >= self.network.csv_height();
-        let script_flags = crate::chainparams::script_flags(position);
-        let mut sigops_cost = coinbase
-            .legacy_sigop_count()
-            .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
-        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
-
         assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         let out_count = std::num::NonZeroU32::new(block.outputs_count())
             .expect("checked block has at least one output");
@@ -1728,8 +2181,7 @@ impl UtxoSet {
             &mut next_out_num,
         )?;
 
-        let mut fees = crate::transaction::Amount::ZERO;
-        let mut script_batch = session.begin_block(block.rest_shared(), script_flags);
+        let mut validation = BlockValidation::new(block, session);
         let mut spends = Vec::new();
         for (tx_index, transaction) in rest.iter().enumerate() {
             let resolved = transaction
@@ -1740,52 +2192,7 @@ impl UtxoSet {
                 })
                 .ok_or(ConnectError::MissingInputs)?;
 
-            let mut value_in = crate::transaction::Amount::ZERO;
-            for (_, coin) in resolved.pairs() {
-                const { assert!(usize::BITS >= u32::BITS) };
-                let coin_height = coin.height().get() as usize;
-                assert!(coin_height <= height.get());
-                if coin.is_coinbase() {
-                    let age_blocks = height.get() - coin_height;
-                    if age_blocks < COINBASE_MATURITY_BLOCKS {
-                        return Err(ConnectError::PrematureCoinbaseSpend);
-                    }
-                }
-                value_in = value_in
-                    .checked_add(coin.value())
-                    .ok_or(ConnectError::InputsBelowOutputs)?;
-            }
-
-            let transaction_fee = value_in
-                .checked_sub(transaction.value_out())
-                .ok_or(ConnectError::InputsBelowOutputs)?;
-            fees = fees
-                .checked_add(transaction_fee)
-                .ok_or(ConnectError::CoinbaseAmount)?;
-
-            if enforce_bip68 {
-                check_sequence_locks(
-                    &resolved,
-                    height,
-                    position.prev_median_time_past(),
-                    &ancestor_median_time_past,
-                )?;
-            }
-
-            sigops_cost = sigops_cost.saturating_add(
-                transaction
-                    .legacy_sigop_count()
-                    .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
-            );
-            for (input, coin) in resolved.pairs() {
-                sigops_cost = sigops_cost
-                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.script_pubkey()));
-            }
-            if sigops_cost > crate::block::SIGOPS_COST_MAX {
-                return Err(ConnectError::SigOpsTooMany);
-            }
-
-            script_batch.enqueue(tx_index, resolved, |coin| coin.output());
+            validation.check_transaction(tx_index, resolved, &ancestor_median_time_past)?;
 
             assert_eq!(spends.len(), transaction.inputs_count().get());
             for (outpoint, base_coin) in spends.drain(..) {
@@ -1804,14 +2211,7 @@ impl UtxoSet {
             first_out_num.get() + u64::from(out_count.get())
         );
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
-        let block_reward = block_subsidy(self.network, height)
-            .checked_add(fees)
-            .ok_or(ConnectError::CoinbaseAmount)?;
-        if coinbase.value_out() > block_reward {
-            return Err(ConnectError::CoinbaseAmount);
-        }
-        script_batch.submit();
+        let fees = validation.finish()?;
 
         Ok(PreparedBlock {
             position,
@@ -2297,6 +2697,13 @@ pub(crate) struct PrefetchedBlocks<'block> {
 }
 
 impl PrefetchedBlocks<'_> {
+    pub(crate) fn lookup_stats(&self) -> crate::utxo_forest::ForestLookupStats {
+        self.coins
+            .as_ref()
+            .map(crate::utxo_forest::PrefetchedCoins::stats)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = PrefetchedBlock<'_>> {
         assert!(!self.blocks.is_empty());
         self.blocks
@@ -2518,8 +2925,158 @@ pub(crate) fn block_subsidy(
     crate::transaction::Amount::from_satoshis(satoshis).expect("block subsidy fits in MONEY_MAX")
 }
 
-fn check_sequence_locks(
-    resolved: &crate::transaction::ResolvedInputs<'_, &crate::utxo_forest::ForestCoin>,
+pub(crate) trait CoinView {
+    fn output(&self) -> &crate::transaction::SpendableOutput;
+    fn height(&self) -> std::num::NonZeroU32;
+    fn is_coinbase(&self) -> bool;
+
+    fn value(&self) -> crate::transaction::Amount {
+        self.output().value()
+    }
+
+    fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
+        self.output().script_pubkey()
+    }
+}
+
+impl CoinView for crate::utxo_forest::ForestCoin {
+    fn output(&self) -> &crate::transaction::SpendableOutput {
+        crate::utxo_forest::ForestCoin::output(self)
+    }
+
+    fn height(&self) -> std::num::NonZeroU32 {
+        crate::utxo_forest::ForestCoin::height(self)
+    }
+
+    fn is_coinbase(&self) -> bool {
+        crate::utxo_forest::ForestCoin::is_coinbase(self)
+    }
+}
+
+pub(crate) struct BlockValidation<'session, 'pool> {
+    network: crate::chainparams::Network,
+    height: std::num::NonZeroUsize,
+    prev_median_time_past: u32,
+    enforce_bip68: bool,
+    coinbase_value_out: crate::transaction::Amount,
+    transactions_count: usize,
+    transactions_checked: usize,
+    sigops_cost: usize,
+    fees: crate::transaction::Amount,
+    script_batch: crate::script_pool::SessionBlockBatch<'session, 'pool>,
+}
+
+impl<'session, 'pool> BlockValidation<'session, 'pool> {
+    pub(crate) fn new(
+        block: &crate::block::CheckedBlock,
+        session: &'session mut crate::script_pool::ScriptSession<'pool>,
+    ) -> BlockValidation<'session, 'pool> {
+        let position = block.position();
+        let network = position.network();
+        let height = position.height();
+        let enforce_bip68 = height >= network.csv_height();
+        let script_flags = crate::chainparams::script_flags(position);
+        let sigops_cost = block
+            .coinbase()
+            .legacy_sigop_count()
+            .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
+        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
+        let transactions_count = block.rest().len();
+        let script_batch = session.begin_block(block.rest_shared(), script_flags);
+        BlockValidation {
+            network,
+            height,
+            prev_median_time_past: position.prev_median_time_past(),
+            enforce_bip68,
+            coinbase_value_out: block.coinbase().value_out(),
+            transactions_count,
+            transactions_checked: 0,
+            sigops_cost,
+            fees: crate::transaction::Amount::ZERO,
+            script_batch,
+        }
+    }
+
+    pub(crate) fn check_transaction<'tx, C: CoinView>(
+        &mut self,
+        tx_index: usize,
+        resolved: crate::transaction::ResolvedInputs<'tx, &'tx C>,
+        ancestor_median_time_past: &impl Fn(usize) -> u32,
+    ) -> Result<(), ConnectError> {
+        assert_eq!(tx_index, self.transactions_checked);
+        assert!(self.transactions_checked < self.transactions_count);
+        let transaction = resolved.transaction();
+        let mut value_in = crate::transaction::Amount::ZERO;
+        for (_, coin) in resolved.pairs() {
+            const { assert!(usize::BITS >= u32::BITS) };
+            let coin_height = coin.height().get() as usize;
+            assert!(coin_height <= self.height.get());
+            if coin.is_coinbase() {
+                let age_blocks = self.height.get() - coin_height;
+                if age_blocks < COINBASE_MATURITY_BLOCKS {
+                    return Err(ConnectError::PrematureCoinbaseSpend);
+                }
+            }
+            value_in = value_in
+                .checked_add(coin.value())
+                .ok_or(ConnectError::InputsBelowOutputs)?;
+        }
+
+        let transaction_fee = value_in
+            .checked_sub(transaction.value_out())
+            .ok_or(ConnectError::InputsBelowOutputs)?;
+        self.fees = self
+            .fees
+            .checked_add(transaction_fee)
+            .ok_or(ConnectError::CoinbaseAmount)?;
+
+        if self.enforce_bip68 {
+            check_sequence_locks(
+                &resolved,
+                self.height,
+                self.prev_median_time_past,
+                ancestor_median_time_past,
+            )?;
+        }
+
+        self.sigops_cost = self.sigops_cost.saturating_add(
+            transaction
+                .legacy_sigop_count()
+                .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
+        );
+        for (input, coin) in resolved.pairs() {
+            self.sigops_cost = self
+                .sigops_cost
+                .saturating_add(input.p2sh_and_witness_sigop_cost(coin.script_pubkey()));
+        }
+        if self.sigops_cost > crate::block::SIGOPS_COST_MAX {
+            return Err(ConnectError::SigOpsTooMany);
+        }
+        assert!(self.sigops_cost <= crate::block::SIGOPS_COST_MAX);
+
+        self.script_batch
+            .enqueue(tx_index, resolved, |coin| coin.output());
+        self.transactions_checked += 1;
+        assert!(self.transactions_checked <= self.transactions_count);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<crate::transaction::Amount, ConnectError> {
+        assert_eq!(self.transactions_checked, self.transactions_count);
+        assert!(self.sigops_cost <= crate::block::SIGOPS_COST_MAX);
+        let block_reward = block_subsidy(self.network, self.height)
+            .checked_add(self.fees)
+            .ok_or(ConnectError::CoinbaseAmount)?;
+        if self.coinbase_value_out > block_reward {
+            return Err(ConnectError::CoinbaseAmount);
+        }
+        self.script_batch.submit();
+        Ok(self.fees)
+    }
+}
+
+fn check_sequence_locks<C: CoinView>(
+    resolved: &crate::transaction::ResolvedInputs<'_, &C>,
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
@@ -2603,7 +3160,7 @@ pub(crate) mod fuzz {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ScriptKind {
+    pub(crate) enum ScriptKind {
         OpTrue,
         P2pkh,
         P2shMultisig,
@@ -2614,9 +3171,9 @@ pub(crate) mod fuzz {
     }
 
     impl ScriptKind {
-        const COUNT: usize = 7;
+        pub(crate) const COUNT: usize = 7;
 
-        const ALL: [ScriptKind; ScriptKind::COUNT] = [
+        pub(crate) const ALL: [ScriptKind; ScriptKind::COUNT] = [
             ScriptKind::OpTrue,
             ScriptKind::P2pkh,
             ScriptKind::P2shMultisig,
@@ -2640,7 +3197,7 @@ pub(crate) mod fuzz {
             index
         }
 
-        fn script_pubkey(self) -> Vec<u8> {
+        pub(crate) fn script_pubkey(self) -> Vec<u8> {
             let keys = keys();
             match self {
                 ScriptKind::OpTrue => vec![0x51],
@@ -2766,7 +3323,7 @@ pub(crate) mod fuzz {
             }
         }
 
-        fn script_pubkey(self) -> Vec<u8> {
+        pub(crate) fn script_pubkey(self) -> Vec<u8> {
             match self {
                 OutputScript::Spendable(kind) => kind.script_pubkey(),
                 OutputScript::OpReturn => vec![0x6a, 0x02, 0xaa, 0xbb],
@@ -2823,12 +3380,12 @@ pub(crate) mod fuzz {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct InputPlan {
-        outpoint: crate::transaction::NonNullOutPoint,
-        coin_value: crate::transaction::Amount,
-        script_kind: ScriptKind,
-        sequence: u32,
-        bad_script: bool,
+    pub(crate) struct InputPlan {
+        pub(crate) outpoint: crate::transaction::NonNullOutPoint,
+        pub(crate) coin_value: crate::transaction::Amount,
+        pub(crate) script_kind: ScriptKind,
+        pub(crate) sequence: u32,
+        pub(crate) bad_script: bool,
     }
 
     struct PlannedTx {
@@ -3951,7 +4508,7 @@ pub(crate) mod fuzz {
         Some(size)
     }
 
-    fn sign_input(
+    pub(crate) fn sign_input(
         version: u32,
         inputs: &[InputPlan],
         outputs: &[crate::transaction::TxOut],
@@ -4157,7 +4714,7 @@ pub(crate) mod fuzz {
         bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
     }
 
-    fn encode_witness(items: &[&[u8]]) -> crate::transaction::Witness {
+    pub(crate) fn encode_witness(items: &[&[u8]]) -> crate::transaction::Witness {
         let mut raw = Vec::new();
         crate::serialize::write_compact_size(&mut raw, items.len());
         for item in items {
@@ -4176,7 +4733,7 @@ pub(crate) mod fuzz {
         }
     }
 
-    fn median_time_past(headers: &[crate::block::BlockHeader]) -> u32 {
+    pub(crate) fn median_time_past(headers: &[crate::block::BlockHeader]) -> u32 {
         assert!(!headers.is_empty());
         let start = headers.len().saturating_sub(11);
         let mut times: Vec<u32> = headers[start..].iter().map(|header| header.time).collect();

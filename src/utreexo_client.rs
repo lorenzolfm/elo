@@ -2640,6 +2640,28 @@ mod tests {
         (initial_stump, forest.stump(), blocks, store)
     }
 
+    async fn serve_mock_bridge<S>(
+        mut stream: S,
+        mut framing: crate::transport::PeerFraming,
+        store: &crate::utreexo_bridge::ProofStore,
+    ) -> Result<(), std::io::Error>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let wire = framing.wire_version();
+        while let Ok(message) = framing.read_message(&mut stream).await {
+            if message.msg_type() != crate::protocol::GETUPROOF {
+                continue;
+            }
+            let request = crate::protocol::GetUtreexoProof::from_bytes(message.payload()).unwrap();
+            let reply = crate::utreexo_bridge::serve_getuproof(store, wire, &request);
+            let frame = framing.encode(reply.msg_type(), &reply.encode_payload());
+            stream.write_all(&frame).await?;
+            stream.flush().await?;
+        }
+        Ok(())
+    }
+
     async fn serve_drop_over_limit_v1_bridge(
         mut stream: tokio::net::TcpStream,
         network: crate::chainparams::Network,
@@ -2653,7 +2675,7 @@ mod tests {
                 continue;
             }
             let request = crate::protocol::GetUtreexoProof::from_bytes(message.payload()).unwrap();
-            let Some(proof) =
+            let Ok(Some(proof)) =
                 crate::utreexo_bridge::ProofLookup::lookup_proof(&store, &request.block_hash())
             else {
                 let not_found = crate::protocol::NotFound::utreexo_proof(request.block_hash());
@@ -2748,7 +2770,7 @@ mod tests {
             let partial_store = store.clone();
             let partial_task = tokio::spawn(async move {
                 let (stream, _) = partial_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &partial_store,
@@ -2868,7 +2890,7 @@ mod tests {
             let partial_store = store.clone();
             let partial_task = tokio::spawn(async move {
                 let (stream, _) = partial_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &partial_store,
@@ -3562,7 +3584,7 @@ mod tests {
             let healthy_store = store.clone();
             let healthy_task = tokio::spawn(async move {
                 let (stream, _) = healthy_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &healthy_store,
@@ -3735,7 +3757,7 @@ mod tests {
             let v1_store = store.clone();
             let v1_task = tokio::spawn(async move {
                 let (stream, _) = v1_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &v1_store,
@@ -3746,7 +3768,7 @@ mod tests {
             let v2_store = store.clone();
             let v2_task = tokio::spawn(async move {
                 let (stream, _) = v2_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &v2_store,
@@ -3861,7 +3883,7 @@ mod tests {
             let v1_store = store.clone();
             let v1_task = tokio::spawn(async move {
                 let (stream, _) = v1_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &v1_store,
@@ -3871,7 +3893,7 @@ mod tests {
             let v2_store = store.clone();
             let v2_task = tokio::spawn(async move {
                 let (stream, _) = v2_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &v2_store,
@@ -4395,7 +4417,7 @@ mod tests {
             let bridge_store = store.clone();
             let server_task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &bridge_store,
@@ -4470,7 +4492,7 @@ mod tests {
             let good_store = store.clone();
             let good_task = tokio::spawn(async move {
                 let (stream, _) = good_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &good_store,
@@ -5026,7 +5048,7 @@ mod tests {
             let healthy_store = store.clone();
             let healthy_task = tokio::spawn(async move {
                 let (stream, _) = healthy_listener.accept().await.unwrap();
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     stream,
                     crate::transport::PeerFraming::v1(network),
                     &healthy_store,
@@ -5626,7 +5648,7 @@ mod tests {
         runtime.block_on(async {
             let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
             let server_task = tokio::spawn(async move {
-                crate::utreexo_bridge::serve_connection(
+                serve_mock_bridge(
                     server_stream,
                     crate::transport::PeerFraming::v1(network),
                     &store,

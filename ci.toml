@@ -12,6 +12,7 @@ needs = [
   "elo-image-smoke",
   "elo-lint",
   "elo-site",
+  "elo-sync-bench-smoke",
   "elo-test",
 ]
 timeout_secs = 5400

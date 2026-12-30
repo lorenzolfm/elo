@@ -137,7 +137,7 @@ pub(super) const SET_BAN_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Network,
     name: "setban",
     synopsis: "setban \"subnet\" \"command\" ( bantime absolute )",
-    description: "Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart.",
+    description: "Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. With --datadir, bans persist in banlist.json across restarts.",
     args: &SET_BAN_ARGS,
     result: "null",
 };

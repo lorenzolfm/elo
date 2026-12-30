@@ -24,6 +24,7 @@ pub enum Violation {
     OversizedCompactBlockMessage,
     InvalidPackageRelay,
     InvalidBlockFilterRequest,
+    InvalidUtreexoProofRequest,
 }
 
 impl std::fmt::Display for Violation {
@@ -43,6 +44,7 @@ impl std::fmt::Display for Violation {
             Violation::OversizedCompactBlockMessage => "oversized compact block message",
             Violation::InvalidPackageRelay => "invalid package relay",
             Violation::InvalidBlockFilterRequest => "invalid block filter request",
+            Violation::InvalidUtreexoProofRequest => "invalid utreexo proof request",
         };
         f.write_str(text)
     }
@@ -63,7 +65,8 @@ impl Violation {
             | Violation::InvalidCompactBlock
             | Violation::OversizedCompactBlockMessage
             | Violation::InvalidPackageRelay
-            | Violation::InvalidBlockFilterRequest => Penalty::DisconnectAndDiscourage,
+            | Violation::InvalidBlockFilterRequest
+            | Violation::InvalidUtreexoProofRequest => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -203,6 +206,9 @@ impl Violation {
             }
             crate::net_processing::PeerError::BlockFilter(_) => {
                 Some(Violation::InvalidBlockFilterRequest)
+            }
+            crate::net_processing::PeerError::GetUtreexoProof(_) => {
+                Some(Violation::InvalidUtreexoProofRequest)
             }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip

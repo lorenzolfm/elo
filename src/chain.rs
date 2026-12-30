@@ -345,10 +345,59 @@ impl ActiveIndexHeights {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HintsScanVersion {
+    pub(crate) forest: Option<crate::utxo_forest::ForestVersion>,
+    pub(crate) reorg_epoch: Option<u64>,
+}
+
+impl HintsScanVersion {
+    pub(crate) fn is_stale(&self, current: &HintsScanVersion) -> bool {
+        let forest_changed = self.forest.is_some() && self.forest != current.forest;
+        let reorg_changed = self.reorg_epoch.is_some() && self.reorg_epoch != current.reorg_epoch;
+        forest_changed || reorg_changed
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct HintsScan {
+    utxo: crate::utxo::UtxoScan,
+    block_ranges: crate::utxo::BlockOutRangeSource,
+}
+
+impl HintsScan {
+    pub(crate) fn version(&self) -> HintsScanVersion {
+        HintsScanVersion {
+            forest: self.utxo.version(),
+            reorg_epoch: self.block_ranges.reorg_epoch(),
+        }
+    }
+
+    pub(crate) fn dump_to_file(
+        self,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::utxo::DumpSwiftSyncHintsInfo, crate::utxo::DumpHintsError> {
+        self.utxo
+            .dump_swiftsync_hints(self.block_ranges, dest_path, stop)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HintsScanError {
+    ReadUtxo(ReadUtxoError),
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
+    Hintsfile(crate::swiftsync::HintsfileError),
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
     Hintsfile(crate::swiftsync::HintsfileError),
     Storage(crate::storage::StorageError),
     CorruptBlockMeta,
@@ -364,6 +413,14 @@ impl std::fmt::Display for ProduceHintsError {
             } => write!(
                 f,
                 "cannot produce hints for height {requested} while connected height is {connected}"
+            ),
+            ProduceHintsError::SnapshotValidationIncomplete => write!(
+                f,
+                "cannot produce hints while assumeutxo background validation is incomplete"
+            ),
+            ProduceHintsError::SnapshotBackedUnsupported => write!(
+                f,
+                "cannot produce hints on a snapshot-backed chain without per-block output ranges"
             ),
             ProduceHintsError::Hintsfile(error) => write!(f, "hintsfile: {error}"),
             ProduceHintsError::Storage(error) => write!(f, "storage: {error}"),
@@ -828,6 +885,10 @@ impl ChainSnapshot {
 
     pub(crate) fn connected_work(self) -> crate::pow::Work {
         self.connected_work
+    }
+
+    pub(crate) fn has_minimum_work(self) -> bool {
+        self.connected_work >= self.work_min
     }
 
     pub(crate) fn tip_bits(self) -> u32 {
@@ -1363,23 +1424,35 @@ pub(crate) struct UtxoJob {
 }
 
 #[derive(Debug)]
+struct TimedForestFlush {
+    prepared: crate::utxo_forest::PreparedForestFlush,
+    elapsed: std::time::Duration,
+}
+
+#[derive(Debug)]
 struct PreparedCheckpoint {
     blocks: crate::storage::PreparedBlocksCommit,
-    forest: Option<crate::utxo_forest::PreparedForestFlush>,
+    forest: Option<TimedForestFlush>,
+    checkpoint_started: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct PreparedSnapshotCheckpoint {
+    forest: Option<TimedForestFlush>,
+    checkpoint_started: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct PreparedCompactionWork {
+    prepared: crate::utxo_forest::PreparedForestCompaction,
+    started: std::time::Instant,
 }
 
 #[derive(Debug)]
 enum UtxoWorkResult {
     Checkpoint(Result<Box<PreparedCheckpoint>, crate::storage::StorageError>),
-    SnapshotCheckpoint(
-        Result<Option<Box<crate::utxo_forest::PreparedForestFlush>>, crate::storage::StorageError>,
-    ),
-    Compaction(
-        Result<
-            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
-            crate::storage::StorageError,
-        >,
-    ),
+    SnapshotCheckpoint(Result<Box<PreparedSnapshotCheckpoint>, crate::storage::StorageError>),
+    Compaction(Result<Option<Box<PreparedCompactionWork>>, crate::storage::StorageError>),
 }
 
 #[must_use]
@@ -1398,30 +1471,58 @@ impl UtxoJob {
         } = self;
         let result = match work {
             UtxoWork::Checkpoint { blocks, forest } => {
+                let checkpoint_started = std::time::Instant::now();
                 UtxoWorkResult::Checkpoint(storage.with(|storage| {
                     let blocks =
                         crate::storage::HeaderStore::write_staged_blocks(*blocks, storage)?;
+                    let flush_started = std::time::Instant::now();
                     let forest = forest
                         .write(storage)
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                    let flush_elapsed = flush_started.elapsed();
                     let (blocks, forest) = blocks.and(forest).sync(storage)?;
-                    Ok(Box::new(PreparedCheckpoint { blocks, forest }))
+                    let forest = forest.map(|prepared| TimedForestFlush {
+                        prepared,
+                        elapsed: flush_elapsed,
+                    });
+                    Ok(Box::new(PreparedCheckpoint {
+                        blocks,
+                        forest,
+                        checkpoint_started,
+                    }))
                 }))
             }
             UtxoWork::SnapshotCheckpoint { forest } => {
+                let checkpoint_started = std::time::Instant::now();
                 UtxoWorkResult::SnapshotCheckpoint(storage.with(|storage| {
+                    let flush_started = std::time::Instant::now();
                     let written = forest
                         .write(storage)
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
-                    Ok(written.sync(storage)?.map(Box::new))
+                    let flush_elapsed = flush_started.elapsed();
+                    let forest = written.sync(storage)?.map(|prepared| TimedForestFlush {
+                        prepared,
+                        elapsed: flush_elapsed,
+                    });
+                    Ok(Box::new(PreparedSnapshotCheckpoint {
+                        forest,
+                        checkpoint_started,
+                    }))
                 }))
             }
-            UtxoWork::Compaction(forest) => UtxoWorkResult::Compaction(
-                storage
-                    .with(|storage| forest.run(storage))
-                    .map(|prepared| prepared.map(Box::new))
-                    .map_err(crate::utxo_forest::ForestError::to_storage_error),
-            ),
+            UtxoWork::Compaction(forest) => {
+                let started = std::time::Instant::now();
+                UtxoWorkResult::Compaction(
+                    storage
+                        .with(|storage| forest.run(storage))
+                        .map(|prepared| {
+                            prepared.map(|prepared| {
+                                Box::new(PreparedCompactionWork { prepared, started })
+                            })
+                        })
+                        .map_err(crate::utxo_forest::ForestError::to_storage_error),
+                )
+            }
         };
         CompletedUtxoJob { chain_id, result }
     }
@@ -1477,7 +1578,7 @@ enum ReorgAction {
         prepared_reset: Option<Box<crate::utxo_forest::PreparedForestReset>>,
     },
     FlushBelowCommitted {
-        prepared_flush: Option<Box<crate::utxo_forest::PreparedForestFlush>>,
+        prepared_flush: Option<Box<TimedForestFlush>>,
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
@@ -1521,6 +1622,12 @@ pub(crate) enum ChainStep<T> {
 pub(crate) enum ExtendStep {
     Done(Extended),
     Pending(PendingCommitToken<CommittedExtended>, StoreCommit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectBatchMode {
+    Trial,
+    Commit { stop_on_flush: bool },
 }
 
 struct ConnectedBatch {
@@ -2693,6 +2800,7 @@ fn flush_and_compact_migration_forest(
     last_grid_checkpoint: &mut Option<crate::grid::GridCheckpoint>,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
 ) -> Result<(), crate::storage::OpenError> {
+    let flush_started = std::time::Instant::now();
     let flush_result = {
         let forest = utxo
             .forest_mut()
@@ -2705,10 +2813,12 @@ fn flush_and_compact_migration_forest(
             forest.finish_flush(flush)
         })
     };
+    let flush_elapsed = flush_started.elapsed();
     if let Some((flushes, flush_bytes)) = flush_result {
-        utxo.record_flush(flushes, flush_bytes);
+        utxo.record_flush(flushes, flush_bytes, flush_elapsed);
     }
-    let output_bytes = {
+    let compaction_started = std::time::Instant::now();
+    let compaction_report = {
         let forest = utxo
             .forest_mut()
             .expect("migration utxo set is backed by external coin forest");
@@ -2717,11 +2827,14 @@ fn flush_and_compact_migration_forest(
             .map_err(forest_open_error)?;
         prepared.map(|batch| {
             *last_grid_checkpoint = Some(batch.grid_checkpoint().clone());
-            forest.finish_compact_step(batch).output_bytes
+            forest.finish_compact_step(batch)
         })
     };
-    if let Some(output_bytes) = output_bytes {
-        utxo.record_compaction(output_bytes);
+    let compaction_elapsed = compaction_started.elapsed();
+    if let Some(report) = compaction_report {
+        let steps = std::num::NonZeroU64::new(report.steps)
+            .expect("completed compaction ran at least one step");
+        utxo.record_compaction(steps, report.output_bytes, compaction_elapsed);
     }
     assert!(utxo.nursery().is_empty());
     assert!(last_grid_checkpoint.is_some());
@@ -3763,6 +3876,26 @@ impl ChainInner {
         Some(height)
     }
 
+    fn lock_active_filter_store(&self, stop_height: usize) -> Option<ActiveFilterStore<'_>> {
+        assert!(stop_height <= self.connected_height());
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let store = lock_header_store(store);
+        let filter_height = self.active_filter_height(&store)?;
+        if stop_height > filter_height {
+            return None;
+        }
+        assert!(stop_height < store.filter_count());
+        let epoch = store.filter_read_epoch();
+        Some(ActiveFilterStore {
+            chain: self,
+            store,
+            epoch,
+            stop_height,
+        })
+    }
+
     fn resolve_filter_range(
         &self,
         start_height: u32,
@@ -3807,28 +3940,15 @@ impl ChainInner {
         else {
             return Ok(None);
         };
-        let StoreState::Persistent(store) = &self.store else {
+        let Some(active) = self.lock_active_filter_store(stop_height) else {
             return Ok(None);
         };
-        let store = lock_header_store(store);
-        let Some(filter_height) = self.active_filter_height(&store) else {
-            return Ok(None);
-        };
-        if stop_height > filter_height {
-            return Ok(None);
-        }
-        let epoch = store.filter_read_epoch();
         let count = (stop_height - start) + 1;
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfilters_count(count).is_ok());
         let mut plans = Vec::with_capacity(count);
         for height in start..=stop_height {
-            plans.push(FilterReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                epoch,
-                plan: store.filter_read_plan(height),
-            });
+            plans.push(active.filter_read_plan(height));
         }
         assert_eq!(plans.len(), count);
         Ok(Some(FilterRangeReadPlan { plans }))
@@ -3847,40 +3967,56 @@ impl ChainInner {
         else {
             return Ok(None);
         };
-        let StoreState::Persistent(store) = &self.store else {
+        let Some(active) = self.lock_active_filter_store(stop_height) else {
             return Ok(None);
         };
-        let store = lock_header_store(store);
-        let Some(filter_height) = self.active_filter_height(&store) else {
-            return Ok(None);
-        };
-        if stop_height > filter_height {
-            return Ok(None);
-        }
-        let epoch = store.filter_read_epoch();
-        let prev_plan = (start > 0).then(|| {
-            let prev_height = start - 1;
-            FilterMetaReadPlan {
-                height: prev_height,
-                expected_hash: self.header_at(prev_height).hash(),
-                plan: store.filter_meta_read_plan(prev_height),
-            }
-        });
+        let prev_plan = (start > 0).then(|| active.filter_meta_read_plan(start - 1));
         let count = (stop_height - start) + 1;
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfheaders_count(count).is_ok());
         let mut plans = Vec::with_capacity(count);
         for height in start..=stop_height {
-            plans.push(FilterMetaReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                plan: store.filter_meta_read_plan(height),
-            });
+            plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
         Ok(Some(FilterHeadersReadPlan {
-            epoch,
+            epoch: active.epoch,
             prev_plan,
+            plans,
+        }))
+    }
+
+    pub(crate) fn connected_filter_headers_read_plan(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Result<Option<ConnectedFilterHeadersReadPlan>, ReadIndexError> {
+        assert!(count_max >= 1);
+        assert!(count_max <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        if self.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let Some(start) = self.header_height(first) else {
+            return Ok(None);
+        };
+        if start > self.connected_height() {
+            return Ok(None);
+        }
+        let target_end = (self.connected_height() + 1).min(start.saturating_add(count_max));
+        let stop_height = target_end - 1;
+        let Some(active) = self.lock_active_filter_store(stop_height) else {
+            return Err(ReadIndexError::FilterNotFound);
+        };
+        let count = target_end - start;
+        assert!(count >= 1);
+        assert!(count <= count_max);
+        let mut plans = Vec::with_capacity(count);
+        for height in start..=stop_height {
+            plans.push(active.filter_meta_read_plan(height));
+        }
+        assert_eq!(plans.len(), count);
+        Ok(Some(ConnectedFilterHeadersReadPlan {
+            epoch: active.epoch,
             plans,
         }))
     }
@@ -3893,15 +4029,7 @@ impl ChainInner {
         if stop_height > self.connected_height() {
             return None;
         }
-        let StoreState::Persistent(store) = &self.store else {
-            return None;
-        };
-        let store = lock_header_store(store);
-        let filter_height = self.active_filter_height(&store)?;
-        if stop_height > filter_height {
-            return None;
-        }
-        let epoch = store.filter_read_epoch();
+        let active = self.lock_active_filter_store(stop_height)?;
         let count = stop_height / crate::p2p_bounds::CFCHECKPT_INTERVAL;
         assert!(count * crate::p2p_bounds::CFCHECKPT_INTERVAL <= stop_height);
         assert!(
@@ -3915,14 +4043,13 @@ impl ChainInner {
         for index in 1..=count {
             let height = index * crate::p2p_bounds::CFCHECKPT_INTERVAL;
             assert!(height <= stop_height);
-            plans.push(FilterMetaReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                plan: store.filter_meta_read_plan(height),
-            });
+            plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
-        Some(FilterCheckpointsReadPlan { epoch, plans })
+        Some(FilterCheckpointsReadPlan {
+            epoch: active.epoch,
+            plans,
+        })
     }
 
     #[cfg(test)]
@@ -4281,6 +4408,7 @@ impl ChainInner {
         target_script_hash: bitcoin_hashes::sha256::Hash,
         candidates_max: usize,
     ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let candidates_max = ElectrumCandidatesMax::new(candidates_max);
         let StoreState::Persistent(store) = &self.store else {
             return Ok(Vec::new());
         };
@@ -4293,19 +4421,12 @@ impl ChainInner {
         }
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
         let candidates = store
-            .find_electrum_candidates(prefix, candidates_max)
+            .find_electrum_candidates(prefix, candidates_max.get())
             .map_err(|error| {
-                crate::index::IndexError::new(match error {
-                    crate::storage::CandidateLookupError::Io(error) => {
-                        crate::index::IndexErrorKind::Storage(error)
-                    }
-                    crate::storage::CandidateLookupError::Corrupt => {
-                        crate::index::IndexErrorKind::CorruptElectrum
-                    }
-                    crate::storage::CandidateLookupError::TooMany => {
-                        crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max }
-                    }
-                })
+                map_candidate_lookup_error(
+                    error,
+                    CandidateLookupErrorMode::Electrum { candidates_max },
+                )
             })?;
         let mut results = Vec::new();
         let mut block_prevouts: Option<BlockPrevoutScriptHashes> = None;
@@ -4871,7 +4992,8 @@ impl ChainInner {
                             let prepared_flush = if let (Some(mut store), Some(forest)) =
                                 (self.store.lock_if_persistent(), self.utxo.forest_mut())
                             {
-                                forest
+                                let flush_started = std::time::Instant::now();
+                                let prepared = forest
                                     .prepare_flush_with_nursery(
                                         store.storage_mut(),
                                         &temp_nursery,
@@ -4879,7 +5001,11 @@ impl ChainInner {
                                     )
                                     .map_err(|error| {
                                         ExtendError::Storage(error.to_storage_error())
-                                    })?
+                                    })?;
+                                let elapsed = flush_started.elapsed();
+                                prepared.map(|prepared| {
+                                    Box::new(TimedForestFlush { prepared, elapsed })
+                                })
                             } else {
                                 assert!(matches!(self.store, StoreState::Persistent(_)));
                                 assert!(self.utxo.forest().is_some());
@@ -4889,7 +5015,7 @@ impl ChainInner {
                                 coins_count: new_coins_count,
                                 grid: prepared_flush
                                     .as_ref()
-                                    .map(|flush| flush.grid_checkpoint().clone())
+                                    .map(|flush| flush.prepared.grid_checkpoint().clone())
                                     .or_else(|| {
                                         self.store
                                             .lock_if_persistent()
@@ -4898,7 +5024,7 @@ impl ChainInner {
                             };
                             (
                                 ReorgAction::FlushBelowCommitted {
-                                    prepared_flush: prepared_flush.map(Box::new),
+                                    prepared_flush,
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
@@ -5190,8 +5316,9 @@ impl ChainInner {
                         if let Some(flush) = prepared_flush
                             && let Some(forest) = self.utxo.forest_mut()
                         {
-                            let (flushes, flush_bytes) = forest.finish_flush(*flush);
-                            self.utxo.record_flush(flushes, flush_bytes);
+                            let TimedForestFlush { prepared, elapsed } = *flush;
+                            let (flushes, flush_bytes) = forest.finish_flush(prepared);
+                            self.utxo.record_flush(flushes, flush_bytes, elapsed);
                         } else {
                             self.utxo.clear_forest_nursery();
                         }
@@ -5622,6 +5749,66 @@ impl ChainInner {
         )?)
     }
 
+    pub(crate) fn hints_scan(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<HintsScan, HintsScanError> {
+        let store_ref = match &self.store {
+            StoreState::CommitInFlight => {
+                return Err(HintsScanError::ReadUtxo(ReadUtxoError::CommitInFlight));
+            }
+            StoreState::Memory => None,
+            StoreState::Persistent(store) => Some(store),
+        };
+        match &self.mode {
+            ChainStateMode::Standard => {}
+            ChainStateMode::SnapshotBacked {
+                background: Some(_),
+                ..
+            } => return Err(HintsScanError::SnapshotValidationIncomplete),
+            ChainStateMode::SnapshotBacked {
+                background: None, ..
+            } => return Err(HintsScanError::SnapshotBackedUnsupported),
+        }
+        let connected = self.connected_height();
+        crate::swiftsync::check_hintsfile_height(connected).map_err(HintsScanError::Hintsfile)?;
+        let block_ranges = match store_ref {
+            None => {
+                let ranges = self
+                    .utxo
+                    .nursery_out_ranges()
+                    .expect("in-memory chain uses NurseryOnly backend");
+                assert_eq!(ranges.len(), connected);
+                crate::utxo::BlockOutRangeSource::InMemory(ranges)
+            }
+            Some(store) => {
+                let store = lock_header_store(store);
+                if store.needs_recovery() {
+                    return Err(HintsScanError::ReadUtxo(ReadUtxoError::Storage(
+                        crate::storage::StorageError::needs_recovery(),
+                    )));
+                }
+                assert_eq!(store.staged_blocks_height(), connected);
+                assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
+                crate::utxo::BlockOutRangeSource::Persistent(store.block_out_range_scan(connected))
+            }
+        };
+        let utxo = self.utxo_scan(stop).map_err(HintsScanError::ReadUtxo)?;
+        assert_eq!(block_ranges.stop_height(), connected);
+        Ok(HintsScan { utxo, block_ranges })
+    }
+
+    pub(crate) fn hints_scan_version(&self) -> HintsScanVersion {
+        let reorg_epoch = match &self.store {
+            StoreState::Persistent(store) => Some(lock_header_store(store).reorg_epoch()),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        };
+        HintsScanVersion {
+            forest: self.forest_version(),
+            reorg_epoch,
+        }
+    }
+
     pub(crate) fn chain_states(&self, clock: u64) -> ChainStatesInfo {
         let headers = self.below_tip.len();
         let network = self.network();
@@ -5851,12 +6038,14 @@ impl ChainInner {
                 let prepared_bg_flush = if let Some(bg_forest) = self.utxo.forest_mut()
                     && !bg_forest.nursery().is_empty()
                 {
+                    let flush_started = std::time::Instant::now();
                     match bg_forest.prepare_flush_all(store.storage_mut(), true) {
                         Ok(prepared) => {
+                            let elapsed = flush_started.elapsed();
                             if let Some(flush) = &prepared {
                                 bg_grid_checkpoint = Some(flush.grid_checkpoint().clone());
                             }
-                            prepared
+                            prepared.map(|prepared| TimedForestFlush { prepared, elapsed })
                         }
                         Err(error) => {
                             let _ = store.storage_mut().truncate_sectors(target_file, 0);
@@ -5904,11 +6093,11 @@ impl ChainInner {
                     let _ = store.storage_mut().sync(target_file);
                     return Err(LoadSnapshotError::Storage(error));
                 }
-                if let Some(prepared) = prepared_bg_flush
+                if let Some(TimedForestFlush { prepared, elapsed }) = prepared_bg_flush
                     && let Some(bg_forest) = self.utxo.forest_mut()
                 {
                     let (flushes, flush_bytes) = bg_forest.finish_flush(prepared);
-                    self.utxo.record_flush(flushes, flush_bytes);
+                    self.utxo.record_flush(flushes, flush_bytes, elapsed);
                 }
                 (
                     target_slot,
@@ -5967,6 +6156,9 @@ impl ChainInner {
             StoreState::CommitInFlight => return Err(LoadSnapshotError::CommitInFlight),
         };
 
+        let prior_counters = self.utxo.forest_metrics().counters;
+        let mut new_utxo = new_utxo;
+        new_utxo.carry_over_counters(prior_counters);
         let old_utxo = std::mem::replace(&mut self.utxo, new_utxo);
         self.connected_work = connected_work;
         self.connected_tx_total = expected.chain_tx_count;
@@ -6103,13 +6295,15 @@ impl ChainInner {
             let prepared_flush = if let Some(forest) = bg.utxo.forest_mut()
                 && !forest.nursery().is_empty()
             {
+                let flush_started = std::time::Instant::now();
                 let prepared = forest
                     .prepare_flush_all(store.storage_mut(), true)
                     .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                let elapsed = flush_started.elapsed();
                 if let Some(flush) = &prepared {
                     grid_checkpoint = Some(flush.grid_checkpoint().clone());
                 }
-                prepared
+                prepared.map(|prepared| TimedForestFlush { prepared, elapsed })
             } else {
                 None
             };
@@ -6139,11 +6333,11 @@ impl ChainInner {
                 }
                 return Err(error);
             }
-            if let Some(prepared) = prepared_flush
+            if let Some(TimedForestFlush { prepared, elapsed }) = prepared_flush
                 && let Some(forest) = bg.utxo.forest_mut()
             {
                 let (flushes, flush_bytes) = forest.finish_flush(prepared);
-                bg.utxo.record_flush(flushes, flush_bytes);
+                bg.utxo.record_flush(flushes, flush_bytes, elapsed);
             }
             bg.dirty_blocks = 0;
         }
@@ -6180,6 +6374,16 @@ impl ChainInner {
         &self,
         height: usize,
     ) -> Result<crate::swiftsync::Hintsfile, ProduceHintsError> {
+        match &self.mode {
+            ChainStateMode::Standard => {}
+            ChainStateMode::SnapshotBacked {
+                background: Some(_),
+                ..
+            } => return Err(ProduceHintsError::SnapshotValidationIncomplete),
+            ChainStateMode::SnapshotBacked {
+                background: None, ..
+            } => return Err(ProduceHintsError::SnapshotBackedUnsupported),
+        }
         let connected = self.connected_height();
         if height != connected {
             return Err(ProduceHintsError::HeightMismatch {
@@ -6616,10 +6820,7 @@ impl ChainInner {
 
     fn commit_snapshot_checkpoint(
         &mut self,
-        prepared: Result<
-            Option<Box<crate::utxo_forest::PreparedForestFlush>>,
-            crate::storage::StorageError,
-        >,
+        prepared: Result<Box<PreparedSnapshotCheckpoint>, crate::storage::StorageError>,
     ) -> Result<(), crate::storage::StorageError> {
         let StoreState::Persistent(store) = &self.store else {
             unreachable!("a checkpoint runs with a persistent store");
@@ -6635,8 +6836,11 @@ impl ChainInner {
             .utxo
             .forest_mut()
             .expect("persistent store has a forest");
-        let prepared_forest = match prepared {
-            Ok(prepared) => prepared,
+        let PreparedSnapshotCheckpoint {
+            forest: prepared_forest,
+            checkpoint_started,
+        } = match prepared {
+            Ok(prepared) => *prepared,
             Err(error) => {
                 forest.cancel_checkpoint();
                 return Err(error);
@@ -6647,7 +6851,7 @@ impl ChainInner {
             coins_count,
             grid: prepared_forest
                 .as_ref()
-                .map(|flush| flush.grid_checkpoint().clone())
+                .map(|flush| flush.prepared.grid_checkpoint().clone())
                 .or_else(|| store.utxo_checkpoint().grid.clone()),
         };
         if let Err(error) =
@@ -6656,12 +6860,14 @@ impl ChainInner {
             forest.mark_needs_recovery();
             return Err(error);
         }
-        if let Some(flush) = prepared_forest {
-            let (flushes, flush_bytes) = forest.finish_flush(*flush);
-            self.utxo.record_flush(flushes, flush_bytes);
+        let checkpoint_elapsed = checkpoint_started.elapsed();
+        if let Some(TimedForestFlush { prepared, elapsed }) = prepared_forest {
+            let (flushes, flush_bytes) = forest.finish_flush(prepared);
+            self.utxo.record_flush(flushes, flush_bytes, elapsed);
         } else {
             forest.cancel_checkpoint();
         }
+        self.utxo.record_checkpoint(checkpoint_elapsed);
         assert!(self.utxo.nursery().is_empty());
         Ok(())
     }
@@ -6681,6 +6887,7 @@ impl ChainInner {
         let PreparedCheckpoint {
             blocks,
             forest: prepared_forest,
+            checkpoint_started,
         } = match prepared {
             Ok(prepared) => *prepared,
             Err(error) => {
@@ -6693,19 +6900,21 @@ impl ChainInner {
             coins_count,
             grid: prepared_forest
                 .as_ref()
-                .map(|flush| flush.grid_checkpoint().clone())
+                .map(|flush| flush.prepared.grid_checkpoint().clone())
                 .or_else(|| store.utxo_checkpoint().grid.clone()),
         };
         if let Err(error) = store.commit_prepared_blocks_and_utxo(blocks, utxo_checkpoint) {
             forest.mark_needs_recovery();
             return Err(error);
         }
-        if let Some(flush) = prepared_forest {
-            let (flushes, flush_bytes) = forest.finish_flush(flush);
-            self.utxo.record_flush(flushes, flush_bytes);
+        let checkpoint_elapsed = checkpoint_started.elapsed();
+        if let Some(TimedForestFlush { prepared, elapsed }) = prepared_forest {
+            let (flushes, flush_bytes) = forest.finish_flush(prepared);
+            self.utxo.record_flush(flushes, flush_bytes, elapsed);
         } else {
             forest.cancel_checkpoint();
         }
+        self.utxo.record_checkpoint(checkpoint_elapsed);
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
         Ok(())
@@ -6787,10 +6996,7 @@ impl ChainInner {
 
     fn commit_compaction(
         &mut self,
-        prepared: Result<
-            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
-            crate::storage::StorageError,
-        >,
+        prepared: Result<Option<Box<PreparedCompactionWork>>, crate::storage::StorageError>,
     ) -> Result<(), crate::storage::StorageError> {
         let StoreState::Persistent(store) = &self.store else {
             unreachable!("a compaction runs with a persistent store");
@@ -6799,8 +7005,8 @@ impl ChainInner {
             .utxo
             .forest_mut()
             .expect("persistent store has a forest");
-        let prepared = match prepared {
-            Ok(Some(prepared)) => prepared,
+        let PreparedCompactionWork { prepared, started } = match prepared {
+            Ok(Some(prepared)) => *prepared,
             Ok(None) => {
                 forest.cancel_checkpoint();
                 return Ok(());
@@ -6822,8 +7028,12 @@ impl ChainInner {
             forest.mark_needs_recovery();
             return Err(error);
         }
-        let report = forest.finish_compact_step(*prepared);
-        self.utxo.record_compaction(report.output_bytes);
+        let compaction_elapsed = started.elapsed();
+        let report = forest.finish_compact_step(prepared);
+        let steps = std::num::NonZeroU64::new(report.steps)
+            .expect("completed compaction ran at least one step");
+        self.utxo
+            .record_compaction(steps, report.output_bytes, compaction_elapsed);
         self.publish_snapshot();
         Ok(())
     }
@@ -7217,7 +7427,7 @@ impl ChainInner {
 
         let headers_above = self.swap_headers_above(fork_height, headers);
         let result = self
-            .connect_batch_in_memory(first, rest, false)
+            .connect_batch_in_memory(first, rest, ConnectBatchMode::Trial)
             .map(|batch| {
                 self.rollback_batch(batch.rollbacks);
                 batch
@@ -7265,7 +7475,7 @@ impl ChainInner {
 
         let headers_above = self.swap_proposal_header_above(connected_before, header);
         let result = self
-            .connect_batch_in_memory(block, &[], false)
+            .connect_batch_in_memory(block, &[], ConnectBatchMode::Trial)
             .map(|batch| {
                 self.rollback_batch(batch.rollbacks);
                 batch
@@ -7350,8 +7560,12 @@ impl ChainInner {
         &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
-        stop_on_flush: bool,
+        mode: ConnectBatchMode,
     ) -> Result<ConnectedBatch, ConnectBlocksError> {
+        let (stop_on_flush, record_metrics) = match mode {
+            ConnectBatchMode::Trial => (false, false),
+            ConnectBatchMode::Commit { stop_on_flush } => (stop_on_flush, true),
+        };
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
         let connected_before = self.utxo.height();
@@ -7387,6 +7601,8 @@ impl ChainInner {
                     &self.tip,
                     &blocks[batch_start..batch_end],
                 );
+                let prefetch_started =
+                    (record_metrics && self.utxo.forest().is_some()).then(std::time::Instant::now);
                 let prefetched = if let Some(reader) = self
                     .store
                     .utxo_grid_reader_for(self.mode.active_grid_slot())
@@ -7403,6 +7619,13 @@ impl ChainInner {
                         .map(crate::utxo_forest::PrefetchSource::Storage);
                     self.utxo.prefetch_blocks(storage, &candidates)
                 };
+                if let Some(started) = prefetch_started {
+                    let lookup_stats = prefetched
+                        .as_ref()
+                        .map(crate::utxo::PrefetchedBlocks::lookup_stats)
+                        .unwrap_or_default();
+                    self.utxo.record_prefetch(started.elapsed(), lookup_stats);
+                }
                 let prefetched = match prefetched {
                     Ok(prefetched) => prefetched,
                     Err(_) if candidates.len() > 1 => {
@@ -7439,11 +7662,16 @@ impl ChainInner {
 
                     let below_tip = &self.below_tip;
                     let tip = &self.tip;
-                    let outcome = match self.utxo.connect_prefetched_block(
+                    let connect_started = record_metrics.then(std::time::Instant::now);
+                    let outcome = self.utxo.connect_prefetched_block(
                         &prefetched_block,
                         |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
                         &mut session,
-                    ) {
+                    );
+                    if let Some(started) = connect_started {
+                        self.utxo.record_block_connect(started.elapsed());
+                    }
+                    let outcome = match outcome {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             non_script_error = Some((block_index, error));
@@ -7471,10 +7699,14 @@ impl ChainInner {
                 }
                 assert!(rollbacks.len() > batch_start);
             }
+            let script_wait_started = record_metrics.then(std::time::Instant::now);
             let script_result = match &non_script_error {
                 Some((failed_block, _)) => session.finish_before(*failed_block),
                 None => session.finish(),
             };
+            if let Some(started) = script_wait_started {
+                self.utxo.record_script_wait(started.elapsed());
+            }
             if stopped_on_script_failure {
                 assert!(script_result.is_err());
             }
@@ -7546,7 +7778,11 @@ impl ChainInner {
             rollbacks,
             tx_counts,
             fees: _,
-        } = match self.connect_batch_in_memory(first, rest, stop_on_flush) {
+        } = match self.connect_batch_in_memory(
+            first,
+            rest,
+            ConnectBatchMode::Commit { stop_on_flush },
+        ) {
             Ok(batch) => batch,
             Err(error) => {
                 if !self.mode.is_snapshot_backed()
@@ -8176,6 +8412,36 @@ impl BlockReadPlan {
     }
 }
 
+struct ActiveFilterStore<'a> {
+    chain: &'a ChainInner,
+    store: std::sync::MutexGuard<'a, crate::storage::HeaderStore>,
+    epoch: crate::storage::FilterReadEpoch,
+    stop_height: usize,
+}
+
+impl ActiveFilterStore<'_> {
+    fn filter_read_plan(&self, height: usize) -> FilterReadPlan {
+        assert!(height <= self.stop_height);
+        assert!(height < self.store.filter_count());
+        FilterReadPlan {
+            height,
+            expected_hash: self.chain.header_at(height).hash(),
+            epoch: self.epoch,
+            plan: self.store.filter_read_plan(height),
+        }
+    }
+
+    fn filter_meta_read_plan(&self, height: usize) -> FilterMetaReadPlan {
+        assert!(height <= self.stop_height);
+        assert!(height < self.store.filter_count());
+        FilterMetaReadPlan {
+            height,
+            expected_hash: self.chain.header_at(height).hash(),
+            plan: self.store.filter_meta_read_plan(height),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FilterReadPlan {
     height: usize,
@@ -8349,6 +8615,35 @@ impl FilterHeadersReadPlan {
 }
 
 #[derive(Debug)]
+pub(crate) struct ConnectedFilterHeadersReadPlan {
+    epoch: crate::storage::FilterReadEpoch,
+    plans: Vec<FilterMetaReadPlan>,
+}
+
+impl ConnectedFilterHeadersReadPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn read(
+        &self,
+    ) -> Result<Option<Vec<bitcoin_hashes::sha256d::Hash>>, crate::index::IndexError> {
+        assert!(!self.plans.is_empty());
+        assert!(self.plans.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        let mut cache = crate::storage::StoredFilterMetaSectorCache::default();
+        let mut headers = Vec::with_capacity(self.plans.len());
+        for plan in &self.plans {
+            let Some(meta) = plan.read(&mut cache)? else {
+                return Ok(None);
+            };
+            headers.push(meta.filter_header);
+        }
+        assert_eq!(headers.len(), self.plans.len());
+        Ok(Some(headers))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct FilterCheckpointsReadPlan {
     epoch: crate::storage::FilterReadEpoch,
     plans: Vec<FilterMetaReadPlan>,
@@ -8374,6 +8669,94 @@ impl FilterCheckpointsReadPlan {
         assert_eq!(filter_headers.len(), self.plans.len());
         Ok(Some(filter_headers))
     }
+}
+
+mod electrum_candidates_max {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ElectrumCandidatesMax(std::num::NonZeroUsize);
+
+    impl ElectrumCandidatesMax {
+        pub(super) fn new(value: usize) -> ElectrumCandidatesMax {
+            let value = std::num::NonZeroUsize::new(value)
+                .expect("electrum candidates_max must be at least 1");
+            assert!(value.get() <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
+            ElectrumCandidatesMax(value)
+        }
+
+        pub(super) const fn get(self) -> usize {
+            self.0.get()
+        }
+    }
+}
+
+use electrum_candidates_max::ElectrumCandidatesMax;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateLookupErrorMode {
+    Txid,
+    Electrum {
+        candidates_max: ElectrumCandidatesMax,
+    },
+}
+
+fn map_candidate_lookup_error(
+    error: crate::storage::CandidateLookupError,
+    mode: CandidateLookupErrorMode,
+) -> crate::index::IndexError {
+    match (error, mode) {
+        (crate::storage::CandidateLookupError::Io(error), _) => {
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error))
+        }
+        (
+            crate::storage::CandidateLookupError::Corrupt
+            | crate::storage::CandidateLookupError::TooMany,
+            CandidateLookupErrorMode::Txid,
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        (
+            crate::storage::CandidateLookupError::Corrupt,
+            CandidateLookupErrorMode::Electrum { .. },
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+        (
+            crate::storage::CandidateLookupError::TooMany,
+            CandidateLookupErrorMode::Electrum { candidates_max },
+        ) => crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+            candidates_max: candidates_max.get(),
+        }),
+    }
+}
+
+fn map_tx_candidate_lookup_error(
+    error: crate::storage::TxCandidateLookupError,
+    mode: CandidateLookupErrorMode,
+) -> crate::index::IndexError {
+    match error {
+        crate::storage::TxCandidateLookupError::Candidates(error) => {
+            map_candidate_lookup_error(error, mode)
+        }
+        crate::storage::TxCandidateLookupError::Txpos {
+            error: crate::storage::ReadBlockError::Io(error),
+            ..
+        } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
+        crate::storage::TxCandidateLookupError::Txpos {
+            tx_num,
+            error: crate::storage::ReadBlockError::Corrupt,
+        } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos { tx_num }),
+    }
+}
+
+fn find_lookup_candidates(
+    plan: &crate::storage::StoredTxIndexLookupPlan,
+    mode: CandidateLookupErrorMode,
+) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
+    let candidates = plan
+        .find_candidate_positions()
+        .map_err(|error| map_tx_candidate_lookup_error(error, mode))?;
+    let candidates_max = match mode {
+        CandidateLookupErrorMode::Txid => crate::txindex::TXID_PREFIX_CANDIDATES_MAX,
+        CandidateLookupErrorMode::Electrum { candidates_max } => candidates_max.get(),
+    };
+    assert!(candidates.len() <= candidates_max);
+    Ok(candidates)
 }
 
 #[derive(Debug)]
@@ -8408,34 +8791,14 @@ impl TxIndexLookupPlan {
     pub(crate) fn find_candidates(
         &self,
     ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
-        self.plan
-            .find_candidate_positions()
-            .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Io(error),
-                )
-                | crate::storage::TxCandidateLookupError::Txpos {
-                    error: crate::storage::ReadBlockError::Io(error),
-                    ..
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Corrupt
-                    | crate::storage::CandidateLookupError::TooMany,
-                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
-                crate::storage::TxCandidateLookupError::Txpos {
-                    tx_num,
-                    error: crate::storage::ReadBlockError::Corrupt,
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                    tx_num,
-                }),
-            })
+        find_lookup_candidates(&self.plan, CandidateLookupErrorMode::Txid)
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ElectrumLookupPlan {
     plan: Box<crate::storage::StoredTxIndexLookupPlan>,
-    candidates_max: usize,
+    candidates_max: ElectrumCandidatesMax,
 }
 
 impl ElectrumLookupPlan {
@@ -8445,9 +8808,9 @@ impl ElectrumLookupPlan {
         target_script_hash: bitcoin_hashes::sha256::Hash,
         candidates_max: usize,
     ) -> Result<ElectrumLookupPlan, ReadIndexError> {
-        assert!(candidates_max >= 1);
+        let candidates_max = ElectrumCandidatesMax::new(candidates_max);
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
-        match store.electrum_lookup_plan_at(prefix, candidates_max, expected_tip) {
+        match store.electrum_lookup_plan_at(prefix, candidates_max.get(), expected_tip) {
             Ok(crate::storage::StoredElectrumLookup::Ready(plan)) => Ok(ElectrumLookupPlan {
                 plan,
                 candidates_max,
@@ -8455,17 +8818,10 @@ impl ElectrumLookupPlan {
             Ok(crate::storage::StoredElectrumLookup::Syncing) => {
                 Err(ReadIndexError::ElectrumIndexSyncing)
             }
-            Err(crate::storage::CandidateLookupError::Io(error)) => Err(ReadIndexError::Index(
-                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-            )),
-            Err(crate::storage::CandidateLookupError::Corrupt) => Err(ReadIndexError::Index(
-                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
-            )),
-            Err(crate::storage::CandidateLookupError::TooMany) => {
-                Err(ReadIndexError::Index(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max },
-                )))
-            }
+            Err(error) => Err(ReadIndexError::Index(map_candidate_lookup_error(
+                error,
+                CandidateLookupErrorMode::Electrum { candidates_max },
+            ))),
         }
     }
 
@@ -8476,33 +8832,12 @@ impl ElectrumLookupPlan {
     pub(crate) fn find_candidates(
         &self,
     ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
-        self.plan
-            .find_candidate_positions()
-            .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Io(error),
-                )
-                | crate::storage::TxCandidateLookupError::Txpos {
-                    error: crate::storage::ReadBlockError::Io(error),
-                    ..
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::Corrupt,
-                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
-                crate::storage::TxCandidateLookupError::Candidates(
-                    crate::storage::CandidateLookupError::TooMany,
-                ) => crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::ScriptHistoryTooLong {
-                        candidates_max: self.candidates_max,
-                    },
-                ),
-                crate::storage::TxCandidateLookupError::Txpos {
-                    tx_num,
-                    error: crate::storage::ReadBlockError::Corrupt,
-                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                    tx_num,
-                }),
-            })
+        find_lookup_candidates(
+            &self.plan,
+            CandidateLookupErrorMode::Electrum {
+                candidates_max: self.candidates_max,
+            },
+        )
     }
 }
 
@@ -13062,9 +13397,9 @@ mod tests {
         }
         assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());
         let metrics = chain.forest_metrics();
-        assert!(metrics.flushes_total > 10);
-        assert!(metrics.flush_bytes_total > 0);
-        assert!(metrics.compaction_bytes_total > 0);
+        assert!(metrics.counters.flushes_total > 10);
+        assert!(metrics.counters.flush_bytes_total > 0);
+        assert!(metrics.counters.compaction_bytes_total > 0);
 
         let fork_height = 102usize;
         let mut alt_prev = blocks[fork_height - 1].header;
@@ -14401,7 +14736,9 @@ mod tests {
             per_block_created.push(created);
             per_block_spent.push(spent);
         }
-        let mut acc = crate::swiftsync::SwiftSyncAccumulator::new([0x42; 32]);
+        let mut acc = crate::swiftsync::SwiftSyncAccumulator::new(
+            crate::swiftsync::SwiftSyncSalt::from_bytes([0x42; 32]),
+        );
         let mut hinted_live = std::collections::BTreeMap::new();
         for height_index in (0..all_main_blocks.len()).rev() {
             let hinted: std::collections::BTreeSet<u64> = main_hints
@@ -18184,6 +18521,92 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn hints_scan_handles_nursery_only_staleness_interruption_and_store_needs_recovery() {
+        let blocks = scanned_blocks();
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared.clone()),
+            clock,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        connect_scanned(&mut chain, &blocks, 1..=2);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nursery_scan = chain.inner.borrow().hints_scan(&stop).unwrap();
+        let nursery_version = nursery_scan.version();
+        let current_version = chain.inner.borrow().hints_scan_version();
+        assert!(nursery_version.forest.is_none());
+        assert!(current_version.forest.is_some());
+        assert!(!nursery_version.is_stale(&current_version));
+
+        chain.flush().unwrap();
+        let flushed_scan = chain.inner.borrow().hints_scan(&stop).unwrap();
+        let flushed_version = flushed_scan.version();
+        let after_flush_version = chain.inner.borrow().hints_scan_version();
+        assert!(flushed_version.forest.is_some());
+        assert!(!flushed_version.is_stale(&after_flush_version));
+
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let dir = std::env::temp_dir().join(format!(
+            "elo-hints-scan-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stopped_path = dir.join("stopped.hints");
+        let stopped_scan = chain.inner.borrow().hints_scan(&stopped).unwrap();
+        assert!(matches!(
+            stopped_scan.dump_to_file(&stopped_path, &stopped),
+            Err(crate::utxo::DumpHintsError::Interrupted)
+        ));
+        assert!(!stopped_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        connect_scanned(&mut chain, &blocks, 3..=4);
+        chain.flush().unwrap();
+        let newer_version = chain.inner.borrow().hints_scan_version();
+        assert!(flushed_version.is_stale(&newer_version));
+
+        let store = chain.shared_store().unwrap();
+        {
+            let mut guard = super::lock_header_store(&store);
+            let filter = crate::blockfilter::BasicFilter::from_elements(
+                network.genesis().hash(),
+                std::iter::empty::<&[u8]>(),
+            );
+            let (pending, _) = crate::storage::PendingFilter::new(
+                filter,
+                bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+            );
+            guard.append_filters(&[pending.record()]).unwrap();
+            let snapshot = guard.begin_flush_filters().unwrap().unwrap();
+            let prepared = crate::storage::HeaderStore::prepare_filter_flush(snapshot).unwrap();
+            shared.disk().set_fail_once_at(0, std::io::ErrorKind::Other);
+            assert!(guard.commit_prepared_filters(prepared).is_err());
+            assert!(guard.needs_recovery());
+        }
+        assert!(!chain.inner.borrow().utxo.forest().unwrap().needs_recovery());
+        assert!(matches!(
+            chain.inner.borrow().hints_scan(&stop),
+            Err(super::HintsScanError::ReadUtxo(super::ReadUtxoError::Storage(error)))
+                if error == crate::storage::StorageError::needs_recovery()
+        ));
+    }
+
     async fn utxo_read_entered(
         entered: &std::sync::mpsc::Receiver<ReleaseUtxoRead>,
     ) -> ReleaseUtxoRead {
@@ -18558,6 +18981,7 @@ mod tests {
             .borrow()
             .utxo
             .forest_metrics()
+            .counters
             .flushes_total;
         let (_, connected_rest) = flush_chain
             .inner
@@ -18570,6 +18994,7 @@ mod tests {
             .borrow()
             .utxo
             .forest_metrics()
+            .counters
             .flushes_total;
         let connected_first_wave = 1 + connected_rest.len();
         assert!(connected_first_wave < checked_flush_batch.len());
@@ -21546,5 +21971,164 @@ mod tests {
         assert_eq!(after_second.prune_state().blk_min_segment(), 1);
         assert_eq!(after_second.prune_state().undo_min_segment(), 1);
         assert!(after_second.size_on_disk() < after_first.size_on_disk());
+    }
+
+    #[test]
+    fn candidate_lookup_error_mapping_covers_txid_and_electrum_modes() {
+        let storage_error = crate::storage::StorageError::needs_recovery();
+        let txid_mode = super::CandidateLookupErrorMode::Txid;
+        let electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(42),
+        };
+        let min_electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(1),
+        };
+        let max_electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(
+                crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
+            ),
+        };
+
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Io(storage_error),
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Corrupt,
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                txid_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+        );
+
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Io(storage_error),
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::Corrupt,
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: 42,
+            }),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                min_electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: 1,
+            }),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                max_electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
+            }),
+        );
+
+        for (mode, expected_corrupt, expected_too_many) in [
+            (
+                txid_mode,
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+            ),
+            (
+                electrum_mode,
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptElectrum),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                    candidates_max: 42,
+                }),
+            ),
+        ] {
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::Io(storage_error),
+                    ),
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::Corrupt,
+                    ),
+                    mode,
+                ),
+                expected_corrupt,
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Candidates(
+                        crate::storage::CandidateLookupError::TooMany,
+                    ),
+                    mode,
+                ),
+                expected_too_many,
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Txpos {
+                        tx_num: 17,
+                        error: crate::storage::ReadBlockError::Io(storage_error),
+                    },
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(storage_error)),
+            );
+            assert_eq!(
+                super::map_tx_candidate_lookup_error(
+                    crate::storage::TxCandidateLookupError::Txpos {
+                        tx_num: 17,
+                        error: crate::storage::ReadBlockError::Corrupt,
+                    },
+                    mode,
+                ),
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
+                    tx_num: 17,
+                }),
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "electrum candidates_max must be at least 1")]
+    fn electrum_candidates_max_rejects_zero() {
+        let _ = super::ElectrumCandidatesMax::new(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn electrum_candidates_max_rejects_above_prefix_limit() {
+        let _ =
+            super::ElectrumCandidatesMax::new(crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX + 1);
     }
 }

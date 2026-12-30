@@ -13,8 +13,9 @@ Arguments:
   <network>
       Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
       or regtest (18444). Regtest without --peer or --connect runs standalone
-      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth): elo dials no
-      peers and makes blocks from JSON-RPC.
+      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth, or --listen
+      or --bind): elo dials no peers and accepts blocks from JSON-RPC or
+      inbound peers.
 
 Options:
   --conf <path>
@@ -24,7 +25,7 @@ Options:
       Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
       The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
-      Store chain state, blocks, undo data, mempool, address table, and anchors under <path>/<network>/.
+      Store chain state, blocks, undo data, mempool, address table, anchors, and bans under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
@@ -44,6 +45,16 @@ Options:
   --no-electrumindex
       Disable Electrum script hash index (overrides config).
       Mutually exclusive with --electrumindex.
+  --utreexobridge
+      Enable Utreexo bridge forest consumer. Requires --datadir.
+      Cannot be combined with --prune. Mutually exclusive with --no-utreexobridge.
+  --no-utreexobridge
+      Disable Utreexo bridge forest consumer (overrides config).
+      Mutually exclusive with --utreexobridge.
+  --utreexoproofsfrom <height>
+      Keep Utreexo block inclusion proofs only from <height> onward (0..=4294967295).
+      Default: 0 (store proofs from block 1). Requires --utreexobridge.
+      Lowering the height on an existing bridge requires a rebuild.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -51,7 +62,7 @@ Options:
       Reduce storage requirements by deleting old block and undo segments.
       0 disables pruning (default), 1 enables manual pruning via pruneblockchain,
       and >= 550 enables automatic pruning to target <MiB> MiB. Requires --datadir.
-      Cannot be combined with --txindex or --electrumindex.
+      Cannot be combined with --txindex, --electrumindex, or --utreexobridge.
   --mempool-bytes <bytes>
       Mempool memory bound in bytes (positive integer).
       Default: 300000000 (300 MB).
@@ -247,7 +258,8 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes, prune,
+flags (datadir, blockfilterindex, txindex, electrumindex, utreexobridge,
+utreexoproofsfrom, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
 rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock, zmqpubrawtx,
@@ -264,14 +276,14 @@ single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
 ipv6, or onion values), for rpc-auth (1 to 16 entries), for rpc-allowip or
 rpc-whitelist (up to 64 entries; an empty array clears inherited entries), and
 for peer or connect (up to 8 targets per section). An empty peer array clears
-inherited targets; on regtest, elo then runs standalone and requires rpc. A
-connect array must have at least one target. signetchallenge and signetseednode
-(a string array) go under [signet], or at top level when the network is signet.
-An empty signetseednode array clears inherited seed nodes, and changing
-signetchallenge in [signet] or on the CLI clears inherited seed nodes. CLI
-flags override the active network section, then global settings, then built-in
-defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet, peer, connect, or
-signetseednode setting replaces the inherited list.
+inherited targets; on regtest, elo then runs standalone and requires rpc,
+listen, or bind. A connect array must have at least one target. signetchallenge
+and signetseednode (a string array) go under [signet], or at top level when the
+network is signet. An empty signetseednode array clears inherited seed nodes,
+and changing signetchallenge in [signet] or on the CLI clears inherited seed
+nodes. CLI flags override the active network section, then global settings,
+then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet,
+peer, connect, or signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -328,12 +340,18 @@ fn main() -> std::process::ExitCode {
     code
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UtreexoBridgeOptions {
+    proofs_from: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct StorageOptions {
     datadir: std::path::PathBuf,
     blockfilterindex: bool,
     txindex: bool,
     electrumindex: bool,
+    utreexobridge: Option<UtreexoBridgeOptions>,
     nursery_bytes: std::num::NonZeroUsize,
     prune: elo::chain::PruneMode,
 }
@@ -367,11 +385,109 @@ struct ListenOptions {
     inbound_slots: std::num::NonZeroUsize,
 }
 
-struct BoundP2pListener {
+#[derive(Clone, Copy)]
+struct StartupTimes {
+    started: std::time::Instant,
+    open_started: std::time::Instant,
+}
+
+struct BoundTcpListener {
     listener: tokio::net::TcpListener,
     address: std::net::SocketAddr,
+}
+
+struct BoundP2pListener {
+    tcp: BoundTcpListener,
     inbound_slots: std::num::NonZeroUsize,
     max_connections: std::num::NonZeroUsize,
+}
+
+struct BoundRpcListener<'a> {
+    tcp: BoundTcpListener,
+    options: &'a RpcOptions,
+}
+
+struct BoundListeners<'a> {
+    p2p: Option<BoundP2pListener>,
+    metrics: Option<BoundTcpListener>,
+    electrum: Option<BoundTcpListener>,
+    zmq: Option<(elo::zmq::MessageSender, elo::zmq::Publisher)>,
+    rpc: Option<BoundRpcListener<'a>>,
+}
+
+fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
+    let p2p = options
+        .listen
+        .map(|listen| {
+            let listener = elo::net::listen_p2p(listen.bind)
+                .map_err(|error| format!("p2p: {}: {error}", listen.bind))?;
+            let address = listener
+                .local_addr()
+                .map_err(|error| format!("p2p: {}: {error}", listen.bind))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundP2pListener {
+                tcp: BoundTcpListener { listener, address },
+                inbound_slots: listen.inbound_slots,
+                max_connections: listen.max_connections,
+            })
+        })
+        .transpose()?;
+    let metrics = options
+        .metrics
+        .map(|address| {
+            let (listener, address) =
+                listen(address).map_err(|error| format!("metrics: {address}: {error}"))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundTcpListener { listener, address })
+        })
+        .transpose()?;
+    let electrum = options
+        .electrum
+        .map(|address| {
+            let (listener, address) = elo::electrum::listen(address)
+                .map_err(|error| format!("electrum: {address}: {error}"))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundTcpListener { listener, address })
+        })
+        .transpose()?;
+    let zmq_addresses = elo::zmq::Addresses {
+        rawblock: options.zmqpubrawblock,
+        hashblock: options.zmqpubhashblock,
+        rawtx: options.zmqpubrawtx,
+        hashtx: options.zmqpubhashtx,
+        sequence: options.zmqpubsequence,
+    };
+    let zmq_configured = options.zmqpubrawblock.is_some()
+        || options.zmqpubhashblock.is_some()
+        || options.zmqpubrawtx.is_some()
+        || options.zmqpubhashtx.is_some()
+        || options.zmqpubsequence.is_some();
+    let zmq = elo::zmq::bind(zmq_addresses, clock).map_err(|error| format!("zmq: {error}"))?;
+    let rpc = options
+        .rpc
+        .as_ref()
+        .map(|rpc_options| {
+            let (listener, address) = listen_rpc(rpc_options.address)
+                .map_err(|error| format!("rpc: {}: {error}", rpc_options.address))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundRpcListener {
+                tcp: BoundTcpListener { listener, address },
+                options: rpc_options,
+            })
+        })
+        .transpose()?;
+    assert_eq!(p2p.is_some(), options.listen.is_some());
+    assert_eq!(metrics.is_some(), options.metrics.is_some());
+    assert_eq!(electrum.is_some(), options.electrum.is_some());
+    assert_eq!(zmq.is_some(), zmq_configured);
+    assert_eq!(rpc.is_some(), options.rpc.is_some());
+    Ok(BoundListeners {
+        p2p,
+        metrics,
+        electrum,
+        zmq,
+        rpc,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -434,6 +550,10 @@ async fn run(options: Options) -> std::process::ExitCode {
         return exit_stdout(error);
     }
     let open_started = std::time::Instant::now();
+    let bound_listeners = match bind_listeners(&options) {
+        Ok(listeners) => listeners,
+        Err(reason) => return exit(&reason),
+    };
     let (chain_owner, chain) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
@@ -462,31 +582,24 @@ async fn run(options: Options) -> std::process::ExitCode {
             let opened = match signals.unless(opening.as_mut()).await {
                 Ok(opened) => opened,
                 Err(signal) => {
+                    drop(bound_listeners);
                     cancelled.set(signal).expect("first signal while opening");
                     stopping.begin(Stopped::Signal(signal), elo::logging::StopPhase::Startup);
-                    match signals.during(&stopping, opening).await {
+                    return match signals.during(&stopping, opening).await {
                         Ok((owner, _)) => {
                             let shutdown = owner.shutdown_without_flush();
-                            return match signals.during(&stopping, shutdown).await {
+                            match signals.during(&stopping, shutdown).await {
                                 Ok(()) => stop(signal),
                                 Err(error) => exit(&format_args!("storage: {error}")),
-                            };
+                            }
                         }
-                        Err(error) => Err(error),
-                    }
+                        Err(error) => open_chain_error_exit(&network_dir, error),
+                    };
                 }
             };
             match opened {
                 Ok(opened) => opened,
-                Err(elo::chain::OpenChainProgressError::Open(error)) => {
-                    return exit(&format_args!("storage: {}: {error}", network_dir.display()));
-                }
-                Err(elo::chain::OpenChainProgressError::Progress(Either::Second(error))) => {
-                    return exit_stdout(error);
-                }
-                Err(elo::chain::OpenChainProgressError::Progress(Either::First(signal))) => {
-                    return stop(signal);
-                }
+                Err(error) => return open_chain_error_exit(&network_dir, error),
             }
         }
         None => match elo::chain::ChainOwner::spawn_with_config(
@@ -502,18 +615,21 @@ async fn run(options: Options) -> std::process::ExitCode {
         &options,
         asmap,
         chain,
+        bound_listeners,
         &mut signals,
         &stopping,
-        started,
-        open_started,
+        StartupTimes {
+            started,
+            open_started,
+        },
     )
     .await;
     let shutdown = match &outcome {
-        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => {
+        Err(failure) if failure.needs_utxo_flush() => {
             stopping.enter(elo::logging::StopPhase::UtxoFlush);
             signals.during(&stopping, chain_owner.shutdown()).await
         }
-        Ok(_) | Err(RunFailure::Storage(_) | RunFailure::Shutdown(_)) => {
+        Ok(_) | Err(_) => {
             signals
                 .during(&stopping, chain_owner.shutdown_without_flush())
                 .await
@@ -526,9 +642,24 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         (Ok(Stopped::Signal(signal)), Ok(())) => stop(signal),
         (Ok(_), Err(error)) => exit(&format_args!("storage: {error}")),
-        (Err(RunFailure::Stdout(error)), Ok(())) => exit_stdout(error),
+        (Err(RunFailure::Stdout(error) | RunFailure::StartupStdout(error)), Ok(())) => {
+            exit_stdout(error)
+        }
         (Err(reason), Ok(())) => exit(&reason),
         (Err(reason), Err(error)) => exit(&format_args!("{reason}, shutdown: {error}")),
+    }
+}
+
+fn open_chain_error_exit(
+    network_dir: &std::path::Path,
+    error: elo::chain::OpenChainProgressError<Either<Signal, std::io::Error>>,
+) -> std::process::ExitCode {
+    match error {
+        elo::chain::OpenChainProgressError::Open(error) => {
+            exit(&format_args!("storage: {}: {error}", network_dir.display()))
+        }
+        elo::chain::OpenChainProgressError::Progress(Either::Second(error)) => exit_stdout(error),
+        elo::chain::OpenChainProgressError::Progress(Either::First(signal)) => stop(signal),
     }
 }
 
@@ -603,6 +734,8 @@ impl<L: Fn(&elo::logging::Event<'_>)> Stopping<L> {
 }
 
 enum RunFailure {
+    Startup(String),
+    StartupStdout(std::io::Error),
     Fatal(String),
     Storage(String),
     Stdout(std::io::Error),
@@ -610,6 +743,15 @@ enum RunFailure {
 }
 
 impl RunFailure {
+    fn needs_utxo_flush(&self) -> bool {
+        match self {
+            Self::Fatal(_) | Self::Stdout(_) => true,
+            Self::Startup(_) | Self::StartupStdout(_) | Self::Storage(_) | Self::Shutdown(_) => {
+                false
+            }
+        }
+    }
+
     fn index(error: elo::index::IndexError) -> Self {
         if error.is_storage() {
             Self::Storage(format!("index: {error}"))
@@ -617,13 +759,23 @@ impl RunFailure {
             Self::Fatal(format!("index: {error}"))
         }
     }
+
+    fn utreexo_bridge(error: elo::utreexo_bridge::UtreexoBridgeError) -> Self {
+        if error.is_storage() {
+            Self::Storage(format!("utreexo_bridge: {error}"))
+        } else {
+            Self::Fatal(format!("utreexo_bridge: {error}"))
+        }
+    }
 }
 
 impl std::fmt::Display for RunFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fatal(reason) | Self::Storage(reason) => f.write_str(reason),
-            Self::Stdout(error) => write!(f, "stdout: {error}"),
+            Self::Startup(reason) | Self::Fatal(reason) | Self::Storage(reason) => {
+                f.write_str(reason)
+            }
+            Self::StartupStdout(error) | Self::Stdout(error) => write!(f, "stdout: {error}"),
             Self::Shutdown(error) => error.fmt(f),
         }
     }
@@ -633,17 +785,18 @@ async fn run_opened(
     options: &Options,
     asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
     chain: elo::chain::ChainHandle,
+    bound_listeners: BoundListeners<'_>,
     signals: &mut Signals,
     stopping: &Stopping<impl Fn(&elo::logging::Event<'_>)>,
-    started: std::time::Instant,
-    open_started: std::time::Instant,
+    times: StartupTimes,
 ) -> Result<Stopped, RunFailure> {
+    assert!(times.open_started >= times.started);
     if options.peers.is_standalone() {
-        assert!(options.rpc.is_some() || options.listen.is_some());
+        assert!(bound_listeners.rpc.is_some() || bound_listeners.p2p.is_some());
         chain
             .drop_unconnected_headers()
             .await
-            .map_err(|error| RunFailure::Fatal(format!("chain: {error}")))?
+            .map_err(|error| RunFailure::Startup(format!("chain: {error}")))?
             .map_err(|error| RunFailure::Storage(format!("chain: {error}")))?;
     }
     let index_config = match &options.storage {
@@ -663,77 +816,103 @@ async fn run_opened(
             let opened = match signals.unless(opening.as_mut()).await {
                 Ok(opened) => opened,
                 Err(signal) => {
+                    drop(bound_listeners);
                     let stopped = Stopped::Signal(signal);
                     stopping.begin(stopped, elo::logging::StopPhase::Startup);
                     let opened = signals.during(stopping, opening).await;
-                    return opened.map(|_| stopped).map_err(RunFailure::index);
+                    return opened
+                        .map(|_| stopped)
+                        .map_err(|error| RunFailure::Startup(format!("index: {error}")));
                 }
             };
-            let (runner, heights) = opened.map_err(RunFailure::index)?;
+            let (runner, heights) =
+                opened.map_err(|error| RunFailure::Startup(format!("index: {error}")))?;
             (Some(runner), heights)
         } else {
             (None, elo::index::IndexHeights::default())
         };
-    let first_phase = match &index_runner {
-        Some(_) => elo::logging::StopPhase::IndexDrain,
-        None => elo::logging::StopPhase::UtxoFlush,
+    let (mut utreexo_bridge_runner, utreexo_bridge_handle) = if let Some(bridge) = options
+        .storage
+        .as_ref()
+        .and_then(|storage| storage.utreexobridge)
+    {
+        let dir = network_dir(options).expect("utreexobridge requires datadir");
+        let mut opening = std::pin::pin!(elo::utreexo_bridge::UtreexoBridgeRunner::open(
+            chain.clone(),
+            dir,
+            bridge.proofs_from,
+        ));
+        let opened = match signals.unless(opening.as_mut()).await {
+            Ok(opened) => opened,
+            Err(signal) => {
+                drop(bound_listeners);
+                let stopped = Stopped::Signal(signal);
+                stopping.begin(stopped, elo::logging::StopPhase::Startup);
+                let opened = signals.during(stopping, opening).await;
+                return opened
+                    .map(|_| stopped)
+                    .map_err(|error| RunFailure::Startup(format!("utreexo_bridge: {error}")));
+            }
+        };
+        let (runner, handle) =
+            opened.map_err(|error| RunFailure::Startup(format!("utreexo_bridge: {error}")))?;
+        (Some(runner), Some(handle))
+    } else {
+        (None, None)
     };
-    let snapshot = chain.snapshot();
-    log(&elo::logging::Event::Ready {
-        headers: snapshot.tip().height(),
-        blocks: snapshot.block_count(),
-        hash: snapshot.best_block_hash(),
-        elapsed: open_started.elapsed(),
-        indexes,
-    })
-    .map_err(RunFailure::Stdout)?;
+    let first_phase = if index_runner.is_some() || utreexo_bridge_runner.is_some() {
+        elo::logging::StopPhase::IndexDrain
+    } else {
+        elo::logging::StopPhase::UtxoFlush
+    };
     if let Some((map, source)) = &asmap {
         log(&elo::logging::Event::Asmap {
             source: *source,
             asmap: map,
         })
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
     match chain.mempool_load_outcome() {
         elo::mempool_persist::LoadOutcome::Loaded(report) => {
-            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::StartupStdout)?;
         }
         elo::mempool_persist::LoadOutcome::Missing => {}
         elo::mempool_persist::LoadOutcome::Corrupt(error) => {
             log(&elo::logging::Event::PeerCache(
                 elo::logging::PeerCacheWarning::MempoolReset(error),
             ))
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
         }
     }
     match chain.fee_estimates_load_outcome() {
         elo::fee_persist::LoadOutcome::Loaded(report) => {
-            log(&elo::logging::Event::FeeEstimatesReload(report)).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::FeeEstimatesReload(report))
+                .map_err(RunFailure::StartupStdout)?;
         }
         elo::fee_persist::LoadOutcome::Empty | elo::fee_persist::LoadOutcome::Missing => {}
         elo::fee_persist::LoadOutcome::Reset(reason) => {
             log(&elo::logging::Event::PeerCache(
                 elo::logging::PeerCacheWarning::FeeEstimatesReset(reason),
             ))
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
         }
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
     let secret_key = elo::addrman::random_secret_key()
-        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+        .map_err(|error| RunFailure::Startup(format!("addrman: {error}")))?;
     let addr_rng = elo::addrman::SystemAddrRng::from_urandom()
-        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+        .map_err(|error| RunFailure::Startup(format!("addrman: {error}")))?;
     let network_dir = network_dir(options);
     let addrman = match &network_dir {
         Some(dir) => {
             let (addrman, outcome) =
                 elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
-                    .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+                    .map_err(|error| RunFailure::Startup(format!("addrman: {error}")))?;
             if outcome == elo::addrman::LoadOutcome::Corrupt {
                 log(&elo::logging::Event::PeerCache(
                     elo::logging::PeerCacheWarning::AddrManReset,
                 ))
-                .map_err(RunFailure::Stdout)?;
+                .map_err(RunFailure::StartupStdout)?;
             }
             addrman
         }
@@ -742,7 +921,7 @@ async fn run_opened(
     let anchors_dir = anchors_dir(options);
     let (anchors, anchor_removal) = match &anchors_dir {
         Some(dir) => elo::anchors::prepare(dir, options.network)
-            .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?,
+            .map_err(|error| RunFailure::Startup(format!("anchors: {error}")))?,
         None => Default::default(),
     };
     let bootstrap_warning = bootstrap_warning(
@@ -756,13 +935,30 @@ async fn run_opened(
     let mut peer_config = options
         .peers
         .build_policy(anchors)
-        .map_err(|error| RunFailure::Fatal(format!("peer manager: {error}")))?
+        .map_err(|error| RunFailure::Startup(format!("peer manager: {error}")))?
         .with_proxy(options.proxy);
-    if let Some(listen) = options.listen {
-        peer_config = peer_config.with_max_connections(listen.max_connections.get());
+    let p2p_listener = bound_listeners.p2p;
+    if let Some(bound) = &p2p_listener {
+        peer_config = peer_config.with_max_connections(bound.max_connections.get());
     }
-    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
-    let local_services = if options.listen.is_some() {
+    let bans = match &network_dir {
+        Some(dir) => match elo::ban::load(dir, clock())
+            .map_err(|error| RunFailure::Startup(format!("banlist: {error}")))?
+        {
+            elo::ban::LoadOutcome::Loaded(bans) => bans,
+            elo::ban::LoadOutcome::Missing => elo::ban::BanList::default(),
+            elo::ban::LoadOutcome::Corrupt => {
+                log(&elo::logging::Event::PeerCache(
+                    elo::logging::PeerCacheWarning::BanListReset,
+                ))
+                .map_err(RunFailure::StartupStdout)?;
+                elo::ban::BanList::default()
+            }
+        },
+        None => elo::ban::BanList::default(),
+    };
+    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman).with_bans(bans);
+    let local_services = if p2p_listener.is_some() {
         let mut services = if options
             .storage
             .as_ref()
@@ -786,30 +982,15 @@ async fn run_opened(
     } else {
         elo::net::ServiceFlags::NONE
     };
-    let p2p_listener = options
-        .listen
-        .map(|listen| {
-            assert_eq!(
-                peer_manager.inbound_slots_limit(),
-                listen.inbound_slots.get()
-            );
-            let listener = elo::net::listen_p2p(listen.bind)
-                .map_err(|error| RunFailure::Fatal(format!("p2p: {}: {error}", listen.bind)))?;
-            let address = listener
-                .local_addr()
-                .map_err(|error| RunFailure::Fatal(format!("p2p: {}: {error}", listen.bind)))?;
-            assert_ne!(address.port(), 0);
-            Ok(BoundP2pListener {
-                listener,
-                address,
-                inbound_slots: listen.inbound_slots,
-                max_connections: listen.max_connections,
-            })
-        })
-        .transpose()?;
+    if let Some(bound) = &p2p_listener {
+        assert_eq!(
+            peer_manager.inbound_slots_limit(),
+            bound.inbound_slots.get()
+        );
+    }
     let local_addresses: Vec<std::net::SocketAddr> = p2p_listener
         .as_ref()
-        .map(|bound| vec![bound.address])
+        .map(|bound| vec![bound.tcp.address])
         .unwrap_or_default();
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
@@ -817,50 +998,29 @@ async fn run_opened(
         stopping.begin(stopped, elo::logging::StopPhase::Startup);
         return Ok(stopped);
     }
-    let metrics_listener = options
-        .metrics
-        .map(|address| {
-            listen(address)
-                .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
-        })
-        .transpose()?;
-    let electrum_listener = options
-        .electrum
-        .map(|address| {
-            elo::electrum::listen(address)
-                .map_err(|error| RunFailure::Fatal(format!("electrum: {address}: {error}")))
-        })
-        .transpose()?;
-    let zmq_addresses = elo::zmq::Addresses {
-        rawblock: options.zmqpubrawblock,
-        hashblock: options.zmqpubhashblock,
-        rawtx: options.zmqpubrawtx,
-        hashtx: options.zmqpubhashtx,
-        sequence: options.zmqpubsequence,
-    };
-    let zmq_publisher = match elo::zmq::bind(zmq_addresses, clock)
-        .map_err(|error| RunFailure::Fatal(format!("zmq: {error}")))?
-    {
+    let metrics_listener = bound_listeners.metrics;
+    let electrum_listener = bound_listeners.electrum;
+    let zmq_publisher = match bound_listeners.zmq {
         Some((sender, publisher)) => {
             chain
                 .attach_zmq(sender)
                 .await
-                .map_err(|error| RunFailure::Fatal(format!("chain: {error}")))?;
+                .map_err(|error| RunFailure::Startup(format!("chain: {error}")))?;
             Some(publisher)
         }
         None => None,
     };
     let anchors_outcome = anchor_removal
         .commit_with_outcome()
-        .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?;
+        .map_err(|error| RunFailure::Startup(format!("anchors: {error}")))?;
     if anchors_outcome == elo::anchors::LoadOutcome::Corrupt {
         log(&elo::logging::Event::PeerCache(
             elo::logging::PeerCacheWarning::AnchorsReset,
         ))
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
     if let Some(warning) = bootstrap_warning {
-        log(&elo::logging::Event::Bootstrap(warning)).map_err(RunFailure::Stdout)?;
+        log(&elo::logging::Event::Bootstrap(warning)).map_err(RunFailure::StartupStdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
@@ -868,24 +1028,28 @@ async fn run_opened(
         std::rc::Rc::new(std::cell::Cell::new(false));
     let (submitter, submissions) = elo::submission::channel();
     let (peer_controller, peer_commands) = elo::peer_control::channel();
-    let rpc = match &options.rpc {
+    let rpc = match bound_listeners.rpc {
         None => None,
-        Some(rpc_options) => {
-            let (rpc_listener, address) = listen_rpc(rpc_options.address).map_err(|error| {
-                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.address))
-            })?;
+        Some(BoundRpcListener {
+            tcp:
+                BoundTcpListener {
+                    listener: rpc_listener,
+                    address,
+                },
+            options: rpc_options,
+        }) => {
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
             let server = elo::rpc::Server::start_with_handle_and_proxy(
                 chain.clone(),
                 rpc_options.auth.clone(),
-                started,
+                times.started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
             )
             .map_err(|error| {
-                RunFailure::Fatal(match rpc_options.auth.cookie() {
+                RunFailure::Startup(match rpc_options.auth.cookie() {
                     Some(cookie) => format!("rpc: {}: {error}", cookie.display()),
                     None => format!("rpc: {error}"),
                 })
@@ -908,13 +1072,16 @@ async fn run_opened(
             if let Some(storage) = &options.storage {
                 server = server.with_snapshot_dir(storage.datadir.clone());
             }
+            if let Some(handle) = &utreexo_bridge_handle {
+                server = server.with_utreexo_bridge(handle.clone());
+            }
             Some((server, rpc_listener, address, rpc_options))
         }
     };
     let listener = match metrics_listener {
         None => None,
-        Some((listener, address)) => {
-            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::Stdout)?;
+        Some(BoundTcpListener { listener, address }) => {
+            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::StartupStdout)?;
             Some(listener)
         }
     };
@@ -928,11 +1095,11 @@ async fn run_opened(
                 whitelist: &rpc_options.whitelist,
                 rest: rpc_options.rest,
             })
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
             if let Some(event) =
                 rpc_exposed_event(address, &rpc_options.allow_list, rpc_options.rest)
             {
-                log(&event).map_err(RunFailure::Stdout)?;
+                log(&event).map_err(RunFailure::StartupStdout)?;
             }
             Some((server, rpc_listener))
         }
@@ -940,19 +1107,19 @@ async fn run_opened(
     if let Some(publisher) = &zmq_publisher {
         let mut bound_addresses = Vec::new();
         for (topic, address) in publisher.addresses() {
-            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::StartupStdout)?;
             bound_addresses.push(address);
         }
         for event in zmq_exposed_events(bound_addresses) {
-            log(&event).map_err(RunFailure::Stdout)?;
+            log(&event).map_err(RunFailure::StartupStdout)?;
         }
     }
     let mut electrum_runner = match electrum_listener {
         None => None,
-        Some((listener, address)) => {
-            log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::Stdout)?;
+        Some(BoundTcpListener { listener, address }) => {
+            log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::StartupStdout)?;
             if let Some(event) = electrum_exposed_event(address) {
-                log(&event).map_err(RunFailure::Stdout)?;
+                log(&event).map_err(RunFailure::StartupStdout)?;
             }
             let server = elo::electrum::Server::new(chain.clone(), clock);
             Some(server.into_runner(listener))
@@ -960,13 +1127,16 @@ async fn run_opened(
     };
     if let Some(bound) = &p2p_listener {
         log(&elo::logging::Event::P2pListen {
-            address: bound.address,
+            address: bound.tcp.address,
             inbound_slots: bound.inbound_slots,
             max_connections: bound.max_connections,
         })
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
-    let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
+    let mut metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
+    if let Some(handle) = &utreexo_bridge_handle {
+        metrics = metrics.with_utreexo_bridge(handle.clone());
+    }
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -1002,6 +1172,70 @@ async fn run_opened(
             None => std::future::pending().await,
         }
     };
+    let utreexo_bridge_serve = async {
+        match &mut utreexo_bridge_runner {
+            Some(runner) => {
+                let mut throttle = elo::utreexo_bridge::UtreexoBridgeProgressThrottle::default();
+                let result = runner
+                    .run(|event| match event {
+                        elo::utreexo_bridge::UtreexoBridgeEvent::Progress {
+                            height,
+                            blocks_per_sec,
+                            grid_blocks,
+                            caught_up,
+                            rewound,
+                        } => {
+                            if throttle.should_emit(caught_up, rewound, tokio::time::Instant::now())
+                            {
+                                log(&elo::logging::Event::UtreexoBridge {
+                                    height,
+                                    blocks_per_sec,
+                                    grid_blocks,
+                                })
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        elo::utreexo_bridge::UtreexoBridgeEvent::Rebuild {
+                            height,
+                            undo_bound,
+                            reason,
+                        } => log(&elo::logging::Event::UtreexoRebuild {
+                            height,
+                            undo_bound,
+                            reason,
+                        }),
+                        elo::utreexo_bridge::UtreexoBridgeEvent::Checkpoint {
+                            height,
+                            hash,
+                            leaves,
+                            matched,
+                        } => log(&elo::logging::Event::UtreexoCheckpoint {
+                            height,
+                            hash,
+                            leaves,
+                            matched,
+                        }),
+                        elo::utreexo_bridge::UtreexoBridgeEvent::Stopped { height, reason } => {
+                            log(&elo::logging::Event::UtreexoStopped {
+                                height,
+                                reason: &reason,
+                            })
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(_) => {
+                        std::future::pending::<Result<std::convert::Infallible, std::io::Error>>()
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let snapshot = chain.snapshot();
     let mut node = elo::node::Node::new_with_handle(
         chain,
         peer_manager,
@@ -1014,14 +1248,25 @@ async fn run_opened(
         &rpc_stale_tip,
         network_dir,
     )
-    .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
+    .map_err(|_| RunFailure::Startup(String::from("chain already has an active peer manager")))?
     .with_submissions(submissions)
     .with_peer_commands(peer_commands)
     .with_local_services(local_services)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     if let Some(bound) = p2p_listener {
-        node = node.with_p2p_listener(bound.listener);
+        node = node.with_p2p_listener(bound.tcp.listener);
     }
+    if let Some(handle) = utreexo_bridge_handle {
+        node = node.with_utreexo_bridge(handle);
+    }
+    log(&elo::logging::Event::Ready {
+        headers: snapshot.tip().height(),
+        blocks: snapshot.block_count(),
+        hash: snapshot.best_block_hash(),
+        elapsed: times.open_started.elapsed(),
+        indexes,
+    })
+    .map_err(RunFailure::StartupStdout)?;
     let done = {
         let prune_serve = async {
             loop {
@@ -1037,8 +1282,10 @@ async fn run_opened(
             }
         };
         let zmq_and_prune_serve = async {
-            match either(zmq_serve, prune_serve).await {
-                Either::First(result) | Either::Second(result) => result,
+            match either(utreexo_bridge_serve, either(zmq_serve, prune_serve)).await {
+                Either::First(result)
+                | Either::Second(Either::First(result))
+                | Either::Second(Either::Second(result)) => result,
             }
         };
         let (rpc_server, rpc_listener) = rpc.unzip();
@@ -1151,6 +1398,21 @@ async fn run_opened(
             Ok(_) => RunFailure::index(error),
         });
     }
+    if let Some(runner) = &mut utreexo_bridge_runner
+        && let Err(error) = signals.during(stopping, runner.drain()).await
+    {
+        let bridge_error = RunFailure::utreexo_bridge(error);
+        outcome = Err(match outcome {
+            Err(reason)
+                if matches!(reason, RunFailure::Storage(_))
+                    || matches!(bridge_error, RunFailure::Storage(_)) =>
+            {
+                RunFailure::Storage(format!("{reason}, {bridge_error}"))
+            }
+            Err(reason) => RunFailure::Fatal(format!("{reason}, {bridge_error}")),
+            Ok(_) => bridge_error,
+        });
+    }
     match outcome {
         Ok(reason) => {
             let shutdown =
@@ -1235,6 +1497,7 @@ fn listen(
 ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
     let listener = elo::metrics::Metrics::listen(address)?;
     let address = listener.local_addr()?;
+    assert_ne!(address.port(), 0);
     Ok((listener, address))
 }
 
@@ -1243,6 +1506,7 @@ fn listen_rpc(
 ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
     let listener = elo::rpc::Server::listen(address)?;
     let address = listener.local_addr()?;
+    assert_ne!(address.port(), 0);
     Ok((listener, address))
 }
 
@@ -1634,6 +1898,89 @@ fn parse_switch(
     }
 }
 
+struct ListOptionSpec {
+    positive: &'static str,
+    negative: &'static str,
+    values_max: usize,
+    too_many: elo::config::SettingError,
+}
+
+fn parse_list_option<T>(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<ListOption<T>>,
+    spec: ListOptionSpec,
+    args: &[std::ffi::OsString],
+    index: &mut usize,
+    parse_value: impl FnOnce(&std::ffi::OsStr, &[T]) -> Result<T, ParseError>,
+) -> Result<ListOption<T>, ParseError> {
+    let start_index = *index;
+    assert!(start_index <= args.len());
+    let setting = spec
+        .positive
+        .strip_prefix("--")
+        .expect("positive list flag starts with --");
+    assert_eq!(spec.negative.strip_prefix("--no-"), Some(setting));
+    assert!(spec.values_max > 0);
+    if let Some(ListOption::Values(values)) = &previous {
+        assert!(values.len() <= spec.values_max);
+    }
+    let polarity = if name == spec.positive.as_bytes() {
+        FlagPolarity::Positive
+    } else {
+        assert_eq!(name, spec.negative.as_bytes());
+        FlagPolarity::Negative
+    };
+    let result = match polarity {
+        FlagPolarity::Positive => match previous {
+            None => take_value(spec.positive, inline, args, index)
+                .and_then(|value| parse_value(value, &[]))
+                .map(|parsed| ListOption::Values(non_empty_vec::NonEmptyVec::single(parsed))),
+            Some(ListOption::Values(mut values)) => {
+                match take_value(spec.positive, inline, args, index) {
+                    Err(error) => Err(error),
+                    Ok(value) => {
+                        if values.len() == spec.values_max {
+                            Err(ParseError::Setting(spec.too_many))
+                        } else {
+                            assert!(values.len() < spec.values_max);
+                            let previous_count = values.len();
+                            parse_value(value, values.as_slice()).map(|parsed| {
+                                values.push(parsed);
+                                assert_eq!(values.len(), previous_count + 1);
+                                assert!(values.len() <= spec.values_max);
+                                ListOption::Values(values)
+                            })
+                        }
+                    }
+                }
+            }
+            Some(ListOption::Cleared) => {
+                Err(ParseError::ConflictingFlags(spec.positive, spec.negative))
+            }
+        },
+        FlagPolarity::Negative => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue(spec.negative))
+            } else {
+                match previous {
+                    None => Ok(ListOption::Cleared),
+                    Some(ListOption::Cleared) => Err(ParseError::DuplicateFlag(spec.negative)),
+                    Some(ListOption::Values(_)) => {
+                        Err(ParseError::ConflictingFlags(spec.positive, spec.negative))
+                    }
+                }
+            }
+        }
+    };
+    assert!(*index >= start_index);
+    assert!(*index <= args.len());
+    if polarity == FlagPolarity::Negative || inline.is_some() {
+        assert_eq!(*index, start_index);
+    }
+    result
+}
+
 fn parse_path(
     setting: &'static str,
     value: &std::ffi::OsStr,
@@ -1897,6 +2244,19 @@ fn parse_max_connections(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsi
         .ok_or_else(invalid)
 }
 
+fn parse_utreexo_proofs_from(value: &std::ffi::OsStr) -> Result<u32, ParseError> {
+    let invalid = || {
+        ParseError::Setting(elo::config::SettingError::InvalidUtreexoProofsFrom(
+            value.to_string_lossy().into_owned(),
+        ))
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse::<u32>().map_err(|_| invalid())
+}
+
 fn parse_prune(value: &std::ffi::OsStr) -> Result<elo::chain::PruneMode, ParseError> {
     let invalid = || {
         ParseError::Setting(elo::config::SettingError::InvalidPrune(
@@ -1939,15 +2299,15 @@ fn parse_signet_challenge(
 
 fn parse_signet_seed_node(
     value: &std::ffi::OsStr,
-    seeds: &mut Vec<elo::net::SeedNode>,
-) -> Result<(), ParseError> {
+    existing: &[elo::net::SeedNode],
+) -> Result<elo::net::SeedNode, ParseError> {
     let text = value.to_string_lossy().into_owned();
     let Some(seed) = value.to_str().and_then(elo::config::signet_seed_node) else {
         return Err(ParseError::Setting(
             elo::config::SettingError::InvalidSeedNode(text),
         ));
     };
-    if seeds.contains(&seed) {
+    if existing.contains(&seed) {
         return Err(ParseError::Setting(
             elo::config::SettingError::DuplicatePeer {
                 setting: "signetseednode",
@@ -1955,8 +2315,7 @@ fn parse_signet_seed_node(
             },
         ));
     }
-    seeds.push(seed);
-    Ok(())
+    Ok(seed)
 }
 
 enum ConfOption {
@@ -1998,17 +2357,54 @@ enum SignetChallengeOption {
     Default,
 }
 
+mod non_empty_vec {
+    pub(super) struct NonEmptyVec<T>(Vec<T>);
+
+    impl<T> NonEmptyVec<T> {
+        pub(super) fn single(first: T) -> Self {
+            Self(vec![first])
+        }
+
+        pub(super) fn from_vec(values: Vec<T>) -> Option<Self> {
+            if values.is_empty() {
+                None
+            } else {
+                Some(Self(values))
+            }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            assert!(!self.0.is_empty());
+            self.0.len()
+        }
+
+        pub(super) fn as_slice(&self) -> &[T] {
+            assert!(!self.0.is_empty());
+            &self.0
+        }
+
+        pub(super) fn push(&mut self, value: T) {
+            assert!(!self.0.is_empty());
+            self.0.push(value);
+        }
+
+        pub(super) fn into_vec(self) -> Vec<T> {
+            assert!(!self.0.is_empty());
+            self.0
+        }
+    }
+}
+
 enum ListOption<T> {
-    Values(Vec<T>),
+    Values(non_empty_vec::NonEmptyVec<T>),
     Cleared,
 }
 
 impl<T> ListOption<T> {
     fn from_entries(entries: Vec<T>) -> Self {
-        if entries.is_empty() {
-            Self::Cleared
-        } else {
-            Self::Values(entries)
+        match non_empty_vec::NonEmptyVec::from_vec(entries) {
+            Some(values) => Self::Values(values),
+            None => Self::Cleared,
         }
     }
 }
@@ -2081,13 +2477,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut blockfilterindex = None;
     let mut txindex = None;
     let mut electrumindex = None;
+    let mut utreexobridge = None;
+    let mut utreexoproofsfrom: Option<u32> = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut prune: Option<elo::chain::PruneMode> = None;
     let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    let mut rpc_auth: Option<RpcAuthSetting> = None;
+    let mut rpc_auth: Option<ListOption<elo::rpc::RpcAuth>> = None;
     let mut rpc_allowip: Option<ListOption<elo::rpc::RpcAllowIp>> = None;
     let mut rpc_whitelist: Option<ListOption<elo::rpc::RpcWhitelistEntry>> = None;
     let mut rpc_whitelist_default = None;
@@ -2110,7 +2508,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
     let mut signet_challenge: Option<SignetChallengeOption> = None;
-    let mut signet_seed_nodes: Option<Vec<elo::net::SeedNode>> = None;
+    let mut signet_seed_nodes: Option<ListOption<elo::net::SeedNode>> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
     let mut index = 0;
@@ -2210,6 +2608,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             ["--electrumindex", "--no-electrumindex"],
                         )?);
                     }
+                    b"--utreexobridge" | b"--no-utreexobridge" => {
+                        utreexobridge = Some(parse_switch(
+                            name,
+                            inline,
+                            utreexobridge,
+                            ["--utreexobridge", "--no-utreexobridge"],
+                        )?);
+                    }
+                    b"--utreexoproofsfrom" => {
+                        if utreexoproofsfrom.is_some() {
+                            return Err(ParseError::DuplicateFlag("--utreexoproofsfrom"));
+                        }
+                        let value = take_value("--utreexoproofsfrom", inline, args, &mut index)?;
+                        utreexoproofsfrom = Some(parse_utreexo_proofs_from(value)?);
+                    }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
                             return Err(ParseError::DuplicateFlag("--nursery-bytes"));
@@ -2252,148 +2665,84 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
                         rpc_cookie = Some(parse_path("rpc-cookie", value)?);
                     }
-                    b"--rpc-auth" => {
-                        let mut users = match rpc_auth.take() {
-                            None => Vec::new(),
-                            Some(RpcAuthSetting::Users(users)) => users,
-                            Some(RpcAuthSetting::Disabled) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-auth",
-                                    "--no-rpc-auth",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-auth", inline, args, &mut index)?;
-                        if users.len() == elo::rpc::RPC_AUTH_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcAuth,
-                            ));
-                        }
-                        let user = value.to_str().and_then(elo::rpc::RpcAuth::parse).ok_or(
-                            ParseError::Setting(elo::config::SettingError::InvalidRpcAuth),
-                        )?;
-                        users.push(user);
-                        rpc_auth = Some(RpcAuthSetting::Users(users));
+                    b"--rpc-auth" | b"--no-rpc-auth" => {
+                        rpc_auth = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_auth.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-auth",
+                                negative: "--no-rpc-auth",
+                                values_max: elo::rpc::RPC_AUTH_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcAuth,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                value.to_str().and_then(elo::rpc::RpcAuth::parse).ok_or(
+                                    ParseError::Setting(elo::config::SettingError::InvalidRpcAuth),
+                                )
+                            },
+                        )?);
                     }
-                    b"--no-rpc-auth" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-auth"));
-                        }
-                        match rpc_auth {
-                            Some(RpcAuthSetting::Disabled) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-auth"));
-                            }
-                            Some(RpcAuthSetting::Users(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-auth",
-                                    "--no-rpc-auth",
-                                ));
-                            }
-                            None => {
-                                rpc_auth = Some(RpcAuthSetting::Disabled);
-                            }
-                        }
+                    b"--rpc-allowip" | b"--no-rpc-allowip" => {
+                        rpc_allowip = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_allowip.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-allowip",
+                                negative: "--no-rpc-allowip",
+                                values_max: elo::rpc::RPC_ALLOWIP_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcAllowIp,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                value
+                                    .to_str()
+                                    .and_then(elo::rpc::RpcAllowIp::parse)
+                                    .ok_or_else(|| {
+                                        ParseError::Setting(
+                                            elo::config::SettingError::InvalidRpcAllowIp(
+                                                value.to_string_lossy().into_owned(),
+                                            ),
+                                        )
+                                    })
+                            },
+                        )?);
                     }
-                    b"--rpc-allowip" => {
-                        let mut subnets = match rpc_allowip.take() {
-                            None => Vec::new(),
-                            Some(ListOption::Values(subnets)) => subnets,
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-allowip",
-                                    "--no-rpc-allowip",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-allowip", inline, args, &mut index)?;
-                        if subnets.len() == elo::rpc::RPC_ALLOWIP_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcAllowIp,
-                            ));
-                        }
-                        let subnet = value
-                            .to_str()
-                            .and_then(elo::rpc::RpcAllowIp::parse)
-                            .ok_or_else(|| {
-                                ParseError::Setting(elo::config::SettingError::InvalidRpcAllowIp(
-                                    value.to_string_lossy().into_owned(),
-                                ))
-                            })?;
-                        subnets.push(subnet);
-                        assert!(!subnets.is_empty());
-                        rpc_allowip = Some(ListOption::Values(subnets));
-                    }
-                    b"--no-rpc-allowip" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-allowip"));
-                        }
-                        match rpc_allowip {
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-allowip"));
-                            }
-                            Some(ListOption::Values(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-allowip",
-                                    "--no-rpc-allowip",
-                                ));
-                            }
-                            None => {
-                                rpc_allowip = Some(ListOption::Cleared);
-                            }
-                        }
-                    }
-                    b"--rpc-whitelist" => {
-                        let mut entries = match rpc_whitelist.take() {
-                            None => Vec::new(),
-                            Some(ListOption::Values(entries)) => entries,
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-whitelist",
-                                    "--no-rpc-whitelist",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-whitelist", inline, args, &mut index)?;
-                        if entries.len() == elo::rpc::RPC_WHITELIST_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcWhitelist,
-                            ));
-                        }
-                        let text = value.to_str().ok_or(ParseError::Setting(
-                            elo::config::SettingError::InvalidRpcWhitelist,
-                        ))?;
-                        let entry = elo::rpc::RpcWhitelistEntry::parse(text).map_err(|err| {
-                            ParseError::Setting(match err {
-                                elo::rpc::RpcWhitelistParseError::Format => {
-                                    elo::config::SettingError::InvalidRpcWhitelist
-                                }
-                                elo::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
-                                    elo::config::SettingError::UnknownRpcWhitelistMethod(method)
-                                }
-                            })
-                        })?;
-                        entries.push(entry);
-                        assert!(!entries.is_empty());
-                        rpc_whitelist = Some(ListOption::Values(entries));
-                    }
-                    b"--no-rpc-whitelist" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-whitelist"));
-                        }
-                        match rpc_whitelist {
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-whitelist"));
-                            }
-                            Some(ListOption::Values(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-whitelist",
-                                    "--no-rpc-whitelist",
-                                ));
-                            }
-                            None => {
-                                rpc_whitelist = Some(ListOption::Cleared);
-                            }
-                        }
+                    b"--rpc-whitelist" | b"--no-rpc-whitelist" => {
+                        rpc_whitelist = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_whitelist.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-whitelist",
+                                negative: "--no-rpc-whitelist",
+                                values_max: elo::rpc::RPC_WHITELIST_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcWhitelist,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                let text = value.to_str().ok_or(ParseError::Setting(
+                                    elo::config::SettingError::InvalidRpcWhitelist,
+                                ))?;
+                                elo::rpc::RpcWhitelistEntry::parse(text).map_err(|err| {
+                                    ParseError::Setting(match err {
+                                        elo::rpc::RpcWhitelistParseError::Format => {
+                                            elo::config::SettingError::InvalidRpcWhitelist
+                                        }
+                                        elo::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
+                                            elo::config::SettingError::UnknownRpcWhitelistMethod(
+                                                method,
+                                            )
+                                        }
+                                    })
+                                })
+                            },
+                        )?);
                     }
                     b"--rpc-whitelist-default" | b"--no-rpc-whitelist-default" => {
                         rpc_whitelist_default = Some(parse_switch(
@@ -2676,41 +3025,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
-                    b"--signetseednode" => {
-                        if signet_seed_nodes.as_ref().is_some_and(Vec::is_empty) {
-                            return Err(ParseError::ConflictingFlags(
-                                "--signetseednode",
-                                "--no-signetseednode",
-                            ));
-                        }
-                        let value = take_value("--signetseednode", inline, args, &mut index)?;
-                        let seeds = signet_seed_nodes.get_or_insert_default();
-                        if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManySeedNodes,
-                            ));
-                        }
-                        parse_signet_seed_node(value, seeds)?;
-                        assert!(!seeds.is_empty());
-                    }
-                    b"--no-signetseednode" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-signetseednode"));
-                        }
-                        match signet_seed_nodes.as_deref() {
-                            Some([]) => {
-                                return Err(ParseError::DuplicateFlag("--no-signetseednode"));
-                            }
-                            Some([_, ..]) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--signetseednode",
-                                    "--no-signetseednode",
-                                ));
-                            }
-                            None => {
-                                signet_seed_nodes = Some(Vec::new());
-                            }
-                        }
+                    b"--signetseednode" | b"--no-signetseednode" => {
+                        signet_seed_nodes = Some(parse_list_option(
+                            name,
+                            inline,
+                            signet_seed_nodes.take(),
+                            ListOptionSpec {
+                                positive: "--signetseednode",
+                                negative: "--no-signetseednode",
+                                values_max: elo::seeds::SIGNET_SEED_NODES_MAX,
+                                too_many: elo::config::SettingError::TooManySeedNodes,
+                            },
+                            args,
+                            &mut index,
+                            parse_signet_seed_node,
+                        )?);
                     }
                     _ => {
                         return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
@@ -2766,11 +3095,20 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut electrumindex = electrumindex.map(|enabled| (enabled, OptionSource::Cli));
+    let utreexobridge_cli_disabled = utreexobridge == Some(false);
+    let mut utreexobridge = utreexobridge.map(|enabled| (enabled, OptionSource::Cli));
+    let mut utreexoproofsfrom = utreexoproofsfrom.map(|height| (height, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut prune = prune.map(|mode| (mode, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
-    let mut rpc_auth = rpc_auth.map(|users| (users, OptionSource::Cli));
+    let mut rpc_auth = rpc_auth.map(|option| {
+        let setting = match option {
+            ListOption::Values(users) => RpcAuthSetting::Users(users.into_vec()),
+            ListOption::Cleared => RpcAuthSetting::Disabled,
+        };
+        (setting, OptionSource::Cli)
+    });
     let mut rpc_allowip = rpc_allowip.map(|subnets| (subnets, OptionSource::Cli));
     let mut rpc_whitelist = rpc_whitelist.map(|entries| (entries, OptionSource::Cli));
     let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
@@ -2795,7 +3133,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 Some((SignetChallengeOption::Default, _)) => section.seed_nodes_for(None),
                 None => section.signet_seed_nodes.clone(),
             }
-            .map(|entry| (entry.value, source(entry.line)))
+            .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
         });
         signet_challenge = signet_challenge.or_else(|| {
             section.signet.map(|entry| {
@@ -2823,6 +3161,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         electrumindex = electrumindex.or_else(|| {
             section
                 .electrumindex
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        utreexobridge = utreexobridge.or_else(|| {
+            section
+                .utreexobridge
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        utreexoproofsfrom = utreexoproofsfrom.or_else(|| {
+            section
+                .utreexoproofsfrom
                 .map(|entry| (entry.value, source(entry.line)))
         });
         nursery_bytes = nursery_bytes.or_else(|| {
@@ -2913,9 +3261,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
         }
-        if let Some((seeds, source)) = signet_seed_nodes {
-            let setting = match (source.style(), seeds.is_empty()) {
-                (elo::config::ErrorStyle::Cli, true) => "no-signetseednode",
+        if let Some((option, source)) = signet_seed_nodes {
+            let setting = match (source.style(), option) {
+                (elo::config::ErrorStyle::Cli, ListOption::Cleared) => "no-signetseednode",
                 _ => "signetseednode",
             };
             return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
@@ -2929,6 +3277,22 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
+    let utreexobridge = utreexobridge.and_then(|(enabled, source)| enabled.then_some(source));
+    let utreexoproofsfrom = match (utreexobridge, utreexoproofsfrom) {
+        (Some(_), Some((height, _))) => Some(height),
+        (Some(_), None) => Some(0),
+        (None, Some((_, source))) => {
+            let suppressed =
+                utreexobridge_cli_disabled && matches!(source, OptionSource::Config(..));
+            if !suppressed {
+                return Err(source.setting_error(
+                    elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom"),
+                ));
+            }
+            None
+        }
+        (None, None) => None,
+    };
     let storage = if let Some((datadir, source)) = datadir {
         let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
         if prune_mode.is_enabled() {
@@ -2939,6 +3303,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             if let Some(electrum_source) = electrumindex {
                 return Err(electrum_source.setting_error(
                     elo::config::SettingError::IncompatibleWithPrune("electrumindex"),
+                ));
+            }
+            if let Some(bridge_source) = utreexobridge {
+                return Err(bridge_source.setting_error(
+                    elo::config::SettingError::IncompatibleWithPrune("utreexobridge"),
                 ));
             }
         }
@@ -2954,6 +3323,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 blockfilterindex: blockfilterindex.is_some(),
                 txindex: txindex.is_some(),
                 electrumindex: electrumindex.is_some(),
+                utreexobridge: utreexoproofsfrom
+                    .map(|proofs_from| UtreexoBridgeOptions { proofs_from }),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
                 prune: prune_mode,
@@ -2974,6 +3345,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         if let Some(source) = electrumindex {
             return Err(
                 source.setting_error(elo::config::SettingError::RequiresDatadir("electrumindex"))
+            );
+        }
+        if let Some(source) = utreexobridge {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresDatadir("utreexobridge"))
             );
         }
         if let Some((_, source)) = nursery_bytes {
@@ -3020,6 +3396,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             let allow_list = match rpc_allowip {
                 Some((ListOption::Values(subnets), _)) => {
+                    let subnets = subnets.into_vec();
                     assert!(!subnets.is_empty());
                     assert!(subnets.len() <= elo::rpc::RPC_ALLOWIP_MAX);
                     elo::rpc::RpcAllowList::new(subnets)
@@ -3028,6 +3405,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             let whitelist_entries = match rpc_whitelist {
                 Some((ListOption::Values(entries), source)) => {
+                    let entries = entries.into_vec();
                     assert!(!entries.is_empty());
                     assert!(entries.len() <= elo::rpc::RPC_WHITELIST_MAX);
                     if let Some(entry) = entries.iter().find(|entry| !auth.has_user(entry.user())) {
@@ -3131,13 +3509,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
     let signet_seed_nodes = match signet_seed_nodes {
-        Some((seeds, source)) => {
+        Some((ListOption::Values(seeds), source)) => {
+            let seeds = seeds.into_vec();
+            assert!(!seeds.is_empty());
+            assert!(seeds.len() <= elo::seeds::SIGNET_SEED_NODES_MAX);
             if peers.is_automatic() {
                 validate_seed_proxy_compatibility(&seeds, proxy_config, source, onlynet_source)?;
             }
             seeds
         }
-        None => Vec::new(),
+        Some((ListOption::Cleared, _)) | None => Vec::new(),
     };
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.setting_error(elo::config::SettingError::NoReachableNetwork));
@@ -3667,6 +4048,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -3723,6 +4105,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -3791,7 +4174,7 @@ mod tests {
         assert_eq!(
             super::ParseError::Setting(elo::config::SettingError::StandaloneRequiresRpc)
                 .to_string(),
-            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), '--listen'/'--bind', or '--peer'/'--connect' to dial a peer"
         );
         assert_eq!(
             parse_options(&["--datadir", "/tmp/elo-regtest", "--rpc", "0", "regtest"])
@@ -4231,6 +4614,7 @@ mod tests {
                 blockfilterindex: true,
                 txindex: false,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5052,6 +5436,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: true,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5073,6 +5458,7 @@ mod tests {
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5853,6 +6239,7 @@ no-asmap = false
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5966,6 +6353,7 @@ no-asmap = true
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6386,6 +6774,7 @@ no-asmap = true
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6472,6 +6861,7 @@ no-asmap = true
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -9210,5 +9600,330 @@ no-rpc-auth = true
         })
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn utreexobridge_cli_flags_and_dependencies_are_enforced() {
+        let ok = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-utreexo-test",
+            "--utreexobridge",
+        ])
+        .unwrap();
+        let ok_storage = ok.storage.as_ref().unwrap();
+        assert_eq!(
+            ok_storage.utreexobridge,
+            Some(super::UtreexoBridgeOptions { proofs_from: 0 })
+        );
+
+        let default_off =
+            parse_options(&["mainnet", "--datadir", "/tmp/elo-utreexo-test"]).unwrap();
+        assert_eq!(default_off.storage.as_ref().unwrap().utreexobridge, None);
+
+        let disabled = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-utreexo-test",
+            "--no-utreexobridge",
+        ])
+        .unwrap();
+        assert_eq!(disabled.storage.as_ref().unwrap().utreexobridge, None);
+
+        let prune_zero = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-utreexo-test",
+            "--utreexobridge",
+            "--prune",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(
+            prune_zero.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions { proofs_from: 0 })
+        );
+
+        let with_from = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-utreexo-test",
+            "--utreexobridge",
+            "--utreexoproofsfrom",
+            "850000",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_from.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 850_000
+            })
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexoproofsfrom",
+                "100",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--utreexoproofsfrom",
+                "-1",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidUtreexoProofsFrom("-1".to_owned())
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--utreexoproofsfrom",
+                "4294967296",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidUtreexoProofsFrom("4294967296".to_owned())
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--no-utreexobridge",
+            ]),
+            Err(super::ParseError::ConflictingFlags(
+                "--utreexobridge",
+                "--no-utreexobridge"
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["mainnet", "--utreexobridge"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresDatadir("utreexobridge")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--prune",
+                "1",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("utreexobridge")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--prune",
+                "550",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("utreexobridge")
+            ))
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-utreexobridge-toml-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("elo.toml");
+        std::fs::write(
+            &conf,
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\nutreexoproofsfrom = 42000\n",
+        )
+        .unwrap();
+        let conf_str = conf.to_str().unwrap();
+        let from_conf = parse_options(&["mainnet", "--conf", conf_str]).unwrap();
+        assert_eq!(
+            from_conf.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 42_000
+            })
+        );
+        let cli_override =
+            parse_options(&["mainnet", "--conf", conf_str, "--utreexoproofsfrom=90000"]).unwrap();
+        assert_eq!(
+            cli_override.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 90_000
+            })
+        );
+        let cli_off =
+            parse_options(&["mainnet", "--conf", conf_str, "--no-utreexobridge"]).unwrap();
+        assert_eq!(cli_off.storage.as_ref().unwrap().utreexobridge, None);
+
+        std::fs::write(
+            &conf,
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\nutreexoproofsfrom = 42000\n[regtest]\nutreexobridge = false\n",
+        )
+        .unwrap();
+        let section_off =
+            parse_options(&["regtest", "--rpc", "127.0.0.1:0", "--conf", conf_str]).unwrap();
+        assert_eq!(section_off.storage.as_ref().unwrap().utreexobridge, None);
+
+        std::fs::write(
+            &conf,
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\n[regtest]\nutreexobridge = false\nutreexoproofsfrom = 10\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_result(&["regtest", "--rpc", "127.0.0.1:0", "--conf", conf_str]),
+            Err(super::ParseError::Config(error))
+                if error.kind
+                    == elo::config::ConfigErrorKind::Setting(
+                        elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom")
+                    )
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negatable_list_flags_preserve_error_ordering() {
+        let alice = rpc_auth_entry("alice");
+        let seed_values: Vec<String> = (1..=elo::seeds::SIGNET_SEED_NODES_MAX)
+            .map(|n| format!("45.79.52.{n}"))
+            .collect();
+        let allowip_values = vec![String::from("10.0.0.0/24"); elo::rpc::RPC_ALLOWIP_MAX];
+        let whitelist_values =
+            vec![String::from("alice:getblockcount"); elo::rpc::RPC_WHITELIST_MAX];
+        let auth_values = vec![alice; elo::rpc::RPC_AUTH_MAX];
+
+        let cases = [
+            (
+                "--rpc-auth",
+                "--no-rpc-auth",
+                auth_values,
+                "invalid",
+                elo::config::SettingError::TooManyRpcAuth,
+                "mainnet",
+            ),
+            (
+                "--rpc-allowip",
+                "--no-rpc-allowip",
+                allowip_values,
+                "not-an-ip",
+                elo::config::SettingError::TooManyRpcAllowIp,
+                "mainnet",
+            ),
+            (
+                "--rpc-whitelist",
+                "--no-rpc-whitelist",
+                whitelist_values,
+                "alice:notamethod",
+                elo::config::SettingError::TooManyRpcWhitelist,
+                "mainnet",
+            ),
+            (
+                "--signetseednode",
+                "--no-signetseednode",
+                seed_values,
+                "not a seed!",
+                elo::config::SettingError::TooManySeedNodes,
+                "signet",
+            ),
+        ];
+
+        for (positive, negative, valid_values, invalid_value, too_many, network) in cases {
+            assert_eq!(
+                parse_result(&[negative, positive]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            assert_eq!(
+                parse_result(&[negative, positive, network]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            assert_eq!(
+                parse_result(&[positive, valid_values[0].as_str(), negative, network]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            for inline in ["=true", "="] {
+                let arg = format!("{negative}{inline}");
+                assert_eq!(
+                    parse_result(&[&arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+                assert_eq!(
+                    parse_result(&[positive, valid_values[0].as_str(), &arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+                assert_eq!(
+                    parse_result(&[negative, &arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+            }
+            assert_eq!(
+                parse_result(&[negative, negative, network]),
+                Err(super::ParseError::DuplicateFlag(negative))
+            );
+
+            let mut args: Vec<&str> = Vec::with_capacity(valid_values.len() * 2 + 3);
+            for value in &valid_values {
+                args.push(positive);
+                args.push(value.as_str());
+            }
+            args.push(positive);
+            assert_eq!(
+                parse_result(&args),
+                Err(super::ParseError::MissingValue(positive))
+            );
+            args.push(invalid_value);
+            args.push(network);
+            assert_eq!(
+                parse_result(&args),
+                Err(super::ParseError::Setting(too_many))
+            );
+        }
+    }
+
+    #[test]
+    fn run_failure_utxo_flush_classification_skips_startup_errors() {
+        let broken_pipe = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(!super::RunFailure::Startup(String::from("rpc: denied")).needs_utxo_flush());
+        assert!(!super::RunFailure::StartupStdout(broken_pipe()).needs_utxo_flush());
+        assert!(!super::RunFailure::Storage(String::from("storage: io")).needs_utxo_flush());
+        assert!(
+            !super::RunFailure::Shutdown(elo::node::ShutdownError::Stdout(broken_pipe()))
+                .needs_utxo_flush()
+        );
+        assert!(super::RunFailure::Fatal(String::from("node: fatal")).needs_utxo_flush());
+        assert!(super::RunFailure::Stdout(broken_pipe()).needs_utxo_flush());
+        assert_eq!(
+            super::RunFailure::StartupStdout(broken_pipe()).to_string(),
+            super::RunFailure::Stdout(broken_pipe()).to_string()
+        );
     }
 }

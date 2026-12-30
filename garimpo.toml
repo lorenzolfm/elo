@@ -183,6 +183,20 @@ idle_eligible = true
 stop_on_crash = true
 
 [[fuzz_targets]]
+name = "swiftsync_check"
+image = "ghcr.io/lorenzolfm/elo-fuzz:main"
+binary = "/targets/swiftsync_check"
+nix_flake_attr = "elo-fuzz-image"
+seed_corpus_dir = "/corpus/swiftsync_check"
+max_len = 4096
+timeout_seconds = 30
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
 name = "utreexo"
 image = "ghcr.io/lorenzolfm/elo-fuzz:main"
 binary = "/targets/utreexo"

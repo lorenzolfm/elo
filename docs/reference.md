@@ -1,6 +1,6 @@
 # elo Reference
 
-Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, and reproducibility reference for [elo](../README.md).
+Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, sync benchmarking, and reproducibility reference for [elo](../README.md).
 
 ## Protocol
 
@@ -131,13 +131,47 @@ elo accepts incoming connections, rejects banned, discouraged, or duplicate addr
 an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
 unless `--v1` is set, with unpruned persistent storage (`--datadir` without `--prune`) also
 advertises `NODE_NETWORK` and `NODE_WITNESS`, and with `--blockfilterindex` also advertises
-`NODE_COMPACT_FILTERS`. Inbound peers appear with `role="inbound"` in metrics
-and `role=inbound` in logs.
+`NODE_COMPACT_FILTERS`. With `--utreexobridge` and `--listen`, elo advertises `NODE_UTREEXO`
+(`1 << 12`) once the Utreexo bridge forest has caught up to a chain tip that meets the network's
+minimum work, and also advertises `NODE_UTREEXO_ARCHIVE` (`1 << 13`) when proofs are stored from
+genesis (`--utreexoproofsfrom` 0 or 1); neither Utreexo service bit is advertised while catching
+up, when `--utreexobridge` is off, or when not listening. Inbound peers appear with
+`role="inbound"` in metrics and `role=inbound` in logs.
+
+With `--utreexobridge` and `--listen`, elo answers `getuproof` requests from inbound peers over v1
+and BIP324 v2 on a bounded read pool (at most 4 concurrent disk reads, 16 requests in flight per
+peer, 16 MiB queued per peer, and 64 MiB queued globally). Each `getuproof` honours the request
+mask (`0x01` targets, `0x02` all proof hashes, `0x04` all leaf data) and both bitmaps
+(`proof_bitmap`, `leaf_bitmap`; an empty bitmap with the corresponding mask bit set requests the
+full list). elo replies with `uproof` when the encoded reply fits within the peer's transport
+payload limit (4,000,000 bytes on v1, 16,777,214 bytes on BIP324 v2), and replies immediately with
+`notfound` (`MSG_UTREEXO_BLOCK`) without dropping the peer when the block is unknown, above the
+bridge forest tip, below `--utreexoproofsfrom`, too large for the transport, when the bridge is
+unavailable, or when the peer's in-flight request bound is full. Malformed or oversized `getuproof`
+requests disconnect and discourage the peer under the standard misbehavior rules. While the bridge
+is running, elo announces each newly connected block to inbound peers (`headers` for a 1-8 block
+extension when the peer sent `sendheaders`, otherwise `inv`) only after the bridge commits that
+block's proof.
+
+For BIP152 compact blocks, elo sends low-bandwidth `sendcmpct` version 2 after an outbound
+handshake and tracks whether a peer negotiates `sendcmpct` version 2 in low-bandwidth or
+high-bandwidth mode.
+When a peer requests a stored block with `getdata` (`MSG_CMPCT_BLOCK`), elo serves an on-demand
+`cmpctblock` reply (or `notfound` if the block is unavailable). When a peer requests missing
+transactions with `getblocktxn`, elo replies with `blocktxn`; malformed `getblocktxn` payloads or
+invalid differential transaction indices disconnect the peer and discourage its IP.
+
+When listening with `--blockfilterindex` enabled (`NODE_COMPACT_FILTERS`), elo serves BIP157 basic
+block filters in response to `getcfilters`, `getcfheaders`, and `getcfcheckpt` (and ignores those
+messages when `NODE_COMPACT_FILTERS` is not advertised). A `getcfilters` request may ask for at
+most `1,000` filters, `getcfheaders` may ask for at most `2,000` filter headers, and `getcfcheckpt`
+returns checkpoints every `1,000` blocks. Malformed filter requests, ranges where `start_height`
+exceeds the stop height, or ranges over those bounds disconnect the peer and discourage its IP.
 
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -218,11 +252,11 @@ inbound slots (`1..=135`, default `135`); both require `--listen` or `--bind`. I
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
-`--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
+`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
-`--no-blockfilterindex`, `--no-txindex`, and `--no-electrumindex` disable those indexes when enabled in
-configuration. `--script-threads <count>` sets the script verification thread count,
+`--no-blockfilterindex`, `--no-txindex`, `--no-electrumindex`, and `--no-utreexobridge` disable those features when enabled in
+configuration. With `--utreexobridge`, elo runs a background Utreexo bridge consumer that maintains a live Utreexo Merkle forest in its own `<datadir>/<network>/utreexo_grid` file and stores per-block inclusion proofs in checksummed, height-ordered flat segments (`<datadir>/<network>/uproofs/` indexed by `<datadir>/<network>/uproof_meta`) synchronized atomically with the forest tip, catches up from stored blocks and undo records in checkpointed batches without holding back block validation, follows reorganizations through its bounded 288-block undo history (dropping proofs of disconnected blocks, or rebuilding from genesis if a reorganization goes deeper), waits for blocks from genesis under AssumeUTXO instead of starting from a snapshot, and verifies the known signet checkpoint at block 331,881 (stopping only the bridge consumer on mismatch while keeping the node running). `--utreexoproofsfrom <height>` (default `0`, requires `--utreexobridge`) keeps proofs only from `<height>` onward (`0` and `1` both store from block 1); lowering `<height>` later on an existing bridge is refused with an error instead of serving gaps and requires rebuilding `utreexo_grid`, `uproof_meta`, and `uproofs/`. With `--utreexobridge` off, elo creates no `utreexo_grid`, `uproof_meta`, or `uproofs/` files and does no extra work. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
 disables ASMap, or restores the embedded ASMap (`no-asmap = false` in `elo.toml`).
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
@@ -267,9 +301,9 @@ seed addresses.
 Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
 no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
-warning. Only JSON-RPC can give a standalone elo blocks or peers, so it requires
-`--rpc` or `rpc` in `elo.toml` (with a datadir, an RPC cookie path, or an RPC
-user). Without it, elo exits with code 2. For example:
+warning. A standalone elo receives blocks or peers via JSON-RPC or inbound P2P, so it requires
+`--rpc` (with a datadir, an RPC cookie path, or an RPC user) or `--listen`/`--bind` (or `rpc`,
+`listen`, or `bind` in `elo.toml`). Without one of those, elo exits with code 2. For example:
 
 ```sh
 elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest
@@ -344,8 +378,8 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 45 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
+Supported TOML keys match the 47 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
@@ -362,7 +396,7 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
+for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
 `tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-electrum = true` in a section
@@ -410,7 +444,7 @@ so a global list can contain a duplicate on one network and be valid on another.
 The active network's list replaces the global list. CLI `--peer` or `--connect`
 replaces the entire configured list and selects the corresponding mode.
 `peer = []` clears inherited targets and restores automatic discovery, or
-standalone mode on regtest (which requires `rpc`).
+standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).
 `connect` requires at least one target and disables automatic discovery.
 
 `signetchallenge` takes a hex string, and `signetseednode` takes an array of
@@ -468,7 +502,7 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat`, `mempool.dat` or `fee_estimates.dat` at a start or its write at a stop hits an I/O fault, or the
+of `addrman.dat`, `banlist.json`, `mempool.dat` or `fee_estimates.dat` at a start or its write at a stop hits an I/O fault, or the
 read or delete of `anchors.dat` at a start or its write at a stop fails. elo
 also exits with 1 when the peer that you name is on a different network
 (wrong magic), has a protocol version that is too old, or does not serve
@@ -493,7 +527,7 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat`, `fee_estimates.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. With `--electrumindex`, also `electrum`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat`, `fee_estimates.dat`, enabled indexes, configured listeners, and the RPC cookie are active after `elapsed_ms` milliseconds. Configured listeners are pre-bound before storage opens, queue incoming connections in the kernel during storage open, and accept requests once `ready` prints. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. With `--electrumindex`, also `electrum`. These are the stored index heights (0 for a fresh index). Background index catch-up runs after `ready` |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
 | `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |
@@ -504,6 +538,7 @@ level=info event=stop signal=SIGTERM
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `reorg` | `warn` | `peer` `fork_height` `old_height` `new_height` `disconnected` `old_hash` `new_hash`: elo left its header chain above `fork_height` for a branch with more work (no `peer` for a block from RPC). `disconnected` is the number of blocks that left the UTXO set, and is 0 when only headers changed. One line for each reorg, before the `tip` and `block` lines of the new branch |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a block passed all checks and connected to the UTXO set (no `peer` for a block from RPC), at most one line each 5 s while behind the header tip and every block at the tip |
+| `initial_sync` | `info` | `blocks` `elapsed_ms` `prefetches` `prefetch_ms` `block_connects` `block_connect_ms` `script_waits` `script_wait_ms` `flushes` `flush_ms` `compactions` `compaction_ms` `checkpoints` `checkpoint_ms` `forest_lookups` `forest_grid_reads` `false_positives`: emitted once when initial block sync first reaches the header tip, summarizing connected blocks, elapsed milliseconds, and the UTXO storage operation totals |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
@@ -515,12 +550,17 @@ level=info event=stop signal=SIGTERM
 | `zmq_exposed` | `warn` | `address` `reason`: ZMQ is bound to a non-loopback address with unauthenticated cleartext ZMTP |
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
+| `zmq_dropped` | `warn` | `topic` `reason` `dropped`: ZMQ dropped `dropped` notifications for active subscribers on `topic` because the internal channel (`channel`) or a subscriber queue (`queue`) was full, at most one line each 5 s per `topic` and `reason` |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
+| `utreexo_bridge` | `info` | `height` `blocks_per_sec` `grid_blocks`: Utreexo bridge consumer progress (forest tip `height`, processing rate in `blocks_per_sec`, and allocated `grid_blocks` in `utreexo_grid`), at most one line each 5 s during catch-up and immediately on catch-up or rewind |
+| `utreexo_rebuild` | `warn` | `height` `undo_bound` `reason`: Utreexo bridge consumer truncated `utreexo_grid` and started rebuilding from genesis because a reorganization exceeded the `undo_bound` (288-block) undo history |
+| `utreexo_checkpoint` | `info` | `result` `height` `hash` `leaves`: Utreexo bridge known checkpoint check at `height` (`result` is `match` or `mismatch`, with block `hash` and cumulative `leaves`) |
+| `utreexo_stopped` | `error` | `height` `reason`: Utreexo bridge consumer stopped at `height` (for example after a checkpoint mismatch) while the node keeps running |
 | `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
@@ -529,9 +569,9 @@ level=info event=stop signal=SIGTERM
 | `fee_estimates_reload` | `info` | `best_height` `gap`: summary of fee estimation history reloaded from `fee_estimates.dat` at startup (`best_height` is the saved tip height and `gap` is the number of blocks decayed to the connected tip) |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset an unusable `addrman.dat`, `anchors.dat`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat` and `anchors.dat`, the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`, and either the specific decode failure, `stale`, or `rollback` for `fee_estimates.dat`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write or an interactive `banlist.json` write failed (`action=save`) or elo reset an unusable `addrman.dat`, `anchors.dat`, `banlist.json`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat`, `anchors.dat` and `banlist.json`, the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`, and either the specific decode failure, `stale`, or `rollback` for `fee_estimates.dat`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `banlist.json`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -567,9 +607,23 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
-| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
-| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
-| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
+| `elo_utxo_prefetches_total` | counter | The block-batch prefetches executed against the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_prefetch_seconds_total` | counter | The total seconds spent prefetching block batches from the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_block_connects_total` | counter | The block connects executed against the UTXO set, excluding prefetch and script waits |
+| `elo_utxo_block_connect_seconds_total` | counter | The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits |
+| `elo_utxo_script_waits_total` | counter | The waits for block script verification batches to finish |
+| `elo_utxo_script_wait_seconds_total` | counter | The total seconds spent waiting for block script verification batches to finish |
+| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest (0 without `--datadir`) |
+| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes (0 without `--datadir`) |
+| `elo_utxo_flush_seconds_total` | counter | The total seconds spent writing UTXO nursery flushes to the Coin Forest (0 without `--datadir`) |
+| `elo_utxo_compactions_total` | counter | The UTXO Coin Forest compaction steps completed (0 without `--datadir`) |
+| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions (0 without `--datadir`) |
+| `elo_utxo_compaction_seconds_total` | counter | The total seconds spent compacting the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_checkpoints_total` | counter | The UTXO storage checkpoints committed to disk (0 without `--datadir`) |
+| `elo_utxo_checkpoint_seconds_total` | counter | The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync (0 without `--datadir`) |
+| `elo_utxo_forest_lookups_total` | counter | The coins looked up in the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_forest_grid_reads_total` | counter | The UTXO grid blocks read for Coin Forest coin lookups (0 without `--datadir`) |
+| `elo_utxo_forest_filter_false_positives_total` | counter | The Coin Forest table lookups that a filter let through but the table did not hold (0 without `--datadir`) |
 | `elo_mempool_transactions` | gauge | The unconfirmed transactions in the mempool |
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
@@ -581,6 +635,17 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, `txid`, or `electrum`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
+| `elo_utreexo_bridge_enabled` | gauge | Whether the Utreexo bridge consumer is enabled (1) or disabled (0) |
+| `elo_utreexo_bridge_height` | gauge | The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis |
+| `elo_utreexo_bridge_blocks_per_second` | gauge | The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle |
+| `elo_utreexo_bridge_grid_blocks` | gauge | The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled |
+| `elo_utreexo_bridge_leaves` | gauge | Total leaves ever added to the Utreexo bridge forest, or 0 when disabled |
+| `elo_utreexo_bridge_proof_height` | gauge | The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proof_first_height` | gauge | The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proof_bytes` | gauge | Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proofs_served_total` | counter | Utreexo `uproof` replies queued to inbound peers, by `transport` (`v1` or `v2`) |
+| `elo_utreexo_bridge_proof_bytes_served_total` | counter | Utreexo `uproof` payload bytes queued to inbound peers, by `transport` (`v1` or `v2`) |
+| `elo_utreexo_bridge_proof_notfound_total` | counter | Utreexo `getuproof` requests answered with `notfound`, by `transport` (`v1` or `v2`) and `reason` (`unavailable`, `unknown_block`, `above_tip`, `below_first_height`, `too_large`, or `busy`) |
 | `elo_storage_size_bytes` | gauge | The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage |
 | `elo_prune_height` | gauge | The height of the highest block pruned from storage, or 0 when unpruned |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
@@ -597,7 +662,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, `getuproof`, `uproof`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
@@ -770,7 +835,7 @@ body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
 and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
 with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 4,096 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
-[wait request](#waiting-for-blocks) (`wait*`) waits, [`gettxoutsetinfo`, `dumptxoutset`, or `loadtxoutset`](#unspent-outputs) runs, or
+[wait request](#waiting-for-blocks) (`wait*`) waits, [`gettxoutsetinfo`, `dumptxoutset`, `dumpswiftsynchints`, or `loadtxoutset`](#unspent-outputs) runs, or
 `getblocktemplate` waits on `longpollid`. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
@@ -786,6 +851,7 @@ progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
+| `Blockchain` | `dumpswiftsynchints "path"` | Writes SwiftSync hints for the connected tip to a new file inside --datadir; never overwrites existing files. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `dumptxoutset "path" ( "type" options )` | Writes the serialized UTXO set to a new file inside --datadir for use with loadtxoutset; never overwrites existing files. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
 | `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |
@@ -811,6 +877,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `gettxoutproof ["txid",...] ( "blockhash" )` | Returns a hex-encoded proof that "txid" was included in a block. Omitting blockhash requires --txindex. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
+| `Blockchain` | `getutreexoroots ( height )` | Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge. |
 | `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
@@ -836,7 +903,7 @@ progress continue. Send the request again later.
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
-| `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
+| `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. With --datadir, bans persist in banlist.json across restarts. |
 | `Rawtransactions` | `analyzepsbt "psbt"` | Analyzes and provides information about the current status of a PSBT and its inputs, including Taproot key-path and standard Tapscript script-path spends. |
 | `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
 | `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |
@@ -852,7 +919,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
-| `Rawtransactions` | `utxoupdatepsbt "psbt" ( ["",{"desc":"str","range":n or [n,n]},...] )` | Updates all segwit inputs and outputs in a PSBT with data from output descriptors, the UTXO set, txindex, or the mempool. |
+| `Rawtransactions` | `utxoupdatepsbt "psbt" ( descriptors )` | Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
@@ -864,6 +931,15 @@ do not have this field.
 enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.
 During a reorganization, an index whose tip has left the active chain reports height 0
 and `synced: false` until it rewinds to an active block.
+
+`getutreexoroots` requires `--utreexobridge` (returning error `-1` when disabled or when the
+bridge consumer has stopped). It returns `height`, `blockhash` (display byte order), `num_leaves`
+(total leaves ever added to the forest), and `roots` (32-byte SHA-512/256 hashes in forward byte
+order, ordered from largest subtree / highest row / most significant set bit of `num_leaves` down
+to smallest subtree / lowest row / least significant set bit of `num_leaves`; empty subtree roots
+are encoded as 64 zero hex characters). When `height` is provided, elo serves it from the forest's
+288-block undo history (or from the current tip if equal), and refuses heights above the forest
+tip or older than the retained undo history with error `-8`.
 
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
 the genesis coinbase. With a block hash, it searches only the specified connected block, even when
@@ -911,7 +987,7 @@ A reorganization is also a change of the best block: the reply comes when the ne
 more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
 in the best chain, while Bitcoin Core returns only while that block is the tip.
 
-At most 16 requests wait at a time — covering `wait*` (`waitfornewblock`, `waitforblock`, `waitforblockheight`), `gettxoutsetinfo`, `dumptxoutset`, `loadtxoutset`, and `getblocktemplate` with `longpollid` — apart from the 32 connections that serve other requests. One more
+At most 16 requests wait at a time — covering `wait*` (`waitfornewblock`, `waitforblock`, `waitforblockheight`), `gettxoutsetinfo`, `dumptxoutset`, `dumpswiftsynchints`, `loadtxoutset`, and `getblocktemplate` with `longpollid` — apart from the 32 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.
@@ -945,6 +1021,46 @@ paths escaping `--datadir`), directories, trailing `/`, empty paths, and NUL byt
 `gettxoutsetinfo`, both use one of the 16 slots in the [wait pool](#waiting-for-blocks), are exempt
 from the 30 s exchange timeout, and are not available in a batch (returning error `-32600`).
 
+`dumpswiftsynchints` writes a SwiftSync hints file for the connected tip to a new file inside
+`--datadir`, following the same path confinement, symlink rejection, atomic `0600` temporary file
+and non-overwriting install, `--datadir` requirement, [wait pool](#waiting-for-blocks) slot,
+timeout exemption, and batch exclusion (`-32600`) rules as `dumptxoutset`. It scans a stable view of
+the UTXO set and block metadata without holding up block connection, builds the spentness bitset on
+demand without per-block tracking while the node runs, and streams each block record directly to
+disk. Memory is bounded by the spentness bitset (sparse 4 KiB pages of 32,768 bits each, at most
+one bit per output ever created for pages containing unspent outputs) plus a fixed streaming
+scratch budget of at most 2 MiB (64 KiB write buffer, one 4 KiB `block_meta` sector, and one
+block's unspent offsets and encoded Elias-Fano record). If compaction or a reorganization modifies
+the underlying files during the scan, elo retries once and returns error `-32603` on a second
+conflict. Snapshot-backed chains loaded via `loadtxoutset` are refused with error `-1` while
+background validation is incomplete (or when per-block output ranges from genesis are unavailable).
+
+`dumpswiftsynchints` returns a JSON object with `path` (canonical output path), `height` (connected
+tip height), `blockhash` (tip block hash in display byte order), `unspent_outputs` (count of
+unspent outputs marked in the file), `bytes_written` (total file size in bytes), and `sha256`
+(SHA-256 digest of the file in forward lowercase hex, matching `sha256sum`).
+
+The SwiftSync hints file format (version `0`) has a 9-byte header followed by `stop_height`
+consecutive per-block records with no trailing bytes:
+
+- `magic`: 4 ASCII bytes `UTXO` (`55 54 58 4f`).
+- `version`: 1 byte (`u8`), currently `0`.
+- `stop_height`: 4 bytes (`u32` little-endian), `0..=2,000,000`, equal to the connected tip height
+  (`0` for genesis only, which has 0 block records and a 9-byte file).
+- `blocks[1..=stop_height]`: one Elias-Fano record per block in ascending height order. Each record
+  encodes the sorted 0-based indices of outputs created in that block (across all transactions in
+  block order, including coinbase and unspendable outputs) that remain unspent at `stop_height`:
+  - `count`: Bitcoin `CompactSize` (`0..=131,072`). When `count == 0`, the record is a single `0x00`
+    byte.
+  - When `count > 0`: `max_value` (`CompactSize`), followed by `low_bits` and `high_bits` packed
+    LSB-first with zero trailing padding bits. With
+    `low_width = 0` when `(max_value + 1) / count <= 1` and
+    `min(floor(log2((max_value + 1) / count)), 63)` otherwise, `low_bits` stores `count * low_width`
+    bits (`ceil(count * low_width / 8)` bytes) of `value & ((1 << low_width) - 1)` for each entry,
+    and `high_bits` stores `count + (max_value >> low_width)` bits
+    (`ceil((count + (max_value >> low_width)) / 8)` bytes) with bit `index + (value >> low_width)`
+    set to `1` for each entry `0 <= index < count`.
+
 ### Peer control
 
 ```sh
@@ -967,7 +1083,8 @@ manual peer again after 5 s, so use `addnode` with `remove` first to keep it awa
 `203.0.113.0/255.255.255.0`, or an onion address. A ban lasts 24 h unless `bantime` says otherwise.
 It disconnects the peers in the subnet and stops the dials to it, also to manual peers, which
 Bitcoin Core still dials. elo cannot see the address behind a name that a SOCKS5 proxy looks up, so
-such a peer gets no ban. The list holds up to 1,024 bans in memory, and a restart clears it.
+such a peer gets no ban. The list holds up to 1,024 bans; with `--datadir`, elo persists them in
+`<path>/<network>/banlist.json` across restarts, and without `--datadir` a restart clears them.
 
 `setban` with `remove` also ends the [discouragement](#protocol) of each address in the subnet, and
 `clearbanned` ends all of it. `listbanned` shows only the bans. These errors are different from
@@ -1083,30 +1200,40 @@ curl http://127.0.0.1:8332/rest/chaininfo.json
 | `/rest/block/<hash>.<bin\|hex\|json>` | A block. The JSON has each transaction with its fee and the outputs that it spends. |
 | `/rest/block/notxdetails/<hash>.<bin\|hex\|json>` | A block. The JSON has only the transaction ids. |
 | `/rest/blockpart/<hash>.<bin\|hex>?offset=<offset>&size=<size>` | `size` bytes of a serialized block, from byte `offset`. |
+| `/rest/tx/<txid>.<bin\|hex\|json>` | A mempool transaction, or a confirmed transaction when `--txindex` is enabled. |
+| `/rest/mempool/info.json` | The object of `getmempoolinfo`. JSON only. |
+| `/rest/mempool/contents.json` | Mempool transactions, with optional `verbose` (default `true`) and `mempool_sequence` (default `false`) query parameters. JSON only. |
+| `/rest/getutxos/[checkmempool/]<txid>-<n>[/<txid>-<n>...].<bin\|hex\|json>` | Up to 15 outpoints checked against the current UTXO set, optionally including the mempool. |
+| `/rest/blockfilter/<filtertype>/<hash>.<bin\|hex\|json>` | The BIP 157 `basic` block filter for `<hash>`. Requires `--blockfilterindex`. |
+| `/rest/blockfilterheaders/<filtertype>/<hash>.<bin\|hex\|json>?count=<count>` | Up to `count` BIP 157 `basic` filter headers of connected blocks, from `<hash>` up. `count` is 1 to 2,000, 5 by default. Requires `--blockfilterindex`. |
+| `/rest/blockfilterheaders/<filtertype>/<count>/<hash>.<bin\|hex\|json>` | The same, with the count in the path. |
+| `/rest/spenttxouts/<hash>.<bin\|hex\|json>` | Per-transaction lists of outputs spent in `<hash>`, starting with an empty list for the coinbase (`CTxOut` lists in `.bin` and `.hex`, `prevout` objects in `.json`). |
 
 `.bin` is `application/octet-stream`, `.hex` is `text/plain` and `.json` is `application/json`. A
 binary hash has the byte order of the P2P protocol, the reverse of the order in hex. Errors are
-`text/plain`: `400` for a malformed hash, height, count, offset or size, `404` for a block that elo
-does not have or an unknown format, and `500` for a failed read. Another method gets `405` with
+`text/plain`: `400` for a malformed hash, height, count, offset, size, outpoint, filter type,
+query parameter, mempool subpath or disabled block filter index, `404` for a missing block,
+transaction, filter or unknown format, and `500` for a failed read. Another method gets `405` with
 `Allow: GET`. Blocks other than genesis require `--datadir`.
 
-The JSON of `/rest/block/` has the script of each output that the block spends, and these scripts
-can be much larger than the block. If the undo data of a block is more than 4 MiB, this path gets
-`500`, which Bitcoin Core does not do. Blocks that spend only standard outputs stay below the limit.
-The other paths and formats still serve such a block.
+The JSON of `/rest/block/` and all formats of `/rest/spenttxouts/` read the scripts of the outputs
+that the block spends, and these scripts can be much larger than the block. If the undo data of a
+block is more than 4 MiB, these paths get `500`, which Bitcoin Core does not do. Blocks that spend
+only standard outputs stay below the limit. The other paths and formats still serve such a block.
 
-Raw blocks and block parts have `Cache-Control: public, immutable, max-age=86400`. All other replies
-have `Cache-Control: no-store`, because a new block or a reorganization can change them. This
-includes the JSON of a block, which has its confirmations and the next block.
+Raw blocks, block parts, block filters in all formats and spent outputs in all formats have
+`Cache-Control: public, immutable, max-age=86400`. All other replies have `Cache-Control: no-store`,
+because a new block, mempool change or reorganization can change them. This includes `/rest/tx/` in
+all formats and the JSON of a block, which has its confirmations and the next block.
 
-elo does not have the other REST paths of Bitcoin Core: `tx`, `getutxos`, `mempool`,
-`blockfilter`, `blockfilterheaders`, `spenttxouts` and `deploymentinfo`.
+elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol version `1.4` over plain TCP as
-newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds `127.0.0.1:<port>` without
-a DNS lookup. Before it dials, elo logs an `electrum` line with the bound `address`.
+With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over
+plain TCP as newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds
+`127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs an `electrum` line with the
+bound `address`.
 
 `--electrum` requires `--electrumindex`, which in turn requires `--txindex` and `--datadir` (and
 cannot be combined with `--prune`). For example:
@@ -1118,14 +1245,14 @@ elo --datadir /path/to/datadir --txindex --electrumindex --electrum 127.0.0.1:50
 The listener speaks plain TCP only and has no built-in TLS. Keep `--electrum` on loopback and
 terminate TLS in front of it with a reverse proxy when remote access is needed.
 
-`server.version` negotiates protocol `1.4` only and rejects other versions. elo implements these
-Electrum 1.4 method families:
+`server.version` negotiates protocol `1.4` through `1.6` and rejects other versions. elo implements
+these Electrum method families:
 
 | Family | Methods |
 | --- | --- |
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
 | `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |
-| `mempool.get_fee_histogram` | `mempool.get_fee_histogram` |
+| `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info` |
 
 These operational limits are fixed at compile time:
 
@@ -1145,16 +1272,18 @@ These operational limits are fixed at compile time:
 ## Transaction relay
 
 elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
-exchanges them with the full outbound and manual peers that ask for relay in their `version`. The
-2 block-relay-only connections and the feelers carry no transactions.
+exchanges them with the full outbound, manual, and inbound peers that ask for relay in their
+`version`. The 2 block-relay-only connections and the feelers carry no transactions.
 
 elo names a transaction by its `wtxid` when the peer also sent `wtxidrelay` (BIP339), or else by its
-`txid`. It asks for an announced transaction with `getdata`, from one peer at a time. When that peer
+`txid`. It asks for an announced transaction with `getdata`, from one peer at a time, applying a
+2 s non-preferred request delay to announcements from inbound peers. When that peer
 sends `notfound` or does not answer in 60 s, elo asks another peer that announced it. It ignores a
 transaction that it did not ask for. Until elo has the recent blocks, it asks for no transaction.
 
 elo announces each accepted transaction to each peer that does not know it, in batches at random
-intervals of 2 s on average, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
+intervals of 2 s on average per outbound or manual peer and 5 s on average on a shared schedule
+across inbound peers, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
 too. A transaction from `sendrawtransaction` that no peer asked for is announced again every
 12 min, and also when the relay skipped announcements (`relay_lag`), at most once each 5 s.
 
@@ -1254,6 +1383,7 @@ nix build --no-link .#elo-fmt        # rustfmt gate, alone
 nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate, alone
 nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
+nix build --no-link .#elo-sync-bench-smoke  # sync benchmark regtest smoke test
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
@@ -1348,7 +1478,7 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `fee_persist`, `machines`,
-`mempool`, `mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`,
+`mempool`, `mempool_accept`, `mempool_persist`, `policy`, `simulator`, `swiftsync_check`, `txgraph`, `utreexo_forest`,
 `utxo`, `v2_frame` and `zmq`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These
 tests run in `elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add
 a seed for each outcome that is missing.
@@ -1405,6 +1535,100 @@ caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeo
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
 `impl` function named `new`. Check changes there by hand.
+
+## Sync benchmark
+
+`sync-bench` measures initial block sync against a single local `bitcoind` peer over a fixed chain,
+using the `elo` and `bitcoind` binaries pinned by the flake. For each run it creates a fresh data
+directory, starts the node with `--connect` / `-connect` to that peer, waits until the target height
+connects, verifies the block hash at that height, shuts the node down cleanly so in-memory caches
+flush to disk, and prints one JSON object per line to stdout.
+
+```sh
+nix run .#sync-bench -- \
+  --network signet \
+  --height 200000 \
+  --peer 127.0.0.1:38333 \
+  --prune 0 \
+  --memory-limit 4G \
+  --script-threads 4 \
+  --node both \
+  --runs 3
+```
+
+To compare two `elo` builds against the same local peer, pass `--node elo` and override `--elo`:
+
+```sh
+nix run .#sync-bench -- --network signet --height 200000 --peer 127.0.0.1:38333 \
+  --memory-limit 4G --script-threads 4 --node elo --elo ./result/bin/elo
+```
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--network <mainnet\|testnet4\|signet\|regtest>` | *(required)* | Network to sync on. |
+| `--height <count>` | *(required)* | Fixed target block height (`1..=2147483647`). |
+| `--peer <host[:port]>` | *(required)* | Address of the single local `bitcoind` peer (`[ipv6]:port` for IPv6; omitted port uses the network default). |
+| `--prune <MiB>` | `0` | Prune target in MiB (`0` disables pruning; `>= 550` enables automatic pruning on both nodes). |
+| `--memory-limit <size\|none>` | `none` | Cgroup v2 memory limit applied equally to both nodes (for example `512M`, `2G`, `4GiB`, or `none`). When set, `sync-bench` enforces `memory.max` (and sets `memory.swap.max=0` when available) via `systemd-run --scope` or a writable cgroup v2 directory, and fails if the kernel does not enforce the limit. |
+| `--node <both\|elo\|bitcoind>` | `both` | Which node(s) to benchmark. `both` alternates `elo` then `bitcoind` in each run. |
+| `--runs <count>` | `1` | Number of fresh runs per selected node. |
+| `--script-threads <count>` | `CPUs - 1` clamped to `1..=15` | Script verification threads passed as `--script-threads` to `elo` and `-par` to `bitcoind` (`1..=15` when `bitcoind` runs, `1..=64` for `--node elo`). |
+| `--assumevalid <0\|default\|<hex>>` | `0` | Value passed to `bitcoind -assumevalid`. Defaults to `0` so `bitcoind` verifies every signature, matching `elo`. |
+| `--expected-hash <hex>` | *(none)* | Expected 64-hex block hash at `--height`. Fails on mismatch. Even when omitted, every run must end on the same block hash at `--height` or the script fails. |
+| `--timeout <seconds>` | `0` | Overall timeout per run in seconds (`0` disables). |
+| `--stall-timeout <seconds>` | `300` | Fail if block height does not advance for this many seconds (`0` disables). |
+| `--work-dir <path>` | system temp dir | Parent directory for per-run temporary data directories. |
+| `--keep-datadir` | off | Keep per-run data directories after measuring `datadir_bytes`. |
+| `--elo <path>` | flake `elo` | Override the `elo` binary path. |
+| `--bitcoind <path>` | flake `bitcoind` | Override the `bitcoind` binary path. |
+| `--cgroup-dir <path>` | *(auto)* | Writable cgroup v2 directory with the `memory` controller enabled for per-run child cgroups. |
+
+A node that exits early, stalls below `--height`, or ends on a different block hash at `--height`
+makes `sync-bench` exit non-zero.
+
+### Output fields
+
+Each completed run prints one JSON line with:
+
+| Field | Meaning |
+| --- | --- |
+| `run` | 1-based run number. |
+| `node`, `version` | Node name (`elo` or `bitcoind`) and binary version. |
+| `network`, `height`, `block_hash` | Network, target height, and 64-hex block hash at `height`. |
+| `seconds` | Monotonic wall-clock seconds from process launch until `height` connects. |
+| `peak_rss_bytes` | Peak resident memory of the node process in bytes (`max` of `/proc/<pid>/status` `VmHWM` and `wait4` `ru_maxrss`). |
+| `read_bytes`, `write_bytes` | Bytes read from and written to the backing storage device by the process (`/proc/<pid>/io` `read_bytes` and `write_bytes`, sampled through clean shutdown). |
+| `datadir_bytes` | Total size in bytes of the node's data directory after clean shutdown (logs and RPC cookies live outside the data directory). |
+| `signatures_skipped` | Whether script verification was skipped (`false` for `elo`; checked from `bitcoind`'s `debug.log` for `bitcoind`). |
+| `settings` | `peer`, `prune_mib`, `memory_limit_bytes`, `cgroup`, `script_threads`, and `assumevalid`. |
+
+### What makes a comparison unfair
+
+- **Skipped signatures (`-assumevalid`):** `elo` verifies every script and signature of every block.
+  `bitcoind` skips script verification up to its built-in `assumevalid` block by default on
+  `mainnet`, `testnet4`, and `signet`. Comparing `elo` against a `bitcoind` run with
+  `signatures_skipped: true` measures different work; keep the default `--assumevalid 0`.
+- **Unbounded memory or swap:** `bitcoind` defaults to a 1024 MiB `-dbcache`, while `elo` defaults
+  to a 64 MiB nursery and leans more on the OS page cache. Without a shared cgroup `--memory-limit`
+  (and `memory.swap.max=0`), both process heap and page cache are unconstrained and one node can
+  absorb far more RAM than the other. Set `--memory-limit` so both nodes share the same RAM ceiling
+  for heap and page cache combined.
+- **Mismatched page-cache warmth:** On the first run, the local peer's block files may be cold on
+  disk; by the second run, the peer's blocks are warm in the host page cache. Alternate nodes across
+  multiple `--runs`, keep the peer warm beforehand (or drop host caches between runs), and put
+  `--work-dir` on the same filesystem and device for both nodes.
+- **Different prune targets or script threads:** Pruning changes write amplification, compaction,
+  and final `datadir_bytes`, while `elo` defaults to up to 64 script threads and `bitcoind` caps
+  `-par` at 15. Keep `--prune` and `--script-threads` identical across compared runs.
+- **Extra indexes, wallet, or peer bottlenecks:** `sync-bench` passes `-disablewallet` to `bitcoind`
+  and leaves optional indexes off on both nodes. Make sure the local peer serves blocks faster than
+  the node under test validates them (avoid saturating one slow disk with both the peer and
+  `--work-dir`), and do not run competing CPU or disk workloads during the benchmark.
+- **Empty or tiny chains:** Short regtest chains with coinbase-only blocks exercise header sync,
+  framing, and startup overhead rather than script verification and UTXO churn. Use a realistic
+  `mainnet`, `testnet4`, or `signet` height when comparing sync performance.
 
 ## Reproducibility
 

@@ -1,6 +1,6 @@
 use crate::serialize::{Decode, Encode};
 
-pub(crate) type Hash = [u8; 32];
+pub type Hash = [u8; 32];
 
 pub(crate) const FOREST_ROWS_MAX: u8 = 62;
 
@@ -124,15 +124,8 @@ const SHA512_K: [u64; SHA512_ROUNDS] = [
     0x6c44_198c_4a47_5817,
 ];
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof and TTL codecs in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     UnsortedOrDuplicateTarget,
     InvalidPosition(u64),
     TargetNotLeaf(u64),
@@ -283,7 +276,7 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; SHA512_BLOCK_SIZE]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-pub(crate) fn sha512_256(data: &[u8]) -> Hash {
+pub fn sha512_256(data: &[u8]) -> Hash {
     let mut state = SHA512_256_IV;
     let (blocks, remainder) = data.as_chunks::<SHA512_BLOCK_SIZE>();
     assert!(remainder.len() < SHA512_BLOCK_SIZE);
@@ -656,20 +649,13 @@ pub(crate) fn expected_proof_hashes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Proof {
+pub struct Proof {
     targets: Vec<u64>,
     hashes: Vec<Hash>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 impl Proof {
-    pub(crate) fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
+    pub fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
         if targets.len() > PROOF_TARGETS_MAX {
             return Err(Error::TooManyTargets {
                 count: targets.len(),
@@ -685,14 +671,15 @@ impl Proof {
         Ok(Self { targets, hashes })
     }
 
-    pub(crate) fn targets(&self) -> &[u64] {
+    pub fn targets(&self) -> &[u64] {
         &self.targets
     }
 
-    pub(crate) fn hashes(&self) -> &[Hash] {
+    pub fn hashes(&self) -> &[Hash] {
         &self.hashes
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.targets.len() <= PROOF_TARGETS_MAX);
         assert!(self.hashes.len() <= PROOF_HASHES_MAX);
@@ -713,6 +700,7 @@ impl Proof {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let encoded_len = crate::serialize::compact_size_length(self.targets.len())
             + self.targets.len() * size_of::<u64>()
@@ -724,6 +712,7 @@ impl Proof {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, Error> {
         let targets_count = crate::serialize::read_compact_size(input).map_err(Error::Serialize)?;
         if targets_count > PROOF_TARGETS_MAX {
@@ -752,6 +741,7 @@ impl Proof {
         Ok(Self { targets, hashes })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut input = bytes;
         let proof = Self::decode(&mut input)?;
@@ -768,27 +758,20 @@ struct VerifiedProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stump {
+pub struct Stump {
     roots: Vec<Option<Hash>>,
     num_leaves: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl Stump {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             roots: Vec::new(),
             num_leaves: 0,
         }
     }
 
-    pub(crate) fn from_parts(roots: Vec<Option<Hash>>, num_leaves: u64) -> Result<Self, Error> {
+    pub fn from_parts(roots: Vec<Option<Hash>>, num_leaves: u64) -> Result<Self, Error> {
         if num_leaves > LEAVES_MAX {
             return Err(Error::ForestFull);
         }
@@ -802,11 +785,11 @@ impl Stump {
         Ok(Self { roots, num_leaves })
     }
 
-    pub(crate) fn roots(&self) -> &[Option<Hash>] {
+    pub fn roots(&self) -> &[Option<Hash>] {
         &self.roots
     }
 
-    pub(crate) fn num_leaves(&self) -> u64 {
+    pub fn num_leaves(&self) -> u64 {
         self.num_leaves
     }
 
@@ -905,12 +888,12 @@ impl Stump {
         })
     }
 
-    pub(crate) fn verify(&self, proof: &Proof, target_hashes: &[Hash]) -> Result<(), Error> {
+    pub fn verify(&self, proof: &Proof, target_hashes: &[Hash]) -> Result<(), Error> {
         let _ = self.verify_and_collect(proof, target_hashes)?;
         Ok(())
     }
 
-    pub(crate) fn add(&mut self, adds: &[Hash]) -> Result<(), Error> {
+    pub fn add(&mut self, adds: &[Hash]) -> Result<(), Error> {
         let empty = Proof {
             targets: Vec::new(),
             hashes: Vec::new(),
@@ -918,11 +901,11 @@ impl Stump {
         self.modify(adds, &[], &empty)
     }
 
-    pub(crate) fn delete(&mut self, target_hashes: &[Hash], proof: &Proof) -> Result<(), Error> {
+    pub fn delete(&mut self, target_hashes: &[Hash], proof: &Proof) -> Result<(), Error> {
         self.modify(&[], target_hashes, proof)
     }
 
-    pub(crate) fn modify(
+    pub fn modify(
         &mut self,
         adds: &[Hash],
         target_hashes: &[Hash],
@@ -1027,6 +1010,12 @@ impl Stump {
     }
 }
 
+impl Default for Stump {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotChange {
     row: u8,
@@ -1036,6 +1025,8 @@ struct SlotChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForestUndo {
+    block_hash: [u8; 32],
+    prev_block_hash: [u8; 32],
     prev_num_leaves: u64,
     prev_live_leaves_count: u64,
     post_num_leaves: u64,
@@ -1044,20 +1035,22 @@ pub(crate) struct ForestUndo {
     slot_changes: Vec<SlotChange>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge undo inspection in follow-up slices of #123"
-    )
-)]
 impl ForestUndo {
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        bitcoin_hashes::sha256d::Hash::from_byte_array(self.block_hash)
+    }
+
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn prev_num_leaves(&self) -> u64 {
         self.prev_num_leaves
     }
 
     pub(crate) fn post_num_leaves(&self) -> u64 {
         self.post_num_leaves
+    }
+
+    pub(crate) fn post_roots(&self) -> &[Option<Hash>] {
+        &self.post_roots
     }
 }
 
@@ -1091,6 +1084,8 @@ impl UndoRecorder {
             .map(|((row, col), previous)| SlotChange { row, col, previous })
             .collect();
         ForestUndo {
+            block_hash: [0u8; 32],
+            prev_block_hash: [0u8; 32],
             prev_num_leaves: self.prev_num_leaves,
             prev_live_leaves_count: self.prev_live_leaves_count,
             post_num_leaves: forest.num_leaves,
@@ -1848,7 +1843,7 @@ impl BlockTtlRecord {
 }
 
 const GRID_MANIFEST_MAGIC: [u8; 4] = *b"ELOU";
-const GRID_FOREST_FORMAT_VERSION: u32 = 1;
+const GRID_FOREST_FORMAT_VERSION: u32 = 2;
 const FOREST_CHUNK_MAGIC: [u8; 4] = *b"ELFC";
 const FOREST_PTR_NODE_MAGIC: [u8; 4] = *b"ELFP";
 const UNDO_INLINE_MAGIC: [u8; 4] = *b"ELUI";
@@ -1875,7 +1870,7 @@ const UNDO_BLOB_INDIRECT_CHUNKS_MAX: usize = 1636;
 const UNDO_BLOB_BYTES_MAX: usize = 107_086_016;
 const UNDO_SLOT_CHANGES_MAX: usize = 1_048_576;
 
-const MANIFEST_FIXED_SIZE: usize = 56;
+const MANIFEST_FIXED_SIZE: usize = 88;
 
 const LSM_LEVELS_MAX: usize = 8;
 const LSM_LEVEL_RATIO: usize = 4;
@@ -1885,13 +1880,6 @@ pub(crate) const LSM_DATA_ENTRIES_MAX: usize = 1596;
 const LSM_INDEX_HEADER_SIZE: usize = 16;
 const LSM_INDEX_ENTRY_SIZE: usize = 72;
 pub(crate) const LSM_INDEX_FANOUT_MAX: usize = 909;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 pub(crate) const LSM_L0_ENTRIES_DEFAULT: usize = 1024;
 const LSM_L0_ENTRIES_MAX_LIMIT: usize = 1_048_576;
 const LSM_TREE_HEIGHT_MAX: u8 = 8;
@@ -1932,6 +1920,8 @@ const _: () = assert!(
         + UNDO_HISTORY_MAX * GRID_BLOCK_POINTER_SIZE
         + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE
         + LSM_LEVELS_MAX * 114
+        + 1
+        + crate::utreexo_bridge::PROOF_MANIFEST_ENCODED_MAX
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
 
@@ -1984,14 +1974,24 @@ pub(crate) enum GridForestError {
     Write(crate::grid::GridWriteError),
     Checkpoint(crate::grid::GridCheckpointError),
     Corrupt(GridForestCorruptReason),
-    HeightMismatch { expected: u32, got: u32 },
+    HeightMismatch {
+        expected: u32,
+        got: u32,
+    },
+    PrevBlockMismatch {
+        expected: bitcoin_hashes::sha256d::Hash,
+        got: bitcoin_hashes::sha256d::Hash,
+    },
     HeightOverflow,
     DuplicateLeafHash,
     MissingLeaf(Hash),
     BlockUpdate(crate::utreexo_forest::BlockUpdateError),
     Bridge(crate::utreexo_bridge::BridgeError),
     NoBlockToRollback,
-    UndoTooLarge { size: usize, max: usize },
+    UndoTooLarge {
+        size: usize,
+        max: usize,
+    },
 }
 
 impl std::fmt::Display for GridForestError {
@@ -2004,6 +2004,14 @@ impl std::fmt::Display for GridForestError {
             GridForestError::Corrupt(reason) => write!(f, "corrupt utreexo grid: {reason:?}"),
             GridForestError::HeightMismatch { expected, got } => {
                 write!(f, "expected block height {expected}, got {got}")
+            }
+            GridForestError::PrevBlockMismatch { expected, got } => {
+                write!(
+                    f,
+                    "block prev hash {} does not match forest tip {}",
+                    crate::chain::hash_display(*got),
+                    crate::chain::hash_display(*expected),
+                )
             }
             GridForestError::HeightOverflow => write!(f, "block height exceeds u32::MAX"),
             GridForestError::DuplicateLeafHash => write!(f, "leaf hash is already live in forest"),
@@ -2066,13 +2074,6 @@ pub(crate) struct GridForestConfig {
 }
 
 impl GridForestConfig {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge consumer in follow-up slices of #123"
-        )
-    )]
     pub(crate) const DEFAULT: GridForestConfig = GridForestConfig {
         slots_per_chunk: FOREST_SLOTS_PER_CHUNK_MAX,
         ptr_fanout: PTR_NODE_FANOUT_MAX,
@@ -2146,7 +2147,9 @@ fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
         ));
     };
     let mut out =
-        Vec::with_capacity(37 + undo.post_roots.len() * 33 + undo.slot_changes.len() * 10);
+        Vec::with_capacity(101 + undo.post_roots.len() * 33 + undo.slot_changes.len() * 10);
+    out.extend_from_slice(&undo.block_hash);
+    out.extend_from_slice(&undo.prev_block_hash);
     out.extend_from_slice(&undo.prev_num_leaves.to_le_bytes());
     out.extend_from_slice(&undo.prev_live_leaves_count.to_le_bytes());
     out.extend_from_slice(&undo.post_num_leaves.to_le_bytes());
@@ -2179,6 +2182,8 @@ fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
 fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     let reason = GridForestCorruptReason::UndoRecord;
     let mut input = bytes;
+    let block_hash = *take_bytes::<32>(&mut input, reason)?;
+    let prev_block_hash = *take_bytes::<32>(&mut input, reason)?;
     let prev_num_leaves = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
     let prev_live_leaves_count = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
     let post_num_leaves = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
@@ -2236,6 +2241,8 @@ fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
         return Err(GridForestError::Corrupt(reason));
     }
     Ok(ForestUndo {
+        block_hash,
+        prev_block_hash,
         prev_num_leaves,
         prev_live_leaves_count,
         post_num_leaves,
@@ -3545,28 +3552,40 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     Ok(levels)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForestTip {
+    pub(crate) height: u32,
+    pub(crate) block_hash: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForestManifest {
     config: GridForestConfig,
-    tip_height: Option<u32>,
+    tip: Option<ForestTip>,
     num_leaves: u64,
     live_leaves_count: u64,
     undo_ptrs: Vec<crate::grid::BlockPointer>,
     row_roots: Vec<crate::grid::BlockPointer>,
     lsm_levels: [Option<LsmLevelMeta>; LSM_LEVELS_MAX],
+    proof_state: Option<crate::utreexo_bridge::ProofManifestState>,
 }
 
 impl ForestManifest {
     fn empty(config: GridForestConfig) -> ForestManifest {
         ForestManifest {
             config,
-            tip_height: None,
+            tip: None,
             num_leaves: 0,
             live_leaves_count: 0,
             undo_ptrs: Vec::new(),
             row_roots: Vec::new(),
             lsm_levels: [None; LSM_LEVELS_MAX],
+            proof_state: None,
         }
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        self.tip.map(|tip| tip.height)
     }
 }
 
@@ -3611,9 +3630,9 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     out.extend_from_slice(&lsm_entries_per_block.to_le_bytes());
     out.extend_from_slice(&lsm_index_fanout.to_le_bytes());
     out.extend_from_slice(&lsm_l0_entries_max.to_le_bytes());
-    let (has_tip, tip_height_raw) = match manifest.tip_height {
-        Some(height) => (1u8, height),
-        None => (0u8, 0u32),
+    let (has_tip, tip_height_raw, tip_block_hash) = match manifest.tip {
+        Some(tip) => (1u8, tip.height, tip.block_hash),
+        None => (0u8, 0u32, [0u8; 32]),
     };
     out.push(has_tip);
     out.push(row_count);
@@ -3622,6 +3641,7 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     out.extend_from_slice(&undo_count.to_le_bytes());
     out.extend_from_slice(&manifest.num_leaves.to_le_bytes());
     out.extend_from_slice(&manifest.live_leaves_count.to_le_bytes());
+    out.extend_from_slice(&tip_block_hash);
     assert_eq!(out.len(), MANIFEST_FIXED_SIZE);
     for &undo_ptr in &manifest.undo_ptrs {
         encode_block_pointer(&mut out, undo_ptr);
@@ -3640,6 +3660,16 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
                 out.extend_from_slice(&meta.min_key);
                 out.extend_from_slice(&meta.max_key);
             }
+        }
+    }
+    match &manifest.proof_state {
+        None => out.push(0),
+        Some(proof_state) => {
+            if !proof_state.matches_tip(manifest.tip) {
+                return Err(GridForestError::Corrupt(GridForestCorruptReason::Manifest));
+            }
+            out.push(1);
+            proof_state.encode_into(&mut out);
         }
     }
     assert!(out.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
@@ -3673,6 +3703,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     let undo_count = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
     let num_leaves = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
     let live_leaves_count = u64::from_le_bytes(*take_bytes::<8>(&mut input, reason)?);
+    let tip_block_hash = *take_bytes::<32>(&mut input, reason)?;
     if reserved1 != [0u8; 2]
         || undo_count > UNDO_HISTORY_MAX
         || num_leaves > LEAVES_MAX
@@ -3681,9 +3712,13 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     {
         return Err(GridForestError::Corrupt(reason));
     }
-    let tip_height = match has_tip {
+    let tip = match has_tip {
         0 => {
-            if tip_height_raw != 0 || undo_count != 0 || num_leaves != 0 {
+            if tip_height_raw != 0
+                || undo_count != 0
+                || num_leaves != 0
+                || tip_block_hash != [0u8; 32]
+            {
                 return Err(GridForestError::Corrupt(reason));
             }
             None
@@ -3692,7 +3727,10 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
             if usize_to_u64(undo_count) > u64::from(tip_height_raw) + 1 {
                 return Err(GridForestError::Corrupt(reason));
             }
-            Some(tip_height_raw)
+            Some(ForestTip {
+                height: tip_height_raw,
+                block_hash: tip_block_hash,
+            })
         }
         _ => return Err(GridForestError::Corrupt(reason)),
     };
@@ -3741,17 +3779,30 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
             _ => return Err(GridForestError::Corrupt(reason)),
         }
     }
+    let has_proof_state = take_bytes::<1>(&mut input, reason)?[0];
+    let proof_state = match has_proof_state {
+        0 => None,
+        1 => {
+            let Some(state) = crate::utreexo_bridge::ProofManifestState::decode(&mut input, tip)
+            else {
+                return Err(GridForestError::Corrupt(reason));
+            };
+            Some(state)
+        }
+        _ => return Err(GridForestError::Corrupt(reason)),
+    };
     if !input.is_empty() {
         return Err(GridForestError::Corrupt(reason));
     }
     Ok(ForestManifest {
         config,
-        tip_height,
+        tip,
         num_leaves,
         live_leaves_count,
         undo_ptrs,
         row_roots,
         lsm_levels,
+        proof_state,
     })
 }
 
@@ -3938,9 +3989,10 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
     committed_manifest_ptr: Option<crate::grid::BlockPointer>,
     committed_manifest: ForestManifest,
-    working_tip_height: Option<u32>,
+    working_tip: Option<ForestTip>,
     working_num_leaves: u64,
     working_live_leaves_count: u64,
+    working_proof_state: Option<crate::utreexo_bridge::ProofManifestState>,
     dirty_slots: std::collections::BTreeMap<(u8, u64), Option<Hash>>,
     dirty_leaves: std::collections::BTreeMap<Hash, Option<u64>>,
     retained_committed_start: usize,
@@ -3949,13 +4001,6 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     dirty: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn open(grid: crate::grid::Grid<S>) -> Result<GridForest<S>, GridForestError> {
         Self::open_with_config(grid, GridForestConfig::DEFAULT)
@@ -3976,17 +4021,19 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 (Some(ptr), manifest)
             }
         };
-        let working_tip_height = committed_manifest.tip_height;
+        let working_tip = committed_manifest.tip;
         let working_num_leaves = committed_manifest.num_leaves;
         let working_live_leaves_count = committed_manifest.live_leaves_count;
+        let working_proof_state = committed_manifest.proof_state.clone();
         let retained_committed_end = committed_manifest.undo_ptrs.len();
         Ok(GridForest {
             grid,
             committed_manifest_ptr,
             committed_manifest,
-            working_tip_height,
+            working_tip,
             working_num_leaves,
             working_live_leaves_count,
+            working_proof_state,
             dirty_slots: std::collections::BTreeMap::new(),
             dirty_leaves: std::collections::BTreeMap::new(),
             retained_committed_start: 0,
@@ -3996,16 +4043,89 @@ impl<S: crate::storage::Storage> GridForest<S> {
         })
     }
 
+    pub(crate) fn tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
+        self.working_tip.map(|tip| {
+            (
+                tip.height,
+                bitcoin_hashes::sha256d::Hash::from_byte_array(tip.block_hash),
+            )
+        })
+    }
+
     pub(crate) fn tip_height(&self) -> Option<u32> {
-        self.working_tip_height
+        self.working_tip.map(|tip| tip.height)
     }
 
     pub(crate) fn num_leaves(&self) -> u64 {
         self.working_num_leaves
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn live_leaves_count(&self) -> u64 {
         self.working_live_leaves_count
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn dirty_entry_count(&self) -> usize {
+        self.dirty_slots
+            .len()
+            .saturating_add(self.dirty_leaves.len())
+    }
+
+    pub(crate) fn grid_blocks_used(&self) -> u64 {
+        self.grid.free_set().allocated_count()
+    }
+
+    pub(crate) fn oldest_undo_height(&self) -> Result<Option<u32>, GridForestError> {
+        let total = usize::try_from(self.undo_count()).expect("undo count fits in usize");
+        if total == 0 {
+            return Ok(None);
+        }
+        let oldest = undo_oldest_height(self.tip_height(), total)?;
+        let Ok(oldest_u32) = u32::try_from(oldest) else {
+            return Err(GridForestError::Corrupt(
+                GridForestCorruptReason::InvariantViolation,
+            ));
+        };
+        Ok(Some(oldest_u32))
+    }
+
+    pub(crate) fn committed_proof_state(
+        &self,
+    ) -> Option<&crate::utreexo_bridge::ProofManifestState> {
+        self.committed_manifest.proof_state.as_ref()
+    }
+
+    pub(crate) fn set_working_proof_state(
+        &mut self,
+        state: crate::utreexo_bridge::ProofManifestState,
+    ) {
+        self.working_proof_state = Some(state);
+        self.dirty = true;
+    }
+
+    pub(crate) fn storage(&self) -> &S {
+        self.grid.storage()
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        self.grid.storage_mut()
+    }
+
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.working_tip = self.committed_manifest.tip;
+        self.working_num_leaves = self.committed_manifest.num_leaves;
+        self.working_live_leaves_count = self.committed_manifest.live_leaves_count;
+        self.working_proof_state = self.committed_manifest.proof_state.clone();
+        self.dirty_slots.clear();
+        self.dirty_leaves.clear();
+        self.retained_committed_start = 0;
+        self.retained_committed_end = self.committed_manifest.undo_ptrs.len();
+        self.pending_undos.clear();
+        self.dirty = false;
     }
 
     pub(crate) fn undo_count(&self) -> u64 {
@@ -4017,6 +4137,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         usize_to_u64(total)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn grid(&self) -> &crate::grid::Grid<S> {
         &self.grid
     }
@@ -4087,6 +4208,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn leaf_at(&self, pos: u64) -> Result<Option<Hash>, GridForestError> {
         let Some((row, col)) = pos_to_row_col(pos, self.working_num_leaves) else {
             return Ok(None);
@@ -4129,10 +4251,12 @@ impl<S: crate::storage::Storage> GridForest<S> {
         Stump::from_parts(roots, self.working_num_leaves).map_err(GridForestError::Utreexo)
     }
 
+    #[cfg(test)]
     pub(crate) fn prove(&self, targets: &[u64]) -> Result<Proof, GridForestError> {
         self.prove_with_limits(targets, PROOF_TARGETS_MAX, PROOF_HASHES_MAX)
     }
 
+    #[cfg(test)]
     fn prove_with_limits(
         &self,
         targets: &[u64],
@@ -4146,7 +4270,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn read_undo(&self, height: u32) -> Result<Option<ForestUndo>, GridForestError> {
         assert!(self.retained_committed_start <= self.retained_committed_end);
         assert!(self.retained_committed_end <= self.committed_manifest.undo_ptrs.len());
-        let Some(tip) = self.working_tip_height else {
+        let Some(tip) = self.tip_height() else {
             return Ok(None);
         };
         let retained_len = self.retained_committed_end - self.retained_committed_start;
@@ -4178,6 +4302,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
     fn apply_at_height(
         &mut self,
         height: u32,
+        block_hash: [u8; 32],
+        prev_block_hash: [u8; 32],
         adds: &[Hash],
         deletes: &[u64],
     ) -> Result<ForestUndo, GridForestError> {
@@ -4198,6 +4324,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
             .map(|((row, col), previous)| SlotChange { row, col, previous })
             .collect();
         let undo = ForestUndo {
+            block_hash,
+            prev_block_hash,
             prev_num_leaves: self.working_num_leaves,
             prev_live_leaves_count: self.working_live_leaves_count,
             post_num_leaves,
@@ -4210,7 +4338,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.dirty_leaves.extend(staged_leaves);
         self.working_num_leaves = post_num_leaves;
         self.working_live_leaves_count = post_live_leaves_count;
-        self.working_tip_height = Some(height);
+        self.working_tip = Some(ForestTip { height, block_hash });
         self.pending_undos.push_back(undo.clone());
         assert!(self.retained_committed_start <= self.retained_committed_end);
         assert!(self.retained_committed_end <= self.committed_manifest.undo_ptrs.len());
@@ -4229,8 +4357,20 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 <= UNDO_HISTORY_MAX
         );
         self.dirty = true;
-        assert_eq!(self.working_tip_height, Some(height));
+        assert_eq!(self.tip_height(), Some(height));
         Ok(undo)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_block_with_hash(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        prev_block_hash: [u8; 32],
+        adds: &[Hash],
+        deletes: &[u64],
+    ) -> Result<ForestUndo, GridForestError> {
+        self.apply_at_height(height, block_hash, prev_block_hash, adds, deletes)
     }
 
     #[cfg(test)]
@@ -4240,9 +4380,14 @@ impl<S: crate::storage::Storage> GridForest<S> {
         adds: &[Hash],
         deletes: &[u64],
     ) -> Result<ForestUndo, GridForestError> {
-        let expected_height = match self.working_tip_height {
-            None => 0,
-            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+        let (expected_height, prev_block_hash) = match self.working_tip {
+            None => (0, [0u8; 32]),
+            Some(tip) => (
+                tip.height
+                    .checked_add(1)
+                    .ok_or(GridForestError::HeightOverflow)?,
+                tip.block_hash,
+            ),
         };
         if height != expected_height {
             return Err(GridForestError::HeightMismatch {
@@ -4250,7 +4395,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 got: height,
             });
         }
-        self.apply_at_height(height, adds, deletes)
+        self.apply_at_height(height, [0u8; 32], prev_block_hash, adds, deletes)
     }
 
     pub(crate) fn add_block(
@@ -4260,14 +4405,25 @@ impl<S: crate::storage::Storage> GridForest<S> {
         undo: &[u8],
         block_hash_at: impl FnMut(std::num::NonZeroU32) -> Option<bitcoin_hashes::sha256d::Hash>,
     ) -> Result<crate::utreexo_bridge::BlockProof, GridForestError> {
-        let expected_height = match self.working_tip_height {
+        let expected_height = match self.working_tip {
             None => 1,
-            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+            Some(tip) => tip
+                .height
+                .checked_add(1)
+                .ok_or(GridForestError::HeightOverflow)?,
         };
         if height.get() != expected_height {
             return Err(GridForestError::HeightMismatch {
                 expected: expected_height,
                 got: height.get(),
+            });
+        }
+        if let Some(tip) = self.working_tip
+            && *block.header.prev.as_byte_array() != tip.block_hash
+        {
+            return Err(GridForestError::PrevBlockMismatch {
+                expected: bitcoin_hashes::sha256d::Hash::from_byte_array(tip.block_hash),
+                got: block.header.prev,
             });
         }
 
@@ -4320,18 +4476,24 @@ impl<S: crate::storage::Storage> GridForest<S> {
         )?;
         assert_eq!(block_proof.targets().len(), sorted_delete_positions.len());
 
-        let applied_undo =
-            self.apply_at_height(height.get(), &update.adds, &sorted_delete_positions)?;
+        let applied_undo = self.apply_at_height(
+            height.get(),
+            *update.block_hash.as_byte_array(),
+            *block.header.prev.as_byte_array(),
+            &update.adds,
+            &sorted_delete_positions,
+        )?;
         assert_eq!(applied_undo.post_num_leaves(), self.working_num_leaves);
-        assert_eq!(self.working_tip_height, Some(height.get()));
+        assert_eq!(self.tip_height(), Some(height.get()));
         assert!(self.undo_count() <= usize_to_u64(UNDO_HISTORY_MAX));
         Ok(block_proof)
     }
 
     pub(crate) fn rollback_block(&mut self) -> Result<u32, GridForestError> {
-        let Some(tip_height) = self.working_tip_height else {
+        let Some(tip) = self.working_tip else {
             return Err(GridForestError::NoBlockToRollback);
         };
+        let tip_height = tip.height;
         let undo = if let Some(pending) = self.pending_undos.back() {
             pending.clone()
         } else if self.retained_committed_start < self.retained_committed_end {
@@ -4341,7 +4503,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
             return Err(GridForestError::NoBlockToRollback);
         };
         let current_stump = self.stump()?;
-        if self.working_num_leaves != undo.post_num_leaves
+        if tip.block_hash != undo.block_hash
+            || self.working_num_leaves != undo.post_num_leaves
             || self.working_live_leaves_count != undo.post_live_leaves_count
             || current_stump.roots() != undo.post_roots.as_slice()
         {
@@ -4431,7 +4594,10 @@ impl<S: crate::storage::Storage> GridForest<S> {
         for (hash, stable_pos) in new_live_leaves {
             self.dirty_leaves.insert(hash, Some(stable_pos));
         }
-        self.working_tip_height = tip_height.checked_sub(1);
+        self.working_tip = tip_height.checked_sub(1).map(|height| ForestTip {
+            height,
+            block_hash: undo.prev_block_hash,
+        });
         if !self.pending_undos.is_empty() {
             let popped = self.pending_undos.pop_back();
             assert!(popped.is_some());
@@ -4498,11 +4664,11 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let new_undo_ptrs = update_undo_stack(
             &mut self.grid,
             UndoStackUpdate {
-                committed_tip: self.committed_manifest.tip_height,
+                committed_tip: self.committed_manifest.tip_height(),
                 committed_ptrs: &self.committed_manifest.undo_ptrs,
                 retained_start: self.retained_committed_start,
                 retained_end: self.retained_committed_end,
-                working_tip: self.working_tip_height,
+                working_tip: self.working_tip.map(|tip| tip.height),
                 pending_undos: &self.pending_undos,
             },
             &mut to_release,
@@ -4518,12 +4684,13 @@ impl<S: crate::storage::Storage> GridForest<S> {
 
         let new_manifest = ForestManifest {
             config,
-            tip_height: self.working_tip_height,
+            tip: self.working_tip,
             num_leaves: self.working_num_leaves,
             live_leaves_count: self.working_live_leaves_count,
             undo_ptrs: new_undo_ptrs,
             row_roots: new_row_roots,
             lsm_levels: new_lsm_levels,
+            proof_state: self.working_proof_state.clone(),
         };
         let manifest_bytes = encode_manifest(&new_manifest)?;
         let new_manifest_ptr = self
@@ -4567,6 +4734,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         Ok(sequence)
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_block_pointers(
         &self,
     ) -> Result<Vec<crate::grid::BlockPointer>, GridForestError> {
@@ -4599,7 +4767,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             )?;
         }
         let oldest = undo_oldest_height(
-            self.committed_manifest.tip_height,
+            self.committed_manifest.tip_height(),
             self.committed_manifest.undo_ptrs.len(),
         )?;
         for (idx, &ptr) in self.committed_manifest.undo_ptrs.iter().enumerate() {
@@ -4720,14 +4888,16 @@ pub(crate) mod fuzz {
                 manifest.row_roots.len(),
                 usize::from(super::row_count_for_leaves(manifest.num_leaves))
             );
-            match manifest.tip_height {
+            match manifest.tip {
                 None => {
                     assert!(manifest.undo_ptrs.is_empty());
                     assert_eq!(manifest.num_leaves, 0);
                 }
-                Some(height) => {
+                Some(tip) => {
                     assert!(manifest.undo_ptrs.len() <= super::UNDO_HISTORY_MAX);
-                    assert!(super::usize_to_u64(manifest.undo_ptrs.len()) <= u64::from(height) + 1);
+                    assert!(
+                        super::usize_to_u64(manifest.undo_ptrs.len()) <= u64::from(tip.height) + 1
+                    );
                 }
             }
             for meta in manifest.lsm_levels.into_iter().flatten() {
@@ -6464,27 +6634,27 @@ mod tests {
         );
 
         let mut bad_post = encoded_undo.clone();
-        bad_post[16..24].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
+        bad_post[80..88].copy_from_slice(&(super::LEAVES_MAX + 1).to_le_bytes());
         assert!(super::decode_forest_undo(&bad_post).is_err());
 
         let mut bad_prev = encoded_undo.clone();
-        bad_prev[0..8].copy_from_slice(&99u64.to_le_bytes());
+        bad_prev[64..72].copy_from_slice(&99u64.to_le_bytes());
         assert!(super::decode_forest_undo(&bad_prev).is_err());
 
         let mut bad_prev_live = encoded_undo.clone();
-        bad_prev_live[8..16].copy_from_slice(&99u64.to_le_bytes());
+        bad_prev_live[72..80].copy_from_slice(&99u64.to_le_bytes());
         assert!(super::decode_forest_undo(&bad_prev_live).is_err());
 
         let mut bad_post_live = encoded_undo.clone();
-        bad_post_live[24..32].copy_from_slice(&99u64.to_le_bytes());
+        bad_post_live[88..96].copy_from_slice(&99u64.to_le_bytes());
         assert!(super::decode_forest_undo(&bad_post_live).is_err());
 
         let mut bad_root_count = encoded_undo.clone();
-        bad_root_count[32] = 0;
+        bad_root_count[96] = 0;
         assert!(super::decode_forest_undo(&bad_root_count).is_err());
 
         let mut bad_root_tag = encoded_undo.clone();
-        bad_root_tag[33] = 2;
+        bad_root_tag[97] = 2;
         assert!(super::decode_forest_undo(&bad_root_tag).is_err());
 
         let mut unsorted_undo = undo.clone();
@@ -6620,7 +6790,10 @@ mod tests {
         assert!(super::decode_lsm_index_block(&unsorted_idx, 1, 4).is_err());
 
         let mut manifest = super::ForestManifest::empty(small_grid_config());
-        manifest.tip_height = Some(2);
+        manifest.tip = Some(super::ForestTip {
+            height: 2,
+            block_hash: [0u8; 32],
+        });
         manifest.undo_ptrs = vec![test_ptr(8, 0x09), test_ptr(9, 0x0a), test_ptr(10, 0x11)];
         manifest.num_leaves = 4;
         manifest.live_leaves_count = 3;
@@ -6642,7 +6815,10 @@ mod tests {
         bad_m[0] ^= 1;
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
-        bad_m[4] = 2;
+        bad_m[4] ^= 1;
+        assert!(super::decode_manifest(&bad_m).is_err());
+        let mut bad_m = encoded_manifest.clone();
+        bad_m[4] = 1;
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
         bad_m[28] = 2;
@@ -7614,6 +7790,8 @@ mod tests {
         assert_eq!(super::chunk_slot_count(1, 8, 4), 4);
 
         let full_undo = super::ForestUndo {
+            block_hash: [0u8; 32],
+            prev_block_hash: [0u8; 32],
             prev_num_leaves: super::LEAVES_MAX,
             prev_live_leaves_count: 1,
             post_num_leaves: super::LEAVES_MAX,
@@ -7629,6 +7807,8 @@ mod tests {
         assert_eq!(super::decode_forest_undo(&full_undo_bytes), Ok(full_undo));
 
         let mut bad_changes_len = super::encode_forest_undo(&super::ForestUndo {
+            block_hash: [0u8; 32],
+            prev_block_hash: [0u8; 32],
             prev_num_leaves: 4,
             prev_live_leaves_count: 4,
             post_num_leaves: 4,
@@ -7666,6 +7846,8 @@ mod tests {
         );
 
         let mut col_shift_undo = super::ForestUndo {
+            block_hash: [0u8; 32],
+            prev_block_hash: [0u8; 32],
             prev_num_leaves: 4,
             prev_live_leaves_count: 4,
             post_num_leaves: 4,
@@ -7722,7 +7904,10 @@ mod tests {
         assert!(super::encode_lsm_index_block(1, &too_many_lsm_children).is_err());
 
         let mut full_manifest = super::ForestManifest::empty(small_grid_config());
-        full_manifest.tip_height = Some(0);
+        full_manifest.tip = Some(super::ForestTip {
+            height: 0,
+            block_hash: [0u8; 32],
+        });
         full_manifest.num_leaves = super::LEAVES_MAX;
         full_manifest.live_leaves_count = 1;
         full_manifest.row_roots = (1..=usize::from(super::FOREST_ROWS_MAX) + 1)
@@ -8847,7 +9032,7 @@ mod tests {
         gf: &super::GridForest<crate::storage::test_support::SharedSimStorage>,
     ) -> usize {
         let oldest = super::undo_oldest_height(
-            gf.committed_manifest.tip_height,
+            gf.committed_manifest.tip_height(),
             gf.committed_manifest.undo_ptrs.len(),
         )
         .unwrap();

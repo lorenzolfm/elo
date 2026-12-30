@@ -322,8 +322,14 @@ const SUBSIDY_HALVING_INTERVAL_REGTEST: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(150).expect("not 0");
 
 const BIP30_REPEAT_91842_HEIGHT: usize = 91_842;
+const BIP30_REPEAT_91842_PRIOR_HEIGHT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(91_812).expect("not 0");
 const BIP30_REPEAT_91880_HEIGHT: usize = 91_880;
+const BIP30_REPEAT_91880_PRIOR_HEIGHT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(91_722).expect("not 0");
 
+const _: () = assert!((BIP30_REPEAT_91842_PRIOR_HEIGHT.get() as usize) < BIP30_REPEAT_91842_HEIGHT);
+const _: () = assert!((BIP30_REPEAT_91880_PRIOR_HEIGHT.get() as usize) < BIP30_REPEAT_91880_HEIGHT);
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91880_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP30_REPEAT_91880_HEIGHT);
@@ -909,23 +915,33 @@ const _: () = assert!(Network::Testnet4.commitment_period() > 0);
 const _: () = assert!(Network::Signet.commitment_period() > 0);
 const _: () = assert!(Network::Regtest.commitment_period() > 0);
 
-pub(crate) fn is_bip30_repeat(position: crate::chain::BlockPosition) -> bool {
+pub(crate) fn bip30_repeat_prior_height(
+    position: crate::chain::BlockPosition,
+) -> Option<std::num::NonZeroU32> {
     let network = position.network();
     let height = position.height();
     let hash = position.hash();
-    let is_repeat = match network {
+    let prior = match network {
         Network::Mainnet => match height.get() {
-            BIP30_REPEAT_91842_HEIGHT => *hash.as_byte_array() == BIP30_REPEAT_91842_HASH,
-            BIP30_REPEAT_91880_HEIGHT => *hash.as_byte_array() == BIP30_REPEAT_91880_HASH,
-            _ => false,
+            BIP30_REPEAT_91842_HEIGHT if *hash.as_byte_array() == BIP30_REPEAT_91842_HASH => {
+                Some(BIP30_REPEAT_91842_PRIOR_HEIGHT)
+            }
+            BIP30_REPEAT_91880_HEIGHT if *hash.as_byte_array() == BIP30_REPEAT_91880_HASH => {
+                Some(BIP30_REPEAT_91880_PRIOR_HEIGHT)
+            }
+            _ => None,
         },
-        Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => false,
-    };
-    if is_repeat {
-        assert_eq!(network, Network::Mainnet);
-        assert!(height < network.bip34_height());
-    }
-    is_repeat
+        Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => None,
+    }?;
+    assert_eq!(network, Network::Mainnet);
+    assert!(height < network.bip34_height());
+    let prior_usize = usize::try_from(prior.get()).expect("BIP30 prior height fits in usize");
+    assert!(prior_usize < height.get());
+    Some(prior)
+}
+
+pub(crate) fn is_bip30_repeat(position: crate::chain::BlockPosition) -> bool {
+    bip30_repeat_prior_height(position).is_some()
 }
 
 pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::script::ScriptFlags {

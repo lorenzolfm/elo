@@ -96,6 +96,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "swiftsync_check"
+path = "fuzz_targets/swiftsync_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "utreexo"
 path = "fuzz_targets/utreexo.rs"
 test = false

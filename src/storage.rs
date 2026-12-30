@@ -588,7 +588,7 @@ const _: () = assert!(HEADER_COUNT_MAX.is_multiple_of(HEADERS_PER_SECTOR as u64)
 
 const _: () = assert!(SECTOR_SIZE.is_power_of_two());
 
-const DEFAULT_SEGMENT_SECTORS_MAX: u32 = 65_536;
+pub(crate) const DEFAULT_SEGMENT_SECTORS_MAX: u32 = 65_536;
 
 const _: () = assert!(
     (crate::transaction::BLOCK_WEIGHT_MAX / SECTOR_SIZE) < DEFAULT_SEGMENT_SECTORS_MAX as usize
@@ -1059,14 +1059,16 @@ pub(crate) enum SegmentKind {
     Block,
     Undo,
     Filter,
+    UtreexoProof,
 }
 
 impl SegmentKind {
-    const fn dir_name(self) -> &'static str {
+    pub(crate) const fn dir_name(self) -> &'static str {
         match self {
             SegmentKind::Block => "blocks",
             SegmentKind::Undo => "undo",
             SegmentKind::Filter => "filters",
+            SegmentKind::UtreexoProof => "uproofs",
         }
     }
 
@@ -1075,6 +1077,7 @@ impl SegmentKind {
             SegmentKind::Block => "blk",
             SegmentKind::Undo => "rev",
             SegmentKind::Filter => "fltr",
+            SegmentKind::UtreexoProof => "uprf",
         }
     }
 
@@ -1087,6 +1090,7 @@ impl SegmentKind {
             SegmentKind::Block => FileId::BlockSegment(segment),
             SegmentKind::Undo => FileId::UndoSegment(segment),
             SegmentKind::Filter => FileId::FilterSegment(segment),
+            SegmentKind::UtreexoProof => FileId::UtreexoProofSegment(segment),
         }
     }
 
@@ -1095,6 +1099,7 @@ impl SegmentKind {
             SegmentKind::Block => 0,
             SegmentKind::Undo => 1,
             SegmentKind::Filter => 2,
+            SegmentKind::UtreexoProof => panic!("utreexo proof segments are not in PosixStorage"),
         }
     }
 }
@@ -1117,15 +1122,18 @@ pub enum FileId {
     ElectrumGrid,
     UtxoGrid,
     SnapshotUtxoGrid,
+    UtreexoGrid,
+    UtreexoProofMeta,
     BlockSegment(u32),
     UndoSegment(u32),
     FilterSegment(u32),
+    UtreexoProofSegment(u32),
 }
 
 const LAZY_FILE_COUNT: usize = 8;
 
 impl FileId {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             FileId::Directory => "datadir",
             FileId::Lock => "lock",
@@ -1143,9 +1151,12 @@ impl FileId {
             FileId::ElectrumGrid => "electrum_grid",
             FileId::UtxoGrid => "utxo_grid",
             FileId::SnapshotUtxoGrid => "snapshot_utxo_grid",
+            FileId::UtreexoGrid => "utreexo_grid",
+            FileId::UtreexoProofMeta => "uproof_meta",
             FileId::BlockSegment(_) => "block_segment",
             FileId::UndoSegment(_) => "undo_segment",
             FileId::FilterSegment(_) => "filter_segment",
+            FileId::UtreexoProofSegment(_) => "uproof_segment",
         }
     }
 
@@ -1210,6 +1221,7 @@ impl std::fmt::Display for FileId {
             FileId::BlockSegment(segment) => (SegmentKind::Block, segment),
             FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
             FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
+            FileId::UtreexoProofSegment(segment) => (SegmentKind::UtreexoProof, segment),
             other => return f.write_str(other.name()),
         };
         write!(f, "{}/{}", kind.dir_name(), kind.file_name(segment))
@@ -1673,6 +1685,17 @@ pub(crate) trait SegmentReader: std::fmt::Debug + Send {
     }
 }
 
+pub(crate) trait UtreexoProofRead: std::fmt::Debug + Send + Sync {
+    fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError>;
+
+    fn read_proof_payload(
+        &self,
+        segment: u32,
+        start_sector: u32,
+        byte_len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError>;
+}
+
 pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     fn io_scratch(&self) -> Option<&IoScratch> {
         None
@@ -1713,6 +1736,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     }
 
     fn block_storage(&self) -> Option<Box<dyn Storage>> {
+        None
+    }
+
+    fn utreexo_proof_reader(&self) -> Option<std::sync::Arc<dyn UtreexoProofRead>> {
         None
     }
 
@@ -1774,6 +1801,121 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     fn block_sector_reader(&self) -> BlockSectorReader;
 
     fn index_sector_reader(&self) -> IndexSectorReader;
+}
+
+impl Storage for Box<dyn Storage> {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        (**self).io_scratch()
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        (**self).read_sectors(file, start_sector, out)
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        (**self).read_aligned_bytes(file, start_sector, out)
+    }
+
+    fn sector_reader(&self, file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
+        (**self).sector_reader(file)
+    }
+
+    fn segment_reader(&self) -> Option<Box<dyn SegmentReader>> {
+        (**self).segment_reader()
+    }
+
+    fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
+        (**self).index_storage(name)
+    }
+
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+        (**self).utxo_grid_storage()
+    }
+
+    fn block_storage(&self) -> Option<Box<dyn Storage>> {
+        (**self).block_storage()
+    }
+
+    fn utreexo_proof_reader(&self) -> Option<std::sync::Arc<dyn UtreexoProofRead>> {
+        (**self).utreexo_proof_reader()
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        (**self).write_sectors(file, start_sector, data)
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        (**self).write_aligned_bytes(file, start_sector, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).write_padded_bytes(file, start_sector, data)
+    }
+
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        (**self).sync(file)
+    }
+
+    fn sync_files(&mut self, files: &[FileId]) -> Result<(), StorageError> {
+        (**self).sync_files(files)
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        (**self).truncate_sectors(file, sector_count)
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        (**self).file_bytes(file)
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        kind: SegmentKind,
+        max_segment: u32,
+    ) -> Result<(), StorageError> {
+        (**self).remove_segments_above(kind, max_segment)
+    }
+
+    fn remove_segments_below(
+        &mut self,
+        kind: SegmentKind,
+        min_segment: u32,
+    ) -> Result<(), StorageError> {
+        (**self).remove_segments_below(kind, min_segment)
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        (**self).block_sector_reader()
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        (**self).index_sector_reader()
+    }
 }
 
 #[must_use]
@@ -2121,6 +2263,9 @@ impl ReaderSegmentCache {
             SegmentKind::Block => open_segment_in_lru(&self.dir, kind, segment, &self.block),
             SegmentKind::Undo => open_segment_in_lru(&self.dir, kind, segment, &self.undo),
             SegmentKind::Filter => open_segment_in_lru(&self.dir, kind, segment, &self.filter),
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            }
         }
     }
 
@@ -2137,6 +2282,9 @@ impl ReaderSegmentCache {
             SegmentKind::Filter => {
                 let evicted = lock_segment_lru(&self.filter).invalidate_above(max_segment);
                 drop(evicted);
+            }
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2155,6 +2303,9 @@ impl ReaderSegmentCache {
                 let evicted = lock_segment_lru(&self.filter).invalidate_below(min_segment);
                 drop(evicted);
             }
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            }
         }
     }
 
@@ -2164,6 +2315,9 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).len(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).len(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).len(),
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            }
         }
     }
 
@@ -2173,6 +2327,9 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).contains(segment),
             SegmentKind::Undo => lock_segment_lru(&self.undo).contains(segment),
             SegmentKind::Filter => lock_segment_lru(&self.filter).contains(segment),
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            }
         }
     }
 
@@ -2182,6 +2339,9 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).invalidation_epoch(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).invalidation_epoch(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).invalidation_epoch(),
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            }
         }
     }
 
@@ -2202,6 +2362,9 @@ impl ReaderSegmentCache {
             }
             SegmentKind::Filter => {
                 lock_segment_lru(&self.filter).insert_if_epoch(segment, handle, observed_epoch)
+            }
+            SegmentKind::UtreexoProof => {
+                panic!("utreexo proof segments are not in ReaderSegmentCache")
             }
         };
         drop(displaced);
@@ -3734,6 +3897,8 @@ impl PosixStorage {
             FileId::Directory
             | FileId::Lock
             | FileId::SnapshotUtxoGrid
+            | FileId::UtreexoGrid
+            | FileId::UtreexoProofMeta
             | FileId::FilterMeta
             | FileId::TxposMeta
             | FileId::TxposDir
@@ -3744,7 +3909,8 @@ impl PosixStorage {
             | FileId::ElectrumGrid
             | FileId::BlockSegment(_)
             | FileId::UndoSegment(_)
-            | FileId::FilterSegment(_) => {
+            | FileId::FilterSegment(_)
+            | FileId::UtreexoProofSegment(_) => {
                 panic!("not a fixed data file: {file:?}")
             }
         }
@@ -4300,9 +4466,643 @@ fn sector_byte_offset(sector: u64) -> u64 {
         .expect("sector byte offset fits in u64")
 }
 
-fn sectors_for_bytes(byte_len: u32) -> u32 {
+pub(crate) fn sectors_for_bytes(byte_len: u32) -> u32 {
     assert!(byte_len > 0);
     byte_len.div_ceil(SECTOR_SIZE as u32)
+}
+
+const UTREEXO_PROOF_READ_CACHE_MAX: usize = 8;
+
+#[derive(Debug)]
+struct ActiveProofSegment {
+    segment: u32,
+    handle: std::sync::Arc<std::fs::File>,
+    sync_state: SegmentSyncState,
+}
+
+#[derive(Debug, Default)]
+struct PosixUtreexoSegmentCache {
+    dir_synced: bool,
+    active: Option<ActiveProofSegment>,
+    read_cache: std::collections::VecDeque<(u32, std::sync::Arc<std::fs::File>)>,
+}
+
+#[derive(Debug)]
+struct PosixUtreexoFiles {
+    dir: std::path::PathBuf,
+    grid_file: std::fs::File,
+    proof_meta: std::sync::Mutex<Option<std::sync::Arc<std::fs::File>>>,
+    proof_segments: std::sync::Mutex<PosixUtreexoSegmentCache>,
+}
+
+impl PosixUtreexoFiles {
+    fn open(dir: &std::path::Path) -> Result<Self, StorageError> {
+        let grid_path = dir.join(FileId::UtreexoGrid.name());
+        let grid_file = open_or_create_data_file(&grid_path, dir, FileId::UtreexoGrid)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            grid_file,
+            proof_meta: std::sync::Mutex::new(None),
+            proof_segments: std::sync::Mutex::new(PosixUtreexoSegmentCache::default()),
+        })
+    }
+
+    fn proof_meta_path(&self) -> std::path::PathBuf {
+        self.dir.join(FileId::UtreexoProofMeta.name())
+    }
+
+    fn proof_segment_dir(&self) -> std::path::PathBuf {
+        self.dir.join(SegmentKind::UtreexoProof.dir_name())
+    }
+
+    fn proof_segment_path(&self, segment: u32) -> std::path::PathBuf {
+        self.proof_segment_dir()
+            .join(SegmentKind::UtreexoProof.file_name(segment))
+    }
+
+    fn open_existing_proof_meta(
+        &self,
+    ) -> Result<Option<std::sync::Arc<std::fs::File>>, StorageError> {
+        {
+            let guard = self
+                .proof_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = guard.as_ref() {
+                return Ok(Some(std::sync::Arc::clone(handle)));
+            }
+        }
+        let path = self.proof_meta_path();
+        let file = match open_existing_rw_file(&path, FileId::UtreexoProofMeta) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let opened = std::sync::Arc::new(file);
+        let mut guard = self
+            .proof_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Some(std::sync::Arc::clone(guard.get_or_insert(opened))))
+    }
+
+    fn ensure_proof_meta_open(&self) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        {
+            let guard = self
+                .proof_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = guard.as_ref() {
+                return Ok(std::sync::Arc::clone(handle));
+            }
+        }
+        let path = self.proof_meta_path();
+        let file = open_or_create_data_file(&path, &self.dir, FileId::UtreexoProofMeta)?;
+        let opened = std::sync::Arc::new(file);
+        let mut guard = self
+            .proof_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::sync::Arc::clone(guard.get_or_insert(opened)))
+    }
+
+    fn ensure_proof_segment_dir(&self) -> Result<std::path::PathBuf, StorageError> {
+        let dir_path = self.proof_segment_dir();
+        {
+            let guard = self
+                .proof_segments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dir_synced {
+                return Ok(dir_path);
+            }
+        }
+        match std::fs::create_dir(&dir_path) {
+            Ok(()) => {
+                sync_dir(&self.dir)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !dir_path.is_dir() {
+                    return Err(StorageError::from_io(
+                        FileId::Directory,
+                        Operation::CreateDir,
+                        &error,
+                    ));
+                }
+                sync_dir(&self.dir)?;
+            }
+            Err(error) => {
+                return Err(StorageError::from_io(
+                    FileId::Directory,
+                    Operation::CreateDir,
+                    &error,
+                ));
+            }
+        }
+        let mut guard = self
+            .proof_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.dir_synced = true;
+        Ok(dir_path)
+    }
+
+    fn cached_proof_segment_for_read(&self, segment: u32) -> Option<std::sync::Arc<std::fs::File>> {
+        let mut guard = self
+            .proof_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = &guard.active
+            && active.segment == segment
+        {
+            return Some(std::sync::Arc::clone(&active.handle));
+        }
+        if let Some(pos) = guard.read_cache.iter().position(|&(seg, _)| seg == segment) {
+            let entry = guard.read_cache.remove(pos).expect("position in bounds");
+            let handle = std::sync::Arc::clone(&entry.1);
+            guard.read_cache.push_back(entry);
+            return Some(handle);
+        }
+        None
+    }
+
+    fn open_proof_segment_for_read(
+        &self,
+        segment: u32,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        if let Some(handle) = self.cached_proof_segment_for_read(segment) {
+            return Ok(handle);
+        }
+        let file = FileId::UtreexoProofSegment(segment);
+        let opened = std::sync::Arc::new(open_existing_data_file(
+            &self.proof_segment_path(segment),
+            file,
+        )?);
+        let mut guard = self
+            .proof_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = &guard.active
+            && active.segment == segment
+        {
+            return Ok(std::sync::Arc::clone(&active.handle));
+        }
+        if !guard.read_cache.iter().any(|&(seg, _)| seg == segment) {
+            if guard.read_cache.len() == UTREEXO_PROOF_READ_CACHE_MAX {
+                let _ = guard.read_cache.pop_front();
+            }
+            guard
+                .read_cache
+                .push_back((segment, std::sync::Arc::clone(&opened)));
+        }
+        assert!(guard.read_cache.len() <= UTREEXO_PROOF_READ_CACHE_MAX);
+        Ok(opened)
+    }
+
+    fn ensure_proof_segment_for_write(
+        &self,
+        segment: u32,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        let previous_dirty = {
+            let mut guard = self
+                .proof_segments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(active) = &mut guard.active {
+                if active.segment == segment {
+                    active.sync_state = SegmentSyncState::Dirty;
+                    return Ok(std::sync::Arc::clone(&active.handle));
+                }
+                if active.sync_state == SegmentSyncState::Dirty {
+                    Some((active.segment, std::sync::Arc::clone(&active.handle)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((prev_segment, prev_handle)) = previous_dirty {
+            prev_handle.sync_all().map_err(|error| {
+                StorageError::from_io(
+                    FileId::UtreexoProofSegment(prev_segment),
+                    Operation::Sync,
+                    &error,
+                )
+            })?;
+        }
+        let dir_path = self.ensure_proof_segment_dir()?;
+        let path = dir_path.join(SegmentKind::UtreexoProof.file_name(segment));
+        let opened = std::sync::Arc::new(open_segment_file(
+            &path,
+            &dir_path,
+            FileId::UtreexoProofSegment(segment),
+        )?);
+        let mut guard = self
+            .proof_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_cache.retain(|&(seg, _)| seg != segment);
+        guard.active = Some(ActiveProofSegment {
+            segment,
+            handle: std::sync::Arc::clone(&opened),
+            sync_state: SegmentSyncState::Dirty,
+        });
+        Ok(opened)
+    }
+
+    fn with_read_handle<R>(
+        &self,
+        file: FileId,
+        read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        match file {
+            FileId::UtreexoGrid => read(&self.grid_file),
+            FileId::UtreexoProofMeta => {
+                let Some(handle) = self.open_existing_proof_meta()? else {
+                    let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                    return Err(StorageError::from_io(file, Operation::Read, &eof));
+                };
+                read(handle.as_ref())
+            }
+            FileId::UtreexoProofSegment(segment) => {
+                let handle = self.open_proof_segment_for_read(segment)?;
+                read(handle.as_ref())
+            }
+            other => panic!("not a utreexo bridge file: {other:?}"),
+        }
+    }
+
+    fn with_write_handle<R>(
+        &self,
+        file: FileId,
+        write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        match file {
+            FileId::UtreexoGrid => write(&self.grid_file),
+            FileId::UtreexoProofMeta => {
+                let handle = self.ensure_proof_meta_open()?;
+                write(handle.as_ref())
+            }
+            FileId::UtreexoProofSegment(segment) => {
+                let handle = self.ensure_proof_segment_for_write(segment)?;
+                write(handle.as_ref())
+            }
+            other => panic!("not a utreexo bridge file: {other:?}"),
+        }
+    }
+
+    fn sync_file(&self, file: FileId) -> Result<(), StorageError> {
+        match file {
+            FileId::UtreexoGrid => self
+                .grid_file
+                .sync_all()
+                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
+            FileId::UtreexoProofMeta => {
+                let Some(handle) = self.open_existing_proof_meta()? else {
+                    return Ok(());
+                };
+                handle
+                    .sync_all()
+                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+            }
+            FileId::UtreexoProofSegment(segment) => {
+                let active_handle = {
+                    let guard = self
+                        .proof_segments
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .active
+                        .as_ref()
+                        .filter(|active| active.segment == segment)
+                        .map(|active| std::sync::Arc::clone(&active.handle))
+                };
+                if let Some(handle) = active_handle {
+                    handle
+                        .sync_all()
+                        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
+                    let mut guard = self
+                        .proof_segments
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(active) = &mut guard.active
+                        && active.segment == segment
+                    {
+                        active.sync_state = SegmentSyncState::Clean;
+                    }
+                    return Ok(());
+                }
+                let path = self.proof_segment_path(segment);
+                let handle = open_existing_rw_file(&path, file)?;
+                handle
+                    .sync_all()
+                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+            }
+            other => panic!("not a utreexo bridge file: {other:?}"),
+        }
+    }
+
+    fn truncate_sectors(&self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        let byte_len = sector_byte_offset(sector_count);
+        match file {
+            FileId::UtreexoGrid => self
+                .grid_file
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error)),
+            FileId::UtreexoProofMeta => {
+                let handle = if sector_count == 0 {
+                    let Some(handle) = self.open_existing_proof_meta()? else {
+                        return Ok(());
+                    };
+                    handle
+                } else {
+                    self.ensure_proof_meta_open()?
+                };
+                handle
+                    .set_len(byte_len)
+                    .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+            }
+            FileId::UtreexoProofSegment(segment) => {
+                if sector_count == 0 {
+                    let exists =
+                        self.proof_segment_path(segment)
+                            .try_exists()
+                            .map_err(|error| {
+                                StorageError::from_io(file, Operation::Metadata, &error)
+                            })?;
+                    if !exists {
+                        let mut guard = self
+                            .proof_segments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if matches!(&guard.active, Some(active) if active.segment == segment) {
+                            guard.active = None;
+                        }
+                        guard.read_cache.retain(|&(seg, _)| seg != segment);
+                        return Ok(());
+                    }
+                }
+                let handle = self.ensure_proof_segment_for_write(segment)?;
+                handle
+                    .set_len(byte_len)
+                    .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+            }
+            other => panic!("not a utreexo bridge file: {other:?}"),
+        }
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        match file {
+            FileId::UtreexoGrid => {
+                let metadata = self
+                    .grid_file
+                    .metadata()
+                    .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+                Ok(metadata.len())
+            }
+            FileId::UtreexoProofMeta => {
+                let Some(handle) = self.open_existing_proof_meta()? else {
+                    return Ok(0);
+                };
+                let metadata = handle
+                    .metadata()
+                    .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+                Ok(metadata.len())
+            }
+            FileId::UtreexoProofSegment(segment) => {
+                let metadata = match self.cached_proof_segment_for_read(segment) {
+                    Some(handle) => handle.metadata(),
+                    None => std::fs::metadata(self.proof_segment_path(segment)),
+                };
+                match metadata {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+                }
+            }
+            other => panic!("not a utreexo bridge file: {other:?}"),
+        }
+    }
+
+    fn remove_proof_segments_above(&self, max_segment: u32) -> Result<(), StorageError> {
+        {
+            let mut guard = self
+                .proof_segments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(&guard.active, Some(active) if active.segment > max_segment) {
+                guard.active = None;
+            }
+            guard.read_cache.retain(|&(seg, _)| seg <= max_segment);
+        }
+        let segment_dir = self.proof_segment_dir();
+        let entries = match std::fs::read_dir(&segment_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(StorageError::from_io(
+                    FileId::Directory,
+                    Operation::Read,
+                    &error,
+                ));
+            }
+        };
+        let mut removed_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::Read, &error)
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = parse_segment_file_name(SegmentKind::UtreexoProof, name) else {
+                continue;
+            };
+            if segment > max_segment {
+                std::fs::remove_file(entry.path()).map_err(|error| {
+                    StorageError::from_io(
+                        FileId::UtreexoProofSegment(segment),
+                        Operation::Remove,
+                        &error,
+                    )
+                })?;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            sync_dir(&segment_dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl UtreexoProofRead for PosixUtreexoFiles {
+    fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError> {
+        self.with_read_handle(FileId::UtreexoProofMeta, |handle| {
+            read_sectors_from_handle(
+                handle,
+                FileId::UtreexoProofMeta,
+                index,
+                std::slice::from_mut(sector),
+                IoScratchSource::None,
+            )
+        })
+    }
+
+    fn read_proof_payload(
+        &self,
+        segment: u32,
+        start_sector: u32,
+        byte_len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        let handle = match self.open_proof_segment_for_read(segment) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ReadBlockError::Corrupt);
+            }
+            Err(error) => return Err(ReadBlockError::Io(error)),
+        };
+        let file = FileId::UtreexoProofSegment(segment);
+        read_payload_chunks(
+            IoScratchSource::None,
+            start_sector,
+            byte_len,
+            |chunk_start, buf| read_aligned_bytes_from_handle(&handle, file, chunk_start, buf),
+        )
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PosixUtreexoStorage {
+    files: std::sync::Arc<PosixUtreexoFiles>,
+    io_scratch: IoScratch,
+}
+
+impl PosixUtreexoStorage {
+    pub(crate) fn open(dir: &std::path::Path) -> Result<Self, StorageError> {
+        let files = std::sync::Arc::new(PosixUtreexoFiles::open(dir)?);
+        Ok(Self {
+            files,
+            io_scratch: IoScratch::default(),
+        })
+    }
+}
+
+impl Storage for PosixUtreexoStorage {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(&self.io_scratch)
+    }
+
+    fn utreexo_proof_reader(&self) -> Option<std::sync::Arc<dyn UtreexoProofRead>> {
+        Some(std::sync::Arc::clone(&self.files) as std::sync::Arc<dyn UtreexoProofRead>)
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert!(!out.is_empty());
+        self.files.with_read_handle(file, |handle| {
+            read_sectors_from_handle(
+                handle,
+                file,
+                start_sector,
+                out,
+                IoScratchSource::from_option(self.io_scratch()),
+            )
+        })
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        self.files.with_read_handle(file, |handle| {
+            read_aligned_bytes_from_handle(handle, file, start_sector, out)
+        })
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        self.files.with_write_handle(file, |handle| {
+            write_sectors_to_handle(handle, file, range, data, &self.io_scratch)
+        })
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        self.files.with_write_handle(file, |handle| {
+            write_aligned_bytes_to_handle(handle, file, range, data)
+        })
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        self.files.with_write_handle(file, |handle| {
+            write_padded_bytes_to_handle(handle, file, range, data, &self.io_scratch)
+        })
+    }
+
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        self.files.sync_file(file)
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        self.files.truncate_sectors(file, sector_count)
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        self.files.file_bytes(file)
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        kind: SegmentKind,
+        max_segment: u32,
+    ) -> Result<(), StorageError> {
+        assert_eq!(kind, SegmentKind::UtreexoProof);
+        self.files.remove_proof_segments_above(max_segment)
+    }
+
+    fn remove_segments_below(
+        &mut self,
+        _kind: SegmentKind,
+        _min_segment: u32,
+    ) -> Result<(), StorageError> {
+        unreachable!("utreexo bridge storage does not prune segments below")
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        unreachable!("utreexo bridge storage has no block reader")
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        unreachable!("utreexo bridge storage has no index reader")
+    }
 }
 
 impl Storage for PosixStorage {
@@ -5457,7 +6257,7 @@ enum DecodedSuperblock {
     Corrupt,
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
 
@@ -9771,6 +10571,96 @@ impl StoredBlockReadPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum BlockOutRangeVisitError<E> {
+    Read(ReadBlockError),
+    Visit(E),
+}
+
+#[derive(Debug)]
+struct FullSectorRangeScan {
+    network: crate::chainparams::Network,
+    blocks_count: std::num::NonZeroUsize,
+    last_sector_digest: [u8; DIGEST_SIZE],
+    reader: BlockSectorReader,
+}
+
+#[derive(Debug)]
+pub(crate) struct BlockOutRangeScan {
+    full_sectors: Option<FullSectorRangeScan>,
+    in_memory_ranges: Vec<crate::swiftsync::BlockOutRange>,
+    reorg_epoch: u64,
+}
+
+impl BlockOutRangeScan {
+    pub(crate) fn reorg_epoch(&self) -> u64 {
+        self.reorg_epoch
+    }
+
+    pub(crate) fn stop_height(&self) -> usize {
+        self.full_sectors
+            .as_ref()
+            .map_or(0, |full| full.blocks_count.get())
+            + self.in_memory_ranges.len()
+    }
+
+    pub(crate) fn try_for_each_range<E>(
+        &self,
+        mut visit: impl FnMut(crate::swiftsync::BlockOutRange) -> Result<(), E>,
+    ) -> Result<(), BlockOutRangeVisitError<E>> {
+        let mut emitted = 0usize;
+        if let Some(full) = &self.full_sectors {
+            let from_full_sectors = full.blocks_count.get();
+            let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
+            let mut prev_digest = [0u8; DIGEST_SIZE];
+            let mut sector = Sector::ZERO;
+            let mut sector_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
+            for sector_index in 0..sectors_needed {
+                let sector_u64 = u64::try_from(sector_index).expect("sector index fits in u64");
+                match full.reader.read_meta_sector(sector_u64, &mut sector) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                    }
+                    Err(error) => {
+                        return Err(BlockOutRangeVisitError::Read(ReadBlockError::Io(error)));
+                    }
+                }
+                sector_metas.clear();
+                let Some(digest) = decode_chained_rows_versioned(
+                    FormatVersion::V6,
+                    full.network,
+                    sector_u64,
+                    prev_digest,
+                    &sector,
+                    &mut sector_metas,
+                ) else {
+                    return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                };
+                if sector_index + 1 == sectors_needed && digest != full.last_sector_digest {
+                    return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                }
+                prev_digest = digest;
+                let remaining = from_full_sectors - emitted;
+                let take = remaining.min(sector_metas.len());
+                for meta in &sector_metas[..take] {
+                    visit(meta.out_range()).map_err(BlockOutRangeVisitError::Visit)?;
+                    emitted += 1;
+                }
+            }
+            assert_eq!(prev_digest, full.last_sector_digest);
+            assert_eq!(emitted, from_full_sectors);
+        }
+        for &range in &self.in_memory_ranges {
+            visit(range).map_err(BlockOutRangeVisitError::Visit)?;
+            emitted += 1;
+        }
+        assert_eq!(emitted, self.stop_height());
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FilterReadEpoch {
     pub(crate) reorg_epoch: u64,
@@ -12788,39 +13678,63 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    pub(crate) fn block_out_range_scan(&self, stop_height: usize) -> BlockOutRangeScan {
+        assert!(stop_height <= self.staged_blocks_height());
+        let committed_wanted = stop_height.min(self.blocks_height());
+        let full_sectors_total = usize::try_from(self.blocks.meta_full_sectors)
+            .expect("meta full sectors fits in usize");
+        let full_count = full_sectors_total
+            .checked_mul(BLOCK_METAS_PER_SECTOR)
+            .expect("full meta count fits in usize");
+        let from_full_sectors = committed_wanted.min(full_count);
+        let full_sectors = std::num::NonZeroUsize::new(from_full_sectors).map(|blocks_count| {
+            let sectors_needed = blocks_count.get().div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
+            assert!(sectors_needed <= self.block_meta_sector_digests.len());
+            FullSectorRangeScan {
+                network: self.network,
+                blocks_count,
+                last_sector_digest: self.block_meta_sector_digests[sectors_needed - 1],
+                reader: self.storage.block_sector_reader(),
+            }
+        });
+        let from_tail = committed_wanted - from_full_sectors;
+        let from_staged = stop_height - committed_wanted;
+        let mut in_memory_ranges = Vec::with_capacity(from_tail + from_staged);
+        in_memory_ranges.extend(
+            self.block_meta_tail[..from_tail]
+                .iter()
+                .map(BlockMeta::out_range),
+        );
+        in_memory_ranges.extend(
+            self.staged.metas[..from_staged]
+                .iter()
+                .map(BlockMeta::out_range),
+        );
+        let scan = BlockOutRangeScan {
+            full_sectors,
+            in_memory_ranges,
+            reorg_epoch: self.reorg_epoch,
+        };
+        assert_eq!(scan.stop_height(), stop_height);
+        scan
+    }
+
     #[cfg(test)]
     pub(crate) fn block_out_ranges(
         &self,
         stop_height: usize,
     ) -> Result<Vec<crate::swiftsync::BlockOutRange>, ReadBlockError> {
-        assert!(stop_height <= self.staged_blocks_height());
+        let scan = self.block_out_range_scan(stop_height);
         let mut ranges = Vec::with_capacity(stop_height);
-        let committed_wanted = stop_height.min(self.blocks_height());
-        let full_sectors = usize::try_from(self.blocks.meta_full_sectors)
-            .expect("meta full sectors fits in usize");
-        let full_count = full_sectors
-            .checked_mul(BLOCK_METAS_PER_SECTOR)
-            .expect("full meta count fits in usize");
-        let from_full_sectors = committed_wanted.min(full_count);
-        let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
-        for sector_index in 0..sectors_needed {
-            let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
-            let remaining = from_full_sectors - ranges.len();
-            let take = remaining.min(metas.len());
-            for meta in &metas[..take] {
-                ranges.push(meta.out_range());
-            }
-        }
-        assert_eq!(ranges.len(), from_full_sectors);
-        let from_tail = committed_wanted - from_full_sectors;
-        for meta in &self.block_meta_tail[..from_tail] {
-            ranges.push(meta.out_range());
-        }
-        assert_eq!(ranges.len(), committed_wanted);
-        let from_staged = stop_height - committed_wanted;
-        for meta in &self.staged.metas[..from_staged] {
-            ranges.push(meta.out_range());
-        }
+        scan.try_for_each_range(|range| -> Result<(), std::convert::Infallible> {
+            ranges.push(range);
+            Ok(())
+        })
+        .map_err(|error| match error {
+            BlockOutRangeVisitError::Read(read_error) => read_error,
+            BlockOutRangeVisitError::Visit(never) => match never {},
+        })?;
         assert_eq!(ranges.len(), stop_height);
         assert!(ranges.last().map_or(0, |range| range.end_out_num()) <= self.staged_next_out_num());
         Ok(ranges)
@@ -15655,7 +16569,7 @@ impl BlockMetaCursorCheck {
     }
 }
 
-fn segment_follows(
+pub(crate) fn segment_follows(
     prev_segment: u32,
     prev_sectors: u32,
     next_segment: u32,
@@ -15700,7 +16614,7 @@ fn read_payload_chunks(
     })
 }
 
-fn read_payload_sectors(
+pub(crate) fn read_payload_sectors(
     storage: &dyn Storage,
     file: FileId,
     start_sector: u32,
@@ -15837,7 +16751,12 @@ fn read_filter_payload_verified(
     Ok(payload)
 }
 
-fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: u32) -> (u32, u32) {
+pub(crate) fn next_segment_slot(
+    segment: u32,
+    sectors_used: u32,
+    needed: u32,
+    max_sectors: u32,
+) -> (u32, u32) {
     assert!(needed >= 1);
     assert!(max_sectors >= 1);
     if sectors_used > 0
@@ -16504,9 +17423,12 @@ pub(crate) mod test_support {
         ElectrumGrid,
         UtxoGrid,
         SnapshotUtxoGrid,
+        UtreexoGrid,
+        UtreexoProofMeta,
         BlockSegment(u32),
         UndoSegment(u32),
         FilterSegment(u32),
+        UtreexoProofSegment(u32),
     }
 
     impl FileKey {
@@ -16526,9 +17448,14 @@ pub(crate) mod test_support {
                 super::FileId::ElectrumGrid => FileKey::ElectrumGrid,
                 super::FileId::UtxoGrid => FileKey::UtxoGrid,
                 super::FileId::SnapshotUtxoGrid => FileKey::SnapshotUtxoGrid,
+                super::FileId::UtreexoGrid => FileKey::UtreexoGrid,
+                super::FileId::UtreexoProofMeta => FileKey::UtreexoProofMeta,
                 super::FileId::BlockSegment(segment) => FileKey::BlockSegment(segment),
                 super::FileId::UndoSegment(segment) => FileKey::UndoSegment(segment),
                 super::FileId::FilterSegment(segment) => FileKey::FilterSegment(segment),
+                super::FileId::UtreexoProofSegment(segment) => {
+                    FileKey::UtreexoProofSegment(segment)
+                }
                 super::FileId::Directory | super::FileId::Lock => panic!("not a data file"),
             }
         }
@@ -16645,7 +17572,7 @@ pub(crate) mod test_support {
             bytes[dst_start..dst_start + super::SECTOR_SIZE].copy_from_slice(&copy);
         }
 
-        pub(super) fn segment_ids(&self, kind: super::SegmentKind) -> Vec<u32> {
+        pub(crate) fn segment_ids(&self, kind: super::SegmentKind) -> Vec<u32> {
             self.files
                 .iter()
                 .filter_map(|(&key, sim)| {
@@ -16656,6 +17583,9 @@ pub(crate) mod test_support {
                         (super::SegmentKind::Block, FileKey::BlockSegment(id)) => Some(id),
                         (super::SegmentKind::Undo, FileKey::UndoSegment(id)) => Some(id),
                         (super::SegmentKind::Filter, FileKey::FilterSegment(id)) => Some(id),
+                        (super::SegmentKind::UtreexoProof, FileKey::UtreexoProofSegment(id)) => {
+                            Some(id)
+                        }
                         _ => None,
                     }
                 })
@@ -16731,7 +17661,7 @@ pub(crate) mod test_support {
             disk
         }
 
-        pub(super) fn apply_recorded_barriers(
+        pub(crate) fn apply_recorded_barriers(
             base: &SimDisk,
             ops: &[RecordedOp],
             stop_op: usize,
@@ -16771,7 +17701,7 @@ pub(crate) mod test_support {
             disk
         }
 
-        pub(super) fn crash_variants(&self, torn_offsets: &[usize]) -> Vec<SimDisk> {
+        pub(crate) fn crash_variants(&self, torn_offsets: &[usize]) -> Vec<SimDisk> {
             let pending_keys: Vec<(FileKey, usize)> = self
                 .files
                 .iter()
@@ -16861,6 +17791,7 @@ pub(crate) mod test_support {
                     (super::SegmentKind::Block, FileKey::BlockSegment(id))
                     | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
                     | (super::SegmentKind::Filter, FileKey::FilterSegment(id))
+                    | (super::SegmentKind::UtreexoProof, FileKey::UtreexoProofSegment(id))
                         if id > max_segment
                 )
             });
@@ -17244,7 +18175,39 @@ pub(crate) mod test_support {
         }
     }
 
+    impl super::UtreexoProofRead for SharedSimStorage {
+        fn read_meta_sector(
+            &self,
+            index: u64,
+            sector: &mut super::Sector,
+        ) -> Result<(), super::StorageError> {
+            <SharedSimStorage as Storage>::read_sectors(
+                self,
+                super::FileId::UtreexoProofMeta,
+                index,
+                std::slice::from_mut(sector),
+            )
+        }
+
+        fn read_proof_payload(
+            &self,
+            segment: u32,
+            start_sector: u32,
+            byte_len: u32,
+        ) -> Result<Vec<u8>, super::ReadBlockError> {
+            super::read_payload_sectors(
+                self,
+                super::FileId::UtreexoProofSegment(segment),
+                start_sector,
+                byte_len,
+            )
+        }
+    }
+
     impl Storage for SharedSimStorage {
+        fn utreexo_proof_reader(&self) -> Option<std::sync::Arc<dyn super::UtreexoProofRead>> {
+            Some(std::sync::Arc::new(self.clone()))
+        }
         fn sector_reader(
             &self,
             file: super::FileId,
@@ -24726,6 +25689,63 @@ mod tests {
             store.block_out_ranges(total),
             Err(super::ReadBlockError::Corrupt)
         );
+    }
+
+    #[test]
+    fn block_out_range_scan_detects_last_sector_digest_mismatch_and_tracks_reorg_epoch() {
+        let network = crate::chainparams::Network::Regtest;
+        let committed = 2 * super::BLOCK_METAS_PER_SECTOR + 2;
+        let headers = regtest_chain_headers(committed);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let raw_block = vec![0xaa_u8; 128];
+        let raw_undo = vec![0xbb_u8; 64];
+        let records: Vec<super::BlockRecord<'_>> = (0..committed)
+            .map(|index| super::BlockRecord {
+                raw_block: &raw_block,
+                raw_undo: &raw_undo,
+                tx_count: 1,
+                out_count: (index % 3 + 1) as u32,
+            })
+            .collect();
+        store.stage_blocks(&records).unwrap();
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+
+        let epoch_before = store.reorg_epoch();
+        let mut scan = store.block_out_range_scan(committed);
+        assert_eq!(scan.reorg_epoch(), epoch_before);
+        let mut count = 0usize;
+        scan.try_for_each_range(|_| -> Result<(), std::convert::Infallible> {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, committed);
+
+        scan.full_sectors.as_mut().unwrap().last_sector_digest = [0xff; super::DIGEST_SIZE];
+        let mismatch =
+            scan.try_for_each_range(|_| -> Result<(), std::convert::Infallible> { Ok(()) });
+        assert!(matches!(
+            mismatch,
+            Err(super::BlockOutRangeVisitError::Read(
+                super::ReadBlockError::Corrupt
+            ))
+        ));
     }
 
     #[test]
@@ -34848,6 +35868,9 @@ mod tests {
                     }
                     super::SegmentKind::Filter => {
                         index_reader.read_filter_payload(seg, 0, 64).unwrap()
+                    }
+                    super::SegmentKind::UtreexoProof => {
+                        unreachable!("test exercises PosixStorage segment kinds only")
                     }
                 }
             };

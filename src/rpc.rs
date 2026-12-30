@@ -8,7 +8,7 @@ use crate::serialize::Decode;
 mod auth;
 pub(crate) mod block_details;
 mod block_stats;
-mod mempool;
+pub(crate) mod mempool;
 mod mining;
 mod peer_control;
 mod psbt;
@@ -152,6 +152,7 @@ struct HelpEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RpcMethod {
+    DumpSwiftSyncHints,
     DumpTxOutSet,
     GetBestBlockHash,
     GetBlock,
@@ -177,6 +178,7 @@ enum RpcMethod {
     GetTxOutProof,
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
+    GetUtreexoRoots,
     LoadTxOutSet,
     PruneBlockchain,
     VerifyTxOutProof,
@@ -336,6 +338,16 @@ const GET_INDEX_INFO_ARGS: [HelpArg; 1] = [HelpArg {
     description: "Return txindex, basic block filter index, electrumindex, or all enabled indexes for an empty name",
 }];
 
+const GET_UTREEXO_ROOTS_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "height",
+    aliases: &[],
+    arg_type: "numeric",
+    requirement: Requirement::Optional {
+        default: "current forest tip height",
+    },
+    description: "Optional block height to query from the Utreexo forest undo history.",
+}];
+
 const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
     HelpArg {
         name: "txid",
@@ -486,6 +498,7 @@ macro_rules! block_header_help_fields {
 
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
+        RpcMethod::DumpSwiftSyncHints,
         RpcMethod::DumpTxOutSet,
         RpcMethod::GetBestBlockHash,
         RpcMethod::GetBlock,
@@ -511,6 +524,7 @@ impl RpcMethod {
         RpcMethod::GetTxOutProof,
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
+        RpcMethod::GetUtreexoRoots,
         RpcMethod::LoadTxOutSet,
         RpcMethod::PruneBlockchain,
         RpcMethod::VerifyTxOutProof,
@@ -821,6 +835,7 @@ For verbose = true:
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
+            RpcMethod::DumpSwiftSyncHints => utxo::DUMP_SWIFT_SYNC_HINTS_HELP,
             RpcMethod::DumpTxOutSet => utxo::DUMP_TX_OUT_SET_HELP,
             RpcMethod::GetChainStates => utxo::GET_CHAIN_STATES_HELP,
             RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
@@ -845,6 +860,23 @@ For verbose = true:
     \"best_block_height\": n         (numeric) The block height to which the index is synced
   },
   ...
+}",
+            },
+            RpcMethod::GetUtreexoRoots => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getutreexoroots",
+                synopsis: "getutreexoroots ( height )",
+                description: "Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge.",
+                args: &GET_UTREEXO_ROOTS_ARGS,
+                result: "\
+{
+  \"height\": n,                     (numeric) The block height of the forest state
+  \"blockhash\": \"hex\",              (string) The block hash at height
+  \"num_leaves\": n,                 (numeric) Total number of leaves ever added to the forest
+  \"roots\": [                       (json array) Forest roots ordered from largest to smallest subtree
+    \"hex\",                         (string) 32-byte SHA-512/256 root hash in forward byte order (64 zeros if empty)
+    ...
+  ]
 }",
             },
             RpcMethod::Help => HelpEntry {
@@ -1688,6 +1720,31 @@ const FORBIDDEN_METHOD_SUFFIX: &str = " not allowed\n";
 
 const FORBIDDEN_WHITELIST_DEFAULT_BODY: &str = "forbidden: user has no rpc-whitelist rule\n";
 
+const REST_DISABLED_BODY: &str =
+    "REST interface is disabled; start elo with --rest to enable it\r\n";
+
+const RPC_PAYLOAD_TOO_LARGE_PREFIX: &str = "payload too large: request body exceeds ";
+
+const RPC_PAYLOAD_TOO_LARGE_MIDDLE: &str = " bytes (1 MiB); only single submitblock, generateblock, or getblocktemplate requests allow up to ";
+
+const RPC_PAYLOAD_TOO_LARGE_SUFFIX: &str = " bytes\n";
+
+const _: () = assert!(REST_DISABLED_BODY.len() > 2);
+const _: () = assert!(REST_DISABLED_BODY.as_bytes()[REST_DISABLED_BODY.len() - 2] == b'\r');
+const _: () = assert!(REST_DISABLED_BODY.as_bytes()[REST_DISABLED_BODY.len() - 1] == b'\n');
+const _: () = assert!(BODY_LENGTH_MAX == 1024 * 1024);
+const _: () = assert!(
+    RPC_PAYLOAD_TOO_LARGE_PREFIX.len()
+        + crate::http::decimal_digits(BODY_LENGTH_MAX)
+        + RPC_PAYLOAD_TOO_LARGE_MIDDLE.len()
+        + crate::http::decimal_digits(BLOCK_BODY_LENGTH_MAX)
+        + RPC_PAYLOAD_TOO_LARGE_SUFFIX.len()
+        <= crate::http::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX
+);
+const _: () = assert!(
+    RPC_PAYLOAD_TOO_LARGE_SUFFIX.as_bytes()[RPC_PAYLOAD_TOO_LARGE_SUFFIX.len() - 1] == b'\n'
+);
+
 const _: () = assert!(!DENIAL_LOG_WINDOW.is_zero());
 const _: () = assert!(DENIED_METHOD_LENGTH_MAX > 0);
 const _: () = assert!(
@@ -1851,6 +1908,15 @@ fn forbidden_method_response(method: &str) -> crate::http::Response {
     crate::http::Response::forbidden(body)
 }
 
+fn rpc_payload_too_large_response() -> crate::http::Response {
+    let body = format!(
+        "{RPC_PAYLOAD_TOO_LARGE_PREFIX}{BODY_LENGTH_MAX}{RPC_PAYLOAD_TOO_LARGE_MIDDLE}{BLOCK_BODY_LENGTH_MAX}{RPC_PAYLOAD_TOO_LARGE_SUFFIX}"
+    );
+    assert!(body.len() <= crate::http::PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX);
+    assert!(body.ends_with('\n'));
+    crate::http::Response::payload_too_large(body)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RouteHead<'a> {
     method: &'a str,
@@ -1876,6 +1942,7 @@ impl Route<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteRejection {
     NotFound,
+    RestDisabled,
     MethodNotAllowed { allow: &'static str },
     Unauthorized,
 }
@@ -1884,6 +1951,10 @@ impl RouteRejection {
     fn into_response(self) -> crate::http::Response {
         match self {
             RouteRejection::NotFound => crate::http::Response::NotFound,
+            RouteRejection::RestDisabled => crate::http::Response::TextError {
+                status: crate::http::ErrorStatus::NotFound,
+                body: String::from(REST_DISABLED_BODY),
+            },
             RouteRejection::MethodNotAllowed { allow } => {
                 crate::http::Response::MethodNotAllowed { allow }
             }
@@ -1906,6 +1977,7 @@ pub struct Server {
     local_services: crate::protocol::ServiceFlags,
     local_addresses: Vec<std::net::SocketAddr>,
     indexes: crate::index::IndexConfig,
+    utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     zmq_notifications: crate::zmq::Notifications,
     stop: tokio::sync::watch::Sender<bool>,
     waits: tokio::sync::Semaphore,
@@ -1976,6 +2048,7 @@ impl Server {
             local_services: crate::protocol::ServiceFlags::NONE,
             local_addresses: Vec::new(),
             indexes: crate::index::IndexConfig::default(),
+            utreexo_bridge: None,
             zmq_notifications: crate::zmq::Notifications::default(),
             stop: tokio::sync::watch::Sender::new(false),
             waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
@@ -2018,6 +2091,15 @@ impl Server {
     pub fn with_indexes(mut self, indexes: crate::index::IndexConfig) -> Self {
         assert!(indexes.txindex || !indexes.electrumindex);
         self.indexes = indexes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_utreexo_bridge(
+        mut self,
+        bridge: crate::utreexo_bridge::UtreexoBridgeHandle,
+    ) -> Self {
+        self.utreexo_bridge = Some(bridge);
         self
     }
 
@@ -2183,9 +2265,9 @@ impl Server {
                         on_denial(Denial::Auth { peer: head.peer })?;
                         rejection.into_response()
                     }
-                    RouteRejection::NotFound | RouteRejection::MethodNotAllowed { .. } => {
-                        rejection.into_response()
-                    }
+                    RouteRejection::NotFound
+                    | RouteRejection::RestDisabled
+                    | RouteRejection::MethodNotAllowed { .. } => rejection.into_response(),
                 };
                 Ok(crate::http::HeadDecision::Respond(response))
             }
@@ -2193,7 +2275,10 @@ impl Server {
     }
 
     fn route(&self, head: RouteHead<'_>) -> Result<Route<'_>, RouteRejection> {
-        if self.rest && head.target.starts_with(crate::rest::PREFIX) {
+        if head.target.starts_with(crate::rest::PREFIX) {
+            if !self.rest {
+                return Err(RouteRejection::RestDisabled);
+            }
             if head.method != "GET" {
                 return Err(RouteRejection::MethodNotAllowed { allow: "GET" });
             }
@@ -2272,6 +2357,7 @@ impl Server {
                 Ok(crate::rest::answer(
                     &self.chain,
                     &self.block_reads,
+                    self.indexes,
                     || self.get_blockchain_info(),
                     request.target,
                 )
@@ -2302,7 +2388,7 @@ impl Server {
         };
 
         if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
-            return Ok(crate::http::Response::PayloadTooLarge.into());
+            return Ok(rpc_payload_too_large_response().into());
         }
 
         match &mut value {
@@ -2354,6 +2440,11 @@ impl Server {
             Some(RpcMethod::GetTxOutSetInfo) => {
                 return Ok(self
                     .answer_tx_out_set_info(request.params, request.reply)
+                    .await);
+            }
+            Some(RpcMethod::DumpSwiftSyncHints) => {
+                return Ok(self
+                    .answer_dump_swiftsync_hints(request.params, request.reply)
                     .await);
             }
             Some(RpcMethod::DumpTxOutSet) => {
@@ -2575,7 +2666,10 @@ impl Server {
     ) -> Result<crate::http::Response, E> {
         if items.len() > BATCH_REQUESTS_MAX {
             return Ok(legacy_error_response(
-                RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
+                RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("Too many requests in batch (maximum {BATCH_REQUESTS_MAX})"),
+                ),
                 crate::json::Value::Null,
             ));
         }
@@ -2594,7 +2688,10 @@ impl Server {
         let stop = std::cell::Cell::new(false);
         let Ok(batch) = self.collect_batch(parsed, response_bytes_max, &stop).await else {
             return Ok(legacy_error_response(
-                RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
+                RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("Batch response too large (maximum {response_bytes_max} bytes)"),
+                ),
                 crate::json::Value::Null,
             ));
         };
@@ -2822,6 +2919,7 @@ impl Server {
                 self.get_difficulty()
             }
             RpcMethod::GetIndexInfo => self.get_index_info(params)?,
+            RpcMethod::GetUtreexoRoots => self.get_utreexo_roots(params).await?,
             RpcMethod::GetMempoolAncestors => self.get_mempool_ancestors(params).await?,
             RpcMethod::GetMempoolCluster => self.get_mempool_cluster(params).await?,
             RpcMethod::GetMempoolDescendants => self.get_mempool_descendants(params).await?,
@@ -2908,6 +3006,7 @@ impl Server {
             }
             RpcMethod::Wait(_)
             | RpcMethod::GetTxOutSetInfo
+            | RpcMethod::DumpSwiftSyncHints
             | RpcMethod::DumpTxOutSet
             | RpcMethod::LoadTxOutSet => {
                 return Err(RpcError::new(
@@ -3520,6 +3619,71 @@ impl Server {
         Ok(crate::json::Value::Object(entries))
     }
 
+    async fn get_utreexo_roots(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [height_value] = take_params(params, &GET_UTREEXO_ROOTS_ARGS)?;
+        let height = match height_value {
+            None | Some(crate::json::Value::Null) => None,
+            Some(value) => {
+                let Some(raw) = value.as_i64() else {
+                    return Err(RpcError::new(
+                        RPC_TYPE_ERROR,
+                        "JSON value is not an integer as expected",
+                    ));
+                };
+                let Ok(parsed) = u32::try_from(raw) else {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "Block height out of range",
+                    ));
+                };
+                Some(parsed)
+            }
+        };
+        let Some(bridge) = &self.utreexo_bridge else {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Utreexo bridge is not enabled (start with --utreexobridge)",
+            ));
+        };
+        let roots = bridge.roots_at(height).await.map_err(|error| match error {
+            crate::utreexo_bridge::UtreexoBridgeQueryError::HeightAboveTip { .. }
+            | crate::utreexo_bridge::UtreexoBridgeQueryError::HeightOutsideUndoHistory { .. } => {
+                RpcError::new(RPC_INVALID_PARAMETER, error.to_string())
+            }
+            crate::utreexo_bridge::UtreexoBridgeQueryError::Stopped(_) => {
+                RpcError::new(RPC_MISC_ERROR, error.to_string())
+            }
+            crate::utreexo_bridge::UtreexoBridgeQueryError::Unavailable
+            | crate::utreexo_bridge::UtreexoBridgeQueryError::Storage(_) => {
+                RpcError::new(RPC_INTERNAL_ERROR, error.to_string())
+            }
+        })?;
+        let roots_json: Vec<crate::json::Value> = roots
+            .roots
+            .into_iter()
+            .map(|root| {
+                crate::json::Value::String(crate::utreexo_bridge::format_utreexo_root_hex(root))
+            })
+            .collect();
+        Ok(crate::json::Value::Object(vec![
+            (
+                String::from("height"),
+                crate::json::Value::unsigned(u64::from(roots.height)),
+            ),
+            (
+                String::from("blockhash"),
+                crate::json::Value::String(
+                    crate::chain::hash_display(roots.block_hash).to_string(),
+                ),
+            ),
+            (
+                String::from("num_leaves"),
+                crate::json::Value::unsigned(roots.num_leaves),
+            ),
+            (String::from("roots"), crate::json::Value::Array(roots_json)),
+        ]))
+    }
+
     async fn get_block_filter(
         &self,
         params: Params,
@@ -3704,7 +3868,13 @@ impl Server {
         let connections_in = usize_to_u64(peers.iter().filter(|peer| peer.is_inbound()).count());
         let connections_out = connections - connections_in;
         let warnings = self.warnings(&peers);
-        let local_services = self.local_services;
+        let chain_snapshot = self.chain.snapshot();
+        let utreexo_services = crate::utreexo_bridge::UtreexoBridgeHandle::advertised_service_flags(
+            self.utreexo_bridge.as_ref(),
+            &chain_snapshot,
+            !self.local_addresses.is_empty(),
+        );
+        let local_services = self.local_services.with(utreexo_services);
         let local_addresses = self
             .local_addresses
             .iter()
@@ -4720,6 +4890,26 @@ fn transaction_json(
     crate::json::Value::Object(fields)
 }
 
+pub(crate) fn rest_transaction_json(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+    network: crate::chainparams::Network,
+) -> crate::json::Value {
+    let mut fields = transaction_body_fields(hashed, raw_tx, network);
+    if let Some(hash) = block_hash {
+        fields.push((
+            String::from("blockhash"),
+            crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
+        ));
+    }
+    fields.push((
+        String::from("hex"),
+        crate::json::Value::String(hex_lower(raw_tx)),
+    ));
+    crate::json::Value::Object(fields)
+}
+
 fn decode_transaction_with_mode(
     raw: &[u8],
     is_witness: Option<bool>,
@@ -4745,6 +4935,14 @@ fn decoded_transaction_json(
     raw_tx: &[u8],
     network: crate::chainparams::Network,
 ) -> crate::json::Value {
+    crate::json::Value::Object(transaction_body_fields(hashed, raw_tx, network))
+}
+
+fn transaction_body_fields(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    network: crate::chainparams::Network,
+) -> Vec<(String, crate::json::Value)> {
     let tx = hashed.transaction();
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
     assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
@@ -4812,7 +5010,7 @@ fn decoded_transaction_json(
     let mut fields = transaction_head_fields(hashed, raw_tx);
     fields.push((String::from("vin"), crate::json::Value::Array(vin)));
     fields.push((String::from("vout"), crate::json::Value::Array(vout)));
-    crate::json::Value::Object(fields)
+    fields
 }
 
 fn p2sh_address_for_script(script: &[u8], network: crate::chainparams::Network) -> String {
@@ -5392,6 +5590,8 @@ fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::js
                 6 => String::from("COMPACT_FILTERS"),
                 10 => String::from("NETWORK_LIMITED"),
                 11 => String::from("P2P_V2"),
+                12 => String::from("UTREEXO"),
+                13 => String::from("UTREEXO_ARCHIVE"),
                 _ => format!("UNKNOWN[2^{bit}]"),
             };
             names.push(crate::json::Value::String(name));
@@ -6370,6 +6570,7 @@ pub(crate) mod fuzz {
                 local_services: crate::protocol::ServiceFlags::NONE,
                 local_addresses: Vec::new(),
                 indexes: crate::index::IndexConfig::default(),
+                utreexo_bridge: None,
                 zmq_notifications: crate::zmq::Notifications::default(),
                 stop: tokio::sync::watch::Sender::new(false),
                 waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
@@ -7001,12 +7202,37 @@ mod tests {
         let (chain, block_1) = chain_with_connected_block();
         let hash = crate::chain::hash_display(block_1.header.hash()).to_string();
         let closed = start_server(&chain, temp_cookie("rest-off")).unwrap();
+        let expected_rest_disabled = crate::http::Response::TextError {
+            status: crate::http::ErrorStatus::NotFound,
+            body: String::from(super::REST_DISABLED_BODY),
+        };
         for method in ["GET", "POST"] {
             assert_eq!(
                 block_on_answer(&closed, request(method, "/rest/chaininfo.json")),
-                crate::http::Response::NotFound
+                expected_rest_disabled
+            );
+            assert_eq!(
+                closed.check_head(
+                    crate::http::RequestHead {
+                        peer: "127.0.0.1:40000".parse().unwrap(),
+                        method,
+                        target: "/rest/chaininfo.json",
+                        authorization: None,
+                    },
+                    &|_| Ok::<(), std::convert::Infallible>(()),
+                ),
+                Ok(crate::http::HeadDecision::Respond(
+                    crate::http::Response::TextError {
+                        status: crate::http::ErrorStatus::NotFound,
+                        body: String::from(super::REST_DISABLED_BODY),
+                    }
+                ))
             );
         }
+        assert_eq!(
+            block_on_answer(&closed, request("GET", "/other")),
+            crate::http::Response::NotFound
+        );
 
         let server = start_server(&chain, temp_cookie("rest-on"))
             .unwrap()
@@ -7945,7 +8171,13 @@ mod tests {
                 );
                 assert_eq!(
                     field(field(&val, "error"), "message").as_str(),
-                    Some("Too many requests in batch")
+                    Some(
+                        format!(
+                            "Too many requests in batch (maximum {})",
+                            super::BATCH_REQUESTS_MAX
+                        )
+                        .as_str()
+                    )
                 );
             }
             other => panic!("unexpected: {other:?}"),
@@ -9052,6 +9284,7 @@ mod tests {
                 method,
                 super::RpcMethod::Stop
                     | super::RpcMethod::GetTxOutSetInfo
+                    | super::RpcMethod::DumpSwiftSyncHints
                     | super::RpcMethod::DumpTxOutSet
                     | super::RpcMethod::LoadTxOutSet
                     | super::RpcMethod::Wait(super::WaitMethod::NewBlock)
@@ -9569,7 +9802,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                exact_len - 1
+                            )
+                            .as_str()
+                        )
                     );
                     assert!(field(&parsed, "id").is_null());
                 }
@@ -9781,7 +10020,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                super::BATCH_RESPONSE_BYTES_MAX
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -13456,7 +13701,13 @@ mod tests {
                     let parsed = crate::json::parse(body.as_bytes()).unwrap();
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                expected_batch.len() - 1
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -13547,8 +13798,9 @@ mod tests {
                     .await,
                 crate::http::Response::JsonError {
                     status: crate::http::ErrorStatus::BadRequest,
-                    body: String::from(
-                        "{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Batch response too large\"},\"id\":null}\n"
+                    body: format!(
+                        "{{\"result\":null,\"error\":{{\"code\":-32600,\"message\":\"Batch response too large (maximum {} bytes)\"}},\"id\":null}}\n",
+                        max_limit_body.len() - 1
                     ),
                 }
             );
@@ -13832,7 +14084,13 @@ mod tests {
                     );
                     assert_eq!(
                         field(field(&parsed, "error"), "message").as_str(),
-                        Some("Batch response too large")
+                        Some(
+                            format!(
+                                "Batch response too large (maximum {} bytes)",
+                                baseline_body.len() - 1
+                            )
+                            .as_str()
+                        )
                     );
                 }
                 other => panic!("expected JsonError, got {other:?}"),
@@ -14161,20 +14419,26 @@ mod tests {
             format!(r#"{head}{padding}"]}}"#)
         };
         let over = super::BODY_LENGTH_MAX + 1;
-        for method in ["submitblock", "generateblock"] {
+        let expected_payload_too_large = crate::http::Response::payload_too_large(format!(
+            "payload too large: request body exceeds {} bytes (1 MiB); \
+             only single submitblock, generateblock, or getblocktemplate requests allow up to {} bytes\n",
+            super::BODY_LENGTH_MAX,
+            super::BLOCK_BODY_LENGTH_MAX
+        ));
+        for method in ["submitblock", "generateblock", "getblocktemplate"] {
             let body = request(method, over);
             assert_eq!(body.len(), over);
             let reply = ok_json(post(&server, Some(&auth), &body));
             assert!(has_field(&reply, "error"));
             assert_eq!(
                 post(&server, Some(&auth), &format!("[{body}]")),
-                crate::http::Response::PayloadTooLarge
+                expected_payload_too_large
             );
         }
         for method in ["getblockhash", "generatetoaddress", "unknown"] {
             assert_eq!(
                 post(&server, Some(&auth), &request(method, over)),
-                crate::http::Response::PayloadTooLarge
+                expected_payload_too_large
             );
             let reply = ok_json(post(
                 &server,
@@ -15139,6 +15403,19 @@ mod tests {
         };
         let names: Vec<_> = names.iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(names, vec!["NETWORK", "WITNESS", "P2P_V2"]);
+        let utreexo_flags_json = super::service_flag_names_json(
+            local_services
+                .with(crate::protocol::ServiceFlags::UTREEXO)
+                .with(crate::protocol::ServiceFlags::UTREEXO_ARCHIVE),
+        );
+        let crate::json::Value::Array(ref utreexo_names) = utreexo_flags_json else {
+            panic!("expected array");
+        };
+        let utreexo_names: Vec<_> = utreexo_names.iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(
+            utreexo_names,
+            vec!["NETWORK", "WITNESS", "P2P_V2", "UTREEXO", "UTREEXO_ARCHIVE"]
+        );
         let crate::json::Value::Array(local_addrs) = field(&net_info, "localaddresses") else {
             panic!("expected array");
         };
