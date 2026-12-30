@@ -16,7 +16,8 @@ inspired by TigerBeetle rather than a generic embedded key-value store.
 > notifications, chain, network, mempool, and submission JSON-RPC, Prometheus metrics,
 > and structured logs across `mainnet`, `testnet4`, `signet`, and `regtest`. Standalone
 > `regtest` (for example `elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest`)
-> requires `--rpc`, runs without peers, and generates its own blocks. Wallet support is
+> requires `--rpc` or `--listen`/`--bind`, dials no outbound peers, and generates its own
+> blocks or accepts inbound peers. Wallet support is
 > not built yet.
 
 ## Quickstart
@@ -119,7 +120,7 @@ Consensus software earns trust through verification, not promises:
 
 | Layer | Responsibility |
 | --- | --- |
-| **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, optional inbound P2P (`--listen`, `--bind`, `--port`, `--maxconnections`), BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
+| **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, optional inbound P2P (`--listen`, `--bind`, `--port`, `--maxconnections`), BIP324 v2/v1 transport, BIP152 compact block and BIP157 filter serving, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
 | **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), AssumeUTXO snapshots (`loadtxoutset`, `dumptxoutset`), atomic reorgs |
 | **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates, mining block templates (`getblocktemplate`) |
 | **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, automatic and manual `--prune`, optional BIP158 `--blockfilterindex`, `--txindex`, and `--electrumindex`, CoW block Grid |

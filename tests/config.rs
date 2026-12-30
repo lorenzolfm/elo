@@ -577,7 +577,7 @@ fn standalone_regtest_without_rpc_exits_with_code_2() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            "elo: standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            "elo: standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), '--listen'/'--bind', or '--peer'/'--connect' to dial a peer"
         ),
         "{stderr}"
     );
@@ -605,7 +605,7 @@ fn standalone_regtest_without_rpc_exits_with_code_2() {
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
     assert!(
         stderr.contains(&format!(
-            "elo: {}:4: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer",
+            "elo: {}:4: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), 'listen'/'bind', or 'peer'/'connect' to dial a peer",
             conf.display()
         )),
         "{stderr}"

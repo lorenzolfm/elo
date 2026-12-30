@@ -585,7 +585,7 @@ impl SettingError {
             }
             SettingError::StandaloneRequiresRpc => write!(
                 f,
-                "standalone regtest requires '{prefix}rpc' (with '{prefix}datadir', '{prefix}rpc-cookie', or '{prefix}rpc-auth'), or '{prefix}peer'/'{prefix}connect' to dial a peer"
+                "standalone regtest requires '{prefix}rpc' (with '{prefix}datadir', '{prefix}rpc-cookie', or '{prefix}rpc-auth'), '{prefix}listen'/'{prefix}bind', or '{prefix}peer'/'{prefix}connect' to dial a peer"
             ),
             SettingError::NoReachableNetwork => match style {
                 ErrorStyle::Config => {
@@ -4047,7 +4047,7 @@ connect = [ # comment after open
                 13,
                 ConfigErrorKind::Setting(SettingError::StandaloneRequiresRpc)
             ),
-            "/etc/elo/elo.toml:13: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer"
+            "/etc/elo/elo.toml:13: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), 'listen'/'bind', or 'peer'/'connect' to dial a peer"
         );
         assert_eq!(
             render(

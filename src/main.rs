@@ -13,8 +13,9 @@ Arguments:
   <network>
       Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
       or regtest (18444). Regtest without --peer or --connect runs standalone
-      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth): elo dials no
-      peers and makes blocks from JSON-RPC.
+      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth, or --listen
+      or --bind): elo dials no peers and accepts blocks from JSON-RPC or
+      inbound peers.
 
 Options:
   --conf <path>
@@ -275,14 +276,14 @@ single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
 ipv6, or onion values), for rpc-auth (1 to 16 entries), for rpc-allowip or
 rpc-whitelist (up to 64 entries; an empty array clears inherited entries), and
 for peer or connect (up to 8 targets per section). An empty peer array clears
-inherited targets; on regtest, elo then runs standalone and requires rpc. A
-connect array must have at least one target. signetchallenge and signetseednode
-(a string array) go under [signet], or at top level when the network is signet.
-An empty signetseednode array clears inherited seed nodes, and changing
-signetchallenge in [signet] or on the CLI clears inherited seed nodes. CLI
-flags override the active network section, then global settings, then built-in
-defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet, peer, connect, or
-signetseednode setting replaces the inherited list.
+inherited targets; on regtest, elo then runs standalone and requires rpc,
+listen, or bind. A connect array must have at least one target. signetchallenge
+and signetseednode (a string array) go under [signet], or at top level when the
+network is signet. An empty signetseednode array clears inherited seed nodes,
+and changing signetchallenge in [signet] or on the CLI clears inherited seed
+nodes. CLI flags override the active network section, then global settings,
+then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet,
+peer, connect, or signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -4050,7 +4051,7 @@ mod tests {
         assert_eq!(
             super::ParseError::Setting(elo::config::SettingError::StandaloneRequiresRpc)
                 .to_string(),
-            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), '--listen'/'--bind', or '--peer'/'--connect' to dial a peer"
         );
         assert_eq!(
             parse_options(&["--datadir", "/tmp/elo-regtest", "--rpc", "0", "regtest"])
