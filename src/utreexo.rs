@@ -3561,11 +3561,16 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     Ok(levels)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForestTip {
+    pub(crate) height: u32,
+    pub(crate) block_hash: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForestManifest {
     config: GridForestConfig,
-    tip_height: Option<u32>,
-    tip_block_hash: [u8; 32],
+    tip: Option<ForestTip>,
     num_leaves: u64,
     live_leaves_count: u64,
     undo_ptrs: Vec<crate::grid::BlockPointer>,
@@ -3577,14 +3582,17 @@ impl ForestManifest {
     fn empty(config: GridForestConfig) -> ForestManifest {
         ForestManifest {
             config,
-            tip_height: None,
-            tip_block_hash: [0u8; 32],
+            tip: None,
             num_leaves: 0,
             live_leaves_count: 0,
             undo_ptrs: Vec::new(),
             row_roots: Vec::new(),
             lsm_levels: [None; LSM_LEVELS_MAX],
         }
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        self.tip.map(|tip| tip.height)
     }
 }
 
@@ -3629,9 +3637,9 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     out.extend_from_slice(&lsm_entries_per_block.to_le_bytes());
     out.extend_from_slice(&lsm_index_fanout.to_le_bytes());
     out.extend_from_slice(&lsm_l0_entries_max.to_le_bytes());
-    let (has_tip, tip_height_raw) = match manifest.tip_height {
-        Some(height) => (1u8, height),
-        None => (0u8, 0u32),
+    let (has_tip, tip_height_raw, tip_block_hash) = match manifest.tip {
+        Some(tip) => (1u8, tip.height, tip.block_hash),
+        None => (0u8, 0u32, [0u8; 32]),
     };
     out.push(has_tip);
     out.push(row_count);
@@ -3640,7 +3648,7 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     out.extend_from_slice(&undo_count.to_le_bytes());
     out.extend_from_slice(&manifest.num_leaves.to_le_bytes());
     out.extend_from_slice(&manifest.live_leaves_count.to_le_bytes());
-    out.extend_from_slice(&manifest.tip_block_hash);
+    out.extend_from_slice(&tip_block_hash);
     assert_eq!(out.len(), MANIFEST_FIXED_SIZE);
     for &undo_ptr in &manifest.undo_ptrs {
         encode_block_pointer(&mut out, undo_ptr);
@@ -3701,7 +3709,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     {
         return Err(GridForestError::Corrupt(reason));
     }
-    let tip_height = match has_tip {
+    let tip = match has_tip {
         0 => {
             if tip_height_raw != 0
                 || undo_count != 0
@@ -3716,7 +3724,10 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
             if usize_to_u64(undo_count) > u64::from(tip_height_raw) + 1 {
                 return Err(GridForestError::Corrupt(reason));
             }
-            Some(tip_height_raw)
+            Some(ForestTip {
+                height: tip_height_raw,
+                block_hash: tip_block_hash,
+            })
         }
         _ => return Err(GridForestError::Corrupt(reason)),
     };
@@ -3770,8 +3781,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     }
     Ok(ForestManifest {
         config,
-        tip_height,
-        tip_block_hash,
+        tip,
         num_leaves,
         live_leaves_count,
         undo_ptrs,
@@ -3963,8 +3973,7 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
     committed_manifest_ptr: Option<crate::grid::BlockPointer>,
     committed_manifest: ForestManifest,
-    working_tip_height: Option<u32>,
-    working_tip_block_hash: [u8; 32],
+    working_tip: Option<ForestTip>,
     working_num_leaves: u64,
     working_live_leaves_count: u64,
     dirty_slots: std::collections::BTreeMap<(u8, u64), Option<Hash>>,
@@ -3995,8 +4004,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 (Some(ptr), manifest)
             }
         };
-        let working_tip_height = committed_manifest.tip_height;
-        let working_tip_block_hash = committed_manifest.tip_block_hash;
+        let working_tip = committed_manifest.tip;
         let working_num_leaves = committed_manifest.num_leaves;
         let working_live_leaves_count = committed_manifest.live_leaves_count;
         let retained_committed_end = committed_manifest.undo_ptrs.len();
@@ -4004,8 +4012,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             grid,
             committed_manifest_ptr,
             committed_manifest,
-            working_tip_height,
-            working_tip_block_hash,
+            working_tip,
             working_num_leaves,
             working_live_leaves_count,
             dirty_slots: std::collections::BTreeMap::new(),
@@ -4017,13 +4024,17 @@ impl<S: crate::storage::Storage> GridForest<S> {
         })
     }
 
-    pub(crate) fn tip_height(&self) -> Option<u32> {
-        self.working_tip_height
+    pub(crate) fn tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
+        self.working_tip.map(|tip| {
+            (
+                tip.height,
+                bitcoin_hashes::sha256d::Hash::from_byte_array(tip.block_hash),
+            )
+        })
     }
 
-    pub(crate) fn tip_block_hash(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
-        self.working_tip_height
-            .map(|_| bitcoin_hashes::sha256d::Hash::from_byte_array(self.working_tip_block_hash))
+    pub(crate) fn tip_height(&self) -> Option<u32> {
+        self.working_tip.map(|tip| tip.height)
     }
 
     pub(crate) fn num_leaves(&self) -> u64 {
@@ -4054,7 +4065,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         if total == 0 {
             return Ok(None);
         }
-        let oldest = undo_oldest_height(self.working_tip_height, total)?;
+        let oldest = undo_oldest_height(self.tip_height(), total)?;
         let Ok(oldest_u32) = u32::try_from(oldest) else {
             return Err(GridForestError::Corrupt(
                 GridForestCorruptReason::InvariantViolation,
@@ -4064,8 +4075,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
     }
 
     pub(crate) fn discard_uncommitted(&mut self) {
-        self.working_tip_height = self.committed_manifest.tip_height;
-        self.working_tip_block_hash = self.committed_manifest.tip_block_hash;
+        self.working_tip = self.committed_manifest.tip;
         self.working_num_leaves = self.committed_manifest.num_leaves;
         self.working_live_leaves_count = self.committed_manifest.live_leaves_count;
         self.dirty_slots.clear();
@@ -4218,7 +4228,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn read_undo(&self, height: u32) -> Result<Option<ForestUndo>, GridForestError> {
         assert!(self.retained_committed_start <= self.retained_committed_end);
         assert!(self.retained_committed_end <= self.committed_manifest.undo_ptrs.len());
-        let Some(tip) = self.working_tip_height else {
+        let Some(tip) = self.tip_height() else {
             return Ok(None);
         };
         let retained_len = self.retained_committed_end - self.retained_committed_start;
@@ -4286,8 +4296,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.dirty_leaves.extend(staged_leaves);
         self.working_num_leaves = post_num_leaves;
         self.working_live_leaves_count = post_live_leaves_count;
-        self.working_tip_height = Some(height);
-        self.working_tip_block_hash = block_hash;
+        self.working_tip = Some(ForestTip { height, block_hash });
         self.pending_undos.push_back(undo.clone());
         assert!(self.retained_committed_start <= self.retained_committed_end);
         assert!(self.retained_committed_end <= self.committed_manifest.undo_ptrs.len());
@@ -4306,7 +4315,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 <= UNDO_HISTORY_MAX
         );
         self.dirty = true;
-        assert_eq!(self.working_tip_height, Some(height));
+        assert_eq!(self.tip_height(), Some(height));
         Ok(undo)
     }
 
@@ -4317,9 +4326,14 @@ impl<S: crate::storage::Storage> GridForest<S> {
         adds: &[Hash],
         deletes: &[u64],
     ) -> Result<ForestUndo, GridForestError> {
-        let expected_height = match self.working_tip_height {
-            None => 0,
-            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+        let (expected_height, prev_block_hash) = match self.working_tip {
+            None => (0, [0u8; 32]),
+            Some(tip) => (
+                tip.height
+                    .checked_add(1)
+                    .ok_or(GridForestError::HeightOverflow)?,
+                tip.block_hash,
+            ),
         };
         if height != expected_height {
             return Err(GridForestError::HeightMismatch {
@@ -4327,13 +4341,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 got: height,
             });
         }
-        self.apply_at_height(
-            height,
-            [0u8; 32],
-            self.working_tip_block_hash,
-            adds,
-            deletes,
-        )
+        self.apply_at_height(height, [0u8; 32], prev_block_hash, adds, deletes)
     }
 
     pub(crate) fn add_block(
@@ -4343,9 +4351,12 @@ impl<S: crate::storage::Storage> GridForest<S> {
         undo: &[u8],
         block_hash_at: impl FnMut(std::num::NonZeroU32) -> Option<bitcoin_hashes::sha256d::Hash>,
     ) -> Result<crate::utreexo_bridge::BlockProof, GridForestError> {
-        let expected_height = match self.working_tip_height {
+        let expected_height = match self.working_tip {
             None => 1,
-            Some(tip) => tip.checked_add(1).ok_or(GridForestError::HeightOverflow)?,
+            Some(tip) => tip
+                .height
+                .checked_add(1)
+                .ok_or(GridForestError::HeightOverflow)?,
         };
         if height.get() != expected_height {
             return Err(GridForestError::HeightMismatch {
@@ -4353,13 +4364,11 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 got: height.get(),
             });
         }
-        if self.working_tip_height.is_some()
-            && *block.header.prev.as_byte_array() != self.working_tip_block_hash
+        if let Some(tip) = self.working_tip
+            && *block.header.prev.as_byte_array() != tip.block_hash
         {
             return Err(GridForestError::PrevBlockMismatch {
-                expected: bitcoin_hashes::sha256d::Hash::from_byte_array(
-                    self.working_tip_block_hash,
-                ),
+                expected: bitcoin_hashes::sha256d::Hash::from_byte_array(tip.block_hash),
                 got: block.header.prev,
             });
         }
@@ -4421,15 +4430,16 @@ impl<S: crate::storage::Storage> GridForest<S> {
             &sorted_delete_positions,
         )?;
         assert_eq!(applied_undo.post_num_leaves(), self.working_num_leaves);
-        assert_eq!(self.working_tip_height, Some(height.get()));
+        assert_eq!(self.tip_height(), Some(height.get()));
         assert!(self.undo_count() <= usize_to_u64(UNDO_HISTORY_MAX));
         Ok(block_proof)
     }
 
     pub(crate) fn rollback_block(&mut self) -> Result<u32, GridForestError> {
-        let Some(tip_height) = self.working_tip_height else {
+        let Some(tip) = self.working_tip else {
             return Err(GridForestError::NoBlockToRollback);
         };
+        let tip_height = tip.height;
         let undo = if let Some(pending) = self.pending_undos.back() {
             pending.clone()
         } else if self.retained_committed_start < self.retained_committed_end {
@@ -4439,7 +4449,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             return Err(GridForestError::NoBlockToRollback);
         };
         let current_stump = self.stump()?;
-        if self.working_tip_block_hash != undo.block_hash
+        if tip.block_hash != undo.block_hash
             || self.working_num_leaves != undo.post_num_leaves
             || self.working_live_leaves_count != undo.post_live_leaves_count
             || current_stump.roots() != undo.post_roots.as_slice()
@@ -4530,8 +4540,10 @@ impl<S: crate::storage::Storage> GridForest<S> {
         for (hash, stable_pos) in new_live_leaves {
             self.dirty_leaves.insert(hash, Some(stable_pos));
         }
-        self.working_tip_height = tip_height.checked_sub(1);
-        self.working_tip_block_hash = undo.prev_block_hash;
+        self.working_tip = tip_height.checked_sub(1).map(|height| ForestTip {
+            height,
+            block_hash: undo.prev_block_hash,
+        });
         if !self.pending_undos.is_empty() {
             let popped = self.pending_undos.pop_back();
             assert!(popped.is_some());
@@ -4598,11 +4610,11 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let new_undo_ptrs = update_undo_stack(
             &mut self.grid,
             UndoStackUpdate {
-                committed_tip: self.committed_manifest.tip_height,
+                committed_tip: self.committed_manifest.tip_height(),
                 committed_ptrs: &self.committed_manifest.undo_ptrs,
                 retained_start: self.retained_committed_start,
                 retained_end: self.retained_committed_end,
-                working_tip: self.working_tip_height,
+                working_tip: self.working_tip.map(|tip| tip.height),
                 pending_undos: &self.pending_undos,
             },
             &mut to_release,
@@ -4618,8 +4630,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
 
         let new_manifest = ForestManifest {
             config,
-            tip_height: self.working_tip_height,
-            tip_block_hash: self.working_tip_block_hash,
+            tip: self.working_tip,
             num_leaves: self.working_num_leaves,
             live_leaves_count: self.working_live_leaves_count,
             undo_ptrs: new_undo_ptrs,
@@ -4701,7 +4712,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             )?;
         }
         let oldest = undo_oldest_height(
-            self.committed_manifest.tip_height,
+            self.committed_manifest.tip_height(),
             self.committed_manifest.undo_ptrs.len(),
         )?;
         for (idx, &ptr) in self.committed_manifest.undo_ptrs.iter().enumerate() {
@@ -4822,14 +4833,16 @@ pub(crate) mod fuzz {
                 manifest.row_roots.len(),
                 usize::from(super::row_count_for_leaves(manifest.num_leaves))
             );
-            match manifest.tip_height {
+            match manifest.tip {
                 None => {
                     assert!(manifest.undo_ptrs.is_empty());
                     assert_eq!(manifest.num_leaves, 0);
                 }
-                Some(height) => {
+                Some(tip) => {
                     assert!(manifest.undo_ptrs.len() <= super::UNDO_HISTORY_MAX);
-                    assert!(super::usize_to_u64(manifest.undo_ptrs.len()) <= u64::from(height) + 1);
+                    assert!(
+                        super::usize_to_u64(manifest.undo_ptrs.len()) <= u64::from(tip.height) + 1
+                    );
                 }
             }
             for meta in manifest.lsm_levels.into_iter().flatten() {
@@ -6722,7 +6735,10 @@ mod tests {
         assert!(super::decode_lsm_index_block(&unsorted_idx, 1, 4).is_err());
 
         let mut manifest = super::ForestManifest::empty(small_grid_config());
-        manifest.tip_height = Some(2);
+        manifest.tip = Some(super::ForestTip {
+            height: 2,
+            block_hash: [0u8; 32],
+        });
         manifest.undo_ptrs = vec![test_ptr(8, 0x09), test_ptr(9, 0x0a), test_ptr(10, 0x11)];
         manifest.num_leaves = 4;
         manifest.live_leaves_count = 3;
@@ -7830,7 +7846,10 @@ mod tests {
         assert!(super::encode_lsm_index_block(1, &too_many_lsm_children).is_err());
 
         let mut full_manifest = super::ForestManifest::empty(small_grid_config());
-        full_manifest.tip_height = Some(0);
+        full_manifest.tip = Some(super::ForestTip {
+            height: 0,
+            block_hash: [0u8; 32],
+        });
         full_manifest.num_leaves = super::LEAVES_MAX;
         full_manifest.live_leaves_count = 1;
         full_manifest.row_roots = (1..=usize::from(super::FOREST_ROWS_MAX) + 1)
@@ -8955,7 +8974,7 @@ mod tests {
         gf: &super::GridForest<crate::storage::test_support::SharedSimStorage>,
     ) -> usize {
         let oldest = super::undo_oldest_height(
-            gf.committed_manifest.tip_height,
+            gf.committed_manifest.tip_height(),
             gf.committed_manifest.undo_ptrs.len(),
         )
         .unwrap();

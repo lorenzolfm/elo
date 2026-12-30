@@ -6476,7 +6476,7 @@ pub(crate) mod fuzz {
                 local_services: crate::protocol::ServiceFlags::NONE,
                 local_addresses: Vec::new(),
                 indexes: crate::index::IndexConfig::default(),
-            utreexo_bridge: None,
+                utreexo_bridge: None,
                 zmq_notifications: crate::zmq::Notifications::default(),
                 stop: tokio::sync::watch::Sender::new(false),
                 waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),

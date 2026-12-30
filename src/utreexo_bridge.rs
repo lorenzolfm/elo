@@ -857,11 +857,12 @@ impl UtreexoCheckpoint {
 }
 
 pub(crate) fn format_utreexo_root_hex(root: Option<crate::utreexo::Hash>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = root.unwrap_or(crate::utreexo_forest::EMPTY_NODE);
     let mut out = String::with_capacity(64);
     for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     assert_eq!(out.len(), 64);
     out
@@ -968,7 +969,20 @@ pub struct UtreexoBridgeError(UtreexoBridgeErrorKind);
 
 impl UtreexoBridgeError {
     pub fn is_storage(&self) -> bool {
-        matches!(self.0, UtreexoBridgeErrorKind::Storage(_))
+        matches!(
+            self.0,
+            UtreexoBridgeErrorKind::Storage(_)
+                | UtreexoBridgeErrorKind::Grid(crate::grid::GridError::Io(_))
+                | UtreexoBridgeErrorKind::Forest(
+                    crate::utreexo::GridForestError::Grid(crate::grid::GridError::Io(_))
+                        | crate::utreexo::GridForestError::Write(crate::grid::GridWriteError::Io(
+                            _
+                        ))
+                        | crate::utreexo::GridForestError::Checkpoint(
+                            crate::grid::GridCheckpointError::Io(_)
+                        )
+                )
+        )
     }
 
     pub(crate) const fn new(kind: UtreexoBridgeErrorKind) -> Self {
@@ -1245,6 +1259,7 @@ pub(crate) fn prepare_bridge_batch_on_inner(
                 committed_hashes.push((h_u32, committed_hash(h)));
             }
         }
+        assert!(committed_hashes.len() <= window + 1);
         return Ok(Some(PlannedBridgeBatch::Rewind { committed_hashes }));
     }
 
@@ -1275,6 +1290,7 @@ pub(crate) fn prepare_bridge_batch_on_inner(
         block_hashes.push(chain.header_hash_at(h));
     }
     assert!(!block_hashes.is_empty());
+    assert!(block_hashes.len() <= request.batch_max);
 
     Ok(Some(PlannedBridgeBatch::Advance {
         store,
@@ -1332,12 +1348,14 @@ impl RateTracker {
         } else {
             0.0
         };
+        assert!(self.last_rate.is_finite());
+        assert!(self.last_rate >= 0.0);
         self.last_rate
     }
 }
 
 struct BridgeResources {
-    forest: Option<crate::utreexo::GridForest<Box<dyn crate::storage::Storage>>>,
+    forest: crate::utreexo::GridForest<Box<dyn crate::storage::Storage>>,
     genesis_hash: bitcoin_hashes::sha256d::Hash,
     grid_capacity: u64,
     forest_config: crate::utreexo::GridForestConfig,
@@ -1350,21 +1368,8 @@ struct BridgeResources {
 }
 
 impl BridgeResources {
-    fn forest(&self) -> &crate::utreexo::GridForest<Box<dyn crate::storage::Storage>> {
-        self.forest.as_ref().expect("bridge forest is present")
-    }
-
-    fn forest_mut(&mut self) -> &mut crate::utreexo::GridForest<Box<dyn crate::storage::Storage>> {
-        self.forest.as_mut().expect("bridge forest is present")
-    }
-
     fn effective_tip(&self) -> (u32, bitcoin_hashes::sha256d::Hash) {
-        let forest = self.forest();
-        match (forest.tip_height(), forest.tip_block_hash()) {
-            (Some(height), Some(hash)) => (height, hash),
-            (None, None) => (0, self.genesis_hash),
-            _ => unreachable!("tip height and tip block hash stay synchronized"),
-        }
+        self.forest.tip().unwrap_or((0, self.genesis_hash))
     }
 
     fn plan_tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
@@ -1377,22 +1382,29 @@ impl BridgeResources {
         status: UtreexoBridgeStatus,
     ) -> Result<UtreexoBridgeSnapshot, UtreexoBridgeError> {
         let (height, block_hash) = self.effective_tip();
-        let forest = self.forest();
-        let roots = forest.roots()?;
+        let num_leaves = self.forest.num_leaves();
+        let roots = self.forest.roots()?;
+        assert_eq!(
+            roots.len(),
+            crate::utreexo::root_count_for_leaves(num_leaves)
+        );
+        let blocks_per_sec = match &status {
+            UtreexoBridgeStatus::Running => self.rate.last_rate,
+            UtreexoBridgeStatus::Stopped(_) => 0.0,
+        };
         Ok(UtreexoBridgeSnapshot {
             height,
             block_hash,
-            num_leaves: forest.num_leaves(),
+            num_leaves,
             roots,
-            grid_blocks_used: forest.grid_blocks_used(),
-            blocks_per_sec: self.rate.last_rate,
+            grid_blocks_used: self.forest.grid_blocks_used(),
+            blocks_per_sec,
             status,
         })
     }
 
     fn query_roots(&self, requested: u32) -> Result<UtreexoRoots, UtreexoBridgeQueryError> {
         let (tip_height, tip_hash) = self.effective_tip();
-        let forest = self.forest();
         if requested > tip_height {
             return Err(UtreexoBridgeQueryError::HeightAboveTip {
                 requested,
@@ -1400,18 +1412,25 @@ impl BridgeResources {
             });
         }
         if requested == tip_height {
-            let roots = forest
+            let num_leaves = self.forest.num_leaves();
+            let roots = self
+                .forest
                 .roots()
                 .map_err(|error| UtreexoBridgeQueryError::Storage(error.to_string()))?;
+            assert_eq!(
+                roots.len(),
+                crate::utreexo::root_count_for_leaves(num_leaves)
+            );
             return Ok(UtreexoRoots {
                 height: tip_height,
                 block_hash: tip_hash,
-                num_leaves: forest.num_leaves(),
+                num_leaves,
                 roots,
             });
         }
         if requested == 0 {
-            let has_genesis_undo = forest
+            let has_genesis_undo = self
+                .forest
                 .read_undo(1)
                 .map_err(|error| UtreexoBridgeQueryError::Storage(error.to_string()))?
                 .is_some();
@@ -1423,7 +1442,8 @@ impl BridgeResources {
                     roots: Vec::new(),
                 });
             }
-            let oldest = forest
+            let oldest = self
+                .forest
                 .oldest_undo_height()
                 .map_err(|error| UtreexoBridgeQueryError::Storage(error.to_string()))?;
             return Err(UtreexoBridgeQueryError::HeightOutsideUndoHistory {
@@ -1432,18 +1452,28 @@ impl BridgeResources {
                 tip: tip_height,
             });
         }
-        match forest
+        match self
+            .forest
             .read_undo(requested)
             .map_err(|error| UtreexoBridgeQueryError::Storage(error.to_string()))?
         {
-            Some(undo) => Ok(UtreexoRoots {
-                height: requested,
-                block_hash: undo.block_hash(),
-                num_leaves: undo.post_num_leaves(),
-                roots: undo.post_roots().to_vec(),
-            }),
+            Some(undo) => {
+                let num_leaves = undo.post_num_leaves();
+                let roots = undo.post_roots().to_vec();
+                assert_eq!(
+                    roots.len(),
+                    crate::utreexo::root_count_for_leaves(num_leaves)
+                );
+                Ok(UtreexoRoots {
+                    height: requested,
+                    block_hash: undo.block_hash(),
+                    num_leaves,
+                    roots,
+                })
+            }
             None => {
-                let oldest = forest
+                let oldest = self
+                    .forest
                     .oldest_undo_height()
                     .map_err(|error| UtreexoBridgeQueryError::Storage(error.to_string()))?;
                 Err(UtreexoBridgeQueryError::HeightOutsideUndoHistory {
@@ -1455,9 +1485,8 @@ impl BridgeResources {
         }
     }
 
-    fn rebuild_from_genesis(&mut self) -> Result<(), UtreexoBridgeError> {
-        let old_forest = self.forest.take().expect("bridge forest is present");
-        let mut storage = old_forest.into_grid().into_storage();
+    fn rebuild_from_genesis(self) -> Result<Self, UtreexoBridgeError> {
+        let mut storage = self.forest.into_grid().into_storage();
         storage.truncate_sectors(crate::storage::FileId::UtreexoGrid, 0)?;
         storage.sync(crate::storage::FileId::UtreexoGrid)?;
         let grid = crate::grid::Grid::open(
@@ -1466,12 +1495,28 @@ impl BridgeResources {
             self.grid_capacity,
         )?;
         let fresh = crate::utreexo::GridForest::open_with_config(grid, self.forest_config)?;
-        self.forest = Some(fresh);
-        self.header_hashes.clear();
-        self.header_hashes.push(self.genesis_hash);
-        self.blocks_since_checkpoint = 0;
-        Ok(())
+        assert_eq!(fresh.tip_height(), None);
+        assert_eq!(fresh.num_leaves(), 0);
+        let mut header_hashes = self.header_hashes;
+        header_hashes.clear();
+        header_hashes.push(self.genesis_hash);
+        Ok(Self {
+            forest: fresh,
+            genesis_hash: self.genesis_hash,
+            grid_capacity: self.grid_capacity,
+            forest_config: self.forest_config,
+            header_hashes,
+            blocks_since_checkpoint: 0,
+            checkpoint_blocks_max: self.checkpoint_blocks_max,
+            checkpoint_dirty_entries_max: self.checkpoint_dirty_entries_max,
+            checkpoint: self.checkpoint,
+            rate: self.rate,
+        })
     }
+}
+
+fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -> bool {
+    store.is_commit_in_flight() || store.needs_recovery() || store.reorg_epoch() != reorg_epoch
 }
 
 fn committed_hash_lookup(
@@ -1535,31 +1580,41 @@ impl BridgeBlockSource {
     }
 }
 
-struct BridgeStepOutput {
-    events: Vec<UtreexoBridgeEvent>,
-    snapshot: UtreexoBridgeSnapshot,
-    stopped: bool,
+enum BridgeStepOutcome {
+    Continue {
+        resources: Box<BridgeResources>,
+        events: Vec<UtreexoBridgeEvent>,
+        snapshot: UtreexoBridgeSnapshot,
+    },
+    Stopped {
+        events: Vec<UtreexoBridgeEvent>,
+        snapshot: UtreexoBridgeSnapshot,
+        reason: String,
+    },
 }
 
 fn execute_bridge_plan(
-    resources: &mut BridgeResources,
+    mut resources: BridgeResources,
     plan: PlannedBridgeBatch,
-) -> Result<BridgeStepOutput, UtreexoBridgeError> {
+) -> Result<BridgeStepOutcome, UtreexoBridgeError> {
     let mut events = Vec::new();
     match plan {
         PlannedBridgeBatch::Rewind { committed_hashes } => {
             let original_tip_height = resources.effective_tip().0;
             let mut rebuilt = false;
             let mut rewound_any = false;
-            loop {
+            let mut rewind_complete = false;
+            for _ in 0..=crate::utreexo::UNDO_HISTORY_MAX {
                 let (current_height, current_hash) = resources.effective_tip();
                 if current_height == 0 {
+                    rewind_complete = true;
                     break;
                 }
                 if committed_hash_lookup(&committed_hashes, current_height) == Some(current_hash) {
+                    rewind_complete = true;
                     break;
                 }
-                match resources.forest_mut().rollback_block() {
+                match resources.forest.rollback_block() {
                     Ok(rolled_height) => {
                         rewound_any = true;
                         let keep_len = usize::try_from(rolled_height).expect("u32 fits in usize");
@@ -1573,30 +1628,32 @@ fn execute_bridge_plan(
                             undo_bound: crate::utreexo::UNDO_HISTORY_MAX,
                             reason: "reorg_deeper_than_undo",
                         });
-                        resources.rebuild_from_genesis()?;
+                        resources = resources.rebuild_from_genesis()?;
                         rebuilt = true;
+                        rewind_complete = true;
                         break;
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
-            if !rebuilt && rewound_any && resources.forest().is_dirty() {
-                resources.forest_mut().checkpoint()?;
+            assert!(rewind_complete);
+            if !rebuilt && rewound_any && resources.forest.is_dirty() {
+                resources.forest.checkpoint()?;
                 resources.blocks_since_checkpoint = 0;
             }
             let (new_height, _) = resources.effective_tip();
             events.push(UtreexoBridgeEvent::Progress {
                 height: new_height,
                 blocks_per_sec: resources.rate.last_rate,
-                grid_blocks: resources.forest().grid_blocks_used(),
+                grid_blocks: resources.forest.grid_blocks_used(),
                 caught_up: false,
                 rewound: true,
             });
             let snapshot = resources.make_snapshot(UtreexoBridgeStatus::Running)?;
-            Ok(BridgeStepOutput {
+            Ok(BridgeStepOutcome::Continue {
+                resources: Box::new(resources),
                 events,
                 snapshot,
-                stopped: false,
             })
         }
         PlannedBridgeBatch::Advance {
@@ -1607,11 +1664,9 @@ fn execute_bridge_plan(
             block_hashes,
             prefix_hashes,
         } => {
-            if !prefix_hashes.is_empty() {
-                resources.header_hashes.extend_from_slice(&prefix_hashes);
-            }
+            assert!(!block_hashes.is_empty());
+            assert!(block_hashes.len() <= BRIDGE_READ_BATCH_BLOCKS_MAX);
             let start_usize = usize::try_from(start_height.get()).expect("u32 fits in usize");
-            assert_eq!(resources.header_hashes.len(), start_usize);
             let end_usize = start_usize + block_hashes.len() - 1;
             let start_nz_usize =
                 std::num::NonZeroUsize::new(start_usize).expect("start height is non-zero");
@@ -1622,27 +1677,17 @@ fn execute_bridge_plan(
 
             let (metas, mut source) = {
                 let guard = crate::chain::lock_header_store(&store);
-                if guard.reorg_epoch() != reorg_epoch {
+                if store_snapshot_stale(&guard, reorg_epoch) {
                     let snapshot = resources.make_snapshot(UtreexoBridgeStatus::Running)?;
-                    return Ok(BridgeStepOutput {
+                    return Ok(BridgeStepOutcome::Continue {
+                        resources: Box::new(resources),
                         events,
                         snapshot,
-                        stopped: false,
                     });
                 }
                 let metas = match guard.block_metas_in_range(start_nz_usize, end_nz_usize) {
                     Ok(metas) => metas,
                     Err(crate::storage::ReadBlockError::Io(error)) => {
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            && guard.reorg_epoch() != reorg_epoch
-                        {
-                            let snapshot = resources.make_snapshot(UtreexoBridgeStatus::Running)?;
-                            return Ok(BridgeStepOutput {
-                                events,
-                                snapshot,
-                                stopped: false,
-                            });
-                        }
                         return Err(error.into());
                     }
                     Err(crate::storage::ReadBlockError::Corrupt) => {
@@ -1662,13 +1707,25 @@ fn execute_bridge_plan(
             };
             assert_eq!(metas.len(), block_hashes.len());
 
+            if !prefix_hashes.is_empty() {
+                if resources.header_hashes.is_empty() {
+                    resources.header_hashes = prefix_hashes;
+                } else {
+                    resources.header_hashes.extend_from_slice(&prefix_hashes);
+                }
+            }
+            assert_eq!(resources.header_hashes.len(), start_usize);
+
             let batch_started = std::time::Instant::now();
             let mut applied_blocks = 0u64;
             let mut stopped_reason: Option<String> = None;
 
             for (offset, (&expected_hash, meta)) in block_hashes.iter().zip(&metas).enumerate() {
-                let height_u32 =
-                    start_height.get() + u32::try_from(offset).expect("offset fits u32");
+                let height_u32 = start_height
+                    .get()
+                    .checked_add(u32::try_from(offset).expect("offset fits u32"))
+                    .expect("connected height fits in u32");
+                assert!(height_u32 <= end_u32);
                 let height_nz =
                     std::num::NonZeroU32::new(height_u32).expect("connected height is non-zero");
 
@@ -1677,7 +1734,7 @@ fn execute_bridge_plan(
                     Err(crate::storage::ReadBlockError::Io(error)) => {
                         let stale = {
                             let guard = crate::chain::lock_header_store(&store);
-                            guard.reorg_epoch() != reorg_epoch
+                            store_snapshot_stale(&guard, reorg_epoch)
                         };
                         if stale {
                             break;
@@ -1687,7 +1744,7 @@ fn execute_bridge_plan(
                     Err(crate::storage::ReadBlockError::Corrupt) => {
                         let stale = {
                             let guard = crate::chain::lock_header_store(&store);
-                            guard.reorg_epoch() != reorg_epoch
+                            store_snapshot_stale(&guard, reorg_epoch)
                         };
                         if stale {
                             break;
@@ -1701,7 +1758,7 @@ fn execute_bridge_plan(
                 let Some(block) = crate::block::Block::decode_exact(&raw_block) else {
                     let stale = {
                         let guard = crate::chain::lock_header_store(&store);
-                        guard.reorg_epoch() != reorg_epoch
+                        store_snapshot_stale(&guard, reorg_epoch)
                     };
                     if stale {
                         break;
@@ -1713,7 +1770,7 @@ fn execute_bridge_plan(
                 if block.header.hash() != expected_hash {
                     let stale = {
                         let guard = crate::chain::lock_header_store(&store);
-                        guard.reorg_epoch() != reorg_epoch
+                        store_snapshot_stale(&guard, reorg_epoch)
                     };
                     if stale {
                         break;
@@ -1723,26 +1780,36 @@ fn execute_bridge_plan(
                     ));
                 }
 
-                let _proof = resources
+                match resources
                     .forest
-                    .as_mut()
-                    .expect("bridge forest is present")
                     .add_block(height_nz, &block, &raw_undo, |coin_height| {
-                        resources
-                            .header_hashes
-                            .get(coin_height.get() as usize)
-                            .copied()
-                    })?;
+                        let idx = usize::try_from(coin_height.get()).expect("u32 fits in usize");
+                        resources.header_hashes.get(idx).copied()
+                    }) {
+                    Ok(_proof) => {}
+                    Err(error @ crate::utreexo::GridForestError::BlockUpdate(_)) => {
+                        let stale = {
+                            let guard = crate::chain::lock_header_store(&store);
+                            store_snapshot_stale(&guard, reorg_epoch)
+                        };
+                        if stale {
+                            break;
+                        }
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
                 resources.header_hashes.push(expected_hash);
-                assert_eq!(resources.header_hashes.len(), height_u32 as usize + 1);
+                let height_usize = usize::try_from(height_u32).expect("u32 fits in usize");
+                assert_eq!(resources.header_hashes.len(), height_usize + 1);
                 applied_blocks += 1;
                 resources.blocks_since_checkpoint += 1;
 
                 if let Some(cp) = &resources.checkpoint
                     && cp.height == height_u32
                 {
-                    let actual_leaves = resources.forest().num_leaves();
-                    let actual_roots = resources.forest().roots()?;
+                    let actual_leaves = resources.forest.num_leaves();
+                    let actual_roots = resources.forest.roots()?;
                     if let Some(reason) =
                         checkpoint_mismatch_reason(cp, expected_hash, actual_leaves, &actual_roots)
                     {
@@ -1752,11 +1819,11 @@ fn execute_bridge_plan(
                             leaves: actual_leaves,
                             matched: false,
                         });
-                        resources.forest_mut().discard_uncommitted();
+                        resources.forest.discard_uncommitted();
                         let committed_height = resources.effective_tip().0;
-                        resources
-                            .header_hashes
-                            .truncate(committed_height as usize + 1);
+                        let committed_usize =
+                            usize::try_from(committed_height).expect("u32 fits in usize");
+                        resources.header_hashes.truncate(committed_usize + 1);
                         resources.blocks_since_checkpoint = 0;
                         events.push(UtreexoBridgeEvent::Stopped {
                             height: height_u32,
@@ -1774,27 +1841,30 @@ fn execute_bridge_plan(
                 }
 
                 if resources.blocks_since_checkpoint >= resources.checkpoint_blocks_max
-                    || resources.forest().dirty_entry_count()
+                    || resources.forest.dirty_entry_count()
                         >= resources.checkpoint_dirty_entries_max
                 {
-                    resources.forest_mut().checkpoint()?;
+                    resources.forest.checkpoint()?;
                     resources.blocks_since_checkpoint = 0;
                 }
             }
 
+            assert!(applied_blocks <= u64::try_from(block_hashes.len()).expect("len fits in u64"));
+
             if let Some(reason) = stopped_reason {
-                let snapshot = resources.make_snapshot(UtreexoBridgeStatus::Stopped(reason))?;
-                return Ok(BridgeStepOutput {
+                let snapshot =
+                    resources.make_snapshot(UtreexoBridgeStatus::Stopped(reason.clone()))?;
+                return Ok(BridgeStepOutcome::Stopped {
                     events,
                     snapshot,
-                    stopped: true,
+                    reason,
                 });
             }
 
             let tip_height = resources.effective_tip().0;
             let caught_up = tip_height == staged_blocks_height;
-            if caught_up && resources.forest().is_dirty() {
-                resources.forest_mut().checkpoint()?;
+            if caught_up && resources.forest.is_dirty() {
+                resources.forest.checkpoint()?;
                 resources.blocks_since_checkpoint = 0;
             }
             if applied_blocks > 0 {
@@ -1803,25 +1873,22 @@ fn execute_bridge_plan(
                 events.push(UtreexoBridgeEvent::Progress {
                     height: tip_height,
                     blocks_per_sec,
-                    grid_blocks: resources.forest().grid_blocks_used(),
+                    grid_blocks: resources.forest.grid_blocks_used(),
                     caught_up,
                     rewound: false,
                 });
             }
             let snapshot = resources.make_snapshot(UtreexoBridgeStatus::Running)?;
-            Ok(BridgeStepOutput {
+            Ok(BridgeStepOutcome::Continue {
+                resources: Box::new(resources),
                 events,
                 snapshot,
-                stopped: false,
             })
         }
     }
 }
 
-type BridgeBatchTask = tokio::task::JoinHandle<(
-    BridgeResources,
-    Result<BridgeStepOutput, UtreexoBridgeError>,
-)>;
+type BridgeBatchTask = tokio::task::JoinHandle<Result<BridgeStepOutcome, UtreexoBridgeError>>;
 
 type BridgeCheckpointTask = tokio::task::JoinHandle<(
     BridgeResources,
@@ -1833,6 +1900,18 @@ type BridgeQueryTask = tokio::task::JoinHandle<(
     BridgeQuery,
     Result<UtreexoRoots, UtreexoBridgeQueryError>,
 )>;
+
+enum FinishedBatch {
+    Continue {
+        events: Vec<UtreexoBridgeEvent>,
+        snapshot: UtreexoBridgeSnapshot,
+    },
+    Stopped {
+        events: Vec<UtreexoBridgeEvent>,
+        snapshot: UtreexoBridgeSnapshot,
+        reason: String,
+    },
+}
 
 enum BridgeRunnerState {
     Idle(BridgeResources),
@@ -1855,11 +1934,43 @@ pub struct UtreexoBridgeRunner {
     _guard: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+async fn check_bridge_startup(
+    chain: &crate::chain::ChainHandle,
+    tip_height: u32,
+) -> Result<(), UtreexoBridgeError> {
+    match chain.check_utreexo_bridge_startup(tip_height).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(crate::chain::ChainCallError::Closed) => {
+            Err(UtreexoBridgeError::new(UtreexoBridgeErrorKind::ChainClosed))
+        }
+    }
+}
+
 impl UtreexoBridgeRunner {
     pub async fn open(
         chain: crate::chain::ChainHandle,
         network_dir: std::path::PathBuf,
     ) -> Result<(Self, UtreexoBridgeHandle), UtreexoBridgeError> {
+        let guard = chain
+            .utreexo_bridge
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| UtreexoBridgeError::new(UtreexoBridgeErrorKind::AlreadyRunning))?;
+        let grid_path = network_dir.join(crate::storage::FileId::UtreexoGrid.name());
+        let exists = tokio::task::spawn_blocking(move || grid_path.try_exists())
+            .await
+            .map_err(|_| UtreexoBridgeError::new(UtreexoBridgeErrorKind::TaskFailed))?
+            .map_err(|error| {
+                crate::storage::StorageError::from_io(
+                    crate::storage::FileId::UtreexoGrid,
+                    crate::storage::Operation::Metadata,
+                    &error,
+                )
+            })?;
+        if !exists {
+            check_bridge_startup(&chain, 0).await?;
+        }
         let storage: Box<dyn crate::storage::Storage> = tokio::task::spawn_blocking(move || {
             let file = crate::storage::PosixGridFile::open(
                 &network_dir,
@@ -1870,8 +1981,9 @@ impl UtreexoBridgeRunner {
         .await
         .map_err(|_| UtreexoBridgeError::new(UtreexoBridgeErrorKind::TaskFailed))??;
         let checkpoint = UtreexoCheckpoint::for_network(chain.network());
-        Self::open_with_options(
+        Self::open_with_guard(
             chain,
+            guard,
             storage,
             UTREEXO_GRID_BLOCKS_MAX,
             crate::utreexo::GridForestConfig::DEFAULT,
@@ -1882,6 +1994,7 @@ impl UtreexoBridgeRunner {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn open_with_options(
         chain: crate::chain::ChainHandle,
         storage: Box<dyn crate::storage::Storage>,
@@ -1891,13 +2004,39 @@ impl UtreexoBridgeRunner {
         checkpoint_dirty_entries_max: usize,
         checkpoint: Option<UtreexoCheckpoint>,
     ) -> Result<(Self, UtreexoBridgeHandle), UtreexoBridgeError> {
-        assert!(checkpoint_blocks_max >= 1);
-        assert!(checkpoint_dirty_entries_max >= 1);
         let guard = chain
             .utreexo_bridge
             .clone()
             .try_lock_owned()
             .map_err(|_| UtreexoBridgeError::new(UtreexoBridgeErrorKind::AlreadyRunning))?;
+        Self::open_with_guard(
+            chain,
+            guard,
+            storage,
+            grid_capacity,
+            forest_config,
+            checkpoint_blocks_max,
+            checkpoint_dirty_entries_max,
+            checkpoint,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn open_with_guard(
+        chain: crate::chain::ChainHandle,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        storage: Box<dyn crate::storage::Storage>,
+        grid_capacity: u64,
+        forest_config: crate::utreexo::GridForestConfig,
+        checkpoint_blocks_max: usize,
+        checkpoint_dirty_entries_max: usize,
+        checkpoint: Option<UtreexoCheckpoint>,
+    ) -> Result<(Self, UtreexoBridgeHandle), UtreexoBridgeError> {
+        assert!(grid_capacity >= crate::grid::GRID_BLOCKS_MIN);
+        assert!(grid_capacity <= crate::grid::GRID_BLOCKS_MAX);
+        assert!(checkpoint_blocks_max >= 1);
+        assert!(checkpoint_dirty_entries_max >= 1);
         let genesis_hash = chain.network().genesis().hash();
         let forest = tokio::task::spawn_blocking(move || {
             let grid = crate::grid::Grid::open(
@@ -1916,13 +2055,7 @@ impl UtreexoBridgeRunner {
         .map_err(|_| UtreexoBridgeError::new(UtreexoBridgeErrorKind::TaskFailed))??;
 
         let tip_height = forest.tip_height().unwrap_or(0);
-        match chain.check_utreexo_bridge_startup(tip_height).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(crate::chain::ChainCallError::Closed) => {
-                return Err(UtreexoBridgeError::new(UtreexoBridgeErrorKind::ChainClosed));
-            }
-        }
+        check_bridge_startup(&chain, tip_height).await?;
 
         let header_hashes = if tip_height == 0 {
             vec![genesis_hash]
@@ -1930,7 +2063,7 @@ impl UtreexoBridgeRunner {
             Vec::new()
         };
         let resources = BridgeResources {
-            forest: Some(forest),
+            forest,
             genesis_hash,
             grid_capacity,
             forest_config,
@@ -1966,11 +2099,15 @@ impl UtreexoBridgeRunner {
 
     fn stop_with_reason(&mut self, reason: String) {
         let mut snapshot = self.snapshot_tx.borrow().clone();
+        snapshot.blocks_per_sec = 0.0;
         snapshot.status = UtreexoBridgeStatus::Stopped(reason.clone());
         let _ = self.snapshot_tx.send(snapshot);
         self.state = BridgeRunnerState::Stopped;
         self.queries.close();
+        let mut drained = 0usize;
         while let Ok(query) = self.queries.try_recv() {
+            drained += 1;
+            assert!(drained <= BRIDGE_QUERY_CHANNEL_CAPACITY);
             let _ = query
                 .reply
                 .send(Err(UtreexoBridgeQueryError::Stopped(reason.clone())));
@@ -1991,7 +2128,7 @@ impl UtreexoBridgeRunner {
         let guard = std::sync::Arc::clone(&self._guard);
         let handle = tokio::task::spawn_blocking(move || {
             let outcome = resources
-                .forest_mut()
+                .forest
                 .checkpoint()
                 .map_err(UtreexoBridgeError::from)
                 .and_then(|_| {
@@ -2004,12 +2141,12 @@ impl UtreexoBridgeRunner {
         self.state = BridgeRunnerState::Checkpointing(handle);
     }
 
-    fn start_batch(&mut self, mut resources: BridgeResources, plan: PlannedBridgeBatch) {
+    fn start_batch(&mut self, resources: BridgeResources, plan: PlannedBridgeBatch) {
         let guard = std::sync::Arc::clone(&self._guard);
         let handle = tokio::task::spawn_blocking(move || {
-            let outcome = execute_bridge_plan(&mut resources, plan);
+            let outcome = execute_bridge_plan(resources, plan);
             drop(guard);
-            (resources, outcome)
+            outcome
         });
         self.state = BridgeRunnerState::Running(handle);
     }
@@ -2077,20 +2214,31 @@ impl UtreexoBridgeRunner {
         }
     }
 
-    async fn finish_running(&mut self) -> Result<BridgeStepOutput, UtreexoBridgeError> {
+    async fn finish_running(&mut self) -> Result<FinishedBatch, UtreexoBridgeError> {
         let BridgeRunnerState::Running(handle) =
             std::mem::replace(&mut self.state, BridgeRunnerState::Stopped)
         else {
             unreachable!("bridge batch pending");
         };
         match handle.await {
-            Ok((resources, Ok(output))) => {
-                if !output.stopped {
-                    self.state = BridgeRunnerState::Idle(resources);
-                }
-                Ok(output)
+            Ok(Ok(BridgeStepOutcome::Continue {
+                resources,
+                events,
+                snapshot,
+            })) => {
+                self.state = BridgeRunnerState::Idle(*resources);
+                Ok(FinishedBatch::Continue { events, snapshot })
             }
-            Ok((_, Err(error))) => Err(error),
+            Ok(Ok(BridgeStepOutcome::Stopped {
+                events,
+                snapshot,
+                reason,
+            })) => Ok(FinishedBatch::Stopped {
+                events,
+                snapshot,
+                reason,
+            }),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(UtreexoBridgeError::new(UtreexoBridgeErrorKind::TaskFailed)),
         }
     }
@@ -2100,17 +2248,31 @@ impl UtreexoBridgeRunner {
             self.finish_querying().await?;
         }
         if matches!(self.state, BridgeRunnerState::Planning { .. }) {
-            let _ = self.finish_planning().await?;
+            let BridgeRunnerState::Planning { resources, .. } =
+                std::mem::replace(&mut self.state, BridgeRunnerState::Stopped)
+            else {
+                unreachable!("bridge plan pending");
+            };
+            self.state = BridgeRunnerState::Idle(resources);
         }
         if matches!(self.state, BridgeRunnerState::Running(_)) {
-            let output = self.finish_running().await?;
-            let _ = self.snapshot_tx.send(output.snapshot);
+            match self.finish_running().await? {
+                FinishedBatch::Continue { snapshot, .. } => {
+                    let _ = self.snapshot_tx.send(snapshot);
+                }
+                FinishedBatch::Stopped {
+                    snapshot, reason, ..
+                } => {
+                    let _ = self.snapshot_tx.send(snapshot);
+                    self.stop_with_reason(reason);
+                }
+            }
         }
         if matches!(self.state, BridgeRunnerState::Checkpointing(_)) {
             self.finish_checkpointing().await?;
         }
         if let BridgeRunnerState::Idle(resources) = &self.state
-            && resources.forest().is_dirty()
+            && resources.forest.is_dirty()
         {
             let BridgeRunnerState::Idle(resources) =
                 std::mem::replace(&mut self.state, BridgeRunnerState::Stopped)
@@ -2149,22 +2311,24 @@ impl UtreexoBridgeRunner {
                     }
                 }
                 BridgeRunnerState::Running(_) => match self.finish_running().await {
-                    Ok(output) => {
-                        let _ = self.snapshot_tx.send(output.snapshot);
-                        for event in output.events {
+                    Ok(FinishedBatch::Continue { events, snapshot }) => {
+                        let _ = self.snapshot_tx.send(snapshot);
+                        for event in events {
                             on_event(event)?;
                         }
-                        if output.stopped {
-                            let reason = match self.snapshot().status {
-                                UtreexoBridgeStatus::Stopped(reason) => reason,
-                                UtreexoBridgeStatus::Running => {
-                                    String::from("utreexo bridge stopped")
-                                }
-                            };
-                            self.stop_with_reason(reason);
-                            return Ok(UtreexoBridgeStop::Stopped);
-                        }
                         bridge_yield_now().await;
+                    }
+                    Ok(FinishedBatch::Stopped {
+                        events,
+                        snapshot,
+                        reason,
+                    }) => {
+                        let _ = self.snapshot_tx.send(snapshot);
+                        for event in events {
+                            on_event(event)?;
+                        }
+                        self.stop_with_reason(reason);
+                        return Ok(UtreexoBridgeStop::Stopped);
                     }
                     Err(error) => {
                         let height = self.snapshot().height;
@@ -2178,7 +2342,7 @@ impl UtreexoBridgeRunner {
                     Ok(true) => {}
                     Ok(false) => {
                         let needs_checkpoint = match &self.state {
-                            BridgeRunnerState::Idle(resources) => resources.forest().is_dirty(),
+                            BridgeRunnerState::Idle(resources) => resources.forest.is_dirty(),
                             _ => false,
                         };
                         if needs_checkpoint {
@@ -4506,6 +4670,7 @@ mod tests {
                 Err(super::UtreexoBridgeQueryError::Stopped(reason))
                     if reason.contains("mismatch")
             ));
+            assert_eq!(bad_handle.snapshot().blocks_per_sec, 0.0);
 
             assert_eq!(handle.snapshot().block_count(), 5);
             let block6_cb = bridge_make_coinbase(
@@ -4681,6 +4846,161 @@ mod tests {
             .err()
             .unwrap();
             assert_eq!(err.kind(), &super::UtreexoBridgeErrorKind::NoStore);
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn bridge_open_refusal_does_not_create_grid_file_and_classifies_storage_errors() {
+        let io_err = crate::storage::StorageError::from_io(
+            crate::storage::FileId::UtreexoGrid,
+            crate::storage::Operation::Write,
+            &std::io::Error::from(std::io::ErrorKind::StorageFull),
+        );
+        assert!(super::UtreexoBridgeError::from(io_err).is_storage());
+        assert!(super::UtreexoBridgeError::from(crate::grid::GridError::Io(io_err)).is_storage());
+        assert!(
+            super::UtreexoBridgeError::from(crate::utreexo::GridForestError::Grid(
+                crate::grid::GridError::Io(io_err)
+            ))
+            .is_storage()
+        );
+        assert!(
+            super::UtreexoBridgeError::from(crate::utreexo::GridForestError::Write(
+                crate::grid::GridWriteError::Io(io_err)
+            ))
+            .is_storage()
+        );
+        assert!(
+            super::UtreexoBridgeError::from(crate::utreexo::GridForestError::Checkpoint(
+                crate::grid::GridCheckpointError::Io(io_err)
+            ))
+            .is_storage()
+        );
+        assert!(
+            !super::UtreexoBridgeError::from(crate::grid::GridError::Corrupt(
+                crate::grid::GridCorruptReason::Superblock
+            ))
+            .is_storage()
+        );
+        assert!(
+            !super::UtreexoBridgeError::new(super::UtreexoBridgeErrorKind::NoStore).is_storage()
+        );
+        assert!(
+            !super::UtreexoBridgeError::new(super::UtreexoBridgeErrorKind::AlreadyRunning)
+                .is_storage()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-utreexo-open-refuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let grid_path = dir.join(crate::storage::FileId::UtreexoGrid.name());
+
+        let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let err = super::UtreexoBridgeRunner::open(handle.clone(), dir.clone())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), &super::UtreexoBridgeErrorKind::NoStore);
+            assert!(!grid_path.exists());
+
+            let held_guard = handle.utreexo_bridge.clone().try_lock_owned().unwrap();
+            let busy_err = super::UtreexoBridgeRunner::open(handle, dir.clone())
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                busy_err.kind(),
+                &super::UtreexoBridgeErrorKind::AlreadyRunning
+            );
+            assert!(!grid_path.exists());
+            drop(held_guard);
+            owner.shutdown().await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_drain_cancels_pending_plan_without_executing_batch() {
+        let network = crate::chainparams::Network::Regtest;
+        let chain_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(chain_storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let cb = bridge_make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block = bridge_mine_block(network.genesis(), cb, Vec::new());
+        bridge_connect_blocks(&mut chain, 1, &[block]);
+        let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let bridge_storage = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let (mut runner, bridge_handle) = super::UtreexoBridgeRunner::open_with_options(
+                handle.clone(),
+                Box::new(bridge_storage),
+                2048,
+                crate::utreexo::GridForestConfig::DEFAULT,
+                64,
+                262_144,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let reply = handle
+                .start_plan_utreexo_bridge_batch(super::BridgePlanRequest {
+                    tip: None,
+                    header_hashes_len: 1,
+                    batch_max: super::BRIDGE_READ_BATCH_BLOCKS_MAX,
+                })
+                .await
+                .unwrap();
+            let super::BridgeRunnerState::Idle(resources) =
+                std::mem::replace(&mut runner.state, super::BridgeRunnerState::Stopped)
+            else {
+                panic!("expected idle runner");
+            };
+            runner.state = super::BridgeRunnerState::Planning { resources, reply };
+
+            runner.drain().await.unwrap();
+            assert_eq!(bridge_handle.snapshot().height, 0);
+            assert!(matches!(runner.state, super::BridgeRunnerState::Idle(_)));
+            drop(runner);
+            drop(bridge_handle);
+            drop(handle);
             owner.shutdown().await.unwrap();
         });
     }

@@ -1126,7 +1126,7 @@ pub enum FileId {
 const LAZY_FILE_COUNT: usize = 8;
 
 impl FileId {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             FileId::Directory => "datadir",
             FileId::Lock => "lock",
