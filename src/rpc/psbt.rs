@@ -50,6 +50,13 @@ const TAPROOT_CONTROL_NODE_SIZE: usize = 32;
 const TAPROOT_DEPTH_MAX: usize = 128;
 const TAPROOT_CONTROL_SIZE_MAX: usize =
     TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_DEPTH_MAX;
+const SEGWIT_V0_KEYHASH_SIZE: usize = 20;
+const SEGWIT_V0_SCRIPTHASH_SIZE: usize = 32;
+const P2WPKH_SCRIPT_SIZE: usize = 2 + SEGWIT_V0_KEYHASH_SIZE;
+const P2WSH_SCRIPT_SIZE: usize = 2 + SEGWIT_V0_SCRIPTHASH_SIZE;
+const P2SH_P2WPKH_SCRIPT_SIG_SIZE: usize = 1 + P2WPKH_SCRIPT_SIZE;
+const P2SH_P2WSH_SCRIPT_SIG_SIZE: usize = 1 + P2WSH_SCRIPT_SIZE;
+const P2WPKH_WITNESS_BYTES_ESTIMATE: usize = 1 + (1 + 72) + (1 + 33);
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -61,6 +68,12 @@ const _: () = assert!(BIP32_FINGERPRINT_BYTES == 4);
 const _: () = assert!(SEQUENCE_RBF < SEQUENCE_LOCKTIME_ENABLED);
 const _: () = assert!(SEQUENCE_LOCKTIME_ENABLED < SEQUENCE_FINAL);
 const _: () = assert!(TAPROOT_CONTROL_SIZE_MAX == 4_129);
+const _: () = assert!(P2WPKH_SCRIPT_SIZE == 22);
+const _: () = assert!(P2WSH_SCRIPT_SIZE == 34);
+const _: () = assert!(P2SH_P2WPKH_SCRIPT_SIG_SIZE == 23);
+const _: () = assert!(P2SH_P2WSH_SCRIPT_SIG_SIZE == 35);
+const _: () = assert!(P2WSH_SCRIPT_SIZE < crate::script::OP_PUSHDATA1 as usize);
+const _: () = assert!(P2WPKH_WITNESS_BYTES_ESTIMATE == 108);
 
 const CREATE_RAW_TRANSACTION_ARGS: [super::HelpArg; 4] = [
     super::HelpArg {
@@ -2468,55 +2481,140 @@ fn encode_script_sig_from_pushes(pushes: &[Vec<u8>]) -> Vec<u8> {
     script_sig
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SegwitV0Program {
-    KeyHash([u8; 20]),
-    ScriptHash([u8; 32]),
+    KeyHash([u8; SEGWIT_V0_KEYHASH_SIZE]),
+    ScriptHash([u8; SEGWIT_V0_SCRIPTHASH_SIZE]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegwitV0Wrapping {
+    Native,
+    P2sh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WitnessProgramKind {
+    V0(SegwitV0Program),
+    Taproot,
+    Unsupported,
+}
+
+impl WitnessProgramKind {
+    fn from_script(script: &[u8]) -> Option<Self> {
+        let program = crate::script::witness_program(script)?;
+        let kind = match program {
+            crate::script::WitnessProgram::KeyHash(key_hash) => {
+                Self::V0(SegwitV0Program::KeyHash(key_hash))
+            }
+            crate::script::WitnessProgram::ScriptHash(script_hash) => {
+                Self::V0(SegwitV0Program::ScriptHash(script_hash))
+            }
+            crate::script::WitnessProgram::Taproot(_) => Self::Taproot,
+            crate::script::WitnessProgram::WrongLength
+            | crate::script::WitnessProgram::Upgradable => Self::Unsupported,
+        };
+        assert!(script.len() >= 4);
+        assert!(script.len() <= 42);
+        Some(kind)
+    }
 }
 
 impl SegwitV0Program {
-    fn from_program(program: crate::script::WitnessProgram) -> Option<Self> {
-        match program {
-            crate::script::WitnessProgram::KeyHash(key_hash) => Some(Self::KeyHash(key_hash)),
-            crate::script::WitnessProgram::ScriptHash(script_hash) => {
-                Some(Self::ScriptHash(script_hash))
+    fn from_script(script: &[u8]) -> Option<Self> {
+        let program = match WitnessProgramKind::from_script(script) {
+            Some(WitnessProgramKind::V0(program)) => program,
+            Some(WitnessProgramKind::Taproot | WitnessProgramKind::Unsupported) | None => {
+                return None;
             }
-            _ => None,
+        };
+        assert_eq!(script[0], crate::script::OP_0);
+        assert_eq!(script.len(), program.script_size());
+        Some(program)
+    }
+
+    fn script_size(self) -> usize {
+        match self {
+            Self::KeyHash(_) => P2WPKH_SCRIPT_SIZE,
+            Self::ScriptHash(_) => P2WSH_SCRIPT_SIZE,
         }
+    }
+
+    fn script_sig_len(self, wrapping: SegwitV0Wrapping) -> usize {
+        match wrapping {
+            SegwitV0Wrapping::Native => 0,
+            SegwitV0Wrapping::P2sh => match self {
+                Self::KeyHash(_) => P2SH_P2WPKH_SCRIPT_SIG_SIZE,
+                Self::ScriptHash(_) => P2SH_P2WSH_SCRIPT_SIG_SIZE,
+            },
+        }
+    }
+
+    fn p2sh_script_sig(self) -> Vec<u8> {
+        let mut redeem_script = Vec::with_capacity(self.script_size());
+        redeem_script.push(crate::script::OP_0);
+        match self {
+            Self::KeyHash(key_hash) => {
+                redeem_script.push(u8::try_from(key_hash.len()).expect("20 fits in u8"));
+                redeem_script.extend_from_slice(&key_hash);
+            }
+            Self::ScriptHash(script_hash) => {
+                redeem_script.push(u8::try_from(script_hash.len()).expect("32 fits in u8"));
+                redeem_script.extend_from_slice(&script_hash);
+            }
+        }
+        assert_eq!(redeem_script.len(), self.script_size());
+        assert_eq!(Self::from_script(&redeem_script), Some(self));
+        let mut script_sig = Vec::with_capacity(self.script_sig_len(SegwitV0Wrapping::P2sh));
+        push_script_data(&mut script_sig, &redeem_script);
+        assert_eq!(
+            script_sig.len(),
+            self.script_sig_len(SegwitV0Wrapping::P2sh)
+        );
+        script_sig
     }
 }
 
 fn try_finalize_segwit_v0(
     program: SegwitV0Program,
+    wrapping: SegwitV0Wrapping,
     input: &mut PsbtInput,
-    redeem_script: Option<&[u8]>,
 ) -> bool {
+    assert!(!input.is_final());
     let witness = match program {
         SegwitV0Program::KeyHash(key_hash) => {
-            let Some((pk, sig)) = find_sig_for_pubkey_hash(input, &key_hash, true) else {
+            let Some((pubkey, signature)) = find_sig_for_pubkey_hash(input, &key_hash, true) else {
                 return false;
             };
-            build_witness(&[sig.to_vec(), pk.to_vec()])
+            build_witness(&[signature.to_vec(), pubkey.to_vec()])
         }
         SegwitV0Program::ScriptHash(script_hash) => {
-            let Some(witness_script) = input.witness_script.clone() else {
+            let Some(witness_script) = input.witness_script.as_deref() else {
                 return false;
             };
-            if sha256(&witness_script) != script_hash {
+            if sha256(witness_script) != script_hash {
                 return false;
             }
-            let Some(mut items) = try_satisfy_script(&witness_script, input, true) else {
+            let Some(mut items) = try_satisfy_script(witness_script, input, true) else {
                 return false;
             };
-            items.push(witness_script);
+            items.push(witness_script.to_vec());
             build_witness(&items)
         }
     };
-    if let Some(redeem_script) = redeem_script {
-        let mut script_sig = Vec::new();
-        push_script_data(&mut script_sig, redeem_script);
-        input.final_script_sig = Some(script_sig);
+    assert!(witness.items().len() >= 2);
+    match wrapping {
+        SegwitV0Wrapping::Native => {}
+        SegwitV0Wrapping::P2sh => {
+            input.final_script_sig = Some(program.p2sh_script_sig());
+        }
     }
     input.final_script_witness = Some(witness);
+    assert_eq!(
+        input.final_script_sig.is_some(),
+        wrapping == SegwitV0Wrapping::P2sh
+    );
+    assert!(input.final_script_witness.is_some());
     true
 }
 
@@ -2572,22 +2670,20 @@ fn try_finalize_input(input: &mut PsbtInput, vout: u32) -> bool {
         }
         [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => {
             let expected: [u8; 20] = hash.try_into().expect("20 bytes");
-            let Some(redeem_script) = input.redeem_script.clone() else {
+            let Some(redeem_script) = input.redeem_script.as_deref() else {
                 return false;
             };
-            if hash160(&redeem_script) != expected {
+            if hash160(redeem_script) != expected {
                 return false;
             }
-            if let Some(v0) = crate::script::witness_program(&redeem_script)
-                .and_then(SegwitV0Program::from_program)
-            {
-                try_finalize_segwit_v0(v0, input, Some(&redeem_script))
+            if let Some(program) = SegwitV0Program::from_script(redeem_script) {
+                try_finalize_segwit_v0(program, SegwitV0Wrapping::P2sh, input)
             } else {
                 if input.non_witness_utxo.is_none() {
                     return false;
                 }
-                if let Some(mut pushes) = try_satisfy_script(&redeem_script, input, false) {
-                    pushes.push(redeem_script);
+                if let Some(mut pushes) = try_satisfy_script(redeem_script, input, false) {
+                    pushes.push(redeem_script.to_vec());
                     input.final_script_sig = Some(encode_script_sig_from_pushes(&pushes));
                     true
                 } else {
@@ -2595,24 +2691,21 @@ fn try_finalize_input(input: &mut PsbtInput, vout: u32) -> bool {
                 }
             }
         }
-        _ => match crate::script::witness_program(spk) {
-            Some(program) => {
-                if let Some(v0) = SegwitV0Program::from_program(program) {
-                    try_finalize_segwit_v0(v0, input, None)
-                } else if matches!(program, crate::script::WitnessProgram::Taproot(_)) {
-                    if let Some(sig) = input.tap_key_sig.clone()
-                        && taproot_sig_matches_sighash(&sig, input.sighash_type)
-                    {
-                        input.final_script_witness = Some(build_witness(&[sig]));
-                        true
-                    } else {
-                        false
-                    }
+        _ => match WitnessProgramKind::from_script(spk) {
+            Some(WitnessProgramKind::V0(program)) => {
+                try_finalize_segwit_v0(program, SegwitV0Wrapping::Native, input)
+            }
+            Some(WitnessProgramKind::Taproot) => {
+                if let Some(sig) = input.tap_key_sig.clone()
+                    && taproot_sig_matches_sighash(&sig, input.sighash_type)
+                {
+                    input.final_script_witness = Some(build_witness(&[sig]));
+                    true
                 } else {
                     false
                 }
             }
-            None => false,
+            Some(WitnessProgramKind::Unsupported) | None => false,
         },
     };
     if finalized {
@@ -2770,29 +2863,30 @@ fn analyze_script_missing(
 
 fn estimate_segwit_v0_weight(
     program: SegwitV0Program,
+    wrapping: SegwitV0Wrapping,
     input: &PsbtInput,
-    script_sig_len: usize,
 ) -> Option<InputWeightEstimate> {
-    match program {
-        SegwitV0Program::KeyHash(_) => Some(InputWeightEstimate {
-            script_sig_len,
-            witness_bytes: 1 + (1 + 72) + (1 + 33),
-            has_witness: true,
-        }),
+    assert!(!input.is_final());
+    let script_sig_len = program.script_sig_len(wrapping);
+    let witness_bytes = match program {
+        SegwitV0Program::KeyHash(_) => P2WPKH_WITNESS_BYTES_ESTIMATE,
         SegwitV0Program::ScriptHash(script_hash) => {
-            let ws = input.witness_script.as_deref()?;
-            if sha256(ws) != script_hash {
+            let witness_script = input.witness_script.as_deref()?;
+            if sha256(witness_script) != script_hash {
                 return None;
             }
-            let inner = estimate_script_satisfaction_size(ws, true)?;
-            let ws_item = crate::serialize::compact_size_length(ws.len()) + ws.len();
-            Some(InputWeightEstimate {
-                script_sig_len,
-                witness_bytes: 1 + inner + ws_item,
-                has_witness: true,
-            })
+            let inner = estimate_script_satisfaction_size(witness_script, true)?;
+            let witness_script_item =
+                crate::serialize::compact_size_length(witness_script.len()) + witness_script.len();
+            1 + inner + witness_script_item
         }
-    }
+    };
+    assert!(witness_bytes > 1);
+    Some(InputWeightEstimate {
+        script_sig_len,
+        witness_bytes,
+        has_witness: true,
+    })
 }
 
 fn analyze_segwit_v0_missing(
@@ -2800,24 +2894,26 @@ fn analyze_segwit_v0_missing(
     input: &PsbtInput,
     missing: &mut MissingInfo,
 ) {
+    assert!(!input.is_final());
+    assert!(missing.is_empty());
     match program {
-        SegwitV0Program::KeyHash(kh) => {
-            if find_sig_for_pubkey_hash(input, &kh, true).is_none() {
+        SegwitV0Program::KeyHash(key_hash) => {
+            if find_sig_for_pubkey_hash(input, &key_hash, true).is_none() {
                 if !input
                     .bip32_derivs
                     .keys()
-                    .any(|pk| pk.is_compressed() && hash160(pk.as_slice()) == kh)
+                    .any(|pubkey| pubkey.is_compressed() && hash160(pubkey.as_slice()) == key_hash)
                 {
-                    missing.pubkeys.push(kh);
+                    missing.pubkeys.push(key_hash);
                 }
-                missing.signatures.push(kh);
+                missing.signatures.push(key_hash);
             }
         }
-        SegwitV0Program::ScriptHash(sh) => match input.witness_script.as_deref() {
-            Some(ws) if sha256(ws) == sh => {
-                analyze_script_missing(ws, input, true, missing);
+        SegwitV0Program::ScriptHash(script_hash) => match input.witness_script.as_deref() {
+            Some(witness_script) if sha256(witness_script) == script_hash => {
+                analyze_script_missing(witness_script, input, true, missing);
             }
-            _ => missing.witness_script = Some(sh),
+            _ => missing.witness_script = Some(script_hash),
         },
     }
 }
@@ -2871,13 +2967,11 @@ fn estimate_input_weight(input: &PsbtInput, vout: u32) -> Option<InputWeightEsti
             if hash160(redeem) != expected {
                 return None;
             }
-            let mut redeem_push = Vec::new();
-            push_script_data(&mut redeem_push, redeem);
-            if let Some(v0) =
-                crate::script::witness_program(redeem).and_then(SegwitV0Program::from_program)
-            {
-                estimate_segwit_v0_weight(v0, input, redeem_push.len())
+            if let Some(program) = SegwitV0Program::from_script(redeem) {
+                estimate_segwit_v0_weight(program, SegwitV0Wrapping::P2sh, input)
             } else {
+                let mut redeem_push = Vec::new();
+                push_script_data(&mut redeem_push, redeem);
                 let inner = estimate_script_satisfaction_size(redeem, false)?;
                 Some(InputWeightEstimate {
                     script_sig_len: inner + redeem_push.len(),
@@ -2886,21 +2980,16 @@ fn estimate_input_weight(input: &PsbtInput, vout: u32) -> Option<InputWeightEsti
                 })
             }
         }
-        _ => match crate::script::witness_program(spk) {
-            Some(program) => {
-                if let Some(v0) = SegwitV0Program::from_program(program) {
-                    estimate_segwit_v0_weight(v0, input, 0)
-                } else if matches!(program, crate::script::WitnessProgram::Taproot(_)) {
-                    Some(InputWeightEstimate {
-                        script_sig_len: 0,
-                        witness_bytes: 1 + (1 + 64),
-                        has_witness: true,
-                    })
-                } else {
-                    None
-                }
+        _ => match WitnessProgramKind::from_script(spk) {
+            Some(WitnessProgramKind::V0(program)) => {
+                estimate_segwit_v0_weight(program, SegwitV0Wrapping::Native, input)
             }
-            None => None,
+            Some(WitnessProgramKind::Taproot) => Some(InputWeightEstimate {
+                script_sig_len: 0,
+                witness_bytes: 1 + (1 + 64),
+                has_witness: true,
+            }),
+            Some(WitnessProgramKind::Unsupported) | None => None,
         },
     }
 }
@@ -2963,10 +3052,8 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                             let expected: [u8; 20] = hash.try_into().expect("20 bytes");
                             match psbt_in.redeem_script.as_deref() {
                                 Some(redeem) if hash160(redeem) == expected => {
-                                    if let Some(v0) = crate::script::witness_program(redeem)
-                                        .and_then(SegwitV0Program::from_program)
-                                    {
-                                        analyze_segwit_v0_missing(v0, psbt_in, &mut missing);
+                                    if let Some(program) = SegwitV0Program::from_script(redeem) {
+                                        analyze_segwit_v0_missing(program, psbt_in, &mut missing);
                                     } else {
                                         analyze_script_missing(
                                             redeem,
@@ -2979,18 +3066,14 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                                 _ => missing.redeem_script = Some(expected),
                             }
                         }
-                        _ => match crate::script::witness_program(spk) {
-                            Some(program) => {
-                                if let Some(v0) = SegwitV0Program::from_program(program) {
-                                    analyze_segwit_v0_missing(v0, psbt_in, &mut missing);
-                                } else if !matches!(
-                                    program,
-                                    crate::script::WitnessProgram::Taproot(_)
-                                ) {
-                                    analyze_script_missing(spk, psbt_in, false, &mut missing);
-                                }
+                        _ => match WitnessProgramKind::from_script(spk) {
+                            Some(WitnessProgramKind::V0(program)) => {
+                                analyze_segwit_v0_missing(program, psbt_in, &mut missing);
                             }
-                            None => analyze_script_missing(spk, psbt_in, false, &mut missing),
+                            Some(WitnessProgramKind::Taproot) => {}
+                            Some(WitnessProgramKind::Unsupported) | None => {
+                                analyze_script_missing(spk, psbt_in, false, &mut missing);
+                            }
                         },
                     }
                     if !missing.is_empty() {
@@ -4368,6 +4451,7 @@ mod tests {
         let wrapped_wpkh_vsize = json_field(&wrapped_wpkh_a0, "estimated_vsize")
             .and_then(crate::json::Value::as_i64)
             .expect("wrapped wpkh estimated_vsize");
+        assert_eq!(native_wpkh_vsize, 110);
         assert_eq!(
             wrapped_wpkh_vsize,
             native_wpkh_vsize + i64::try_from(expected_wpkh_script_sig.len()).expect("len")
@@ -4386,6 +4470,26 @@ mod tests {
             fingerprint: [0x01, 0x02, 0x03, 0x04],
             path: vec![BIP32_HARDENED_BIT | 84, 0],
         };
+        native_wpkh.inputs[0]
+            .bip32_derivs
+            .insert(pk2_key.clone(), origin.clone());
+        wrapped_wpkh.inputs[0]
+            .bip32_derivs
+            .insert(pk2_key.clone(), origin.clone());
+        for psbt in [&native_wpkh, &wrapped_wpkh] {
+            let analyzed = crate::json::parse(
+                rpc.result("analyzepsbt", &format!(r#"["{}"]"#, psbt.encode_base64()))
+                    .as_bytes(),
+            )
+            .expect("valid analyzepsbt json");
+            assert_eq!(
+                json_field(json_first_input(&analyzed), "missing")
+                    .expect("unrelated bip32_derivs still missing pubkey")
+                    .to_json(),
+                format!(r#"{{"pubkeys":["{pk1_hash_hex}"],"signatures":["{pk1_hash_hex}"]}}"#)
+            );
+        }
+
         native_wpkh.inputs[0]
             .bip32_derivs
             .insert(pk1_key.clone(), origin.clone());
@@ -4553,6 +4657,7 @@ mod tests {
         let wrapped_wsh_vsize = json_field(&wrapped_wsh_a, "estimated_vsize")
             .and_then(crate::json::Value::as_i64)
             .expect("wrapped wsh estimated_vsize");
+        assert_eq!(native_wsh_vsize, 138);
         assert_eq!(
             wrapped_wsh_vsize,
             native_wsh_vsize + i64::try_from(expected_wsh_script_sig.len()).expect("len")
