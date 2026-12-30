@@ -2003,14 +2003,17 @@ impl UtxoSet {
         height: usize,
         best_block: bitcoin_hashes::sha256d::Hash,
         coins_count: u64,
+        next_out_num: u64,
         forest: crate::utxo_forest::ExternalCoinForest,
     ) -> UtxoSet {
+        assert!(coins_count <= next_out_num);
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         UtxoSet {
             network,
             height,
             best_block,
             coins_count,
-            next_out_num: coins_count,
+            next_out_num,
             counters: UtxoForestCounters::default(),
             #[cfg(any(test, fuzzing))]
             spent_bitset: None,
