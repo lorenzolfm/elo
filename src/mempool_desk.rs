@@ -18,6 +18,10 @@ pub(crate) enum CoinView {
     ChainAndMempool,
 }
 
+pub(crate) const MEMPOOL_COIN_HEIGHT: u32 = 0x7fff_ffff;
+
+pub(crate) const UNSPENT_BATCH_MAX: usize = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnspentStatus {
     Mempool,
@@ -34,6 +38,20 @@ pub(crate) struct UnspentOutput {
     pub(crate) status: UnspentStatus,
     pub(crate) value: crate::transaction::Amount,
     pub(crate) script_pubkey: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspentBatchCoin {
+    pub(crate) height: u32,
+    pub(crate) value: crate::transaction::Amount,
+    pub(crate) script_pubkey: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspentBatch {
+    pub(crate) chain_height: usize,
+    pub(crate) chain_tip_hash: Hash,
+    pub(crate) coins: Vec<Option<UnspentBatchCoin>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +97,9 @@ pub(crate) enum MempoolCommand {
     },
     Txids {
         reply: Reply<Result<Vec<Hash>, crate::mempool::Error>>,
+    },
+    TxidsWithSequence {
+        reply: Reply<Result<(Vec<Hash>, u64), crate::mempool::Error>>,
     },
     Entry {
         txid: Hash,
@@ -137,6 +158,11 @@ pub(crate) enum MempoolCommand {
         outpoint: crate::transaction::NonNullOutPoint,
         view: CoinView,
         reply: Reply<Result<Option<UnspentOutput>, crate::chain::ReadUtxoError>>,
+    },
+    UnspentBatch {
+        outpoints: Vec<crate::transaction::OutPoint>,
+        view: CoinView,
+        reply: Reply<Result<UnspentBatch, crate::chain::ReadUtxoError>>,
     },
     Snapshot {
         reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
@@ -391,6 +417,14 @@ impl MempoolDesk {
             MempoolCommand::Txids { reply } => {
                 let _ = reply.send(self.mempool.txids_best_first());
             }
+            MempoolCommand::TxidsWithSequence { reply } => {
+                let sequence = self.mempool.sequence();
+                let _ = reply.send(
+                    self.mempool
+                        .txids_best_first()
+                        .map(|txids| (txids, sequence)),
+                );
+            }
             MempoolCommand::Entry { txid, reply } => {
                 let _ = reply.send(self.mempool.describe(txid));
             }
@@ -480,6 +514,13 @@ impl MempoolDesk {
                 reply,
             } => {
                 let _ = reply.send(self.unspent(outpoint, view, chain));
+            }
+            MempoolCommand::UnspentBatch {
+                outpoints,
+                view,
+                reply,
+            } => {
+                let _ = reply.send(self.unspent_batch(&outpoints, view, chain));
             }
             MempoolCommand::Snapshot { reply } => {
                 let _ = reply.send(self.mempool.snapshot_for_persist());
@@ -614,6 +655,56 @@ impl MempoolDesk {
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
         }))
+    }
+
+    fn unspent_batch(
+        &self,
+        outpoints: &[crate::transaction::OutPoint],
+        view: CoinView,
+        chain: &crate::chain::ChainInner,
+    ) -> Result<UnspentBatch, crate::chain::ReadUtxoError> {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= UNSPENT_BATCH_MAX);
+        let chain_height = chain.connected_height();
+        let chain_tip_hash = chain.header_hash_at(chain_height);
+        let mut coins = Vec::with_capacity(outpoints.len());
+        for &raw_outpoint in outpoints {
+            let Some(outpoint) = crate::transaction::NonNullOutPoint::new(raw_outpoint) else {
+                coins.push(None);
+                continue;
+            };
+            if view == CoinView::ChainAndMempool {
+                if self.mempool.is_spent(outpoint) {
+                    coins.push(None);
+                    continue;
+                }
+                if let Some(entry) = self.mempool.get(raw_outpoint.txid) {
+                    let outputs = entry.transaction.checked().outputs();
+                    let found = usize::try_from(raw_outpoint.vout)
+                        .ok()
+                        .and_then(|vout| outputs.iter().nth(vout))
+                        .map(|output| UnspentBatchCoin {
+                            height: MEMPOOL_COIN_HEIGHT,
+                            value: output.value(),
+                            script_pubkey: output.script_pubkey().to_vec(),
+                        });
+                    coins.push(found);
+                    continue;
+                }
+            }
+            let found = chain.unspent_coin(outpoint)?.map(|coin| UnspentBatchCoin {
+                height: coin.height().get(),
+                value: coin.value(),
+                script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+            });
+            coins.push(found);
+        }
+        assert_eq!(coins.len(), outpoints.len());
+        Ok(UnspentBatch {
+            chain_height,
+            chain_tip_hash,
+            coins,
+        })
     }
 
     fn raw_with_coins(

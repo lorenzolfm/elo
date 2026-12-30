@@ -364,6 +364,16 @@ enum ChainCommand {
             Result<Option<crate::chain::FilterHeadersReadPlan>, crate::chain::FilterRangeError>,
         >,
     },
+    ConnectedFilterHeadersReadPlan {
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                Option<crate::chain::ConnectedFilterHeadersReadPlan>,
+                crate::chain::ReadIndexError,
+            >,
+        >,
+    },
     FilterCheckpointsReadPlan {
         stop_hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::FilterCheckpointsReadPlan>>,
@@ -616,6 +626,7 @@ impl ChainCommand {
             | ChainCommand::FilterReadEpoch { .. }
             | ChainCommand::FilterRangeReadPlan { .. }
             | ChainCommand::FilterHeadersReadPlan { .. }
+            | ChainCommand::ConnectedFilterHeadersReadPlan { .. }
             | ChainCommand::FilterCheckpointsReadPlan { .. }
             | ChainCommand::TxIndexLookupPlan { .. }
             | ChainCommand::ElectrumLookupPlan { .. }
@@ -660,6 +671,7 @@ impl ChainCommand {
             ChainCommand::Mempool(command) => match command {
                 crate::mempool_desk::MempoolCommand::Info { .. }
                 | crate::mempool_desk::MempoolCommand::Txids { .. }
+                | crate::mempool_desk::MempoolCommand::TxidsWithSequence { .. }
                 | crate::mempool_desk::MempoolCommand::Entry { .. }
                 | crate::mempool_desk::MempoolCommand::Entries { .. }
                 | crate::mempool_desk::MempoolCommand::Ancestors { .. }
@@ -680,7 +692,8 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::Prioritise { .. }
                 | crate::mempool_desk::MempoolCommand::Prioritised { .. } => CommandAccess::Anytime,
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
-                | crate::mempool_desk::MempoolCommand::Unspent { .. } => {
+                | crate::mempool_desk::MempoolCommand::Unspent { .. }
+                | crate::mempool_desk::MempoolCommand::UnspentBatch { .. } => {
                     CommandAccess::CommittedTip
                 }
                 crate::mempool_desk::MempoolCommand::Accept { .. }
@@ -1586,6 +1599,24 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn unspent_outputs(
+        &self,
+        outpoints: Vec<crate::transaction::OutPoint>,
+        view: crate::mempool_desk::CoinView,
+    ) -> Result<
+        Result<crate::mempool_desk::UnspentBatch, crate::chain::ReadUtxoError>,
+        ChainCallError,
+    > {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= crate::mempool_desk::UNSPENT_BATCH_MAX);
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::UnspentBatch {
+            outpoints,
+            view,
+            reply,
+        })
+        .await
+    }
+
     pub async fn txpos_height(&self) -> Result<Option<usize>, ChainCallError> {
         self.call(|reply| ChainCommand::TxposHeight { reply }).await
     }
@@ -1810,6 +1841,55 @@ impl ChainHandle {
                         }),
                 ),
             })
+        })
+        .await
+    }
+
+    pub(crate) async fn read_connected_filter_headers(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<
+        Result<Vec<bitcoin_hashes::sha256d::Hash>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        assert!(count_max >= 1);
+        assert!(count_max <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        retry_index_read(|| async {
+            let plan = match self
+                .call(|reply| ChainCommand::ConnectedFilterHeadersReadPlan {
+                    first,
+                    count_max,
+                    reply,
+                })
+                .await?
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Ok(IndexReadAttempt::Settled(Ok(Vec::new()))),
+                Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+            };
+            let epoch = plan.epoch();
+            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
+            match result {
+                Ok(Some(headers)) => Ok(IndexReadAttempt::Settled(Ok(headers))),
+                Ok(None) => {
+                    if self.filter_read_epoch().await? != Some(epoch) {
+                        Ok(IndexReadAttempt::Stale)
+                    } else {
+                        Ok(IndexReadAttempt::Settled(Ok(Vec::new())))
+                    }
+                }
+                Err(error) => {
+                    if error.is_corrupt() && self.filter_read_epoch().await? != Some(epoch) {
+                        Ok(IndexReadAttempt::Stale)
+                    } else {
+                        Ok(IndexReadAttempt::Settled(Err(
+                            crate::chain::ReadIndexError::Index(error),
+                        )))
+                    }
+                }
+            }
         })
         .await
     }
@@ -2277,6 +2357,14 @@ impl ChainHandle {
         &self,
     ) -> Result<Result<Vec<crate::mempool::Hash>, crate::mempool::Error>, ChainCallError> {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Txids { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_txids_with_sequence(
+        &self,
+    ) -> Result<Result<(Vec<crate::mempool::Hash>, u64), crate::mempool::Error>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::TxidsWithSequence { reply })
             .await
     }
 
@@ -3196,6 +3284,13 @@ impl Owner {
                 reply,
             } => {
                 let _ = reply.send(inner.filter_headers_read_plan(start_height, stop_hash));
+            }
+            ChainCommand::ConnectedFilterHeadersReadPlan {
+                first,
+                count_max,
+                reply,
+            } => {
+                let _ = reply.send(inner.connected_filter_headers_read_plan(first, count_max));
             }
             ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply } => {
                 let _ = reply.send(inner.filter_checkpoints_read_plan(stop_hash));

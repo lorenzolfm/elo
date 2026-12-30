@@ -188,6 +188,101 @@ impl BlockWithSpent {
         Ok(())
     }
 
+    pub(crate) fn into_spent_txouts_binary(self) -> Result<Vec<u8>, &'static str> {
+        let BlockWithSpent {
+            raw,
+            spent,
+            info,
+            network: _,
+        } = self;
+        let ScannedBlock {
+            fields: _,
+            first,
+            rest,
+            intra_block_spent,
+        } = scan_block(&raw, info)?;
+        assert!(first.hashed.transaction().coinbase_input().is_some());
+        let height = super::usize_to_u64(info.height);
+        let mut coins = spent_coins(spent);
+        insert_outputs(&mut coins, &first.hashed, height, true, &intra_block_spent);
+        let mut out = Vec::new();
+        crate::serialize::write_compact_size(&mut out, rest.len());
+        for raw_transaction in rest {
+            let decoded = DecodedTransaction::from_identified(raw_transaction);
+            let inputs = decoded.hashed.transaction().inputs();
+            crate::serialize::write_compact_size(&mut out, inputs.len());
+            for input in inputs {
+                let coin = coins
+                    .remove(&input.previous_output)
+                    .ok_or("Undo data does not have a spent output")?;
+                encode_spent_coin_undo(&mut out, &coin)?;
+            }
+            insert_outputs(
+                &mut coins,
+                &decoded.hashed,
+                height,
+                false,
+                &intra_block_spent,
+            );
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn into_spent_txouts_json(self) -> Result<String, &'static str> {
+        let BlockWithSpent {
+            raw,
+            spent,
+            info,
+            network,
+        } = self;
+        let ScannedBlock {
+            fields: _,
+            first,
+            rest,
+            intra_block_spent,
+        } = scan_block(&raw, info)?;
+        assert!(first.hashed.transaction().coinbase_input().is_some());
+        let height = super::usize_to_u64(info.height);
+        let mut coins = spent_coins(spent);
+        insert_outputs(&mut coins, &first.hashed, height, true, &intra_block_spent);
+        let mut out = crate::json::Writer::new(usize::MAX);
+        out.write_str("[").expect("unlimited JSON writer");
+        for (tx_index, raw_transaction) in rest.into_iter().enumerate() {
+            if tx_index > 0 {
+                out.write_str(",").expect("unlimited JSON writer");
+            }
+            let decoded = DecodedTransaction::from_identified(raw_transaction);
+            let inputs = decoded.hashed.transaction().inputs();
+            let mut tx_prevouts = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let coin = coins
+                    .remove(&input.previous_output)
+                    .ok_or("Undo data does not have a spent output")?;
+                tx_prevouts.push(Value::Object(vec![
+                    field("coinbase", Value::Bool(coin.generated)),
+                    field("height", Value::unsigned(coin.height)),
+                    field("value", Value::btc_amount(coin.value)),
+                    field(
+                        "scriptPubKey",
+                        crate::script_text::script_pubkey_json(&coin.script_pubkey, network),
+                    ),
+                ]));
+            }
+            Value::Array(tx_prevouts)
+                .write_to(&mut out)
+                .expect("unlimited JSON writer");
+            insert_outputs(
+                &mut coins,
+                &decoded.hashed,
+                height,
+                false,
+                &intra_block_spent,
+            );
+        }
+        out.write_str("]").expect("unlimited JSON writer");
+        Ok(out.into_string())
+    }
+
     pub(super) fn transaction_json(
         self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -624,6 +719,25 @@ fn transaction_fields(
 
 fn field(name: &str, value: Value) -> (String, Value) {
     (String::from(name), value)
+}
+
+fn encode_spent_coin_undo(out: &mut Vec<u8>, coin: &SpentCoin) -> Result<(), &'static str> {
+    let code = coin
+        .height
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(u64::from(coin.generated)))
+        .ok_or("Undo coin height overflow")?;
+    crate::coin_compression::encode_varint(out, code);
+    if coin.height > 0 {
+        crate::coin_compression::encode_varint(out, 0);
+    }
+    let value = u64::try_from(coin.value).map_err(|_| "Undo coin value is negative")?;
+    let compressed = crate::coin_compression::compress_amount(value)
+        .map_err(|_| "Undo coin value out of range")?;
+    crate::coin_compression::encode_varint(out, compressed);
+    crate::coin_compression::compress_script(&coin.script_pubkey, out)
+        .map_err(|_| "Undo coin script too large")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1578,5 +1692,58 @@ mod tests {
         );
         assert!(value.contains("\"fee\":0.00000500"));
         assert_eq!(value.matches("\"prevout\":").count(), parents_count * 2);
+    }
+
+    #[test]
+    fn spent_txouts_binary_and_json_include_external_and_intra_block_spends() {
+        let block = Block::new();
+        let binary = block
+            .with_spent(block.spent.clone())
+            .into_spent_txouts_binary()
+            .unwrap();
+        let mut expected = Vec::new();
+        crate::serialize::write_compact_size(&mut expected, 2);
+        crate::serialize::write_compact_size(&mut expected, 1);
+        crate::coin_compression::encode_varint(&mut expected, 40 * 2);
+        crate::coin_compression::encode_varint(&mut expected, 0);
+        crate::coin_compression::encode_varint(
+            &mut expected,
+            crate::coin_compression::compress_amount(1_000).unwrap(),
+        );
+        crate::coin_compression::compress_script(&[0x52], &mut expected).unwrap();
+        crate::serialize::write_compact_size(&mut expected, 2);
+        crate::coin_compression::encode_varint(&mut expected, 150 * 2);
+        crate::coin_compression::encode_varint(&mut expected, 0);
+        crate::coin_compression::encode_varint(
+            &mut expected,
+            crate::coin_compression::compress_amount(300).unwrap(),
+        );
+        crate::coin_compression::compress_script(&[0x51], &mut expected).unwrap();
+        crate::coin_compression::encode_varint(&mut expected, 150 * 2 + 1);
+        crate::coin_compression::encode_varint(&mut expected, 0);
+        crate::coin_compression::encode_varint(
+            &mut expected,
+            crate::coin_compression::compress_amount(5_000_000_000).unwrap(),
+        );
+        crate::coin_compression::compress_script(&[0x51], &mut expected).unwrap();
+        assert_eq!(binary, expected);
+
+        let json = block
+            .with_spent(block.spent.clone())
+            .into_spent_txouts_json()
+            .unwrap();
+        assert!(json.starts_with("[[{"), "{json}");
+        assert!(
+            json.contains("\"coinbase\":false,\"height\":40,\"value\":0.00001000,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"coinbase\":false,\"height\":150,\"value\":0.00000300,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"coinbase\":true,\"height\":150,\"value\":50.00000000,"),
+            "{json}"
+        );
     }
 }

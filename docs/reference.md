@@ -1199,24 +1199,33 @@ curl http://127.0.0.1:8332/rest/chaininfo.json
 | `/rest/block/<hash>.<bin\|hex\|json>` | A block. The JSON has each transaction with its fee and the outputs that it spends. |
 | `/rest/block/notxdetails/<hash>.<bin\|hex\|json>` | A block. The JSON has only the transaction ids. |
 | `/rest/blockpart/<hash>.<bin\|hex>?offset=<offset>&size=<size>` | `size` bytes of a serialized block, from byte `offset`. |
+| `/rest/tx/<txid>.<bin\|hex\|json>` | A mempool transaction, or a confirmed transaction when `--txindex` is enabled. |
+| `/rest/mempool/info.json` | The object of `getmempoolinfo`. JSON only. |
+| `/rest/mempool/contents.json` | Mempool transactions, with optional `verbose` (default `true`) and `mempool_sequence` (default `false`) query parameters. JSON only. |
+| `/rest/getutxos/[checkmempool/]<txid>-<n>[/<txid>-<n>...].<bin\|hex\|json>` | Up to 15 outpoints checked against the current UTXO set, optionally including the mempool. |
+| `/rest/blockfilter/<filtertype>/<hash>.<bin\|hex\|json>` | The BIP 157 `basic` block filter for `<hash>`. Requires `--blockfilterindex`. |
+| `/rest/blockfilterheaders/<filtertype>/<hash>.<bin\|hex\|json>?count=<count>` | Up to `count` BIP 157 `basic` filter headers of connected blocks, from `<hash>` up. `count` is 1 to 2,000, 5 by default. Requires `--blockfilterindex`. |
+| `/rest/blockfilterheaders/<filtertype>/<count>/<hash>.<bin\|hex\|json>` | The same, with the count in the path. |
+| `/rest/spenttxouts/<hash>.<bin\|hex\|json>` | The outputs spent by each non-coinbase transaction in `<hash>` (`CBlockUndo` in `.bin` and `.hex`, or per-transaction arrays in `.json`). |
 
 `.bin` is `application/octet-stream`, `.hex` is `text/plain` and `.json` is `application/json`. A
 binary hash has the byte order of the P2P protocol, the reverse of the order in hex. Errors are
-`text/plain`: `400` for a malformed hash, height, count, offset or size, `404` for a block that elo
-does not have or an unknown format, and `500` for a failed read. Another method gets `405` with
-`Allow: GET`. Blocks other than genesis require `--datadir`.
+`text/plain`: `400` for a malformed hash, height, count, offset, size, outpoint, filter type or
+query parameter, `404` for a missing block, transaction, index or unknown format, and `500` for a
+failed read. Another method gets `405` with `Allow: GET`. Blocks other than genesis require
+`--datadir`.
 
-The JSON of `/rest/block/` has the script of each output that the block spends, and these scripts
-can be much larger than the block. If the undo data of a block is more than 4 MiB, this path gets
-`500`, which Bitcoin Core does not do. Blocks that spend only standard outputs stay below the limit.
-The other paths and formats still serve such a block.
+The JSON of `/rest/block/` and `/rest/spenttxouts/` read the scripts of the outputs that the block
+spends, and these scripts can be much larger than the block. If the undo data of a block is more
+than 4 MiB, these paths get `500`, which Bitcoin Core does not do. Blocks that spend only standard
+outputs stay below the limit. The other paths and formats still serve such a block.
 
-Raw blocks and block parts have `Cache-Control: public, immutable, max-age=86400`. All other replies
-have `Cache-Control: no-store`, because a new block or a reorganization can change them. This
-includes the JSON of a block, which has its confirmations and the next block.
+Raw blocks, block parts, confirmed raw transactions, raw block filters and raw spent outputs have
+`Cache-Control: public, immutable, max-age=86400`. All other replies have `Cache-Control: no-store`,
+because a new block, mempool change or reorganization can change them. This includes the JSON of a
+block, which has its confirmations and the next block.
 
-elo does not have the other REST paths of Bitcoin Core: `tx`, `getutxos`, `mempool`,
-`blockfilter`, `blockfilterheaders`, `spenttxouts` and `deploymentinfo`.
+elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 

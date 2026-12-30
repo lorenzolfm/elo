@@ -8,7 +8,7 @@ use crate::serialize::Decode;
 mod auth;
 pub(crate) mod block_details;
 mod block_stats;
-mod mempool;
+pub(crate) mod mempool;
 mod mining;
 mod peer_control;
 mod psbt;
@@ -2357,6 +2357,7 @@ impl Server {
                 Ok(crate::rest::answer(
                     &self.chain,
                     &self.block_reads,
+                    self.indexes,
                     || self.get_blockchain_info(),
                     request.target,
                 )
@@ -4885,6 +4886,90 @@ fn transaction_json(
     ]);
     if let Some(location) = location {
         fields.extend(location_fields(location));
+    }
+    crate::json::Value::Object(fields)
+}
+
+pub(crate) fn rest_transaction_json(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+    network: crate::chainparams::Network,
+) -> crate::json::Value {
+    let tx = hashed.transaction();
+    assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+    assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+    let is_coinbase = tx.coinbase_input().is_some();
+
+    let mut vin = Vec::with_capacity(tx.inputs().len());
+    for input in tx.inputs() {
+        let mut entry = Vec::with_capacity(if is_coinbase { 3 } else { 5 });
+        if is_coinbase {
+            entry.push((
+                String::from("coinbase"),
+                crate::json::Value::String(hex_lower(&input.script_sig)),
+            ));
+        } else {
+            entry.push((
+                String::from("txid"),
+                crate::json::Value::String(
+                    crate::chain::hash_display(input.previous_output.txid).to_string(),
+                ),
+            ));
+            entry.push((
+                String::from("vout"),
+                crate::json::Value::unsigned(u64::from(input.previous_output.vout)),
+            ));
+            entry.push((
+                String::from("scriptSig"),
+                crate::script_text::script_sig_json(&input.script_sig),
+            ));
+        }
+        if !input.witness.is_empty() {
+            entry.push((
+                String::from("txinwitness"),
+                crate::json::Value::hex_array(input.witness.items()),
+            ));
+        }
+        entry.push((
+            String::from("sequence"),
+            crate::json::Value::unsigned(u64::from(input.sequence)),
+        ));
+        vin.push(crate::json::Value::Object(entry));
+    }
+
+    let mut vout = Vec::with_capacity(tx.outputs().len());
+    for (index, output) in tx.outputs().iter().enumerate() {
+        vout.push(crate::json::Value::Object(vec![
+            (
+                String::from("value"),
+                crate::json::Value::btc_amount(output.value),
+            ),
+            (
+                String::from("n"),
+                crate::json::Value::unsigned(usize_to_u64(index)),
+            ),
+            (
+                String::from("scriptPubKey"),
+                crate::script_text::script_pubkey_json(&output.script_pubkey, network),
+            ),
+        ]));
+    }
+
+    let mut fields = transaction_head_fields(hashed, raw_tx);
+    fields.extend([
+        (String::from("vin"), crate::json::Value::Array(vin)),
+        (String::from("vout"), crate::json::Value::Array(vout)),
+        (
+            String::from("hex"),
+            crate::json::Value::String(hex_lower(raw_tx)),
+        ),
+    ]);
+    if let Some(hash) = block_hash {
+        fields.push((
+            String::from("blockhash"),
+            crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
+        ));
     }
     crate::json::Value::Object(fields)
 }

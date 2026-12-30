@@ -3986,6 +3986,49 @@ impl ChainInner {
         }))
     }
 
+    pub(crate) fn connected_filter_headers_read_plan(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Result<Option<ConnectedFilterHeadersReadPlan>, ReadIndexError> {
+        assert!(count_max >= 1);
+        assert!(count_max <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        if self.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let Some(start) = self.header_height(first) else {
+            return Ok(None);
+        };
+        if start > self.connected_height() {
+            return Ok(None);
+        }
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
+        let store = lock_header_store(store);
+        let Some(filter_height) = self.active_filter_height(&store) else {
+            return Ok(None);
+        };
+        if start > filter_height {
+            return Ok(None);
+        }
+        let epoch = store.filter_read_epoch();
+        let end = (filter_height + 1).min(start.saturating_add(count_max));
+        let count = end - start;
+        assert!(count >= 1);
+        assert!(count <= count_max);
+        let mut plans = Vec::with_capacity(count);
+        for height in start..end {
+            plans.push(FilterMetaReadPlan {
+                height,
+                expected_hash: self.header_at(height).hash(),
+                plan: store.filter_meta_read_plan(height),
+            });
+        }
+        assert_eq!(plans.len(), count);
+        Ok(Some(ConnectedFilterHeadersReadPlan { epoch, plans }))
+    }
+
     pub(crate) fn filter_checkpoints_read_plan(
         &self,
         stop_hash: bitcoin_hashes::sha256d::Hash,
@@ -8576,6 +8619,35 @@ impl FilterHeadersReadPlan {
             previous_filter_header,
             filter_hashes,
         }))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectedFilterHeadersReadPlan {
+    epoch: crate::storage::FilterReadEpoch,
+    plans: Vec<FilterMetaReadPlan>,
+}
+
+impl ConnectedFilterHeadersReadPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn read(
+        &self,
+    ) -> Result<Option<Vec<bitcoin_hashes::sha256d::Hash>>, crate::index::IndexError> {
+        assert!(!self.plans.is_empty());
+        assert!(self.plans.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+        let mut cache = crate::storage::StoredFilterMetaSectorCache::default();
+        let mut headers = Vec::with_capacity(self.plans.len());
+        for plan in &self.plans {
+            let Some(meta) = plan.read(&mut cache)? else {
+                return Ok(None);
+            };
+            headers.push(meta.filter_header);
+        }
+        assert_eq!(headers.len(), self.plans.len());
+        Ok(Some(headers))
     }
 }
 
