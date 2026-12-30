@@ -1774,6 +1774,89 @@ fn parse_switch(
     }
 }
 
+struct ListOptionSpec {
+    positive: &'static str,
+    negative: &'static str,
+    values_max: usize,
+    too_many: elo::config::SettingError,
+}
+
+fn parse_list_option<T>(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<ListOption<T>>,
+    spec: ListOptionSpec,
+    args: &[std::ffi::OsString],
+    index: &mut usize,
+    parse_value: impl FnOnce(&std::ffi::OsStr, &[T]) -> Result<T, ParseError>,
+) -> Result<ListOption<T>, ParseError> {
+    let start_index = *index;
+    assert!(start_index <= args.len());
+    let setting = spec
+        .positive
+        .strip_prefix("--")
+        .expect("positive list flag starts with --");
+    assert_eq!(spec.negative.strip_prefix("--no-"), Some(setting));
+    assert!(spec.values_max > 0);
+    if let Some(ListOption::Values(values)) = &previous {
+        assert!(values.len() <= spec.values_max);
+    }
+    let polarity = if name == spec.positive.as_bytes() {
+        FlagPolarity::Positive
+    } else {
+        assert_eq!(name, spec.negative.as_bytes());
+        FlagPolarity::Negative
+    };
+    let result = match polarity {
+        FlagPolarity::Positive => match previous {
+            None => take_value(spec.positive, inline, args, index)
+                .and_then(|value| parse_value(value, &[]))
+                .map(|parsed| ListOption::Values(non_empty_vec::NonEmptyVec::single(parsed))),
+            Some(ListOption::Values(mut values)) => {
+                match take_value(spec.positive, inline, args, index) {
+                    Err(error) => Err(error),
+                    Ok(value) => {
+                        if values.len() == spec.values_max {
+                            Err(ParseError::Setting(spec.too_many))
+                        } else {
+                            assert!(values.len() < spec.values_max);
+                            let previous_count = values.len();
+                            parse_value(value, values.as_slice()).map(|parsed| {
+                                values.push(parsed);
+                                assert_eq!(values.len(), previous_count + 1);
+                                assert!(values.len() <= spec.values_max);
+                                ListOption::Values(values)
+                            })
+                        }
+                    }
+                }
+            }
+            Some(ListOption::Cleared) => {
+                Err(ParseError::ConflictingFlags(spec.positive, spec.negative))
+            }
+        },
+        FlagPolarity::Negative => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue(spec.negative))
+            } else {
+                match previous {
+                    None => Ok(ListOption::Cleared),
+                    Some(ListOption::Cleared) => Err(ParseError::DuplicateFlag(spec.negative)),
+                    Some(ListOption::Values(_)) => {
+                        Err(ParseError::ConflictingFlags(spec.positive, spec.negative))
+                    }
+                }
+            }
+        }
+    };
+    assert!(*index >= start_index);
+    assert!(*index <= args.len());
+    if polarity == FlagPolarity::Negative || inline.is_some() {
+        assert_eq!(*index, start_index);
+    }
+    result
+}
+
 fn parse_path(
     setting: &'static str,
     value: &std::ffi::OsStr,
@@ -2092,15 +2175,15 @@ fn parse_signet_challenge(
 
 fn parse_signet_seed_node(
     value: &std::ffi::OsStr,
-    seeds: &mut Vec<elo::net::SeedNode>,
-) -> Result<(), ParseError> {
+    existing: &[elo::net::SeedNode],
+) -> Result<elo::net::SeedNode, ParseError> {
     let text = value.to_string_lossy().into_owned();
     let Some(seed) = value.to_str().and_then(elo::config::signet_seed_node) else {
         return Err(ParseError::Setting(
             elo::config::SettingError::InvalidSeedNode(text),
         ));
     };
-    if seeds.contains(&seed) {
+    if existing.contains(&seed) {
         return Err(ParseError::Setting(
             elo::config::SettingError::DuplicatePeer {
                 setting: "signetseednode",
@@ -2108,8 +2191,7 @@ fn parse_signet_seed_node(
             },
         ));
     }
-    seeds.push(seed);
-    Ok(())
+    Ok(seed)
 }
 
 enum ConfOption {
@@ -2151,17 +2233,54 @@ enum SignetChallengeOption {
     Default,
 }
 
+mod non_empty_vec {
+    pub(super) struct NonEmptyVec<T>(Vec<T>);
+
+    impl<T> NonEmptyVec<T> {
+        pub(super) fn single(first: T) -> Self {
+            Self(vec![first])
+        }
+
+        pub(super) fn from_vec(values: Vec<T>) -> Option<Self> {
+            if values.is_empty() {
+                None
+            } else {
+                Some(Self(values))
+            }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            assert!(!self.0.is_empty());
+            self.0.len()
+        }
+
+        pub(super) fn as_slice(&self) -> &[T] {
+            assert!(!self.0.is_empty());
+            &self.0
+        }
+
+        pub(super) fn push(&mut self, value: T) {
+            assert!(!self.0.is_empty());
+            self.0.push(value);
+        }
+
+        pub(super) fn into_vec(self) -> Vec<T> {
+            assert!(!self.0.is_empty());
+            self.0
+        }
+    }
+}
+
 enum ListOption<T> {
-    Values(Vec<T>),
+    Values(non_empty_vec::NonEmptyVec<T>),
     Cleared,
 }
 
 impl<T> ListOption<T> {
     fn from_entries(entries: Vec<T>) -> Self {
-        if entries.is_empty() {
-            Self::Cleared
-        } else {
-            Self::Values(entries)
+        match non_empty_vec::NonEmptyVec::from_vec(entries) {
+            Some(values) => Self::Values(values),
+            None => Self::Cleared,
         }
     }
 }
@@ -2242,7 +2361,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    let mut rpc_auth: Option<RpcAuthSetting> = None;
+    let mut rpc_auth: Option<ListOption<elo::rpc::RpcAuth>> = None;
     let mut rpc_allowip: Option<ListOption<elo::rpc::RpcAllowIp>> = None;
     let mut rpc_whitelist: Option<ListOption<elo::rpc::RpcWhitelistEntry>> = None;
     let mut rpc_whitelist_default = None;
@@ -2265,7 +2384,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
     let mut signet_challenge: Option<SignetChallengeOption> = None;
-    let mut signet_seed_nodes: Option<Vec<elo::net::SeedNode>> = None;
+    let mut signet_seed_nodes: Option<ListOption<elo::net::SeedNode>> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
     let mut index = 0;
@@ -2422,148 +2541,84 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
                         rpc_cookie = Some(parse_path("rpc-cookie", value)?);
                     }
-                    b"--rpc-auth" => {
-                        let mut users = match rpc_auth.take() {
-                            None => Vec::new(),
-                            Some(RpcAuthSetting::Users(users)) => users,
-                            Some(RpcAuthSetting::Disabled) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-auth",
-                                    "--no-rpc-auth",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-auth", inline, args, &mut index)?;
-                        if users.len() == elo::rpc::RPC_AUTH_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcAuth,
-                            ));
-                        }
-                        let user = value.to_str().and_then(elo::rpc::RpcAuth::parse).ok_or(
-                            ParseError::Setting(elo::config::SettingError::InvalidRpcAuth),
-                        )?;
-                        users.push(user);
-                        rpc_auth = Some(RpcAuthSetting::Users(users));
+                    b"--rpc-auth" | b"--no-rpc-auth" => {
+                        rpc_auth = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_auth.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-auth",
+                                negative: "--no-rpc-auth",
+                                values_max: elo::rpc::RPC_AUTH_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcAuth,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                value.to_str().and_then(elo::rpc::RpcAuth::parse).ok_or(
+                                    ParseError::Setting(elo::config::SettingError::InvalidRpcAuth),
+                                )
+                            },
+                        )?);
                     }
-                    b"--no-rpc-auth" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-auth"));
-                        }
-                        match rpc_auth {
-                            Some(RpcAuthSetting::Disabled) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-auth"));
-                            }
-                            Some(RpcAuthSetting::Users(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-auth",
-                                    "--no-rpc-auth",
-                                ));
-                            }
-                            None => {
-                                rpc_auth = Some(RpcAuthSetting::Disabled);
-                            }
-                        }
+                    b"--rpc-allowip" | b"--no-rpc-allowip" => {
+                        rpc_allowip = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_allowip.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-allowip",
+                                negative: "--no-rpc-allowip",
+                                values_max: elo::rpc::RPC_ALLOWIP_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcAllowIp,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                value
+                                    .to_str()
+                                    .and_then(elo::rpc::RpcAllowIp::parse)
+                                    .ok_or_else(|| {
+                                        ParseError::Setting(
+                                            elo::config::SettingError::InvalidRpcAllowIp(
+                                                value.to_string_lossy().into_owned(),
+                                            ),
+                                        )
+                                    })
+                            },
+                        )?);
                     }
-                    b"--rpc-allowip" => {
-                        let mut subnets = match rpc_allowip.take() {
-                            None => Vec::new(),
-                            Some(ListOption::Values(subnets)) => subnets,
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-allowip",
-                                    "--no-rpc-allowip",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-allowip", inline, args, &mut index)?;
-                        if subnets.len() == elo::rpc::RPC_ALLOWIP_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcAllowIp,
-                            ));
-                        }
-                        let subnet = value
-                            .to_str()
-                            .and_then(elo::rpc::RpcAllowIp::parse)
-                            .ok_or_else(|| {
-                                ParseError::Setting(elo::config::SettingError::InvalidRpcAllowIp(
-                                    value.to_string_lossy().into_owned(),
-                                ))
-                            })?;
-                        subnets.push(subnet);
-                        assert!(!subnets.is_empty());
-                        rpc_allowip = Some(ListOption::Values(subnets));
-                    }
-                    b"--no-rpc-allowip" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-allowip"));
-                        }
-                        match rpc_allowip {
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-allowip"));
-                            }
-                            Some(ListOption::Values(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-allowip",
-                                    "--no-rpc-allowip",
-                                ));
-                            }
-                            None => {
-                                rpc_allowip = Some(ListOption::Cleared);
-                            }
-                        }
-                    }
-                    b"--rpc-whitelist" => {
-                        let mut entries = match rpc_whitelist.take() {
-                            None => Vec::new(),
-                            Some(ListOption::Values(entries)) => entries,
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-whitelist",
-                                    "--no-rpc-whitelist",
-                                ));
-                            }
-                        };
-                        let value = take_value("--rpc-whitelist", inline, args, &mut index)?;
-                        if entries.len() == elo::rpc::RPC_WHITELIST_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManyRpcWhitelist,
-                            ));
-                        }
-                        let text = value.to_str().ok_or(ParseError::Setting(
-                            elo::config::SettingError::InvalidRpcWhitelist,
-                        ))?;
-                        let entry = elo::rpc::RpcWhitelistEntry::parse(text).map_err(|err| {
-                            ParseError::Setting(match err {
-                                elo::rpc::RpcWhitelistParseError::Format => {
-                                    elo::config::SettingError::InvalidRpcWhitelist
-                                }
-                                elo::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
-                                    elo::config::SettingError::UnknownRpcWhitelistMethod(method)
-                                }
-                            })
-                        })?;
-                        entries.push(entry);
-                        assert!(!entries.is_empty());
-                        rpc_whitelist = Some(ListOption::Values(entries));
-                    }
-                    b"--no-rpc-whitelist" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-rpc-whitelist"));
-                        }
-                        match rpc_whitelist {
-                            Some(ListOption::Cleared) => {
-                                return Err(ParseError::DuplicateFlag("--no-rpc-whitelist"));
-                            }
-                            Some(ListOption::Values(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--rpc-whitelist",
-                                    "--no-rpc-whitelist",
-                                ));
-                            }
-                            None => {
-                                rpc_whitelist = Some(ListOption::Cleared);
-                            }
-                        }
+                    b"--rpc-whitelist" | b"--no-rpc-whitelist" => {
+                        rpc_whitelist = Some(parse_list_option(
+                            name,
+                            inline,
+                            rpc_whitelist.take(),
+                            ListOptionSpec {
+                                positive: "--rpc-whitelist",
+                                negative: "--no-rpc-whitelist",
+                                values_max: elo::rpc::RPC_WHITELIST_MAX,
+                                too_many: elo::config::SettingError::TooManyRpcWhitelist,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                let text = value.to_str().ok_or(ParseError::Setting(
+                                    elo::config::SettingError::InvalidRpcWhitelist,
+                                ))?;
+                                elo::rpc::RpcWhitelistEntry::parse(text).map_err(|err| {
+                                    ParseError::Setting(match err {
+                                        elo::rpc::RpcWhitelistParseError::Format => {
+                                            elo::config::SettingError::InvalidRpcWhitelist
+                                        }
+                                        elo::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
+                                            elo::config::SettingError::UnknownRpcWhitelistMethod(
+                                                method,
+                                            )
+                                        }
+                                    })
+                                })
+                            },
+                        )?);
                     }
                     b"--rpc-whitelist-default" | b"--no-rpc-whitelist-default" => {
                         rpc_whitelist_default = Some(parse_switch(
@@ -2846,41 +2901,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
-                    b"--signetseednode" => {
-                        if signet_seed_nodes.as_ref().is_some_and(Vec::is_empty) {
-                            return Err(ParseError::ConflictingFlags(
-                                "--signetseednode",
-                                "--no-signetseednode",
-                            ));
-                        }
-                        let value = take_value("--signetseednode", inline, args, &mut index)?;
-                        let seeds = signet_seed_nodes.get_or_insert_default();
-                        if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
-                            return Err(ParseError::Setting(
-                                elo::config::SettingError::TooManySeedNodes,
-                            ));
-                        }
-                        parse_signet_seed_node(value, seeds)?;
-                        assert!(!seeds.is_empty());
-                    }
-                    b"--no-signetseednode" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-signetseednode"));
-                        }
-                        match signet_seed_nodes.as_deref() {
-                            Some([]) => {
-                                return Err(ParseError::DuplicateFlag("--no-signetseednode"));
-                            }
-                            Some([_, ..]) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--signetseednode",
-                                    "--no-signetseednode",
-                                ));
-                            }
-                            None => {
-                                signet_seed_nodes = Some(Vec::new());
-                            }
-                        }
+                    b"--signetseednode" | b"--no-signetseednode" => {
+                        signet_seed_nodes = Some(parse_list_option(
+                            name,
+                            inline,
+                            signet_seed_nodes.take(),
+                            ListOptionSpec {
+                                positive: "--signetseednode",
+                                negative: "--no-signetseednode",
+                                values_max: elo::seeds::SIGNET_SEED_NODES_MAX,
+                                too_many: elo::config::SettingError::TooManySeedNodes,
+                            },
+                            args,
+                            &mut index,
+                            parse_signet_seed_node,
+                        )?);
                     }
                     _ => {
                         return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
@@ -2943,7 +2978,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut prune = prune.map(|mode| (mode, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
-    let mut rpc_auth = rpc_auth.map(|users| (users, OptionSource::Cli));
+    let mut rpc_auth = rpc_auth.map(|option| {
+        let setting = match option {
+            ListOption::Values(users) => RpcAuthSetting::Users(users.into_vec()),
+            ListOption::Cleared => RpcAuthSetting::Disabled,
+        };
+        (setting, OptionSource::Cli)
+    });
     let mut rpc_allowip = rpc_allowip.map(|subnets| (subnets, OptionSource::Cli));
     let mut rpc_whitelist = rpc_whitelist.map(|entries| (entries, OptionSource::Cli));
     let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
@@ -2968,7 +3009,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 Some((SignetChallengeOption::Default, _)) => section.seed_nodes_for(None),
                 None => section.signet_seed_nodes.clone(),
             }
-            .map(|entry| (entry.value, source(entry.line)))
+            .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
         });
         signet_challenge = signet_challenge.or_else(|| {
             section.signet.map(|entry| {
@@ -3096,9 +3137,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
         }
-        if let Some((seeds, source)) = signet_seed_nodes {
-            let setting = match (source.style(), seeds.is_empty()) {
-                (elo::config::ErrorStyle::Cli, true) => "no-signetseednode",
+        if let Some((option, source)) = signet_seed_nodes {
+            let setting = match (source.style(), option) {
+                (elo::config::ErrorStyle::Cli, ListOption::Cleared) => "no-signetseednode",
                 _ => "signetseednode",
             };
             return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
@@ -3231,6 +3272,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             let allow_list = match rpc_allowip {
                 Some((ListOption::Values(subnets), _)) => {
+                    let subnets = subnets.into_vec();
                     assert!(!subnets.is_empty());
                     assert!(subnets.len() <= elo::rpc::RPC_ALLOWIP_MAX);
                     elo::rpc::RpcAllowList::new(subnets)
@@ -3239,6 +3281,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             let whitelist_entries = match rpc_whitelist {
                 Some((ListOption::Values(entries), source)) => {
+                    let entries = entries.into_vec();
                     assert!(!entries.is_empty());
                     assert!(entries.len() <= elo::rpc::RPC_WHITELIST_MAX);
                     if let Some(entry) = entries.iter().find(|entry| !auth.has_user(entry.user())) {
@@ -3342,13 +3385,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
     let signet_seed_nodes = match signet_seed_nodes {
-        Some((seeds, source)) => {
+        Some((ListOption::Values(seeds), source)) => {
+            let seeds = seeds.into_vec();
+            assert!(!seeds.is_empty());
+            assert!(seeds.len() <= elo::seeds::SIGNET_SEED_NODES_MAX);
             if peers.is_automatic() {
                 validate_seed_proxy_compatibility(&seeds, proxy_config, source, onlynet_source)?;
             }
             seeds
         }
-        None => Vec::new(),
+        Some((ListOption::Cleared, _)) | None => Vec::new(),
     };
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.setting_error(elo::config::SettingError::NoReachableNetwork));
@@ -9639,5 +9685,103 @@ no-rpc-auth = true
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negatable_list_flags_preserve_error_ordering() {
+        let alice = rpc_auth_entry("alice");
+        let seed_values: Vec<String> = (1..=elo::seeds::SIGNET_SEED_NODES_MAX)
+            .map(|n| format!("45.79.52.{n}"))
+            .collect();
+        let allowip_values = vec![String::from("10.0.0.0/24"); elo::rpc::RPC_ALLOWIP_MAX];
+        let whitelist_values =
+            vec![String::from("alice:getblockcount"); elo::rpc::RPC_WHITELIST_MAX];
+        let auth_values = vec![alice; elo::rpc::RPC_AUTH_MAX];
+
+        let cases = [
+            (
+                "--rpc-auth",
+                "--no-rpc-auth",
+                auth_values,
+                "invalid",
+                elo::config::SettingError::TooManyRpcAuth,
+                "mainnet",
+            ),
+            (
+                "--rpc-allowip",
+                "--no-rpc-allowip",
+                allowip_values,
+                "not-an-ip",
+                elo::config::SettingError::TooManyRpcAllowIp,
+                "mainnet",
+            ),
+            (
+                "--rpc-whitelist",
+                "--no-rpc-whitelist",
+                whitelist_values,
+                "alice:notamethod",
+                elo::config::SettingError::TooManyRpcWhitelist,
+                "mainnet",
+            ),
+            (
+                "--signetseednode",
+                "--no-signetseednode",
+                seed_values,
+                "not a seed!",
+                elo::config::SettingError::TooManySeedNodes,
+                "signet",
+            ),
+        ];
+
+        for (positive, negative, valid_values, invalid_value, too_many, network) in cases {
+            assert_eq!(
+                parse_result(&[negative, positive]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            assert_eq!(
+                parse_result(&[negative, positive, network]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            assert_eq!(
+                parse_result(&[positive, valid_values[0].as_str(), negative, network]),
+                Err(super::ParseError::ConflictingFlags(positive, negative))
+            );
+            for inline in ["=true", "="] {
+                let arg = format!("{negative}{inline}");
+                assert_eq!(
+                    parse_result(&[&arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+                assert_eq!(
+                    parse_result(&[positive, valid_values[0].as_str(), &arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+                assert_eq!(
+                    parse_result(&[negative, &arg, network]),
+                    Err(super::ParseError::UnexpectedValue(negative))
+                );
+            }
+            assert_eq!(
+                parse_result(&[negative, negative, network]),
+                Err(super::ParseError::DuplicateFlag(negative))
+            );
+
+            let mut args: Vec<&str> = Vec::with_capacity(valid_values.len() * 2 + 3);
+            for value in &valid_values {
+                args.push(positive);
+                args.push(value.as_str());
+            }
+            args.push(positive);
+            assert_eq!(
+                parse_result(&args),
+                Err(super::ParseError::MissingValue(positive))
+            );
+            args.push(invalid_value);
+            args.push(network);
+            assert_eq!(
+                parse_result(&args),
+                Err(super::ParseError::Setting(too_many))
+            );
+        }
     }
 }
