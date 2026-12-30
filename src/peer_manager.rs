@@ -247,6 +247,7 @@ pub struct PeerManagerConfig {
     inbound_slots: usize,
     dial_timeout_secs: std::num::NonZeroU64,
     proxy: crate::net::ProxyConfig,
+    whitelist: Vec<crate::net_permissions::WhitelistEntry>,
 }
 
 impl PeerManagerConfig {
@@ -322,11 +323,21 @@ impl PeerManagerConfig {
             dial_timeout_secs: std::num::NonZeroU64::new(DIAL_TIMEOUT_SECS_DEFAULT)
                 .expect("default dial timeout is positive"),
             proxy: crate::net::ProxyConfig::default(),
+            whitelist: Vec::new(),
         }
     }
 
     pub fn with_proxy(mut self, proxy: crate::net::ProxyConfig) -> Self {
         self.proxy = proxy;
+        self
+    }
+
+    pub fn with_whitelist(
+        mut self,
+        whitelist: Vec<crate::net_permissions::WhitelistEntry>,
+    ) -> Self {
+        assert!(whitelist.len() <= crate::net_permissions::P2P_WHITELIST_MAX);
+        self.whitelist = whitelist;
         self
     }
 
@@ -424,6 +435,7 @@ impl PeerManagerConfig {
             inbound_slots: 0,
             dial_timeout_secs,
             proxy: crate::net::ProxyConfig::default(),
+            whitelist: Vec::new(),
         })
     }
 }
@@ -488,6 +500,7 @@ pub enum PeerEvent<'a> {
         peer: PeerId,
         addr: crate::net::NetSocketAddr,
         addr_format: AddrFormat,
+        permissions: crate::net_permissions::NetPermissions,
         now_secs: u64,
     },
     DialFailed {
@@ -579,9 +592,13 @@ pub struct ConnectedPeer {
     last_block_at_secs: Option<u64>,
     addr_accepted: u64,
     addr_rate_limited: u64,
+    permissions: crate::net_permissions::NetPermissions,
 }
 
 impl ConnectedPeer {
+    pub const fn permissions(&self) -> crate::net_permissions::NetPermissions {
+        self.permissions
+    }
     #[cfg(any(test, fuzzing))]
     pub(crate) const fn peer(&self) -> PeerId {
         self.peer
@@ -656,6 +673,7 @@ struct ActivePeer {
     connected_at_secs: u64,
     last_block_at_secs: Option<u64>,
     addr_relay: Option<AddrRelay>,
+    permissions: crate::net_permissions::NetPermissions,
 }
 
 enum ValidatedRemoteAddr {
@@ -756,12 +774,14 @@ pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     getaddr_cache: crate::addr_relay::GetAddrCache,
     discouraged: crate::misbehavior::Discouraged,
     bans: crate::ban::BanList,
+    whitelist: Vec<crate::net_permissions::WhitelistEntry>,
 }
 
 impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     pub fn new(config: PeerManagerConfig, addrman: crate::addrman::AddrMan<G>) -> Self {
         let max_outbound = config.max_outbound_with_extra();
         assert!(max_outbound + config.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        assert!(config.whitelist.len() <= crate::net_permissions::P2P_WHITELIST_MAX);
         let policy = match config.policy {
             ValidatedPolicy::Automatic {
                 full_slots,
@@ -807,6 +827,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             getaddr_cache: crate::addr_relay::GetAddrCache::new(),
             discouraged: crate::misbehavior::Discouraged::new(),
             bans: crate::ban::BanList::default(),
+            whitelist: config.whitelist,
         };
         manager.assert_invariants();
         manager
@@ -848,8 +869,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 peer,
                 addr,
                 addr_format,
+                permissions,
                 now_secs,
-            } => self.on_inbound_connected(peer, addr, addr_format, now_secs, actions),
+            } => self.on_inbound_connected(peer, addr, addr_format, permissions, now_secs, actions),
             PeerEvent::DialFailed {
                 addr,
                 role,
@@ -915,9 +937,37 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.inbound_slots
     }
 
+    pub fn whitelist_permissions(
+        &self,
+        addr: crate::net::NetAddr,
+    ) -> crate::net_permissions::NetPermissions {
+        let canonical = addr.to_canonical();
+        let mut flags = crate::net_permissions::NetPermissions::NONE;
+        for entry in &self.whitelist {
+            if entry.matches_addr(canonical) {
+                flags = flags.union(entry.permissions());
+            }
+        }
+        flags
+    }
+
+    pub fn effective_permissions(
+        &self,
+        addr: crate::net::NetAddr,
+        extra: crate::net_permissions::NetPermissions,
+    ) -> crate::net_permissions::NetPermissions {
+        self.whitelist_permissions(addr).union(extra)
+    }
+
     pub fn is_banned_or_discouraged(&mut self, addr: crate::net::NetAddr, now_secs: u64) -> bool {
         self.bans.drop_expired(now_secs);
         let canonical = addr.to_canonical();
+        if self
+            .whitelist_permissions(canonical)
+            .has(crate::net_permissions::NetPermissions::NO_BAN)
+        {
+            return false;
+        }
         self.bans.contains(canonical) || self.discouraged.contains(canonical)
     }
 
@@ -929,10 +979,17 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     ) -> Option<crate::addr_relay::AddrReply> {
         self.assert_invariants();
         let active = self.peers.get_mut(&peer)?;
+        let unlimited = active
+            .permissions
+            .has(crate::net_permissions::NetPermissions::ADDR);
         let relay = active.addr_relay.as_mut()?;
-        let reply = relay
-            .relay
-            .on_getaddr(&mut self.getaddr_cache, &self.addrman, now_secs, rng);
+        let reply = relay.relay.on_getaddr_with_limit(
+            &mut self.getaddr_cache,
+            &self.addrman,
+            now_secs,
+            rng,
+            unlimited,
+        );
         self.assert_invariants();
         reply
     }
@@ -1402,6 +1459,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             last_block_at_secs: active.last_block_at_secs,
             addr_accepted: active.addr_relay.map_or(0, |relay| relay.accepted),
             addr_rate_limited: active.addr_relay.map_or(0, |relay| relay.rate_limited),
+            permissions: active.permissions,
         }
     }
 
@@ -1686,6 +1744,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         };
         let relays_addresses = self.peer_relays_addresses(role);
         let addr_relay = relays_addresses.then(|| AddrRelay::new(now_secs));
+        let permissions = addr
+            .net_socket_addr()
+            .map_or(crate::net_permissions::NetPermissions::NONE, |sock| {
+                self.whitelist_permissions(sock.addr())
+            });
         let previous = self.peers.insert(
             peer,
             ActivePeer {
@@ -1695,6 +1758,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 connected_at_secs: now_secs,
                 last_block_at_secs: None,
                 addr_relay,
+                permissions,
             },
         );
         assert!(previous.is_none());
@@ -1735,7 +1799,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let mut group_counts: std::collections::BTreeMap<crate::netgroup::NetGroup, usize> =
             std::collections::BTreeMap::new();
         for active in self.peers.values() {
-            if active.role == ActiveRole::Inbound {
+            if active.role == ActiveRole::Inbound
+                && !active
+                    .permissions
+                    .has(crate::net_permissions::NetPermissions::NO_BAN)
+            {
                 *group_counts.entry(active.group).or_insert(0) += 1;
             }
         }
@@ -1743,7 +1811,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         assert!(max_count >= 1);
         let mut best: Option<(u64, PeerId)> = None;
         for (&peer_id, active) in &self.peers {
-            if active.role != ActiveRole::Inbound {
+            if active.role != ActiveRole::Inbound
+                || active
+                    .permissions
+                    .has(crate::net_permissions::NetPermissions::NO_BAN)
+            {
                 continue;
             }
             if group_counts.get(&active.group).copied() != Some(max_count) {
@@ -1757,6 +1829,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let victim = best.map(|(_, peer_id)| peer_id);
         if let Some(peer_id) = victim {
             assert_eq!(self.peers[&peer_id].role, ActiveRole::Inbound);
+            assert!(
+                !self.peers[&peer_id]
+                    .permissions
+                    .has(crate::net_permissions::NetPermissions::NO_BAN)
+            );
         }
         victim
     }
@@ -1766,6 +1843,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         peer: PeerId,
         addr: crate::net::NetSocketAddr,
         addr_format: AddrFormat,
+        listener_permissions: crate::net_permissions::NetPermissions,
         now_secs: u64,
         actions: &mut Vec<PeerAction>,
     ) {
@@ -1786,19 +1864,22 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             });
             return;
         };
-        if self.bans.contains(canonical.addr()) {
-            actions.push(PeerAction::Disconnect {
-                peer,
-                reason: DisconnectReason::Banned,
-            });
-            return;
-        }
-        if self.discouraged.contains(canonical.addr()) {
-            actions.push(PeerAction::Disconnect {
-                peer,
-                reason: DisconnectReason::Discouraged,
-            });
-            return;
+        let permissions = self.effective_permissions(canonical.addr(), listener_permissions);
+        if !permissions.has(crate::net_permissions::NetPermissions::NO_BAN) {
+            if self.bans.contains(canonical.addr()) {
+                actions.push(PeerAction::Disconnect {
+                    peer,
+                    reason: DisconnectReason::Banned,
+                });
+                return;
+            }
+            if self.discouraged.contains(canonical.addr()) {
+                actions.push(PeerAction::Disconnect {
+                    peer,
+                    reason: DisconnectReason::Discouraged,
+                });
+                return;
+            }
         }
         let remote = crate::net::RemoteAddr::Socket(canonical);
         if self.is_addr_connected(canonical) || self.pending_dials.contains_key(&canonical) {
@@ -1835,6 +1916,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 connected_at_secs: now_secs,
                 last_block_at_secs: None,
                 addr_relay: Some(AddrRelay::inbound(canonical.addr(), addr_format, now_secs)),
+                permissions,
             },
         );
         assert!(inserted.is_none());
@@ -1869,10 +1951,16 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let Some(active) = self.peers.get_mut(&peer) else {
             return;
         };
+        let unlimited_addr = active
+            .permissions
+            .has(crate::net_permissions::NetPermissions::ADDR);
+        let no_ban = active
+            .permissions
+            .has(crate::net_permissions::NetPermissions::NO_BAN);
         let received = match active.addr_relay.as_mut() {
             Some(relay) => relay
                 .relay
-                .on_addr_payload(format, payload, now_secs)
+                .on_addr_payload(format, payload, now_secs, unlimited_addr)
                 .map(|received| (relay, received)),
             None => match crate::addr_relay::check_ignored_addr_count(payload) {
                 Ok(()) => return,
@@ -1882,6 +1970,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let (relay, received) = match received {
             Ok(pair) => pair,
             Err(error) => {
+                if no_ban {
+                    return;
+                }
                 if active.role.is_automatic_outbound() {
                     let sock = active
                         .addr
@@ -2057,9 +2148,16 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         violation: crate::misbehavior::Violation,
         actions: &mut Vec<PeerAction>,
     ) {
-        let Some(active) = self.remove_peer(peer) else {
+        let Some(active) = self.peers.get(&peer) else {
             return;
         };
+        if active
+            .permissions
+            .has(crate::net_permissions::NetPermissions::NO_BAN)
+        {
+            return;
+        }
+        let active = self.remove_peer(peer).expect("peer checked above");
         if active.role.is_automatic_outbound() {
             let sock = active
                 .addr
@@ -6066,6 +6164,7 @@ mod tests {
                 peer: solo_inbound,
                 addr: v4(88, 20, 0, 1, 40000),
                 addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
                 now_secs: 1_002,
             },
             &mut rng,
@@ -6080,6 +6179,7 @@ mod tests {
                     peer,
                     addr,
                     addr_format: super::AddrFormat::V1,
+                    permissions: crate::net_permissions::NetPermissions::NONE,
                     now_secs: 1_003 + index as u64,
                 },
                 &mut rng,
@@ -6097,6 +6197,7 @@ mod tests {
                 peer: newcomer,
                 addr: v4(99, 30, 0, 1, 40004),
                 addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
                 now_secs: 1_010,
             },
             &mut rng,
@@ -6138,6 +6239,7 @@ mod tests {
                 peer: super::PeerId::new(1),
                 addr: bad_addr,
                 addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
                 now_secs: 1_000,
             },
             &mut rng,
@@ -6160,6 +6262,7 @@ mod tests {
                     peer,
                     addr: v4(80, octet_b, 0, 1, 40000),
                     addr_format: super::AddrFormat::V2,
+                    permissions: crate::net_permissions::NetPermissions::NONE,
                     now_secs: 1_001 + u64::try_from(index).unwrap(),
                 },
                 &mut rng,
@@ -6679,5 +6782,193 @@ mod tests {
                 peer: peer_domain_8334,
             }]
         );
+    }
+
+    #[test]
+    fn noban_bypasses_bans_discouragement_eviction_and_misbehavior_and_addr_lifts_rate_limits() {
+        let now = 1_700_000_000u64;
+        let whitelist_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 10));
+        let whitelist_entry =
+            crate::net_permissions::WhitelistEntry::parse("noban,addr@198.51.100.10").unwrap();
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 8,
+                block_relay_slots: 2,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap()
+        .with_inbound_slots(2)
+        .unwrap()
+        .with_whitelist(vec![whitelist_entry]);
+        let mut mgr = super::PeerManager::new(
+            config,
+            crate::addrman::AddrMan::new(
+                [1u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        let mut rng = TestRng(42);
+        let mut actions = Vec::new();
+
+        mgr.ban(
+            ban_target("198.51.100.10"),
+            crate::ban::BanTime::Until(now + 3_600),
+            now,
+        )
+        .unwrap();
+        let whitelist_net = crate::net::NetAddr::from(whitelist_ip);
+        assert!(!mgr.is_banned_or_discouraged(whitelist_net, now));
+        assert!(
+            mgr.whitelist_permissions(whitelist_net)
+                .has(crate::net_permissions::NetPermissions::NO_BAN)
+        );
+
+        let noban_peer = super::PeerId::new(1);
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: noban_peer,
+                addr: v4(198, 51, 100, 10, 41000),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        let connected = mgr
+            .peer(noban_peer)
+            .expect("noban peer admitted despite ban");
+        assert!(
+            connected
+                .permissions()
+                .has(crate::net_permissions::NetPermissions::NO_BAN)
+        );
+        assert!(
+            connected
+                .permissions()
+                .has(crate::net_permissions::NetPermissions::ADDR)
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Misbehavior {
+                peer: noban_peer,
+                violation: crate::misbehavior::Violation::InvalidBlock,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert!(mgr.peer(noban_peer).is_some());
+
+        let whitebound_noban = super::PeerId::new(2);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: whitebound_noban,
+                addr: v4(203, 0, 113, 2, 41001),
+                addr_format: super::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NO_BAN,
+                now_secs: now + 2,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.slot_counts().inbound, 2);
+
+        let newcomer = super::PeerId::new(3);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: newcomer,
+                addr: v4(203, 0, 113, 3, 41002),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now + 3,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: newcomer,
+                reason: super::DisconnectReason::SlotsFull,
+            }]
+        );
+        assert!(mgr.peer(noban_peer).is_some());
+        assert!(mgr.peer(whitebound_noban).is_some());
+
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer: whitebound_noban,
+                now_secs: now + 4,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        let normal_inbound = super::PeerId::new(4);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: normal_inbound,
+                addr: v4(203, 0, 113, 4, 41003),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now + 5,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let second_newcomer = super::PeerId::new(5);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: second_newcomer,
+                addr: v4(203, 0, 113, 5, 41004),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now + 6,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: normal_inbound,
+                reason: super::DisconnectReason::InboundEvicted,
+            }]
+        );
+        assert!(mgr.peer(noban_peer).is_some());
+
+        for octet in 1_u8..=10 {
+            mgr.addrman.add(
+                v4(23, octet, 0, 1, 8333),
+                crate::protocol::ServiceFlags::NETWORK_WITNESS.bits(),
+                now,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(23, octet, 0, 1)),
+                0,
+                now,
+                &mut rng,
+            );
+        }
+        for _ in 0..2 {
+            let reply = mgr.on_getaddr(noban_peer, now + 7, &mut rng);
+            assert!(
+                reply.is_some(),
+                "addr permission must allow repeated getaddr responses"
+            );
+        }
+        assert!(mgr.on_getaddr(second_newcomer, now + 7, &mut rng).is_some());
+        assert!(mgr.on_getaddr(second_newcomer, now + 8, &mut rng).is_none());
     }
 }

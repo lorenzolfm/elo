@@ -1559,6 +1559,7 @@ pub struct PeerInfo {
     stall: Option<crate::net_processing::TrackedStall>,
     synced_headers: Option<usize>,
     synced_blocks: Option<usize>,
+    permissions: crate::net_permissions::NetPermissions,
 }
 
 impl PeerInfo {
@@ -1594,7 +1595,17 @@ impl PeerInfo {
             stall: None,
             synced_headers: None,
             synced_blocks: None,
+            permissions: crate::net_permissions::NetPermissions::NONE,
         }
+    }
+
+    pub fn with_permissions(mut self, permissions: crate::net_permissions::NetPermissions) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    pub fn permissions(&self) -> crate::net_permissions::NetPermissions {
+        self.permissions
     }
 
     #[cfg(test)]
@@ -4467,6 +4478,12 @@ impl Server {
                     .into_iter()
                     .map(|height| crate::json::Value::unsigned(usize_to_u64(height)))
                     .collect();
+                let permissions = peer
+                    .permissions
+                    .to_strings()
+                    .into_iter()
+                    .map(|name| crate::json::Value::String(String::from(name)))
+                    .collect();
                 let mut fields = vec![
                     (String::from("id"), crate::json::Value::unsigned(peer.id)),
                     (
@@ -4560,6 +4577,10 @@ impl Server {
                     (
                         String::from("compact_block_v2"),
                         crate::json::Value::String(String::from(peer.compact_block_v2.as_str())),
+                    ),
+                    (
+                        String::from("permissions"),
+                        crate::json::Value::Array(permissions),
                     ),
                 ];
                 if let Some(mapped_as) = peer.mapped_as {
@@ -17442,5 +17463,63 @@ mod tests {
 
         drop(server);
         peer_responder.join().unwrap();
+    }
+
+    #[test]
+    fn getpeerinfo_exposes_permissions_array_for_normal_and_permitted_peers() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let version = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket("127.0.0.1:18444".parse().unwrap()),
+            1_700_000_000,
+            42,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            12,
+        );
+        let normal_peer = super::PeerInfo::inbound(
+            1,
+            crate::net::RemoteAddr::Socket("127.0.0.1:41000".parse().unwrap()),
+            &version,
+            1_700_000_001,
+            None,
+            None,
+        );
+        let permitted_peer = super::PeerInfo::inbound(
+            2,
+            crate::net::RemoteAddr::Socket("127.0.0.1:41001".parse().unwrap()),
+            &version,
+            1_700_000_002,
+            None,
+            None,
+        )
+        .with_permissions(crate::net_permissions::NetPermissions::IMPLICIT_DEFAULT);
+        let peers = vec![normal_peer, permitted_peer];
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("rpc-peer-permissions"),
+            std::time::Instant::now(),
+            move || peers.clone(),
+            || false,
+        )
+        .unwrap();
+
+        let peer_info = server.get_peer_info();
+        let crate::json::Value::Array(ref list) = peer_info else {
+            panic!("expected peer array");
+        };
+        assert_eq!(list.len(), 2);
+        let crate::json::Value::Array(normal_perms) = field(&list[0], "permissions") else {
+            panic!("expected permissions array");
+        };
+        assert!(normal_perms.is_empty());
+        let crate::json::Value::Array(permitted_perms) = field(&list[1], "permissions") else {
+            panic!("expected permissions array");
+        };
+        let perms: Vec<&str> = permitted_perms
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(perms, ["noban", "mempool", "relay", "download", "addr"]);
     }
 }

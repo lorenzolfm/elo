@@ -748,6 +748,7 @@ struct Peer {
     fee_filter_sent: Option<u64>,
     next_fee_filter: Instant,
     serve_queue: std::collections::VecDeque<crate::protocol::TxEntry>,
+    permissions: crate::net_permissions::NetPermissions,
 }
 
 pub(crate) fn decode_transaction(payload: &[u8]) -> Option<crate::transaction::Transaction> {
@@ -830,12 +831,30 @@ impl TxRelay {
         self.next_unbroadcast = self.next_unbroadcast.min(earliest);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn add_peer(
         &mut self,
         id: PeerId,
         protocol: PeerProtocol,
         direction: PeerDirection,
         now: Instant,
+    ) {
+        self.add_peer_with_permissions(
+            id,
+            protocol,
+            direction,
+            now,
+            crate::net_permissions::NetPermissions::NONE,
+        );
+    }
+
+    pub(crate) fn add_peer_with_permissions(
+        &mut self,
+        id: PeerId,
+        protocol: PeerProtocol,
+        direction: PeerDirection,
+        now: Instant,
+        permissions: crate::net_permissions::NetPermissions,
     ) {
         let inv_schedule = match direction {
             PeerDirection::Outbound => InvSchedule::Outbound(now),
@@ -853,6 +872,7 @@ impl TxRelay {
             fee_filter_sent: None,
             next_fee_filter: now,
             serve_queue: std::collections::VecDeque::new(),
+            permissions,
         };
         assert!(self.peers.insert(id, peer).is_none());
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
@@ -1205,11 +1225,14 @@ impl TxRelay {
             };
             let room =
                 crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX.saturating_sub(peer.in_flight.len());
+            let bypass_ibd = peer
+                .permissions
+                .has(crate::net_permissions::NetPermissions::RELAY);
             let mut hashes = Vec::new();
             while hashes.len() < room
                 && let Some(hash) = peer.offers.pop_ready(now)
             {
-                if conditions.is_initial_download || self.rejects.contains(&hash) {
+                if (conditions.is_initial_download && !bypass_ibd) || self.rejects.contains(&hash) {
                     if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
                         peer.remove_package_info_request(wtxid);
                     }
@@ -1528,7 +1551,20 @@ impl TxRelay {
         }
         let ids: Vec<PeerId> = self.peers.keys().copied().collect();
         for id in ids {
-            let rate = self.fee_filter_rate(conditions, random());
+            let Some(permissions) = self.peers.get(&id).map(|peer| peer.permissions) else {
+                continue;
+            };
+            let rate = if permissions.has(crate::net_permissions::NetPermissions::FORCE_RELAY) {
+                0
+            } else if permissions.has(crate::net_permissions::NetPermissions::RELAY) {
+                let effective = Conditions {
+                    is_initial_download: false,
+                    ..*conditions
+                };
+                self.fee_filter_rate(&effective, random())
+            } else {
+                self.fee_filter_rate(conditions, random())
+            };
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
@@ -3197,5 +3233,72 @@ mod tests {
             .filter(|(peer, out)| *peer == A && matches!(out, Outbound::AncPkgInfo(_)))
             .count();
         assert_eq!(second_count, 5);
+    }
+
+    #[test]
+    fn relay_and_forcerelay_permissions_lift_ibd_hold_and_forcerelay_sends_zero_feefilter() {
+        const C: PeerId = PeerId::new(3);
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer_with_permissions(
+            A,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+            crate::net_permissions::NetPermissions::NONE,
+        );
+        relay.add_peer_with_permissions(
+            B,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+            crate::net_permissions::NetPermissions::RELAY,
+        );
+        relay.add_peer_with_permissions(
+            C,
+            PeerProtocol::Wtxid,
+            super::PeerDirection::Inbound,
+            now,
+            crate::net_permissions::NetPermissions::FORCE_RELAY,
+        );
+
+        let ibd_conditions = Conditions {
+            is_initial_download: true,
+            min_sat_per_kvb: 1_000,
+            now: now + std::time::Duration::from_secs(600),
+        };
+        let outbounds = relay.tick(&ibd_conditions, || 0);
+        let fee_for = |peer: PeerId| {
+            outbounds.iter().find_map(|(p, out)| match out {
+                Outbound::FeeFilter(rate) if *p == peer => Some(*rate),
+                _ => None,
+            })
+        };
+        let money_max = u64::try_from(crate::transaction::MONEY_MAX).unwrap();
+        assert_eq!(fee_for(A), Some(money_max));
+        assert!(fee_for(B).unwrap() < money_max);
+        assert_eq!(fee_for(C), Some(0));
+
+        let tx_a = wtxid(11);
+        let tx_b = wtxid(12);
+        let tx_c = wtxid(13);
+        relay.receive_inv(A, &[tx_a], ibd_conditions.now);
+        relay.receive_inv(B, &[tx_b], ibd_conditions.now);
+        relay.receive_inv(C, &[tx_c], ibd_conditions.now);
+
+        let mut requested_peers = Vec::new();
+        let req_conditions = Conditions {
+            is_initial_download: true,
+            min_sat_per_kvb: 1_000,
+            now: ibd_conditions.now + std::time::Duration::from_secs(30),
+        };
+        while let Some(job) = relay.next_job(&req_conditions, |_| true) {
+            if let Job::FindUnknown { peer, .. } = job {
+                requested_peers.push(peer);
+            }
+        }
+        assert!(!requested_peers.contains(&A));
+        assert!(requested_peers.contains(&B));
+        assert!(requested_peers.contains(&C));
     }
 }

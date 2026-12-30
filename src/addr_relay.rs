@@ -165,17 +165,35 @@ impl AddrBucket {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn receive_payload(
         &mut self,
         format: AddrFormat,
         payload: &[u8],
         now: u64,
     ) -> Result<Received, AddrError> {
+        self.receive_payload_with_limit(format, payload, now, false)
+    }
+
+    pub(crate) fn receive_payload_with_limit(
+        &mut self,
+        format: AddrFormat,
+        payload: &[u8],
+        now: u64,
+        unlimited: bool,
+    ) -> Result<Received, AddrError> {
         assert!(self.tokens_tenths <= ADDRESS_COST_TENTHS + TOKENS_TENTHS_MAX);
         let mut input = payload;
         let mut accepted = decode(format, &mut input)?;
         let decoded_count = accepted.len();
         assert!(decoded_count <= crate::p2p_bounds::ADDR_COUNT_MAX);
+
+        if unlimited {
+            return Ok(Received {
+                accepted,
+                rate_limited: 0,
+            });
+        }
 
         let elapsed = now.saturating_sub(self.updated);
         let refilled = self
@@ -363,14 +381,16 @@ impl PeerAddrRelay {
         format: AddrFormat,
         payload: &[u8],
         now: u64,
+        unlimited: bool,
     ) -> Result<Received, AddrError> {
         match &mut self.kind {
             PeerAddrKind::Outbound { bucket } | PeerAddrKind::Inbound { bucket, .. } => {
-                bucket.receive_payload(format, payload, now)
+                bucket.receive_payload_with_limit(format, payload, now, unlimited)
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn on_getaddr<G: crate::netgroup::GroupMapper>(
         &mut self,
         cache: &mut GetAddrCache,
@@ -378,15 +398,37 @@ impl PeerAddrRelay {
         now: u64,
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<AddrReply> {
+        self.on_getaddr_with_limit(cache, addrman, now, rng, false)
+    }
+
+    pub(crate) fn on_getaddr_with_limit<G: crate::netgroup::GroupMapper>(
+        &mut self,
+        cache: &mut GetAddrCache,
+        addrman: &crate::addrman::AddrMan<G>,
+        now: u64,
+        rng: &mut impl crate::addrman::AddrRng,
+        unlimited: bool,
+    ) -> Option<AddrReply> {
         let PeerAddrKind::Inbound { getaddr, .. } = &mut self.kind else {
             return None;
         };
-        let InboundGetAddr::Ready {
-            peer_network,
-            format,
-        } = std::mem::replace(getaddr, InboundGetAddr::Replied)
-        else {
-            return None;
+        let (peer_network, format) = if unlimited {
+            match *getaddr {
+                InboundGetAddr::Ready {
+                    peer_network,
+                    format,
+                } => (peer_network, format),
+                InboundGetAddr::Replied => return None,
+            }
+        } else {
+            let InboundGetAddr::Ready {
+                peer_network,
+                format,
+            } = std::mem::replace(getaddr, InboundGetAddr::Replied)
+            else {
+                return None;
+            };
+            (peer_network, format)
         };
         let mut addresses = cache.reply(peer_network, addrman, now, rng);
         if format == AddrFormat::V1 {
