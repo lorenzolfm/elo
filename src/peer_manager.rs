@@ -813,6 +813,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     }
 
     pub fn with_bans(mut self, bans: crate::ban::BanList) -> Self {
+        assert!(self.peers.is_empty());
+        assert!(self.pending_dials.is_empty());
+        bans.assert_invariants();
         self.bans = bans;
         self.assert_invariants();
         self
@@ -1108,10 +1111,13 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         target: crate::ban::BanTarget,
         now_secs: u64,
     ) -> UnbanResult {
+        self.assert_invariants();
         self.bans.drop_expired(now_secs);
         let subnet = target.subnet();
         let was_banned = self.bans.remove(subnet);
         let was_discouraged = self.discouraged.remove_within(subnet);
+        assert!(!self.bans.contains_subnet(subnet));
+        self.assert_invariants();
         UnbanResult {
             was_banned,
             was_discouraged,
@@ -2234,6 +2240,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     fn assert_invariants(&self) {
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
         assert!(self.pending_dials.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        self.bans.assert_invariants();
         if let RuntimePolicy::Automatic {
             pending_anchors, ..
         } = &self.policy

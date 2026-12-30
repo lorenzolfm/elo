@@ -404,9 +404,7 @@ impl Value {
         match self {
             Value::Number(number) => {
                 let text = number.as_str();
-                if text.contains(['.', 'e', 'E']) {
-                    return None;
-                }
+                assert!(!text.starts_with('+'));
                 text.parse().ok()
             }
             _ => None,
@@ -1082,6 +1080,19 @@ mod tests {
             None
         );
         assert_eq!(super::Value::String(String::from("7")).as_i64(), None);
+        assert_eq!(super::Value::unsigned(0).as_u64(), Some(0));
+        assert_eq!(super::Value::unsigned(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(
+            super::parse(b"18446744073709551616").unwrap().as_u64(),
+            None
+        );
+        assert_eq!(super::Value::integer(-1).as_u64(), None);
+        assert_eq!(super::parse(b"-0").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1.0").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1e2").unwrap().as_u64(), None);
+        assert_eq!(super::parse(b"1E2").unwrap().as_u64(), None);
+        assert_eq!(super::Value::String(String::from("7")).as_u64(), None);
+        assert_eq!(super::Value::Null.as_u64(), None);
         assert_eq!(
             super::Value::String(String::from("hi")).as_str(),
             Some("hi")

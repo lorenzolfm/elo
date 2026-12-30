@@ -2,9 +2,10 @@ pub(crate) const BANNED_MAX: usize = 1_024;
 
 const FILENAME: &str = "banlist.json";
 const FILENAME_TMP: &str = "banlist.json.tmp";
-const FORMAT_VERSION: u64 = 2;
-const ENTRY_BYTES_MAX: usize = 256;
-const FILE_BYTES_MAX: usize = 64 + BANNED_MAX * ENTRY_BYTES_MAX;
+const FORMAT_VERSION: u64 = 1;
+const FILE_HEADER_BYTES_MAX: usize = 512;
+const ENTRY_BYTES_MAX: usize = 384;
+const FILE_BYTES_MAX: usize = FILE_HEADER_BYTES_MAX + BANNED_MAX * ENTRY_BYTES_MAX;
 
 const BAN_SECS_DEFAULT: std::num::NonZeroU64 = match std::num::NonZeroU64::new(24 * 60 * 60) {
     Some(secs) => secs,
@@ -231,21 +232,49 @@ pub(crate) struct Ban {
     pub(crate) until_secs: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Period {
-    created_secs: u64,
-    until_secs: u64,
+mod period {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Period {
+        created_secs: u64,
+        until_secs: u64,
+    }
+
+    impl Period {
+        pub(super) fn new(created_secs: u64, until_secs: u64) -> Option<Self> {
+            if created_secs < until_secs {
+                Some(Self {
+                    created_secs,
+                    until_secs,
+                })
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn created_secs(self) -> u64 {
+            assert!(self.created_secs < self.until_secs);
+            self.created_secs
+        }
+
+        pub(super) fn until_secs(self) -> u64 {
+            assert!(self.created_secs < self.until_secs);
+            self.until_secs
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use period::Period;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
-    Loaded,
+    Loaded(BanList),
     Missing,
     Corrupt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodeError {
+    TooLarge,
     Parse,
     RootNotObject,
     MissingBannedNets,
@@ -265,8 +294,19 @@ pub struct BanList {
 }
 
 impl BanList {
+    pub(crate) fn assert_invariants(&self) {
+        assert!(self.bans.len() <= BANNED_MAX, "{}", self.bans.len());
+        for period in self.bans.values() {
+            assert!(period.created_secs() < period.until_secs());
+        }
+    }
+
     pub(crate) fn contains(&self, address: crate::net::NetAddr) -> bool {
         self.bans.keys().any(|subnet| subnet.contains(address))
+    }
+
+    pub(crate) fn contains_subnet(&self, subnet: Subnet) -> bool {
+        self.bans.contains_key(&subnet)
     }
 
     pub(crate) fn subnets(&self) -> Vec<Subnet> {
@@ -278,14 +318,14 @@ impl BanList {
             .iter()
             .map(|(&subnet, period)| Ban {
                 subnet,
-                created_secs: period.created_secs,
-                until_secs: period.until_secs,
+                created_secs: period.created_secs(),
+                until_secs: period.until_secs(),
             })
             .collect()
     }
 
     pub(crate) fn drop_expired(&mut self, now_secs: u64) {
-        self.bans.retain(|_, period| period.until_secs > now_secs);
+        self.bans.retain(|_, period| period.until_secs() > now_secs);
     }
 
     pub(crate) fn add(
@@ -306,21 +346,15 @@ impl BanList {
             BanTime::Lasts(secs) => now_secs.saturating_add(secs.get()),
             BanTime::Until(until_secs) => until_secs,
         };
-        if until_secs <= now_secs {
+        let Some(period) = Period::new(now_secs, until_secs) else {
             return Err(BanError::InThePast);
-        }
+        };
         if self.bans.len() >= BANNED_MAX {
             return Err(BanError::ListFull);
         }
-        let previous = self.bans.insert(
-            target.subnet(),
-            Period {
-                created_secs: now_secs,
-                until_secs,
-            },
-        );
+        let previous = self.bans.insert(target.subnet(), period);
         assert!(previous.is_none());
-        assert!(self.bans.len() <= BANNED_MAX);
+        self.assert_invariants();
         Ok(())
     }
 
@@ -334,29 +368,29 @@ impl BanList {
 }
 
 pub fn save(dir: &std::path::Path, bans: &BanList) -> std::io::Result<()> {
+    bans.assert_invariants();
     let encoded = encode(bans);
     crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, encoded.as_bytes())
 }
 
-pub fn load(dir: &std::path::Path, now_secs: u64) -> std::io::Result<(BanList, LoadOutcome)> {
+pub fn load(dir: &std::path::Path, now_secs: u64) -> std::io::Result<LoadOutcome> {
     let path = dir.join(FILENAME);
     let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
         crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
-        crate::peer_file::BoundedRead::Missing => {
-            return Ok((BanList::default(), LoadOutcome::Missing));
-        }
-        crate::peer_file::BoundedRead::TooLarge => {
-            return Ok((BanList::default(), LoadOutcome::Corrupt));
-        }
+        crate::peer_file::BoundedRead::Missing => return Ok(LoadOutcome::Missing),
+        crate::peer_file::BoundedRead::TooLarge => return Ok(LoadOutcome::Corrupt),
     };
     Ok(match decode(&bytes, now_secs) {
-        Ok(bans) => (bans, LoadOutcome::Loaded),
-        Err(_) => (BanList::default(), LoadOutcome::Corrupt),
+        Ok(bans) => {
+            bans.assert_invariants();
+            LoadOutcome::Loaded(bans)
+        }
+        Err(_) => LoadOutcome::Corrupt,
     })
 }
 
 fn encode(bans: &BanList) -> String {
-    assert!(bans.bans.len() <= BANNED_MAX, "{}", bans.bans.len());
+    bans.assert_invariants();
     let entries = bans
         .bans
         .iter()
@@ -368,11 +402,11 @@ fn encode(bans: &BanList) -> String {
                 ),
                 (
                     String::from("ban_created"),
-                    crate::json::Value::unsigned(period.created_secs),
+                    crate::json::Value::unsigned(period.created_secs()),
                 ),
                 (
                     String::from("banned_until"),
-                    crate::json::Value::unsigned(period.until_secs),
+                    crate::json::Value::unsigned(period.until_secs()),
                 ),
                 (
                     String::from("address"),
@@ -394,6 +428,9 @@ fn encode(bans: &BanList) -> String {
 }
 
 fn decode(bytes: &[u8], now_secs: u64) -> Result<BanList, DecodeError> {
+    if bytes.len() > FILE_BYTES_MAX {
+        return Err(DecodeError::TooLarge);
+    }
     let root = crate::json::parse(bytes).map_err(|_| DecodeError::Parse)?;
     let crate::json::Value::Object(ref top_entries) = root else {
         return Err(DecodeError::RootNotObject);
@@ -456,8 +493,9 @@ fn decode(bytes: &[u8], now_secs: u64) -> Result<BanList, DecodeError> {
         }
         let created_secs = created_secs.ok_or(DecodeError::InvalidTimestamp)?;
         let until_secs = until_secs.ok_or(DecodeError::InvalidTimestamp)?;
+        let period = Period::new(created_secs, until_secs).ok_or(DecodeError::InvalidTimestamp)?;
         let subnet = address.ok_or(DecodeError::InvalidAddress)?;
-        if until_secs <= now_secs {
+        if period.until_secs() <= now_secs {
             continue;
         }
         if bans.contains_key(&subnet) {
@@ -466,17 +504,15 @@ fn decode(bytes: &[u8], now_secs: u64) -> Result<BanList, DecodeError> {
         if bans.len() >= BANNED_MAX {
             return Err(DecodeError::TooMany);
         }
-        let previous = bans.insert(
-            subnet,
-            Period {
-                created_secs,
-                until_secs,
-            },
-        );
+        let previous = bans.insert(subnet, period);
         assert!(previous.is_none());
     }
-    assert!(bans.len() <= BANNED_MAX);
-    Ok(BanList { bans })
+    let list = BanList { bans };
+    list.assert_invariants();
+    for period in list.bans.values() {
+        assert!(period.until_secs() > now_secs);
+    }
+    Ok(list)
 }
 
 #[cfg(test)]
@@ -709,10 +745,7 @@ mod tests {
         let path = dir.join(super::FILENAME);
         let tmp_path = dir.join(super::FILENAME_TMP);
 
-        assert_eq!(
-            super::load(&dir, 100).unwrap(),
-            (super::BanList::default(), super::LoadOutcome::Missing)
-        );
+        assert_eq!(super::load(&dir, 100).unwrap(), super::LoadOutcome::Missing);
 
         let onion = crate::net::NetAddr::TorV3([7; 32]).to_string();
         let mut bans = super::BanList::default();
@@ -746,22 +779,25 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == "version")
                 .and_then(|(_, v)| v.as_u64());
-            assert_eq!(version, Some(2));
+            assert_eq!(version, Some(1));
         }
 
-        let (loaded, outcome) = super::load(&dir, 100).unwrap();
-        assert_eq!(outcome, super::LoadOutcome::Loaded);
+        let super::LoadOutcome::Loaded(loaded) = super::load(&dir, 100).unwrap() else {
+            panic!("expected loaded banlist");
+        };
         assert_eq!(loaded, bans);
 
-        let (pruned, outcome) = super::load(&dir, 160).unwrap();
-        assert_eq!(outcome, super::LoadOutcome::Loaded);
+        let super::LoadOutcome::Loaded(pruned) = super::load(&dir, 160).unwrap() else {
+            panic!("expected loaded banlist");
+        };
         assert!(!pruned.contains(address("1.2.3.4")));
         assert!(pruned.contains(address("5.6.7.8")));
         assert!(pruned.contains(address("2001:db8::1")));
         assert!(pruned.contains(crate::net::NetAddr::TorV3([7; 32])));
 
-        let (all_expired, outcome) = super::load(&dir, 340).unwrap();
-        assert_eq!(outcome, super::LoadOutcome::Loaded);
+        let super::LoadOutcome::Loaded(all_expired) = super::load(&dir, 340).unwrap() else {
+            panic!("expected loaded banlist");
+        };
         assert!(all_expired.list().is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -772,10 +808,24 @@ mod tests {
         let dir = temp_dir("pretty-and-max");
         let path = dir.join(super::FILENAME);
 
-        let bitcoind_json = "{\n  \"banned_nets\": [\n    {\n      \"version\": 2,\n      \"ban_created\": 1000,\n      \"banned_until\": 2000,\n      \"address\": \"198.51.100.0/24\",\n      \"ban_reason\": \"manually added\"\n    }\n  ]\n}\n";
+        let bitcoind_json = concat!(
+            "{\n",
+            "    \"_warning_\": \"This file is automatically generated and updated by Bitcoin Core. Please do not edit this file while the node is running, as any changes might be ignored or overwritten.\",\n",
+            "    \"banned_nets\": [\n",
+            "        {\n",
+            "            \"version\": 1,\n",
+            "            \"ban_created\": 1000,\n",
+            "            \"banned_until\": 2000,\n",
+            "            \"address\": \"198.51.100.0/24\",\n",
+            "            \"ban_reason\": \"manually added\"\n",
+            "        }\n",
+            "    ]\n",
+            "}\n",
+        );
         std::fs::write(&path, bitcoind_json).unwrap();
-        let (loaded, outcome) = super::load(&dir, 1_500).unwrap();
-        assert_eq!(outcome, super::LoadOutcome::Loaded);
+        let super::LoadOutcome::Loaded(loaded) = super::load(&dir, 1_500).unwrap() else {
+            panic!("expected loaded banlist");
+        };
         assert_eq!(
             loaded.list(),
             vec![super::Ban {
@@ -785,24 +835,50 @@ mod tests {
             }]
         );
 
-        let mut full = super::BanList::default();
+        let mut full_tor = super::BanList::default();
         for index in 0..super::BANNED_MAX {
-            let ip = std::net::Ipv4Addr::from(0x0a00_0000 + u32::try_from(index).unwrap());
+            let mut key = [0x11_u8; crate::net::TORV3_PUBKEY_LEN];
+            key[..2].copy_from_slice(&u16::try_from(index).unwrap().to_be_bytes());
             assert_eq!(
-                full.add(super::BanTarget::Address(ip.into()), lasts(100), 1_000),
+                full_tor.add(
+                    super::BanTarget::Address(crate::net::NetAddr::TorV3(key)),
+                    super::BanTime::Until(u64::MAX),
+                    u64::MAX - 1,
+                ),
                 Ok(())
             );
         }
-        super::save(&dir, &full).unwrap();
-        let (reloaded, outcome) = super::load(&dir, 1_000).unwrap();
-        assert_eq!(outcome, super::LoadOutcome::Loaded);
-        assert_eq!(reloaded, full);
+        super::save(&dir, &full_tor).unwrap();
+        let super::LoadOutcome::Loaded(reloaded) = super::load(&dir, u64::MAX - 1).unwrap() else {
+            panic!("expected loaded worst-case banlist");
+        };
+        assert_eq!(reloaded, full_tor);
+
+        let mut full_pretty = Vec::with_capacity(super::BANNED_MAX);
+        for index in 0..super::BANNED_MAX {
+            let mut key = [0x22_u8; crate::net::TORV3_PUBKEY_LEN];
+            key[..2].copy_from_slice(&u16::try_from(index).unwrap().to_be_bytes());
+            let onion = crate::net::NetAddr::TorV3(key);
+            full_pretty.push(format!(
+                "        {{\n            \"version\": 1,\n            \"ban_created\": 18446744073709551614,\n            \"banned_until\": 18446744073709551615,\n            \"address\": \"{onion}\",\n            \"ban_reason\": \"manually added\"\n        }}"
+            ));
+        }
+        let full_pretty_json = format!(
+            "{{\n    \"_warning_\": \"This file is automatically generated and updated by Bitcoin Core. Please do not edit this file while the node is running, as any changes might be ignored or overwritten.\",\n    \"banned_nets\": [\n{}\n    ]\n}}\n",
+            full_pretty.join(",\n")
+        );
+        assert!(full_pretty_json.len() <= super::FILE_BYTES_MAX);
+        std::fs::write(&path, full_pretty_json).unwrap();
+        let super::LoadOutcome::Loaded(loaded_pretty) = super::load(&dir, 1_000).unwrap() else {
+            panic!("expected loaded full pretty bitcoind banlist");
+        };
+        assert_eq!(loaded_pretty.list().len(), super::BANNED_MAX);
 
         let mut over = Vec::with_capacity(super::BANNED_MAX + 1);
         for index in 0..=super::BANNED_MAX {
             let ip = std::net::Ipv4Addr::from(0x0a00_0000 + u32::try_from(index).unwrap());
             over.push(format!(
-                r#"{{"version":2,"ban_created":1000,"banned_until":2000,"address":"{ip}/32"}}"#
+                r#"{{"version":1,"ban_created":1000,"banned_until":2000,"address":"{ip}/32"}}"#
             ));
         }
         let over_json = format!(r#"{{"banned_nets":[{}]}}"#, over.join(","));
@@ -810,7 +886,7 @@ mod tests {
         std::fs::write(&path, over_json).unwrap();
         assert_eq!(
             super::load(&dir, 1_000).unwrap(),
-            (super::BanList::default(), super::LoadOutcome::Corrupt)
+            super::LoadOutcome::Corrupt
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -827,29 +903,38 @@ mod tests {
             "{}",
             r#"{"banned_nets":{}}"#,
             r#"{"banned_nets":[123]}"#,
-            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
-            r#"{"banned_nets":[{"version":3,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":0,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":2,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
             r#"{"banned_nets":[{"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
-            r#"{"banned_nets":[{"version":2,"ban_created":-1,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
-            r#"{"banned_nets":[{"version":2,"ban_created":10,"banned_until":200.5,"address":"1.2.3.4/32"}]}"#,
-            r#"{"banned_nets":[{"version":2,"ban_created":10,"banned_until":200,"address":"not-an-ip"}]}"#,
-            r#"{"banned_nets":[{"version":2,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"},{"version":2,"ban_created":10,"banned_until":300,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":-1,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200.5,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":200,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":300,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":50,"banned_until":50,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":80,"banned_until":50,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200,"address":"not-an-ip"}]}"#,
+            r#"{"banned_nets":[{"version":1,"version":1,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200,"banned_until":200,"address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32","address":"1.2.3.4/32"}]}"#,
+            r#"{"banned_nets":[{"version":1,"ban_created":10,"banned_until":200,"address":"1.2.3.4/32"},{"version":1,"ban_created":10,"banned_until":300,"address":"1.2.3.4/32"}]}"#,
             r#"{"banned_nets":[],"banned_nets":[]}"#,
         ] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(
                 super::load(&dir, 100).unwrap(),
-                (super::BanList::default(), super::LoadOutcome::Corrupt),
+                super::LoadOutcome::Corrupt,
                 "{bad}"
             );
         }
 
         let oversized = vec![b' '; super::FILE_BYTES_MAX + 1];
-        std::fs::write(&path, oversized).unwrap();
         assert_eq!(
-            super::load(&dir, 100).unwrap(),
-            (super::BanList::default(), super::LoadOutcome::Corrupt)
+            super::decode(&oversized, 100),
+            Err(super::DecodeError::TooLarge)
         );
+        std::fs::write(&path, oversized).unwrap();
+        assert_eq!(super::load(&dir, 100).unwrap(), super::LoadOutcome::Corrupt);
 
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

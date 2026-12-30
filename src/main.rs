@@ -942,17 +942,19 @@ async fn run_opened(
         peer_config = peer_config.with_max_connections(bound.max_connections.get());
     }
     let bans = match &network_dir {
-        Some(dir) => {
-            let (bans, outcome) = elo::ban::load(dir, clock())
-                .map_err(|error| RunFailure::Startup(format!("banlist: {error}")))?;
-            if outcome == elo::ban::LoadOutcome::Corrupt {
+        Some(dir) => match elo::ban::load(dir, clock())
+            .map_err(|error| RunFailure::Startup(format!("banlist: {error}")))?
+        {
+            elo::ban::LoadOutcome::Loaded(bans) => bans,
+            elo::ban::LoadOutcome::Missing => elo::ban::BanList::default(),
+            elo::ban::LoadOutcome::Corrupt => {
                 log(&elo::logging::Event::PeerCache(
                     elo::logging::PeerCacheWarning::BanListReset,
                 ))
                 .map_err(RunFailure::StartupStdout)?;
+                elo::ban::BanList::default()
             }
-            bans
-        }
+        },
         None => elo::ban::BanList::default(),
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman).with_bans(bans);

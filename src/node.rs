@@ -1316,6 +1316,8 @@ struct RpcRequests {
 type AddrmanSaveHandle =
     tokio::task::JoinHandle<Result<crate::addrman::SavedGeneration, std::io::Error>>;
 
+type BanListSaveHandle = tokio::task::JoinHandle<std::io::Result<()>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialSyncTipSource {
     InitialSynced,
@@ -1389,6 +1391,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
         Option<tokio::sync::watch::Receiver<crate::utreexo_bridge::UtreexoBridgeSnapshot>>,
     network_dir: Option<std::path::PathBuf>,
     in_flight_addrman_save: Option<AddrmanSaveHandle>,
+    in_flight_banlist_save: Option<BanListSaveHandle>,
     next_addrman_save: Option<tokio::time::Instant>,
     next_manager_tick: tokio::time::Instant,
     start_instant: tokio::time::Instant,
@@ -1524,6 +1527,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             bridge_watch: None,
             network_dir,
             in_flight_addrman_save: None,
+            in_flight_banlist_save: None,
             next_addrman_save,
             next_manager_tick: now_instant,
             start_instant: now_instant,
@@ -1756,6 +1760,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if let Some(handle) = self.in_flight_addrman_save.take() {
             let _ = handle.await;
         }
+        if let Some(handle) = self.in_flight_banlist_save.take() {
+            let _ = handle.await;
+        }
     }
 
     async fn flush(&mut self) -> Result<(), ShutdownError> {
@@ -1794,6 +1801,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             if let Some(handle) = self.in_flight_addrman_save.take() {
                 let _ = handle.await;
             }
+            if let Some(handle) = self.in_flight_banlist_save.take() {
+                let _ = handle.await;
+            }
             return Err(error);
         }
         if anchors_dir.is_some() || self.network_dir.is_some() {
@@ -1811,6 +1821,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 if let Some(handle) = self.in_flight_addrman_save.take() {
                     let _ = handle.await;
                 }
+                if let Some(handle) = self.in_flight_banlist_save.take() {
+                    let _ = handle.await;
+                }
                 return Err(ShutdownError::Anchors(error));
             }
         }
@@ -1823,6 +1836,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         } else {
             Ok(())
         };
+        if let Some(handle) = self.in_flight_banlist_save.take() {
+            let saved = handle.await.expect("banlist save task panicked");
+            if let Err(error) = saved {
+                let logged = on_log(&crate::logging::Event::PeerCache(
+                    crate::logging::PeerCacheWarning::BanListSave(&error),
+                ));
+                warning = warning.and(logged);
+            }
+        }
         if let Some(dir) = &self.network_dir
             && let Some(snapshot) = self.peer_manager.addrman().snapshot_if_dirty()
         {
@@ -1888,6 +1910,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .expect("fee estimates save task panicked")
             .map_err(ShutdownError::FeeEstimates)?;
 
+            assert!(self.in_flight_banlist_save.is_none());
             let ban_dir = dir.clone();
             let bans = self.peer_manager.bans(now).clone();
             tokio::task::spawn_blocking(move || crate::ban::save(&ban_dir, &bans))
@@ -3815,16 +3838,33 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let Some(dir) = self.network_dir.clone() else {
             return Ok(());
         };
+        if let Some(handle) = self.in_flight_banlist_save.take() {
+            let saved = handle.await.expect("banlist save task panicked");
+            if let Err(error) = saved {
+                on_log(&crate::logging::Event::PeerCache(
+                    crate::logging::PeerCacheWarning::BanListSave(&error),
+                ))
+                .map_err(RunStop::Stdout)?;
+            }
+        }
         let bans = self.peer_manager.bans(now_secs).clone();
-        let saved = tokio::task::spawn_blocking(move || crate::ban::save(&dir, &bans))
+        self.in_flight_banlist_save = Some(tokio::task::spawn_blocking(move || {
+            crate::ban::save(&dir, &bans)
+        }));
+        let saved = self
+            .in_flight_banlist_save
+            .as_mut()
+            .expect("in-flight banlist save handle was just stored")
             .await
             .expect("banlist save task panicked");
+        self.in_flight_banlist_save = None;
         if let Err(error) = saved {
             on_log(&crate::logging::Event::PeerCache(
                 crate::logging::PeerCacheWarning::BanListSave(&error),
             ))
             .map_err(RunStop::Stdout)?;
         }
+        assert!(self.in_flight_banlist_save.is_none());
         Ok(())
     }
 
@@ -18224,13 +18264,17 @@ mod tests {
 
             assert_eq!(ban(&mut node, &state, "127.0.1.0/24").await, Ok(()));
             assert_eq!(ban(&mut node, &state, "127.0.2.1").await, Ok(()));
-            let (loaded, outcome) = crate::ban::load(dir.path(), 0).unwrap();
-            assert_eq!(outcome, crate::ban::LoadOutcome::Loaded);
+            let crate::ban::LoadOutcome::Loaded(loaded) = crate::ban::load(dir.path(), 0).unwrap()
+            else {
+                panic!("expected loaded banlist");
+            };
             assert_eq!(loaded.list().len(), 2);
 
             assert_eq!(unban(&mut node, &state, "127.0.2.1").await, Ok(()));
-            let (loaded, outcome) = crate::ban::load(dir.path(), 0).unwrap();
-            assert_eq!(outcome, crate::ban::LoadOutcome::Loaded);
+            let crate::ban::LoadOutcome::Loaded(loaded) = crate::ban::load(dir.path(), 0).unwrap()
+            else {
+                panic!("expected loaded banlist");
+            };
             assert_eq!(loaded.list().len(), 1);
             assert_eq!(loaded.list()[0].subnet.to_string(), "127.0.1.0/24");
 
@@ -18280,11 +18324,41 @@ mod tests {
             ));
 
             std::fs::remove_dir(&blocked_tmp).unwrap();
-            node.shutdown(None).await.unwrap();
+            let in_flight_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let in_flight_flag = std::sync::Arc::clone(&in_flight_done);
+            node.in_flight_banlist_save = Some(tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                in_flight_flag.store(true, std::sync::atomic::Ordering::Release);
+                Err(std::io::Error::other("stale save"))
+            }));
+            let mut saw_drained_ban_warning = false;
+            node.shutdown_with_log(
+                None,
+                |_| {},
+                |event| {
+                    if matches!(
+                        event,
+                        crate::logging::Event::PeerCache(
+                            crate::logging::PeerCacheWarning::BanListSave(_)
+                        )
+                    ) {
+                        saw_drained_ban_warning = true;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(in_flight_done.load(std::sync::atomic::Ordering::Acquire));
+            assert!(node.in_flight_banlist_save.is_none());
+            assert!(saw_drained_ban_warning);
             drop(node);
 
-            let (reloaded, outcome) = crate::ban::load(dir.path(), 0).unwrap();
-            assert_eq!(outcome, crate::ban::LoadOutcome::Loaded);
+            let crate::ban::LoadOutcome::Loaded(reloaded) =
+                crate::ban::load(dir.path(), 0).unwrap()
+            else {
+                panic!("expected loaded banlist");
+            };
             assert_eq!(reloaded.list().len(), 2);
 
             let chain2 = crate::chain_owner::test_support::TestChain::new(
@@ -18325,9 +18399,22 @@ mod tests {
                 crate::peer_control::Command::ClearBans { reply }
             })
             .await;
-            let (cleared, outcome) = crate::ban::load(dir.path(), 0).unwrap();
-            assert_eq!(outcome, crate::ban::LoadOutcome::Loaded);
+            let crate::ban::LoadOutcome::Loaded(cleared) = crate::ban::load(dir.path(), 0).unwrap()
+            else {
+                panic!("expected loaded banlist");
+            };
             assert!(cleared.list().is_empty());
+
+            let drain_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drain_flag = std::sync::Arc::clone(&drain_done);
+            restarted.in_flight_banlist_save = Some(tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drain_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }));
+            restarted.drain_background().await;
+            assert!(drain_done.load(std::sync::atomic::Ordering::Acquire));
+            assert!(restarted.in_flight_banlist_save.is_none());
         });
     }
 
