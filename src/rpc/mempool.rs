@@ -3083,14 +3083,14 @@ pub(super) mod tests {
             0,
         )
         .unwrap();
-        let package_vsize = parent.weight().div_ceil(4) + child.weight().div_ceil(4);
-        let package_rate = super::rate_value(crate::mempool::sat_per_kvb(
+        let child_vsize = child.weight().div_ceil(4);
+        let child_rate = super::rate_value(crate::mempool::sat_per_kvb(
             crate::transaction::Amount::from_satoshis(500_000).unwrap(),
-            package_vsize,
+            child_vsize,
         ))
         .to_json();
         let expected_fee_error = format!(
-            "Fee rate {package_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
+            "Fee rate {child_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
         );
         let fee_reply = rpc.reply(
             "submitpackage",
