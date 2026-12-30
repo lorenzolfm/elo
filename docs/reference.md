@@ -863,7 +863,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
-| `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. |
+| `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. Non-header fields on blocks other than genesis require --datadir; fee and UTXO-size fields fail if undo data exceeds 4 MiB. |
 | `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
@@ -973,9 +973,12 @@ Blocks that spend only standard outputs stay below the limit, and verbosity 0 an
 the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
 `prevout`.
 
-`getblockstats` computes per-block statistics on demand from the stored block and undo data. Blocks
-other than genesis require `--datadir`, and the same 4 MiB undo data limit applies (returning error
-`-1`, which Bitcoin Core does not do).
+`getblockstats` computes per-block statistics on demand and only reads the data required by the
+selected `stats`. Header-only fields (`blockhash`, `height`, `mediantime`, `subsidy`, `time`) are
+served from connected chain headers without `--datadir` or unpruned block files. Other fields on
+blocks other than genesis require `--datadir` and unpruned block data. Fee and UTXO-size fields
+also read undo data, where the same 4 MiB undo data limit applies (returning error `-1`, which
+Bitcoin Core does not do).
 
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.

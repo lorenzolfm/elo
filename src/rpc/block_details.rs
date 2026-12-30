@@ -430,7 +430,10 @@ pub(super) fn mempool_transaction_json(
     transaction_fields(&hashed, &raw, &mut coins, network, details).map(Value::Object)
 }
 
-fn check_tx_count(status: crate::chain::HeaderStatus, count: usize) -> Result<(), &'static str> {
+pub(super) fn check_tx_count(
+    status: crate::chain::HeaderStatus,
+    count: usize,
+) -> Result<(), &'static str> {
     assert!(count > 0);
     if let crate::chain::HeaderStatus::Connected {
         tx_count: Some(tx_count),

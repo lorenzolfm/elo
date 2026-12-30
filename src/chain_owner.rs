@@ -242,6 +242,10 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
+    ConnectedHeaderInfoByHeight {
+        height: usize,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
+    },
     ConnectedHeaders {
         first: bitcoin_hashes::sha256d::Hash,
         count_max: usize,
@@ -609,6 +613,7 @@ impl ChainCommand {
             ChainCommand::BlockHash { .. }
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
+            | ChainCommand::ConnectedHeaderInfoByHeight { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
             | ChainCommand::ConnectedTipHeader { .. }
@@ -1170,6 +1175,14 @@ impl ChainHandle {
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::HeaderInfo { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn connected_header_info_by_height(
+        &self,
+        height: usize,
+    ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
+        self.call(|reply| ChainCommand::ConnectedHeaderInfoByHeight { height, reply })
             .await
     }
 
@@ -3227,6 +3240,9 @@ impl Owner {
             }
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
+            }
+            ChainCommand::ConnectedHeaderInfoByHeight { height, reply } => {
+                let _ = reply.send(inner.connected_header_info_by_height(height));
             }
             ChainCommand::ConnectedHeaders {
                 first,

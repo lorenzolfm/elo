@@ -38,7 +38,7 @@ pub(super) const GET_BLOCK_STATS_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "getblockstats",
     synopsis: "getblockstats hash_or_height ( [\"stats\",...] )",
-    description: "Compute per block statistics for a given window. All amounts are in satoshis.",
+    description: "Compute per block statistics for a given window. All amounts are in satoshis. Non-header fields on blocks other than genesis require --datadir; fee and UTXO-size fields fail if undo data exceeds 4 MiB.",
     args: &GET_BLOCK_STATS_ARGS,
     result: "\
 {
@@ -122,10 +122,53 @@ const STAT_KEY_COUNT: usize = 31;
 
 const STAT_SELECTION_ALL_BITS: u32 = (1_u32 << STAT_KEY_COUNT) - 1;
 
+const HEADER_ONLY_STATS_BITS: u32 = StatKey::BlockHash.mask()
+    | StatKey::Height.mask()
+    | StatKey::MedianTime.mask()
+    | StatKey::Subsidy.mask()
+    | StatKey::Time.mask();
+
+const BLOCK_ONLY_STATS_BITS: u32 = StatKey::AvgTxSize.mask()
+    | StatKey::Ins.mask()
+    | StatKey::MaxTxSize.mask()
+    | StatKey::MedianTxSize.mask()
+    | StatKey::MinTxSize.mask()
+    | StatKey::Outs.mask()
+    | StatKey::SwTotalSize.mask()
+    | StatKey::SwTotalWeight.mask()
+    | StatKey::SwTxs.mask()
+    | StatKey::TotalOut.mask()
+    | StatKey::TotalSize.mask()
+    | StatKey::TotalWeight.mask()
+    | StatKey::Txs.mask()
+    | StatKey::UtxoIncrease.mask()
+    | StatKey::UtxoIncreaseActual.mask();
+
+const UNDO_STATS_BITS: u32 = StatKey::AvgFee.mask()
+    | StatKey::AvgFeeRate.mask()
+    | StatKey::FeeRatePercentiles.mask()
+    | StatKey::MaxFee.mask()
+    | StatKey::MaxFeeRate.mask()
+    | StatKey::MedianFee.mask()
+    | StatKey::MinFee.mask()
+    | StatKey::MinFeeRate.mask()
+    | StatKey::TotalFee.mask()
+    | StatKey::UtxoSizeInc.mask()
+    | StatKey::UtxoSizeIncActual.mask();
+
 const _: () = assert!(STAT_KEY_COUNT < u32::BITS as usize);
 const _: () = assert!(STAT_KEY_COUNT == StatKey::ALL.len());
 const _: () = assert!(STAT_SELECTION_ALL_BITS != 0);
 const _: () = assert!(STAT_SELECTION_ALL_BITS.count_ones() as usize == STAT_KEY_COUNT);
+const _: () = assert!(HEADER_ONLY_STATS_BITS.count_ones() == 5);
+const _: () = assert!(BLOCK_ONLY_STATS_BITS.count_ones() == 15);
+const _: () = assert!(UNDO_STATS_BITS.count_ones() == 11);
+const _: () = assert!((HEADER_ONLY_STATS_BITS & BLOCK_ONLY_STATS_BITS) == 0);
+const _: () = assert!((HEADER_ONLY_STATS_BITS & UNDO_STATS_BITS) == 0);
+const _: () = assert!((BLOCK_ONLY_STATS_BITS & UNDO_STATS_BITS) == 0);
+const _: () = assert!(
+    (HEADER_ONLY_STATS_BITS | BLOCK_ONLY_STATS_BITS | UNDO_STATS_BITS) == STAT_SELECTION_ALL_BITS
+);
 const _: () = {
     let mut index = 0;
     while index < STAT_KEY_COUNT {
@@ -258,6 +301,13 @@ impl StatKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadTier {
+    HeaderOnly,
+    BlockOnly,
+    BlockAndUndo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatSelection(std::num::NonZeroU32);
 
 impl StatSelection {
@@ -315,6 +365,19 @@ impl StatSelection {
         assert!(count >= 1);
         assert!(count <= STAT_KEY_COUNT);
         count
+    }
+
+    fn read_tier(self) -> ReadTier {
+        let bits = self.0.get();
+        assert_eq!(bits & !STAT_SELECTION_ALL_BITS, 0);
+        if (bits & UNDO_STATS_BITS) != 0 {
+            ReadTier::BlockAndUndo
+        } else if (bits & BLOCK_ONLY_STATS_BITS) != 0 {
+            ReadTier::BlockOnly
+        } else {
+            assert_eq!(bits & !HEADER_ONLY_STATS_BITS, 0);
+            ReadTier::HeaderOnly
+        }
     }
 }
 
@@ -431,6 +494,37 @@ impl UtxoDeltas {
             .ok_or("UTXO actual size delta underflow")?;
         assert!(self.utxo_increase_actual <= self.utxo_increase);
         assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
+        Ok(())
+    }
+
+    fn add_output_count(&mut self, is_spendable: bool) -> Result<(), &'static str> {
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        self.outs = self.outs.checked_add(1).ok_or("Output count overflow")?;
+        self.utxo_increase = self
+            .utxo_increase
+            .checked_add(1)
+            .ok_or("UTXO increase overflow")?;
+        if is_spendable {
+            self.utxo_increase_actual = self
+                .utxo_increase_actual
+                .checked_add(1)
+                .ok_or("UTXO actual increase overflow")?;
+        }
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        Ok(())
+    }
+
+    fn spend_output_count(&mut self) -> Result<(), &'static str> {
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        self.utxo_increase = self
+            .utxo_increase
+            .checked_sub(1)
+            .ok_or("UTXO increase underflow")?;
+        self.utxo_increase_actual = self
+            .utxo_increase_actual
+            .checked_sub(1)
+            .ok_or("UTXO actual increase underflow")?;
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
         Ok(())
     }
 }
@@ -567,6 +661,11 @@ struct SpentOutput {
 
 type SpentCoins = std::collections::BTreeMap<crate::transaction::OutPoint, SpentOutput>;
 
+struct ScannedRawBlockTransactions<'a> {
+    first: crate::transaction::Transaction,
+    rest: Vec<crate::transaction::RawTransactionSpan<'a>>,
+}
+
 fn txout_utxo_size(script_len: usize) -> Result<i64, &'static str> {
     let serialized = TXOUT_VALUE_BYTES
         .checked_add(crate::serialize::compact_size_length(script_len))
@@ -660,6 +759,54 @@ fn calculate_percentiles_by_weight(
     Ok(result)
 }
 
+fn scan_block_transactions_without_undo<'a>(
+    raw: &'a [u8],
+    info: crate::chain::HeaderInfo,
+) -> Result<ScannedRawBlockTransactions<'a>, &'static str> {
+    let mut input = raw;
+    let header = <crate::block::BlockHeader as crate::serialize::Decode>::decode(&mut input)
+        .map_err(|_| "Block data could not be decoded")?;
+    let count = crate::serialize::read_compact_size(&mut input)
+        .map_err(|_| "Block data could not be decoded")?;
+    if count == 0 {
+        if !input.is_empty() {
+            return Err("Block data could not be decoded");
+        }
+        if header.hash() != info.hash {
+            return Err("Block data hash mismatch");
+        }
+        return Err("Block data has no transactions");
+    }
+    if count > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX {
+        return Err("Block data has too many transactions");
+    }
+    let capacity = count.min(
+        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+    );
+    let first_span =
+        crate::transaction::scan_raw(&mut input).map_err(|_| "Block data could not be decoded")?;
+    let mut rest = Vec::with_capacity(capacity.saturating_sub(1));
+    for _ in 1..count {
+        let span = crate::transaction::scan_raw(&mut input)
+            .map_err(|_| "Block data could not be decoded")?;
+        rest.push(span);
+    }
+    if !input.is_empty() {
+        return Err("Block data could not be decoded");
+    }
+    assert_eq!(rest.len() + 1, count);
+    if header.hash() != info.hash {
+        return Err("Block data hash mismatch");
+    }
+    super::block_details::check_tx_count(info.status, count)?;
+
+    let first = first_span.decode_transaction();
+    if first.coinbase_input().is_none() {
+        return Err("Block data has no coinbase input");
+    }
+    Ok(ScannedRawBlockTransactions { first, rest })
+}
+
 fn collect_spent_coins(spent: crate::undo::UndoCoins) -> Result<SpentCoins, &'static str> {
     let expected = spent.len();
     let mut coins = SpentCoins::new();
@@ -710,6 +857,28 @@ fn apply_coinbase_outputs(
                 return Err("Duplicate intra-block spent output");
             }
         }
+    }
+    assert_eq!(
+        usize::try_from(deltas.outs).expect("coinbase output count fits in usize"),
+        outputs.len()
+    );
+    Ok(())
+}
+
+fn apply_coinbase_outputs_without_undo(
+    first: &crate::transaction::Transaction,
+    is_genesis: bool,
+    deltas: &mut UtxoDeltas,
+) -> Result<(), &'static str> {
+    assert!(first.coinbase_input().is_some());
+    assert_eq!(deltas.outs, 0);
+    let outputs = first.outputs();
+    for output in outputs {
+        let _ = crate::transaction::Amount::from_satoshis(output.value)
+            .map_err(|_| "Transaction output amount is out of range")?;
+        let is_spendable =
+            !is_genesis && crate::transaction::is_spendable_script(&output.script_pubkey);
+        deltas.add_output_count(is_spendable)?;
     }
     assert_eq!(
         usize::try_from(deltas.outs).expect("coinbase output count fits in usize"),
@@ -920,6 +1089,179 @@ fn compute_non_coinbase_stats(
     })
 }
 
+fn compute_non_coinbase_stats_without_undo(
+    rest: Vec<crate::transaction::RawTransactionSpan<'_>>,
+    deltas: &mut UtxoDeltas,
+) -> Result<NonCoinbaseStats, &'static str> {
+    assert!(!rest.is_empty());
+    assert!(rest.len() < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+
+    let non_coinbase_count = rest.len();
+    let mut ins = 0_i64;
+    let mut total_out = 0_i64;
+    let mut total_size = 0_i64;
+    let mut total_weight = 0_i64;
+    let mut swtxs = 0_i64;
+    let mut swtotal_size = 0_i64;
+    let mut swtotal_weight = 0_i64;
+    let mut txsize_range: Option<MinMax> = None;
+    let mut txsize_array = Vec::with_capacity(non_coinbase_count);
+
+    for raw_tx in rest {
+        let tx_size_usize = raw_tx.raw().len();
+        let size_without_witness = raw_tx.size_without_witness();
+        let witness_bytes = raw_tx.witness_bytes();
+        assert_eq!(size_without_witness + witness_bytes, tx_size_usize);
+        let tx = raw_tx.decode_transaction();
+        let tx_size = i64::try_from(tx_size_usize).map_err(|_| "Transaction size overflow")?;
+        let tx_weight_usize = size_without_witness
+            .checked_mul(crate::transaction::WITNESS_SCALE_FACTOR)
+            .and_then(|base| base.checked_add(witness_bytes))
+            .ok_or("Transaction weight overflow")?;
+        let tx_weight =
+            i64::try_from(tx_weight_usize).map_err(|_| "Transaction weight overflow")?;
+        if tx_weight <= 0 {
+            return Err("Transaction weight is non-positive");
+        }
+
+        total_size = total_size
+            .checked_add(tx_size)
+            .ok_or("Total size overflow")?;
+        total_weight = total_weight
+            .checked_add(tx_weight)
+            .ok_or("Total weight overflow")?;
+
+        if witness_bytes > 0 {
+            swtxs = swtxs.checked_add(1).ok_or("Segwit tx count overflow")?;
+            swtotal_size = swtotal_size
+                .checked_add(tx_size)
+                .ok_or("Segwit total size overflow")?;
+            swtotal_weight = swtotal_weight
+                .checked_add(tx_weight)
+                .ok_or("Segwit total weight overflow")?;
+        }
+
+        for _ in tx.inputs() {
+            ins = ins.checked_add(1).ok_or("Input count overflow")?;
+            deltas.spend_output_count()?;
+        }
+
+        let mut tx_out_total = 0_i64;
+        for output in tx.outputs() {
+            let value = crate::transaction::Amount::from_satoshis(output.value)
+                .map_err(|_| "Transaction output amount is out of range")?;
+            tx_out_total = tx_out_total
+                .checked_add(value.satoshis())
+                .ok_or("Output value sum overflow")?;
+            let is_spendable = crate::transaction::is_spendable_script(&output.script_pubkey);
+            deltas.add_output_count(is_spendable)?;
+        }
+
+        total_out = total_out
+            .checked_add(tx_out_total)
+            .ok_or("Total output sum overflow")?;
+
+        match &mut txsize_range {
+            Some(range) => range.observe(tx_size),
+            None => txsize_range = Some(MinMax::single(tx_size)),
+        }
+        txsize_array.push(tx_size);
+    }
+
+    assert_eq!(txsize_array.len(), non_coinbase_count);
+    assert!(total_weight > 0);
+    assert!(swtxs <= i64::try_from(non_coinbase_count).expect("count fits in i64"));
+    assert!(swtotal_size <= total_size);
+    assert!(swtotal_weight <= total_weight);
+
+    let non_coinbase_i64 =
+        i64::try_from(non_coinbase_count).map_err(|_| "Transaction count overflow")?;
+    let avgtxsize = total_size
+        .checked_div(non_coinbase_i64)
+        .ok_or("Average tx size overflow")?;
+    let mediantxsize = calculate_truncated_median(&mut txsize_array)?;
+    let txsize_range = txsize_range.expect("non-empty rest populates txsize range");
+
+    assert!(txsize_range.min <= avgtxsize);
+    assert!(avgtxsize <= txsize_range.max);
+    assert!(txsize_range.min <= mediantxsize);
+    assert!(mediantxsize <= txsize_range.max);
+
+    Ok(NonCoinbaseStats {
+        avgtxsize,
+        ins,
+        maxtxsize: txsize_range.max,
+        mediantxsize,
+        mintxsize: txsize_range.min,
+        swtotal_size,
+        swtotal_weight,
+        swtxs,
+        total_out,
+        total_size,
+        total_weight,
+        ..NonCoinbaseStats::ZERO
+    })
+}
+
+fn compute_header_block_stats(
+    info: crate::chain::HeaderInfo,
+    network: crate::chainparams::Network,
+) -> BlockStats {
+    assert_eq!(info.header.hash(), info.hash);
+    BlockStats {
+        blockhash: info.hash,
+        height: super::usize_to_u64(info.height),
+        mediantime: u64::from(info.median_time),
+        outs: 0,
+        subsidy: block_subsidy_satoshis(network, info.height),
+        time: u64::from(info.header.time),
+        txs: 0,
+        utxo_increase: 0,
+        utxo_size_inc: 0,
+        utxo_increase_actual: 0,
+        utxo_size_inc_actual: 0,
+        non_coinbase: NonCoinbaseStats::ZERO,
+    }
+}
+
+fn compute_block_stats_without_undo(
+    raw: &[u8],
+    info: crate::chain::HeaderInfo,
+    network: crate::chainparams::Network,
+) -> Result<BlockStats, &'static str> {
+    let scanned = scan_block_transactions_without_undo(raw, info)?;
+    let count = scanned.rest.len() + 1;
+    let txs = i64::try_from(count).map_err(|_| "Transaction count overflow")?;
+
+    let mut deltas = UtxoDeltas::default();
+    let is_genesis = info.height == 0;
+    apply_coinbase_outputs_without_undo(&scanned.first, is_genesis, &mut deltas)?;
+
+    let non_coinbase = if scanned.rest.is_empty() {
+        NonCoinbaseStats::ZERO
+    } else {
+        compute_non_coinbase_stats_without_undo(scanned.rest, &mut deltas)?
+    };
+
+    assert!(txs >= 1);
+    assert!(deltas.utxo_increase_actual <= deltas.utxo_increase);
+
+    Ok(BlockStats {
+        blockhash: info.hash,
+        height: super::usize_to_u64(info.height),
+        mediantime: u64::from(info.median_time),
+        outs: deltas.outs,
+        subsidy: block_subsidy_satoshis(network, info.height),
+        time: u64::from(info.header.time),
+        txs,
+        utxo_increase: deltas.utxo_increase,
+        utxo_size_inc: 0,
+        utxo_increase_actual: deltas.utxo_increase_actual,
+        utxo_size_inc_actual: 0,
+        non_coinbase,
+    })
+}
+
 fn compute_block_stats(
     raw: &[u8],
     spent: crate::undo::UndoCoins,
@@ -977,26 +1319,109 @@ fn execute_get_block_stats(
     selection: StatSelection,
     target: super::ReplyTarget,
 ) -> Result<super::DispatchReply, super::DispatchError> {
-    let Some((raw, spent)) = plan
-        .read_raw_and_spent(super::block_details::UNDO_LENGTH_MAX)
-        .map_err(super::read_stored_block_error)?
-    else {
-        return Err(super::RpcError::new(
-            super::RPC_MISC_ERROR,
-            "The outputs that the block spends are too large for getblockstats",
-        )
-        .into());
-    };
-    let info = plan.info();
-    assert_eq!(info.header.hash(), info.hash);
-    let stats = compute_block_stats(&raw, spent, info, network)
-        .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?;
-    assert_eq!(stats.blockhash, info.hash);
-    let value = stats.to_json_value(selection);
+    let value = execute_get_block_stats_value(
+        plan,
+        network,
+        selection,
+        super::block_details::UNDO_LENGTH_MAX,
+    )?;
     super::encode_reply(&value, target)
 }
 
+fn execute_get_block_stats_value(
+    plan: &crate::chain::BlockReadPlan,
+    network: crate::chainparams::Network,
+    selection: StatSelection,
+    undo_len_max: u32,
+) -> Result<crate::json::Value, super::RpcError> {
+    let info = plan.info();
+    assert_eq!(info.header.hash(), info.hash);
+    let stats = match selection.read_tier() {
+        ReadTier::HeaderOnly => {
+            unreachable!("header-only selection is served without reading block data")
+        }
+        ReadTier::BlockOnly => {
+            let raw = plan.read_raw().map_err(super::read_stored_block_error)?;
+            compute_block_stats_without_undo(&raw, info, network)
+                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?
+        }
+        ReadTier::BlockAndUndo => {
+            let Some((raw, spent)) = plan
+                .read_raw_and_spent(undo_len_max)
+                .map_err(super::read_stored_block_error)?
+            else {
+                return Err(super::RpcError::new(
+                    super::RPC_MISC_ERROR,
+                    "The outputs that the block spends exceed the 4 MiB undo limit for getblockstats; retry with stats limited to non-undo fields",
+                ));
+            };
+            compute_block_stats(&raw, spent, info, network)
+                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?
+        }
+    };
+    assert_eq!(stats.blockhash, info.hash);
+    Ok(stats.to_json_value(selection))
+}
+
 impl super::Server {
+    async fn get_header_block_stats(
+        &self,
+        hash_or_height: HashOrHeight,
+        network: crate::chainparams::Network,
+        selection: StatSelection,
+        target: super::ReplyTarget,
+    ) -> Result<super::DispatchReply, super::DispatchError> {
+        assert_eq!(selection.read_tier(), ReadTier::HeaderOnly);
+        let info = match hash_or_height {
+            HashOrHeight::Hash(hash) => {
+                let info = self
+                    .chain
+                    .header_info(hash)
+                    .await
+                    .map_err(|_| {
+                        super::RpcError::new(super::RPC_INTERNAL_ERROR, "Chain service unavailable")
+                    })?
+                    .ok_or_else(|| {
+                        super::RpcError::new(super::RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                    })?;
+                assert_eq!(info.hash, hash);
+                if !matches!(info.status, crate::chain::HeaderStatus::Connected { .. }) {
+                    return Err(super::RpcError::new(
+                        super::RPC_MISC_ERROR,
+                        "Block not available (not stored)",
+                    )
+                    .into());
+                }
+                info
+            }
+            HashOrHeight::Height(height) => {
+                let info = self
+                    .chain
+                    .connected_header_info_by_height(height)
+                    .await
+                    .map_err(|_| {
+                        super::RpcError::new(super::RPC_INTERNAL_ERROR, "Chain service unavailable")
+                    })?
+                    .ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_INVALID_PARAMETER,
+                            "Block height out of range",
+                        )
+                    })?;
+                assert_eq!(info.height, height);
+                assert!(matches!(
+                    info.status,
+                    crate::chain::HeaderStatus::Connected { .. }
+                ));
+                info
+            }
+        };
+        let stats = compute_header_block_stats(info, network);
+        assert_eq!(stats.blockhash, info.hash);
+        let value = stats.to_json_value(selection);
+        super::encode_reply(&value, target)
+    }
+
     pub(super) async fn get_block_stats(
         &self,
         params: super::Params,
@@ -1007,6 +1432,11 @@ impl super::Server {
         let hash_or_height = parse_hash_or_height(hash_or_height_value.as_ref())?;
         let selection = StatSelection::parse(stats_value.as_ref())?;
         let network = self.chain.network();
+        if selection.read_tier() == ReadTier::HeaderOnly {
+            return self
+                .get_header_block_stats(hash_or_height, network, selection, target)
+                .await;
+        }
         match hash_or_height {
             HashOrHeight::Hash(hash) => {
                 self.with_block(hash, move |plan| {
@@ -1710,6 +2140,473 @@ mod tests {
         let help_detail = call("help", r#"["getblockstats"]"#);
         let detail_text = field(&help_detail, "result").as_str().unwrap();
         assert!(detail_text.starts_with(super::GET_BLOCK_STATS_HELP.synopsis));
+        assert!(detail_text.contains("--datadir"));
+        assert!(detail_text.contains("4 MiB"));
         assert!(detail_text.contains("feerate_percentiles"));
+    }
+
+    #[test]
+    fn stat_selection_read_tiers_partition_all_keys() {
+        let header_keys = [
+            super::StatKey::BlockHash,
+            super::StatKey::Height,
+            super::StatKey::MedianTime,
+            super::StatKey::Subsidy,
+            super::StatKey::Time,
+        ];
+        let block_keys = [
+            super::StatKey::AvgTxSize,
+            super::StatKey::Ins,
+            super::StatKey::MaxTxSize,
+            super::StatKey::MedianTxSize,
+            super::StatKey::MinTxSize,
+            super::StatKey::Outs,
+            super::StatKey::SwTotalSize,
+            super::StatKey::SwTotalWeight,
+            super::StatKey::SwTxs,
+            super::StatKey::TotalOut,
+            super::StatKey::TotalSize,
+            super::StatKey::TotalWeight,
+            super::StatKey::Txs,
+            super::StatKey::UtxoIncrease,
+            super::StatKey::UtxoIncreaseActual,
+        ];
+        let undo_keys = [
+            super::StatKey::AvgFee,
+            super::StatKey::AvgFeeRate,
+            super::StatKey::FeeRatePercentiles,
+            super::StatKey::MaxFee,
+            super::StatKey::MaxFeeRate,
+            super::StatKey::MedianFee,
+            super::StatKey::MinFee,
+            super::StatKey::MinFeeRate,
+            super::StatKey::TotalFee,
+            super::StatKey::UtxoSizeInc,
+            super::StatKey::UtxoSizeIncActual,
+        ];
+
+        assert_eq!(
+            header_keys.len() + block_keys.len() + undo_keys.len(),
+            super::STAT_KEY_COUNT
+        );
+
+        let select_keys = |keys: &[super::StatKey]| {
+            let items: Vec<_> = keys
+                .iter()
+                .map(|key| crate::json::Value::String(String::from(key.as_str())))
+                .collect();
+            super::StatSelection::parse(Some(&crate::json::Value::Array(items))).unwrap()
+        };
+
+        for key in header_keys {
+            assert_eq!(select_keys(&[key]).read_tier(), super::ReadTier::HeaderOnly);
+        }
+        for key in block_keys {
+            assert_eq!(select_keys(&[key]).read_tier(), super::ReadTier::BlockOnly);
+        }
+        for key in undo_keys {
+            assert_eq!(
+                select_keys(&[key]).read_tier(),
+                super::ReadTier::BlockAndUndo
+            );
+        }
+
+        assert_eq!(
+            select_keys(&header_keys).read_tier(),
+            super::ReadTier::HeaderOnly
+        );
+        assert_eq!(
+            select_keys(&block_keys).read_tier(),
+            super::ReadTier::BlockOnly
+        );
+        assert_eq!(
+            select_keys(&[super::StatKey::Height, super::StatKey::Txs]).read_tier(),
+            super::ReadTier::BlockOnly
+        );
+        assert_eq!(
+            select_keys(&[super::StatKey::Height, super::StatKey::TotalFee]).read_tier(),
+            super::ReadTier::BlockAndUndo
+        );
+        assert_eq!(
+            select_keys(&[super::StatKey::Txs, super::StatKey::UtxoSizeInc]).read_tier(),
+            super::ReadTier::BlockAndUndo
+        );
+        assert_eq!(
+            super::StatSelection::ALL.read_tier(),
+            super::ReadTier::BlockAndUndo
+        );
+    }
+
+    #[test]
+    fn header_only_and_block_only_stats_match_full_compute_block_stats() {
+        let header_only =
+            super::StatSelection(std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS).unwrap());
+        let non_undo = super::StatSelection(
+            std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS | super::BLOCK_ONLY_STATS_BITS)
+                .unwrap(),
+        );
+        assert_eq!(header_only.read_tier(), super::ReadTier::HeaderOnly);
+        assert_eq!(non_undo.read_tier(), super::ReadTier::BlockOnly);
+
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let genesis_raw = mainnet.genesis_block_bytes();
+        let genesis_header = mainnet.genesis();
+        let genesis_info = header_info(genesis_header, 0, genesis_header.time, 1);
+        let genesis_full =
+            super::compute_block_stats(&genesis_raw, Vec::new(), genesis_info, mainnet).unwrap();
+        let genesis_header_stats = super::compute_header_block_stats(genesis_info, mainnet);
+        let genesis_block_only =
+            super::compute_block_stats_without_undo(&genesis_raw, genesis_info, mainnet).unwrap();
+        assert_eq!(
+            genesis_header_stats.to_json_value(header_only).to_json(),
+            genesis_full.to_json_value(header_only).to_json()
+        );
+        assert_eq!(
+            genesis_block_only.to_json_value(non_undo).to_json(),
+            genesis_full.to_json_value(non_undo).to_json()
+        );
+
+        let regtest = crate::chainparams::Network::Regtest;
+        let p2pkh = p2pkh_script();
+        let p2wpkh = p2wpkh_script();
+        let op_ret = op_return_script(b"hello-elo");
+        let coinbase = coinbase_tx(vec![
+            tx_out(2_500_003_500, p2wpkh.clone()),
+            tx_out(0, op_ret.clone()),
+        ]);
+        let prev_a = outpoint(bitcoin_hashes::sha256d::Hash::hash(b"prev-a"), 0);
+        let prev_b = outpoint(bitcoin_hashes::sha256d::Hash::hash(b"prev-b"), 1);
+        let tx1 = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(prev_a)],
+            vec![
+                tx_out(6_000, p2pkh.clone()),
+                tx_out(3_000, p2wpkh.clone()),
+                tx_out(0, op_ret.clone()),
+            ],
+            0,
+        )
+        .unwrap();
+        let tx2 = crate::transaction::Transaction::new(
+            2,
+            vec![
+                segwit_tx_in(outpoint(tx1.txid(), 1), &[&[0x30; 72], &[0x02; 33]]),
+                segwit_tx_in(prev_b, &[&[0x30; 71], &[0x03; 33]]),
+            ],
+            vec![tx_out(5_500, p2wpkh.clone())],
+            0,
+        )
+        .unwrap();
+        let header = regtest.genesis();
+        let raw = build_raw_block(header, &[coinbase, tx1, tx2]);
+        let info = header_info(header, 150, header.time + 60, 3);
+        let spent = vec![
+            (
+                crate::transaction::NonNullOutPoint::new(prev_a).unwrap(),
+                forest_coin(10_000, p2pkh),
+            ),
+            (
+                crate::transaction::NonNullOutPoint::new(prev_b).unwrap(),
+                forest_coin(5_000, p2wpkh),
+            ),
+        ];
+
+        let full = super::compute_block_stats(&raw, spent, info, regtest).unwrap();
+        let header_stats = super::compute_header_block_stats(info, regtest);
+        let block_only = super::compute_block_stats_without_undo(&raw, info, regtest).unwrap();
+        assert_eq!(
+            header_stats.to_json_value(header_only).to_json(),
+            full.to_json_value(header_only).to_json()
+        );
+        assert_eq!(
+            block_only.to_json_value(non_undo).to_json(),
+            full.to_json_value(non_undo).to_json()
+        );
+    }
+
+    #[test]
+    fn getblockstats_header_only_succeeds_without_datadir_and_matches_error_semantics() {
+        use super::super::tests::{basic_auth, field, ok_json, post, start_server, temp_cookie};
+
+        let network = crate::submission::support::NETWORK;
+        let blocks = super::super::tests::blocks_with_spends(2, 0);
+        let target_height = blocks.len();
+        let target_block = &blocks[target_height - 1];
+        let target_hash = crate::chain::hash_display(target_block.header.hash()).to_string();
+        let unconnected = crate::submission::support::block_on(
+            target_block.header,
+            target_height + 1,
+            0,
+            0,
+            Vec::new(),
+        );
+        let unconnected_hash = crate::chain::hash_display(unconnected.header.hash()).to_string();
+
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let stored_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let stored_chain = crate::chain_owner::test_support::TestChain::from_chain(stored_chain);
+        let _stored_runner = super::super::tests::connect_and_index(&stored_chain, &blocks);
+        stored_chain.extend(&[unconnected.header]);
+        stored_chain.flush();
+        let stored_server =
+            start_server(&stored_chain, temp_cookie("blockstats-stored-ref")).unwrap();
+
+        let no_datadir_chain = crate::chain_owner::test_support::TestChain::new(network);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        no_datadir_chain.extend(&headers);
+        no_datadir_chain.connect_range(1, &blocks);
+        no_datadir_chain.extend(&[unconnected.header]);
+        let no_datadir_server =
+            start_server(&no_datadir_chain, temp_cookie("blockstats-no-datadir")).unwrap();
+
+        let call = |server: &super::super::Server, params: &str| {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getblockstats","params":{params}}}"#);
+            ok_json(post(server, Some(&basic_auth(server)), &body))
+        };
+        let err_code =
+            |reply: &crate::json::Value| field(field(reply, "error"), "code").as_i64().unwrap();
+        let err_msg = |reply: &crate::json::Value| {
+            field(field(reply, "error"), "message")
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let header_stats_param = r#"["blockhash","height","mediantime","subsidy","time"]"#;
+        let full_reply = call(&stored_server, &format!("[{target_height}]"));
+        let full_result = field(&full_reply, "result");
+
+        let by_height = call(
+            &no_datadir_server,
+            &format!("[{target_height},{header_stats_param}]"),
+        );
+        let by_height_result = field(&by_height, "result");
+        for key in ["blockhash", "height", "mediantime", "subsidy", "time"] {
+            assert_eq!(
+                field(by_height_result, key).to_json(),
+                field(full_result, key).to_json()
+            );
+        }
+
+        let by_hash = call(
+            &no_datadir_server,
+            &format!(r#"["{target_hash}",{header_stats_param}]"#),
+        );
+        assert_eq!(
+            field(&by_hash, "result").to_json(),
+            by_height_result.to_json()
+        );
+
+        let block_only_err = call(&no_datadir_server, &format!(r#"[{target_height},["txs"]]"#));
+        assert_eq!(err_code(&block_only_err), super::super::RPC_MISC_ERROR);
+        assert_eq!(err_msg(&block_only_err), "Block not available (no datadir)");
+
+        let undo_err = call(
+            &no_datadir_server,
+            &format!(r#"[{target_height},["totalfee"]]"#),
+        );
+        assert_eq!(err_code(&undo_err), super::super::RPC_MISC_ERROR);
+        assert_eq!(err_msg(&undo_err), "Block not available (no datadir)");
+
+        let missing_hash = "0".repeat(64);
+        let header_missing = call(
+            &no_datadir_server,
+            &format!(r#"["{missing_hash}",{header_stats_param}]"#),
+        );
+        let block_missing = call(&stored_server, &format!(r#"["{missing_hash}",["txs"]]"#));
+        assert_eq!(
+            err_code(&header_missing),
+            super::super::RPC_INVALID_ADDRESS_OR_KEY
+        );
+        assert_eq!(err_code(&header_missing), err_code(&block_missing));
+
+        let oob_height = target_height + 10;
+        let header_oob = call(
+            &no_datadir_server,
+            &format!("[{oob_height},{header_stats_param}]"),
+        );
+        let block_oob = call(&stored_server, &format!(r#"[{oob_height},["txs"]]"#));
+        assert_eq!(err_code(&header_oob), super::super::RPC_INVALID_PARAMETER);
+        assert_eq!(err_code(&header_oob), err_code(&block_oob));
+
+        let header_unconnected = call(
+            &no_datadir_server,
+            &format!(r#"["{unconnected_hash}",{header_stats_param}]"#),
+        );
+        let block_unconnected = call(
+            &stored_server,
+            &format!(r#"["{unconnected_hash}",["txs"]]"#),
+        );
+        assert_eq!(err_code(&header_unconnected), super::super::RPC_MISC_ERROR);
+        assert_eq!(
+            err_msg(&header_unconnected),
+            "Block not available (not stored)"
+        );
+        assert_eq!(err_code(&header_unconnected), err_code(&block_unconnected));
+        assert_eq!(err_msg(&header_unconnected), err_msg(&block_unconnected));
+    }
+
+    #[test]
+    fn getblockstats_header_only_succeeds_on_pruned_block() {
+        use super::super::tests::{basic_auth, field, ok_json, post, start_server, temp_cookie};
+
+        let network = crate::chainparams::Network::Regtest;
+        let total_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 10;
+        let mut prev = network.genesis();
+        let mut blocks = Vec::with_capacity(total_blocks);
+        for height in 1..=total_blocks {
+            let block = crate::submission::support::block_on(prev, height, 0, 0, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut inner =
+            crate::chain::Chain::open_with_storage(network, Box::new(shared), 1_700_000_000)
+                .unwrap()
+                .into_inner();
+        inner.set_segment_sectors_max(1);
+        inner.set_prune_mode(crate::storage::PruneMode::Manual);
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(inner);
+        let _runner = super::super::tests::connect_and_index(&chain, &blocks);
+        chain.flush();
+
+        let server = start_server(&chain, temp_cookie("blockstats-pruned")).unwrap();
+        let call = |method: &str, params: &str| {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            ok_json(post(&server, Some(&basic_auth(&server)), &body))
+        };
+        let err_code =
+            |reply: &crate::json::Value| field(field(reply, "error"), "code").as_i64().unwrap();
+        let err_msg = |reply: &crate::json::Value| {
+            field(field(reply, "error"), "message")
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let block1_hash = crate::chain::hash_display(blocks[0].header.hash()).to_string();
+        let before_prune = call("getblockstats", "[1]");
+        let before_result = field(&before_prune, "result");
+
+        let pruned_reply = call("pruneblockchain", "[10]");
+        let pruned_height = field(&pruned_reply, "result").as_i64().unwrap();
+        assert!(pruned_height >= 1);
+
+        let header_stats_param = r#"["blockhash","height","mediantime","subsidy","time"]"#;
+        let pruned_by_height = call("getblockstats", &format!("[1,{header_stats_param}]"));
+        let pruned_by_height_result = field(&pruned_by_height, "result");
+        for key in ["blockhash", "height", "mediantime", "subsidy", "time"] {
+            assert_eq!(
+                field(pruned_by_height_result, key).to_json(),
+                field(before_result, key).to_json()
+            );
+        }
+
+        let pruned_by_hash = call(
+            "getblockstats",
+            &format!(r#"["{block1_hash}",{header_stats_param}]"#),
+        );
+        assert_eq!(
+            field(&pruned_by_hash, "result").to_json(),
+            pruned_by_height_result.to_json()
+        );
+
+        let block_only_err = call("getblockstats", r#"[1,["txs"]]"#);
+        assert_eq!(err_code(&block_only_err), super::super::RPC_MISC_ERROR);
+        assert_eq!(
+            err_msg(&block_only_err),
+            "Block not available (pruned data)"
+        );
+
+        let undo_err = call("getblockstats", r#"[1,["totalfee"]]"#);
+        assert_eq!(err_code(&undo_err), super::super::RPC_MISC_ERROR);
+        assert_eq!(err_msg(&undo_err), "Block not available (pruned data)");
+    }
+
+    #[test]
+    fn getblockstats_block_only_succeeds_and_undo_fields_fail_above_undo_limit() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let network = crate::submission::support::NETWORK;
+        let chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let blocks = super::super::tests::blocks_with_spends(2, 0);
+        let _runner = super::super::tests::connect_and_index(&chain, &blocks);
+        chain.flush();
+
+        let target_height = blocks.len();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let plan = rt
+            .block_on(chain.handle.block_read_plan_by_height(target_height))
+            .unwrap()
+            .unwrap();
+
+        let non_undo = super::StatSelection(
+            std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS | super::BLOCK_ONLY_STATS_BITS)
+                .unwrap(),
+        );
+        let full_value = super::execute_get_block_stats_value(
+            &plan,
+            network,
+            super::StatSelection::ALL,
+            super::super::block_details::UNDO_LENGTH_MAX,
+        )
+        .unwrap();
+
+        let block_only_value =
+            super::execute_get_block_stats_value(&plan, network, non_undo, 0).unwrap();
+        let crate::json::Value::Object(entries) = &block_only_value else {
+            panic!("expected JSON object");
+        };
+        assert_eq!(entries.len(), 20);
+        for (name, value) in entries {
+            assert_eq!(
+                value.to_json(),
+                super::super::tests::field(&full_value, name).to_json()
+            );
+        }
+
+        let undo_keys = [
+            super::StatKey::AvgFee,
+            super::StatKey::AvgFeeRate,
+            super::StatKey::FeeRatePercentiles,
+            super::StatKey::MaxFee,
+            super::StatKey::MaxFeeRate,
+            super::StatKey::MedianFee,
+            super::StatKey::MinFee,
+            super::StatKey::MinFeeRate,
+            super::StatKey::TotalFee,
+            super::StatKey::UtxoSizeInc,
+            super::StatKey::UtxoSizeIncActual,
+        ];
+        for key in undo_keys {
+            let selection = super::StatSelection(std::num::NonZeroU32::new(key.mask()).unwrap());
+            let rpc_err =
+                super::execute_get_block_stats_value(&plan, network, selection, 0).unwrap_err();
+            assert_eq!(rpc_err.code, super::super::RPC_MISC_ERROR);
+            assert!(rpc_err.message.contains("4 MiB"));
+            assert!(rpc_err.message.contains("non-undo"));
+        }
     }
 }
