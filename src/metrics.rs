@@ -82,6 +82,36 @@ const UTXO_NURSERY_BYTES: Definition = Definition::gauge(
     "The estimated bytes held in the UTXO nursery.",
 );
 
+const UTXO_PREFETCHES: Definition = Definition::counter(
+    "elo_utxo_prefetches_total",
+    "The block-batch prefetches executed against the UTXO Coin Forest.",
+);
+
+const UTXO_PREFETCH_SECONDS: Definition = Definition::counter(
+    "elo_utxo_prefetch_seconds_total",
+    "The total seconds spent prefetching block batches from the UTXO Coin Forest.",
+);
+
+const UTXO_BLOCK_CONNECTS: Definition = Definition::counter(
+    "elo_utxo_block_connects_total",
+    "The block connects executed against the UTXO set, excluding prefetch and script waits.",
+);
+
+const UTXO_BLOCK_CONNECT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_block_connect_seconds_total",
+    "The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits.",
+);
+
+const UTXO_SCRIPT_WAITS: Definition = Definition::counter(
+    "elo_utxo_script_waits_total",
+    "The waits for block script verification batches to finish.",
+);
+
+const UTXO_SCRIPT_WAIT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_script_wait_seconds_total",
+    "The total seconds spent waiting for block script verification batches to finish.",
+);
+
 const UTXO_FLUSHES: Definition = Definition::counter(
     "elo_utxo_flushes_total",
     "The UTXO nursery flushes written to the Coin Forest.",
@@ -92,9 +122,49 @@ const UTXO_FLUSH_BYTES: Definition = Definition::counter(
     "The table bytes written by UTXO nursery flushes.",
 );
 
+const UTXO_FLUSH_SECONDS: Definition = Definition::counter(
+    "elo_utxo_flush_seconds_total",
+    "The total seconds spent writing UTXO nursery flushes to the Coin Forest.",
+);
+
+const UTXO_COMPACTIONS: Definition = Definition::counter(
+    "elo_utxo_compactions_total",
+    "The UTXO Coin Forest compaction steps completed.",
+);
+
 const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
     "elo_utxo_compaction_bytes_total",
     "The table bytes written by UTXO Coin Forest compactions.",
+);
+
+const UTXO_COMPACTION_SECONDS: Definition = Definition::counter(
+    "elo_utxo_compaction_seconds_total",
+    "The total seconds spent compacting the UTXO Coin Forest.",
+);
+
+const UTXO_CHECKPOINTS: Definition = Definition::counter(
+    "elo_utxo_checkpoints_total",
+    "The UTXO storage checkpoints committed to disk.",
+);
+
+const UTXO_CHECKPOINT_SECONDS: Definition = Definition::counter(
+    "elo_utxo_checkpoint_seconds_total",
+    "The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync.",
+);
+
+const UTXO_FOREST_LOOKUPS: Definition = Definition::counter(
+    "elo_utxo_forest_lookups_total",
+    "The coins looked up in the UTXO Coin Forest.",
+);
+
+const UTXO_FOREST_GRID_READS: Definition = Definition::counter(
+    "elo_utxo_forest_grid_reads_total",
+    "The UTXO grid blocks read for Coin Forest coin lookups.",
+);
+
+const UTXO_FOREST_FILTER_FALSE_POSITIVES: Definition = Definition::counter(
+    "elo_utxo_forest_filter_false_positives_total",
+    "The Coin Forest table lookups that a filter let through but the table did not hold.",
 );
 
 const MEMPOOL_TRANSACTIONS: Definition = Definition::gauge(
@@ -573,14 +643,7 @@ impl Metrics {
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
-        assert!(progress.forest().flushes_total >= before.forest().flushes_total);
-        assert!(progress.forest().flush_bytes_total >= before.forest().flush_bytes_total);
-        assert!(
-            progress.forest().flushes_total == before.forest().flushes_total
-                || before.forest().flush_bytes_total == u64::MAX
-                || progress.forest().flush_bytes_total > before.forest().flush_bytes_total
-        );
-        assert!(progress.forest().compaction_bytes_total >= before.forest().compaction_bytes_total);
+        progress.forest().assert_monotonic_since(before.forest());
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
         match next_height.cmp(&before_height) {
@@ -878,12 +941,41 @@ impl Metrics {
             .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
         let forest = progress.forest();
+        let counters = forest.counters;
         text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
-        text.family(UTXO_FLUSHES).sample(forest.flushes_total);
+        text.family(UTXO_PREFETCHES)
+            .sample(counters.prefetches_total);
+        text.family(UTXO_PREFETCH_SECONDS)
+            .sample(Seconds::from_nanos(counters.prefetch_nanos_total));
+        text.family(UTXO_BLOCK_CONNECTS)
+            .sample(counters.block_connects_total);
+        text.family(UTXO_BLOCK_CONNECT_SECONDS)
+            .sample(Seconds::from_nanos(counters.block_connect_nanos_total));
+        text.family(UTXO_SCRIPT_WAITS)
+            .sample(counters.script_waits_total);
+        text.family(UTXO_SCRIPT_WAIT_SECONDS)
+            .sample(Seconds::from_nanos(counters.script_wait_nanos_total));
+        text.family(UTXO_FLUSHES).sample(counters.flushes_total);
         text.family(UTXO_FLUSH_BYTES)
-            .sample(forest.flush_bytes_total);
+            .sample(counters.flush_bytes_total);
+        text.family(UTXO_FLUSH_SECONDS)
+            .sample(Seconds::from_nanos(counters.flush_nanos_total));
+        text.family(UTXO_COMPACTIONS)
+            .sample(counters.compactions_total);
         text.family(UTXO_COMPACTION_BYTES)
-            .sample(forest.compaction_bytes_total);
+            .sample(counters.compaction_bytes_total);
+        text.family(UTXO_COMPACTION_SECONDS)
+            .sample(Seconds::from_nanos(counters.compaction_nanos_total));
+        text.family(UTXO_CHECKPOINTS)
+            .sample(counters.checkpoints_total);
+        text.family(UTXO_CHECKPOINT_SECONDS)
+            .sample(Seconds::from_nanos(counters.checkpoint_nanos_total));
+        text.family(UTXO_FOREST_LOOKUPS)
+            .sample(counters.forest_lookups_total);
+        text.family(UTXO_FOREST_GRID_READS)
+            .sample(counters.forest_grid_reads_total);
+        text.family(UTXO_FOREST_FILTER_FALSE_POSITIVES)
+            .sample(counters.forest_filter_false_positives_total);
         text.family(MEMPOOL_TRANSACTIONS)
             .sample(mempool.transactions);
         text.family(MEMPOOL_BYTES).sample(mempool.bytes);
@@ -1257,6 +1349,46 @@ impl Value for FixedRate {
     const LENGTH_MAX: usize = 14;
 }
 
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+const SUBSEC_DIGITS_MAX: usize = 9;
+
+struct Seconds {
+    nanos: u64,
+}
+
+impl Seconds {
+    const fn from_nanos(nanos: u64) -> Seconds {
+        Seconds { nanos }
+    }
+}
+
+impl Value for Seconds {
+    const LENGTH_MAX: usize = 21;
+}
+
+impl std::fmt::Display for Seconds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.nanos / NANOS_PER_SECOND;
+        let mut subsec = self.nanos % NANOS_PER_SECOND;
+        if subsec == 0 {
+            return write!(f, "{secs}");
+        }
+        assert!(subsec < NANOS_PER_SECOND);
+        let mut width = SUBSEC_DIGITS_MAX;
+        for _ in 0..(SUBSEC_DIGITS_MAX - 1) {
+            if !subsec.is_multiple_of(10) {
+                break;
+            }
+            subsec /= 10;
+            width -= 1;
+        }
+        assert!(!subsec.is_multiple_of(10));
+        assert!((1..=SUBSEC_DIGITS_MAX).contains(&width));
+        write!(f, "{secs}.{subsec:0width$}")
+    }
+}
+
 struct Text {
     text: String,
     growth: usize,
@@ -1373,15 +1505,57 @@ elo_utxo_coins 0
 # HELP elo_utxo_nursery_bytes The estimated bytes held in the UTXO nursery.
 # TYPE elo_utxo_nursery_bytes gauge
 elo_utxo_nursery_bytes 0
+# HELP elo_utxo_prefetches_total The block-batch prefetches executed against the UTXO Coin Forest.
+# TYPE elo_utxo_prefetches_total counter
+elo_utxo_prefetches_total 0
+# HELP elo_utxo_prefetch_seconds_total The total seconds spent prefetching block batches from the UTXO Coin Forest.
+# TYPE elo_utxo_prefetch_seconds_total counter
+elo_utxo_prefetch_seconds_total 0
+# HELP elo_utxo_block_connects_total The block connects executed against the UTXO set, excluding prefetch and script waits.
+# TYPE elo_utxo_block_connects_total counter
+elo_utxo_block_connects_total 0
+# HELP elo_utxo_block_connect_seconds_total The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits.
+# TYPE elo_utxo_block_connect_seconds_total counter
+elo_utxo_block_connect_seconds_total 0
+# HELP elo_utxo_script_waits_total The waits for block script verification batches to finish.
+# TYPE elo_utxo_script_waits_total counter
+elo_utxo_script_waits_total 0
+# HELP elo_utxo_script_wait_seconds_total The total seconds spent waiting for block script verification batches to finish.
+# TYPE elo_utxo_script_wait_seconds_total counter
+elo_utxo_script_wait_seconds_total 0
 # HELP elo_utxo_flushes_total The UTXO nursery flushes written to the Coin Forest.
 # TYPE elo_utxo_flushes_total counter
 elo_utxo_flushes_total 0
 # HELP elo_utxo_flush_bytes_total The table bytes written by UTXO nursery flushes.
 # TYPE elo_utxo_flush_bytes_total counter
 elo_utxo_flush_bytes_total 0
+# HELP elo_utxo_flush_seconds_total The total seconds spent writing UTXO nursery flushes to the Coin Forest.
+# TYPE elo_utxo_flush_seconds_total counter
+elo_utxo_flush_seconds_total 0
+# HELP elo_utxo_compactions_total The UTXO Coin Forest compaction steps completed.
+# TYPE elo_utxo_compactions_total counter
+elo_utxo_compactions_total 0
 # HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
 # TYPE elo_utxo_compaction_bytes_total counter
 elo_utxo_compaction_bytes_total 0
+# HELP elo_utxo_compaction_seconds_total The total seconds spent compacting the UTXO Coin Forest.
+# TYPE elo_utxo_compaction_seconds_total counter
+elo_utxo_compaction_seconds_total 0
+# HELP elo_utxo_checkpoints_total The UTXO storage checkpoints committed to disk.
+# TYPE elo_utxo_checkpoints_total counter
+elo_utxo_checkpoints_total 0
+# HELP elo_utxo_checkpoint_seconds_total The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync.
+# TYPE elo_utxo_checkpoint_seconds_total counter
+elo_utxo_checkpoint_seconds_total 0
+# HELP elo_utxo_forest_lookups_total The coins looked up in the UTXO Coin Forest.
+# TYPE elo_utxo_forest_lookups_total counter
+elo_utxo_forest_lookups_total 0
+# HELP elo_utxo_forest_grid_reads_total The UTXO grid blocks read for Coin Forest coin lookups.
+# TYPE elo_utxo_forest_grid_reads_total counter
+elo_utxo_forest_grid_reads_total 0
+# HELP elo_utxo_forest_filter_false_positives_total The Coin Forest table lookups that a filter let through but the table did not hold.
+# TYPE elo_utxo_forest_filter_false_positives_total counter
+elo_utxo_forest_filter_false_positives_total 0
 # HELP elo_mempool_transactions The unconfirmed transactions in the mempool.
 # TYPE elo_mempool_transactions gauge
 elo_mempool_transactions 0
@@ -2680,9 +2854,9 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 
         let forest = chain.forest_metrics();
         assert_eq!(forest.nursery_bytes, 0);
-        assert!(forest.flushes_total >= 4);
-        assert!(forest.flush_bytes_total > 0);
-        assert!(forest.compaction_bytes_total > 0);
+        assert!(forest.counters.flushes_total >= 4);
+        assert!(forest.counters.flush_bytes_total > 0);
+        assert!(forest.counters.compaction_bytes_total > 0);
         let text = metrics.text();
         assert!(
             text.contains(&format!(
@@ -2694,21 +2868,21 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         assert!(
             text.contains(&format!(
                 "elo_utxo_flushes_total {}\n",
-                forest.flushes_total
+                forest.counters.flushes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_flush_bytes_total {}\n",
-                forest.flush_bytes_total
+                forest.counters.flush_bytes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_compaction_bytes_total {}\n",
-                forest.compaction_bytes_total
+                forest.counters.compaction_bytes_total
             )),
             "{text}"
         );
@@ -3332,5 +3506,252 @@ elo_electrum_failures_total{kind=\"busy\"} 0
             after_text.contains(&format!("elo_prune_height {pruned_height}\n")),
             "{after_text}"
         );
+    }
+
+    #[test]
+    fn seconds_formatting_covers_zero_fractions_and_max() {
+        assert_eq!(super::Seconds::from_nanos(0).to_string(), "0");
+        assert_eq!(super::Seconds::from_nanos(1).to_string(), "0.000000001");
+        assert_eq!(super::Seconds::from_nanos(1_000).to_string(), "0.000001");
+        assert_eq!(super::Seconds::from_nanos(1_500_000_000).to_string(), "1.5");
+        assert_eq!(super::Seconds::from_nanos(2_000_000_000).to_string(), "2");
+        let max = super::Seconds::from_nanos(u64::MAX).to_string();
+        assert_eq!(max, "18446744073.709551615");
+        assert_eq!(max.len(), <super::Seconds as super::Value>::LENGTH_MAX);
+    }
+
+    #[test]
+    fn utxo_storage_timing_and_lookup_counters_for_disk_and_memory_chains() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let mut prev = genesis;
+        let mut blocks = Vec::new();
+        let mut first_coinbase_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        for height in 1..=102usize {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x01);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![
+                    crate::transaction::TxOut {
+                        value: 5_000_000_000,
+                        script_pubkey: vec![0x51],
+                    },
+                    crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: vec![0x51],
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+            if height == 1 {
+                first_coinbase_txid = coinbase.txid();
+            }
+            let rest = if height == 102 {
+                vec![
+                    crate::transaction::Transaction::new(
+                        1,
+                        vec![crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint {
+                                txid: first_coinbase_txid,
+                                vout: 0,
+                            },
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        }],
+                        vec![crate::transaction::TxOut {
+                            value: 5_000_000_000,
+                            script_pubkey: vec![0x51],
+                        }],
+                        0,
+                    )
+                    .unwrap(),
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut txids = Vec::with_capacity(1 + rest.len());
+            txids.push(coinbase.txid().to_byte_array());
+            for tx in &rest {
+                txids.push(tx.txid().to_byte_array());
+            }
+            let merkle_root = crate::merkle::root(txids).hash;
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root,
+                time: prev.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let disk_chain = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                regtest,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+                std::num::NonZeroUsize::new(512).unwrap(),
+            )
+            .unwrap(),
+        );
+        let disk_metrics = super::Metrics::from_handle(&disk_chain.handle);
+        disk_chain.extend(&headers);
+        disk_metrics.progress(disk_chain.progress());
+
+        let mut prev_forest = disk_chain.forest_metrics();
+        for (index, block) in blocks.iter().enumerate() {
+            disk_chain.connect_range(index + 1, std::slice::from_ref(block));
+            disk_metrics.progress(disk_chain.progress());
+            let current = disk_chain.forest_metrics();
+            current.assert_monotonic_since(prev_forest);
+            prev_forest = current;
+        }
+        disk_chain.flush();
+        disk_metrics.progress(disk_chain.progress());
+
+        let forest = disk_chain.forest_metrics();
+        forest.assert_monotonic_since(prev_forest);
+        let counters = forest.counters;
+        assert_eq!(counters.prefetches_total, 102);
+        assert_eq!(counters.block_connects_total, 102);
+        assert_eq!(counters.script_waits_total, 102);
+        assert!(counters.flushes_total >= 4, "{counters:?}");
+        assert!(counters.compactions_total >= 1, "{counters:?}");
+        assert!(
+            counters.checkpoints_total >= counters.flushes_total,
+            "{counters:?}"
+        );
+        assert!(counters.forest_lookups_total >= 1, "{counters:?}");
+        assert!(counters.forest_grid_reads_total >= 1, "{counters:?}");
+
+        let disk_text = disk_metrics.text();
+        assert!(disk_text.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            format!("elo_utxo_prefetches_total {}\n", counters.prefetches_total),
+            format!(
+                "elo_utxo_prefetch_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.prefetch_nanos_total)
+            ),
+            format!(
+                "elo_utxo_block_connects_total {}\n",
+                counters.block_connects_total
+            ),
+            format!(
+                "elo_utxo_block_connect_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.block_connect_nanos_total)
+            ),
+            format!(
+                "elo_utxo_script_waits_total {}\n",
+                counters.script_waits_total
+            ),
+            format!(
+                "elo_utxo_script_wait_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.script_wait_nanos_total)
+            ),
+            format!("elo_utxo_flushes_total {}\n", counters.flushes_total),
+            format!(
+                "elo_utxo_flush_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.flush_nanos_total)
+            ),
+            format!(
+                "elo_utxo_compactions_total {}\n",
+                counters.compactions_total
+            ),
+            format!(
+                "elo_utxo_compaction_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.compaction_nanos_total)
+            ),
+            format!(
+                "elo_utxo_checkpoints_total {}\n",
+                counters.checkpoints_total
+            ),
+            format!(
+                "elo_utxo_checkpoint_seconds_total {}\n",
+                super::Seconds::from_nanos(counters.checkpoint_nanos_total)
+            ),
+            format!(
+                "elo_utxo_forest_lookups_total {}\n",
+                counters.forest_lookups_total
+            ),
+            format!(
+                "elo_utxo_forest_grid_reads_total {}\n",
+                counters.forest_grid_reads_total
+            ),
+            format!(
+                "elo_utxo_forest_filter_false_positives_total {}\n",
+                counters.forest_filter_false_positives_total
+            ),
+        ] {
+            assert!(
+                disk_text.contains(&expected),
+                "missing {expected:?}\n{disk_text}"
+            );
+        }
+
+        let memory_chain = crate::chain_owner::test_support::TestChain::at(0);
+        let memory_metrics = super::Metrics::from_handle(&memory_chain.handle);
+        memory_chain.extend(&headers[..10]);
+        memory_metrics.progress(memory_chain.progress());
+        for (index, block) in blocks[..10].iter().enumerate() {
+            memory_chain.connect_range(index + 1, std::slice::from_ref(block));
+            memory_metrics.progress(memory_chain.progress());
+        }
+        memory_chain.flush();
+        memory_metrics.progress(memory_chain.progress());
+
+        let mem_counters = memory_chain.forest_metrics().counters;
+        assert_eq!(mem_counters.block_connects_total, 10);
+        assert_eq!(mem_counters.script_waits_total, 10);
+        mem_counters.assert_disk_zero();
+
+        let mem_text = memory_metrics.text();
+        assert!(mem_text.len() <= super::BODY_LENGTH_MAX);
+        for zero_line in [
+            "elo_utxo_prefetches_total 0\n",
+            "elo_utxo_prefetch_seconds_total 0\n",
+            "elo_utxo_flushes_total 0\n",
+            "elo_utxo_flush_bytes_total 0\n",
+            "elo_utxo_flush_seconds_total 0\n",
+            "elo_utxo_compactions_total 0\n",
+            "elo_utxo_compaction_bytes_total 0\n",
+            "elo_utxo_compaction_seconds_total 0\n",
+            "elo_utxo_checkpoints_total 0\n",
+            "elo_utxo_checkpoint_seconds_total 0\n",
+            "elo_utxo_forest_lookups_total 0\n",
+            "elo_utxo_forest_grid_reads_total 0\n",
+            "elo_utxo_forest_filter_false_positives_total 0\n",
+        ] {
+            assert!(
+                mem_text.contains(zero_line),
+                "missing {zero_line:?}\n{mem_text}"
+            );
+        }
     }
 }

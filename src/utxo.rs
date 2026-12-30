@@ -143,12 +143,196 @@ impl UtxoSummary {
     }
 }
 
+fn duration_nanos(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UtxoForestCounters {
+    pub(crate) prefetches_total: u64,
+    pub(crate) prefetch_nanos_total: u64,
+    pub(crate) block_connects_total: u64,
+    pub(crate) block_connect_nanos_total: u64,
+    pub(crate) script_waits_total: u64,
+    pub(crate) script_wait_nanos_total: u64,
+    pub(crate) flushes_total: u64,
+    pub(crate) flush_bytes_total: u64,
+    pub(crate) flush_nanos_total: u64,
+    pub(crate) compactions_total: u64,
+    pub(crate) compaction_bytes_total: u64,
+    pub(crate) compaction_nanos_total: u64,
+    pub(crate) checkpoints_total: u64,
+    pub(crate) checkpoint_nanos_total: u64,
+    pub(crate) forest_lookups_total: u64,
+    pub(crate) forest_grid_reads_total: u64,
+    pub(crate) forest_filter_false_positives_total: u64,
+}
+
+impl UtxoForestCounters {
+    pub(crate) fn assert_invariants(self) {
+        assert_eq!(self.flushes_total == 0, self.flush_bytes_total == 0);
+        if self.flushes_total == 0 {
+            assert_eq!(self.flush_nanos_total, 0);
+        }
+        if self.prefetches_total == 0 {
+            assert_eq!(self.prefetch_nanos_total, 0);
+            assert_eq!(self.forest_lookups_total, 0);
+            assert_eq!(self.forest_grid_reads_total, 0);
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+        if self.block_connects_total == 0 {
+            assert_eq!(self.block_connect_nanos_total, 0);
+        }
+        if self.script_waits_total == 0 {
+            assert_eq!(self.script_wait_nanos_total, 0);
+        }
+        if self.compactions_total == 0 {
+            assert_eq!(self.compaction_bytes_total, 0);
+            assert_eq!(self.compaction_nanos_total, 0);
+        }
+        if self.checkpoints_total == 0 {
+            assert_eq!(self.checkpoint_nanos_total, 0);
+        }
+        if self.forest_lookups_total == 0 {
+            assert_eq!(self.forest_grid_reads_total, 0);
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+        if self.forest_grid_reads_total == 0 {
+            assert_eq!(self.forest_filter_false_positives_total, 0);
+        }
+    }
+
+    pub(crate) fn assert_disk_zero(self) {
+        assert_eq!(self.prefetches_total, 0);
+        assert_eq!(self.prefetch_nanos_total, 0);
+        assert_eq!(self.flushes_total, 0);
+        assert_eq!(self.flush_bytes_total, 0);
+        assert_eq!(self.flush_nanos_total, 0);
+        assert_eq!(self.compactions_total, 0);
+        assert_eq!(self.compaction_bytes_total, 0);
+        assert_eq!(self.compaction_nanos_total, 0);
+        assert_eq!(self.checkpoints_total, 0);
+        assert_eq!(self.checkpoint_nanos_total, 0);
+        assert_eq!(self.forest_lookups_total, 0);
+        assert_eq!(self.forest_grid_reads_total, 0);
+        assert_eq!(self.forest_filter_false_positives_total, 0);
+    }
+
+    pub(crate) fn assert_monotonic_since(self, before: UtxoForestCounters) {
+        assert!(self.prefetches_total >= before.prefetches_total);
+        assert!(self.prefetch_nanos_total >= before.prefetch_nanos_total);
+        assert!(self.block_connects_total >= before.block_connects_total);
+        assert!(self.block_connect_nanos_total >= before.block_connect_nanos_total);
+        assert!(self.script_waits_total >= before.script_waits_total);
+        assert!(self.script_wait_nanos_total >= before.script_wait_nanos_total);
+        assert!(self.flushes_total >= before.flushes_total);
+        assert!(self.flush_bytes_total >= before.flush_bytes_total);
+        assert!(
+            self.flushes_total == before.flushes_total
+                || before.flush_bytes_total == u64::MAX
+                || self.flush_bytes_total > before.flush_bytes_total
+        );
+        assert!(self.flush_nanos_total >= before.flush_nanos_total);
+        assert!(self.compactions_total >= before.compactions_total);
+        assert!(self.compaction_bytes_total >= before.compaction_bytes_total);
+        assert!(self.compaction_nanos_total >= before.compaction_nanos_total);
+        assert!(self.checkpoints_total >= before.checkpoints_total);
+        assert!(self.checkpoint_nanos_total >= before.checkpoint_nanos_total);
+        assert!(self.forest_lookups_total >= before.forest_lookups_total);
+        assert!(self.forest_grid_reads_total >= before.forest_grid_reads_total);
+        assert!(
+            self.forest_filter_false_positives_total >= before.forest_filter_false_positives_total
+        );
+    }
+
+    pub(crate) fn saturating_add(self, other: UtxoForestCounters) -> UtxoForestCounters {
+        UtxoForestCounters {
+            prefetches_total: self.prefetches_total.saturating_add(other.prefetches_total),
+            prefetch_nanos_total: self
+                .prefetch_nanos_total
+                .saturating_add(other.prefetch_nanos_total),
+            block_connects_total: self
+                .block_connects_total
+                .saturating_add(other.block_connects_total),
+            block_connect_nanos_total: self
+                .block_connect_nanos_total
+                .saturating_add(other.block_connect_nanos_total),
+            script_waits_total: self
+                .script_waits_total
+                .saturating_add(other.script_waits_total),
+            script_wait_nanos_total: self
+                .script_wait_nanos_total
+                .saturating_add(other.script_wait_nanos_total),
+            flushes_total: self.flushes_total.saturating_add(other.flushes_total),
+            flush_bytes_total: self
+                .flush_bytes_total
+                .saturating_add(other.flush_bytes_total),
+            flush_nanos_total: self
+                .flush_nanos_total
+                .saturating_add(other.flush_nanos_total),
+            compactions_total: self
+                .compactions_total
+                .saturating_add(other.compactions_total),
+            compaction_bytes_total: self
+                .compaction_bytes_total
+                .saturating_add(other.compaction_bytes_total),
+            compaction_nanos_total: self
+                .compaction_nanos_total
+                .saturating_add(other.compaction_nanos_total),
+            checkpoints_total: self
+                .checkpoints_total
+                .saturating_add(other.checkpoints_total),
+            checkpoint_nanos_total: self
+                .checkpoint_nanos_total
+                .saturating_add(other.checkpoint_nanos_total),
+            forest_lookups_total: self
+                .forest_lookups_total
+                .saturating_add(other.forest_lookups_total),
+            forest_grid_reads_total: self
+                .forest_grid_reads_total
+                .saturating_add(other.forest_grid_reads_total),
+            forest_filter_false_positives_total: self
+                .forest_filter_false_positives_total
+                .saturating_add(other.forest_filter_false_positives_total),
+        }
+    }
+
+    pub(crate) fn delta_since(self, earlier: UtxoForestCounters) -> UtxoForestCounters {
+        self.assert_monotonic_since(earlier);
+        UtxoForestCounters {
+            prefetches_total: self.prefetches_total - earlier.prefetches_total,
+            prefetch_nanos_total: self.prefetch_nanos_total - earlier.prefetch_nanos_total,
+            block_connects_total: self.block_connects_total - earlier.block_connects_total,
+            block_connect_nanos_total: self.block_connect_nanos_total
+                - earlier.block_connect_nanos_total,
+            script_waits_total: self.script_waits_total - earlier.script_waits_total,
+            script_wait_nanos_total: self.script_wait_nanos_total - earlier.script_wait_nanos_total,
+            flushes_total: self.flushes_total - earlier.flushes_total,
+            flush_bytes_total: self.flush_bytes_total - earlier.flush_bytes_total,
+            flush_nanos_total: self.flush_nanos_total - earlier.flush_nanos_total,
+            compactions_total: self.compactions_total - earlier.compactions_total,
+            compaction_bytes_total: self.compaction_bytes_total - earlier.compaction_bytes_total,
+            compaction_nanos_total: self.compaction_nanos_total - earlier.compaction_nanos_total,
+            checkpoints_total: self.checkpoints_total - earlier.checkpoints_total,
+            checkpoint_nanos_total: self.checkpoint_nanos_total - earlier.checkpoint_nanos_total,
+            forest_lookups_total: self.forest_lookups_total - earlier.forest_lookups_total,
+            forest_grid_reads_total: self.forest_grid_reads_total - earlier.forest_grid_reads_total,
+            forest_filter_false_positives_total: self.forest_filter_false_positives_total
+                - earlier.forest_filter_false_positives_total,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UtxoForestMetrics {
     pub(crate) nursery_bytes: usize,
-    pub(crate) flushes_total: u64,
-    pub(crate) flush_bytes_total: u64,
-    pub(crate) compaction_bytes_total: u64,
+    pub(crate) counters: UtxoForestCounters,
+}
+
+impl UtxoForestMetrics {
+    pub(crate) fn assert_monotonic_since(self, before: UtxoForestMetrics) {
+        self.counters.assert_monotonic_since(before.counters);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,13 +697,6 @@ impl UtxoSetStats {
 pub(crate) struct DisconnectTip {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UtxoForestCounters {
-    flushes_total: u64,
-    flush_bytes_total: u64,
-    compaction_bytes_total: u64,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -1142,12 +1319,20 @@ impl UtxoSet {
     }
 
     pub(crate) fn forest_metrics(&self) -> UtxoForestMetrics {
+        self.counters.assert_invariants();
         UtxoForestMetrics {
             nursery_bytes: self.nursery().bytes_used(),
-            flushes_total: self.counters.flushes_total,
-            flush_bytes_total: self.counters.flush_bytes_total,
-            compaction_bytes_total: self.counters.compaction_bytes_total,
+            counters: self.counters,
         }
+    }
+
+    pub(crate) fn carry_over_counters(&mut self, prior: UtxoForestCounters) {
+        assert_eq!(self.counters, UtxoForestCounters::default());
+        prior.assert_invariants();
+        if matches!(self.backend, CoinBackend::NurseryOnly { .. }) {
+            prior.assert_disk_zero();
+        }
+        self.counters = self.counters.saturating_add(prior);
     }
 
     pub(crate) fn nursery(&self) -> &crate::utxo_forest::Nursery {
@@ -1187,21 +1372,101 @@ impl UtxoSet {
         }
     }
 
-    pub(crate) fn record_flush(&mut self, flushes: u64, flush_bytes: u64) {
+    pub(crate) fn record_prefetch(
+        &mut self,
+        elapsed: std::time::Duration,
+        stats: crate::utxo_forest::ForestLookupStats,
+    ) {
+        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        if stats.lookups == 0 {
+            assert_eq!(stats.grid_reads, 0);
+            assert_eq!(stats.filter_false_positives, 0);
+        }
+        if stats.grid_reads == 0 {
+            assert_eq!(stats.filter_false_positives, 0);
+        }
+        self.counters.prefetches_total = self.counters.prefetches_total.saturating_add(1);
+        self.counters.prefetch_nanos_total = self
+            .counters
+            .prefetch_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+        self.counters.forest_lookups_total = self
+            .counters
+            .forest_lookups_total
+            .saturating_add(stats.lookups);
+        self.counters.forest_grid_reads_total = self
+            .counters
+            .forest_grid_reads_total
+            .saturating_add(stats.grid_reads);
+        self.counters.forest_filter_false_positives_total = self
+            .counters
+            .forest_filter_false_positives_total
+            .saturating_add(stats.filter_false_positives);
+    }
+
+    pub(crate) fn record_block_connect(&mut self, elapsed: std::time::Duration) {
+        self.counters.block_connects_total = self.counters.block_connects_total.saturating_add(1);
+        self.counters.block_connect_nanos_total = self
+            .counters
+            .block_connect_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_script_wait(&mut self, elapsed: std::time::Duration) {
+        self.counters.script_waits_total = self.counters.script_waits_total.saturating_add(1);
+        self.counters.script_wait_nanos_total = self
+            .counters
+            .script_wait_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_flush(
+        &mut self,
+        flushes: u64,
+        flush_bytes: u64,
+        elapsed: std::time::Duration,
+    ) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
         assert!(self.nursery().is_empty());
         assert_eq!(flushes == 0, flush_bytes == 0);
+        if flushes == 0 {
+            return;
+        }
         self.counters.flushes_total = self.counters.flushes_total.saturating_add(flushes);
         self.counters.flush_bytes_total =
             self.counters.flush_bytes_total.saturating_add(flush_bytes);
+        self.counters.flush_nanos_total = self
+            .counters
+            .flush_nanos_total
+            .saturating_add(duration_nanos(elapsed));
     }
 
-    pub(crate) fn record_compaction(&mut self, compaction_bytes: u64) {
+    pub(crate) fn record_compaction(
+        &mut self,
+        steps: std::num::NonZeroU64,
+        compaction_bytes: u64,
+        elapsed: std::time::Duration,
+    ) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        self.counters.compactions_total =
+            self.counters.compactions_total.saturating_add(steps.get());
         self.counters.compaction_bytes_total = self
             .counters
             .compaction_bytes_total
             .saturating_add(compaction_bytes);
+        self.counters.compaction_nanos_total = self
+            .counters
+            .compaction_nanos_total
+            .saturating_add(duration_nanos(elapsed));
+    }
+
+    pub(crate) fn record_checkpoint(&mut self, elapsed: std::time::Duration) {
+        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        self.counters.checkpoints_total = self.counters.checkpoints_total.saturating_add(1);
+        self.counters.checkpoint_nanos_total = self
+            .counters
+            .checkpoint_nanos_total
+            .saturating_add(duration_nanos(elapsed));
     }
 
     pub(crate) fn set_tip_after_reorg(
@@ -2297,6 +2562,13 @@ pub(crate) struct PrefetchedBlocks<'block> {
 }
 
 impl PrefetchedBlocks<'_> {
+    pub(crate) fn lookup_stats(&self) -> crate::utxo_forest::ForestLookupStats {
+        self.coins
+            .as_ref()
+            .map(crate::utxo_forest::PrefetchedCoins::stats)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = PrefetchedBlock<'_>> {
         assert!(!self.blocks.is_empty());
         self.blocks

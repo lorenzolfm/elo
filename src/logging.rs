@@ -38,6 +38,12 @@ impl BootstrapWarning {
 
 const FIELDS_COUNT_MAX: usize = 12;
 
+const NUMERIC_FIELDS_COUNT_MAX: usize = 24;
+
+const NUMERIC_VALUE_LENGTH_MAX: usize = 20;
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
+
 const KEY_LENGTH_MAX: usize = 18;
 
 const ESCAPE_LENGTH_MAX: usize = 6;
@@ -45,11 +51,25 @@ const ESCAPE_LENGTH_MAX: usize = 6;
 const FIELD_LENGTH_MAX: usize =
     1 + KEY_LENGTH_MAX + 1 + 2 + ESCAPE_LENGTH_MAX * VALUE_LENGTH_MAX + CUT_MARK.len();
 
+const NUMERIC_FIELD_LENGTH_MAX: usize = 1 + KEY_LENGTH_MAX + 1 + NUMERIC_VALUE_LENGTH_MAX;
+
 const PREFIX_LENGTH_MAX: usize = 40;
 
 const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
 
+const NUMERIC_LINE_LENGTH_MAX: usize =
+    PREFIX_LENGTH_MAX + (NUMERIC_FIELDS_COUNT_MAX - 2) * NUMERIC_FIELD_LENGTH_MAX + 1;
+
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
+const _: () = assert!(NUMERIC_LINE_LENGTH_MAX <= LINE_LENGTH_MAX);
+
+fn nanos_to_millis_floor(nanos: u64) -> u64 {
+    nanos / NANOS_PER_MILLI
+}
+
+fn duration_millis_floor(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -163,6 +183,11 @@ pub enum Event<'a> {
     Block {
         peer: Option<crate::net::RemoteAddrRef<'a>>,
         block: &'a crate::utxo::ConnectedBlock,
+    },
+    InitialSync {
+        blocks: std::num::NonZeroU64,
+        elapsed: std::time::Duration,
+        totals: crate::utxo::UtxoForestCounters,
     },
     Stall {
         peer: crate::net::RemoteAddrRef<'a>,
@@ -337,6 +362,7 @@ impl Event<'_> {
             Event::Tip { .. } => "tip",
             Event::Reorg { .. } => "reorg",
             Event::Block { .. } => "block",
+            Event::InitialSync { .. } => "initial_sync",
             Event::Stall { .. } => "stall",
             Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
@@ -385,6 +411,7 @@ impl Event<'_> {
             | Event::Sync { .. }
             | Event::Tip { .. }
             | Event::Block { .. }
+            | Event::InitialSync { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
             | Event::Zmq { .. }
@@ -572,6 +599,39 @@ impl Event<'_> {
                 line.field("height", block.height());
                 line.field("hash", block.hash_display());
                 line.field("transactions", block.transactions_count());
+            }
+            Event::InitialSync {
+                blocks,
+                elapsed,
+                totals,
+            } => {
+                let mut line = line.into_numeric();
+                let elapsed_ms = duration_millis_floor(elapsed);
+                let prefetch_ms = nanos_to_millis_floor(totals.prefetch_nanos_total);
+                let block_connect_ms = nanos_to_millis_floor(totals.block_connect_nanos_total);
+                let script_wait_ms = nanos_to_millis_floor(totals.script_wait_nanos_total);
+                let flush_ms = nanos_to_millis_floor(totals.flush_nanos_total);
+                let compaction_ms = nanos_to_millis_floor(totals.compaction_nanos_total);
+                let checkpoint_ms = nanos_to_millis_floor(totals.checkpoint_nanos_total);
+                let false_positives = totals.forest_filter_false_positives_total;
+                line.field("blocks", blocks.get());
+                line.field("elapsed_ms", elapsed_ms);
+                line.field("prefetches", totals.prefetches_total);
+                line.field("prefetch_ms", prefetch_ms);
+                line.field("block_connects", totals.block_connects_total);
+                line.field("block_connect_ms", block_connect_ms);
+                line.field("script_waits", totals.script_waits_total);
+                line.field("script_wait_ms", script_wait_ms);
+                line.field("flushes", totals.flushes_total);
+                line.field("flush_ms", flush_ms);
+                line.field("compactions", totals.compactions_total);
+                line.field("compaction_ms", compaction_ms);
+                line.field("checkpoints", totals.checkpoints_total);
+                line.field("checkpoint_ms", checkpoint_ms);
+                line.field("forest_lookups", totals.forest_lookups_total);
+                line.field("forest_grid_reads", totals.forest_grid_reads_total);
+                line.field("false_positives", false_positives);
+                return line.end();
             }
             Event::Stall { peer, stall } => {
                 assert!(stall.elapsed() >= stall.kind().warn_after());
@@ -914,6 +974,16 @@ impl Level {
     }
 }
 
+fn assert_valid_key(key: &'static str) {
+    assert!(!key.is_empty());
+    assert!(key.len() <= KEY_LENGTH_MAX, "{key}");
+    assert!(
+        key.bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+        "{key}"
+    );
+}
+
 struct Line {
     text: String,
     fields_count: usize,
@@ -931,18 +1001,20 @@ impl Line {
         line
     }
 
+    fn into_numeric(self) -> NumericLine {
+        assert_eq!(self.fields_count, 2);
+        NumericLine {
+            text: self.text,
+            fields_count: self.fields_count,
+        }
+    }
+
     fn field(&mut self, key: &'static str, value: impl std::fmt::Display) {
         assert!(
             self.fields_count < FIELDS_COUNT_MAX,
             "{key}: too many fields"
         );
-        assert!(!key.is_empty());
-        assert!(key.len() <= KEY_LENGTH_MAX, "{key}");
-        assert!(
-            key.bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
-            "{key}"
-        );
+        assert_valid_key(key);
         if self.fields_count > 0 {
             self.text.push(' ');
         }
@@ -988,6 +1060,45 @@ impl Line {
         assert!(!self.text.contains('\n'), "{:?}", self.text);
         self.text.push('\n');
         assert!(self.text.len() <= LINE_LENGTH_MAX, "{}", self.text.len());
+        self.text
+    }
+}
+
+struct NumericLine {
+    text: String,
+    fields_count: usize,
+}
+
+impl NumericLine {
+    fn field(&mut self, key: &'static str, value: u64) {
+        assert!(
+            self.fields_count < NUMERIC_FIELDS_COUNT_MAX,
+            "{key}: too many fields"
+        );
+        assert_valid_key(key);
+        assert!(self.fields_count >= 2);
+        self.text.push(' ');
+        self.fields_count += 1;
+        self.text.push_str(key);
+        self.text.push('=');
+        let value_start = self.text.len();
+        let written = write!(self.text, "{value}");
+        assert!(written.is_ok(), "{key}: the value failed to write");
+        assert!(
+            self.text.len() - value_start <= NUMERIC_VALUE_LENGTH_MAX,
+            "{key}: numeric value too long"
+        );
+    }
+
+    fn end(mut self) -> String {
+        assert!(self.fields_count >= 2, "{}", self.fields_count);
+        assert!(!self.text.contains('\n'), "{:?}", self.text);
+        self.text.push('\n');
+        assert!(
+            self.text.len() <= NUMERIC_LINE_LENGTH_MAX,
+            "{}",
+            self.text.len()
+        );
         self.text
     }
 }
@@ -2341,6 +2452,63 @@ mod tests {
                 u64::MAX
             )
         );
+        assert!(max.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn initial_sync_event_formats_all_fields_within_line_bounds() {
+        let summary = line(super::Event::InitialSync {
+            blocks: std::num::NonZeroU64::new(120).unwrap(),
+            elapsed: std::time::Duration::from_millis(4_321),
+            totals: crate::utxo::UtxoForestCounters {
+                prefetches_total: 12,
+                prefetch_nanos_total: 55_000_000,
+                block_connects_total: 120,
+                block_connect_nanos_total: 234_000_000,
+                script_waits_total: 12,
+                script_wait_nanos_total: 78_000_000,
+                flushes_total: 5,
+                flush_bytes_total: 4096,
+                flush_nanos_total: 91_000_000,
+                compactions_total: 2,
+                compaction_bytes_total: 8192,
+                compaction_nanos_total: 102_000_000,
+                checkpoints_total: 5,
+                checkpoint_nanos_total: 310_000_000,
+                forest_lookups_total: 45,
+                forest_grid_reads_total: 18,
+                forest_filter_false_positives_total: 1,
+            },
+        });
+        assert_eq!(
+            summary,
+            "level=info event=initial_sync blocks=120 elapsed_ms=4321 prefetches=12 prefetch_ms=55 block_connects=120 block_connect_ms=234 script_waits=12 script_wait_ms=78 flushes=5 flush_ms=91 compactions=2 compaction_ms=102 checkpoints=5 checkpoint_ms=310 forest_lookups=45 forest_grid_reads=18 false_positives=1\n"
+        );
+        assert!(summary.len() <= super::LINE_LENGTH_MAX);
+
+        let max = line(super::Event::InitialSync {
+            blocks: std::num::NonZeroU64::MAX,
+            elapsed: std::time::Duration::MAX,
+            totals: crate::utxo::UtxoForestCounters {
+                prefetches_total: u64::MAX,
+                prefetch_nanos_total: u64::MAX,
+                block_connects_total: u64::MAX,
+                block_connect_nanos_total: u64::MAX,
+                script_waits_total: u64::MAX,
+                script_wait_nanos_total: u64::MAX,
+                flushes_total: u64::MAX,
+                flush_bytes_total: u64::MAX,
+                flush_nanos_total: u64::MAX,
+                compactions_total: u64::MAX,
+                compaction_bytes_total: u64::MAX,
+                compaction_nanos_total: u64::MAX,
+                checkpoints_total: u64::MAX,
+                checkpoint_nanos_total: u64::MAX,
+                forest_lookups_total: u64::MAX,
+                forest_grid_reads_total: u64::MAX,
+                forest_filter_false_positives_total: u64::MAX,
+            },
+        });
         assert!(max.len() <= super::LINE_LENGTH_MAX);
     }
 }
