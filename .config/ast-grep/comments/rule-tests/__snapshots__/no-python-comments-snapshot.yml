@@ -1,0 +1,20 @@
+id: no-python-comments
+snapshots:
+  "#!/usr/bin/env python3\nx = 1":
+    labels:
+    - source: '#!/usr/bin/env python3'
+      style: primary
+      start: 0
+      end: 22
+  "# a\nx = 1":
+    labels:
+    - source: '# a'
+      style: primary
+      start: 0
+      end: 3
+  "x = 1  # a":
+    labels:
+    - source: '# a'
+      style: primary
+      start: 7
+      end: 10
