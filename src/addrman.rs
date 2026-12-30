@@ -1817,7 +1817,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                         }
                         ineligible_hits += 1;
                         if ineligible_hits >= SELECT_INELIGIBLE_MAX {
-                            return None;
+                            break;
                         }
                         if both_tables {
                             search_tried = (rng.next_u64() & 1) == 0;
@@ -1844,7 +1844,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         None
     }
 
-    #[cfg(test)]
     pub(crate) fn select_tried_collision(
         &mut self,
         rng: &mut impl AddrRng,
@@ -4912,8 +4911,8 @@ mod tests {
             },
         );
         assert_eq!(selected, None);
-        assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX);
-        assert_eq!(rng.idx, rng.values.len());
+        assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX + 1);
+        assert_eq!(rng.idx, rng.values.len() + 1);
 
         calls.set(0);
         let mut rng = SeqRng::new(hit.repeat(super::SELECT_INELIGIBLE_MAX), u64::MAX);
@@ -4929,6 +4928,25 @@ mod tests {
         );
         assert_eq!(selected.unwrap(), addr);
         assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX);
+
+        let other = v4_addr(45, 2, 2, 2, 8333);
+        let other_source = v4_ip(71, 2, 2, 2);
+        assert!(am.add(other, 1, now, other_source, 0, now, &mut TestRng::new(2)));
+        calls.set(0);
+        let mut rng = SeqRng::new(hit.repeat(super::SELECT_INELIGIBLE_MAX), u64::MAX);
+        let selected = am.select_reachable(
+            crate::net::ProxyConfig::default(),
+            true,
+            now,
+            &mut rng,
+            |candidate| {
+                calls.set(calls.get() + 1);
+                candidate == other
+            },
+        );
+        assert_eq!(selected, Some(other));
+        assert!(calls.get() > super::SELECT_INELIGIBLE_MAX);
+        assert!(calls.get() <= super::SELECT_INELIGIBLE_MAX + 2);
     }
 
     #[test]
