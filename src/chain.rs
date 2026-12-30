@@ -3798,14 +3798,6 @@ impl ChainInner {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_segment_sectors_max(&self, sectors: u32) {
-        let StoreState::Persistent(store) = &self.store else {
-            panic!("expected persistent store");
-        };
-        lock_header_store(store).set_segment_sectors_max(sectors);
-    }
-
-    #[cfg(test)]
     pub(crate) fn prune_blockchain(
         &mut self,
         height_or_timestamp: u64,
@@ -8440,13 +8432,14 @@ impl ChainInner {
     }
 
     pub(crate) fn connected_header_info_by_height(&self, height: usize) -> Option<HeaderInfo> {
-        if height > self.connected_height() {
-            return None;
+        if height <= self.connected_height() {
+            let info = self.header_info_at(height);
+            assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+            assert_eq!(info.height, height);
+            Some(info)
+        } else {
+            None
         }
-        let info = self.header_info_at(height);
-        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
-        assert_eq!(info.height, height);
-        Some(info)
     }
 
     pub(crate) fn headers_for_locator(

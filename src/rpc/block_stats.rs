@@ -156,6 +156,8 @@ const UNDO_STATS_BITS: u32 = StatKey::AvgFee.mask()
     | StatKey::UtxoSizeInc.mask()
     | StatKey::UtxoSizeIncActual.mask();
 
+const NON_UNDO_STATS_BITS: u32 = HEADER_ONLY_STATS_BITS | BLOCK_ONLY_STATS_BITS;
+
 const _: () = assert!(STAT_KEY_COUNT < u32::BITS as usize);
 const _: () = assert!(STAT_KEY_COUNT == StatKey::ALL.len());
 const _: () = assert!(STAT_SELECTION_ALL_BITS != 0);
@@ -166,15 +168,148 @@ const _: () = assert!(UNDO_STATS_BITS.count_ones() == 11);
 const _: () = assert!((HEADER_ONLY_STATS_BITS & BLOCK_ONLY_STATS_BITS) == 0);
 const _: () = assert!((HEADER_ONLY_STATS_BITS & UNDO_STATS_BITS) == 0);
 const _: () = assert!((BLOCK_ONLY_STATS_BITS & UNDO_STATS_BITS) == 0);
-const _: () = assert!(
-    (HEADER_ONLY_STATS_BITS | BLOCK_ONLY_STATS_BITS | UNDO_STATS_BITS) == STAT_SELECTION_ALL_BITS
-);
+const _: () = assert!((NON_UNDO_STATS_BITS | UNDO_STATS_BITS) == STAT_SELECTION_ALL_BITS);
 const _: () = {
     let mut index = 0;
     while index < STAT_KEY_COUNT {
         assert!(StatKey::ALL[index].bit_index() == index as u32);
         index += 1;
     }
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderStatKey {
+    BlockHash,
+    Height,
+    MedianTime,
+    Subsidy,
+    Time,
+}
+
+impl HeaderStatKey {
+    const ALL: [HeaderStatKey; 5] = [
+        HeaderStatKey::BlockHash,
+        HeaderStatKey::Height,
+        HeaderStatKey::MedianTime,
+        HeaderStatKey::Subsidy,
+        HeaderStatKey::Time,
+    ];
+
+    const fn stat_key(self) -> StatKey {
+        match self {
+            HeaderStatKey::BlockHash => StatKey::BlockHash,
+            HeaderStatKey::Height => StatKey::Height,
+            HeaderStatKey::MedianTime => StatKey::MedianTime,
+            HeaderStatKey::Subsidy => StatKey::Subsidy,
+            HeaderStatKey::Time => StatKey::Time,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockOnlyStatKey {
+    AvgTxSize,
+    Ins,
+    MaxTxSize,
+    MedianTxSize,
+    MinTxSize,
+    Outs,
+    SwTotalSize,
+    SwTotalWeight,
+    SwTxs,
+    TotalOut,
+    TotalSize,
+    TotalWeight,
+    Txs,
+    UtxoIncrease,
+    UtxoIncreaseActual,
+}
+
+impl BlockOnlyStatKey {
+    const fn stat_key(self) -> StatKey {
+        match self {
+            BlockOnlyStatKey::AvgTxSize => StatKey::AvgTxSize,
+            BlockOnlyStatKey::Ins => StatKey::Ins,
+            BlockOnlyStatKey::MaxTxSize => StatKey::MaxTxSize,
+            BlockOnlyStatKey::MedianTxSize => StatKey::MedianTxSize,
+            BlockOnlyStatKey::MinTxSize => StatKey::MinTxSize,
+            BlockOnlyStatKey::Outs => StatKey::Outs,
+            BlockOnlyStatKey::SwTotalSize => StatKey::SwTotalSize,
+            BlockOnlyStatKey::SwTotalWeight => StatKey::SwTotalWeight,
+            BlockOnlyStatKey::SwTxs => StatKey::SwTxs,
+            BlockOnlyStatKey::TotalOut => StatKey::TotalOut,
+            BlockOnlyStatKey::TotalSize => StatKey::TotalSize,
+            BlockOnlyStatKey::TotalWeight => StatKey::TotalWeight,
+            BlockOnlyStatKey::Txs => StatKey::Txs,
+            BlockOnlyStatKey::UtxoIncrease => StatKey::UtxoIncrease,
+            BlockOnlyStatKey::UtxoIncreaseActual => StatKey::UtxoIncreaseActual,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonUndoStatKey {
+    Header(HeaderStatKey),
+    BlockOnly(BlockOnlyStatKey),
+}
+
+impl NonUndoStatKey {
+    const ALL: [NonUndoStatKey; 20] = [
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::AvgTxSize),
+        NonUndoStatKey::Header(HeaderStatKey::BlockHash),
+        NonUndoStatKey::Header(HeaderStatKey::Height),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::Ins),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::MaxTxSize),
+        NonUndoStatKey::Header(HeaderStatKey::MedianTime),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::MedianTxSize),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::MinTxSize),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::Outs),
+        NonUndoStatKey::Header(HeaderStatKey::Subsidy),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::SwTotalSize),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::SwTotalWeight),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::SwTxs),
+        NonUndoStatKey::Header(HeaderStatKey::Time),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::TotalOut),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::TotalSize),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::TotalWeight),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::Txs),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::UtxoIncrease),
+        NonUndoStatKey::BlockOnly(BlockOnlyStatKey::UtxoIncreaseActual),
+    ];
+
+    const fn stat_key(self) -> StatKey {
+        match self {
+            NonUndoStatKey::Header(key) => key.stat_key(),
+            NonUndoStatKey::BlockOnly(key) => key.stat_key(),
+        }
+    }
+}
+
+const _: () = {
+    let mut mask = 0_u32;
+    let mut index = 0;
+    while index < HeaderStatKey::ALL.len() {
+        let key = HeaderStatKey::ALL[index].stat_key();
+        if index > 0 {
+            assert!(HeaderStatKey::ALL[index - 1].stat_key().bit_index() < key.bit_index());
+        }
+        mask |= key.mask();
+        index += 1;
+    }
+    assert!(mask == HEADER_ONLY_STATS_BITS);
+};
+const _: () = {
+    let mut mask = 0_u32;
+    let mut index = 0;
+    while index < NonUndoStatKey::ALL.len() {
+        let key = NonUndoStatKey::ALL[index].stat_key();
+        if index > 0 {
+            assert!(NonUndoStatKey::ALL[index - 1].stat_key().bit_index() < key.bit_index());
+        }
+        mask |= key.mask();
+        index += 1;
+    }
+    assert!(mask == NON_UNDO_STATS_BITS);
 };
 
 impl StatKey {
@@ -301,10 +436,69 @@ impl StatKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadTier {
-    HeaderOnly,
-    BlockOnly,
-    BlockAndUndo,
+struct HeaderStatSelection(std::num::NonZeroU32);
+
+impl HeaderStatSelection {
+    fn contains(self, key: HeaderStatKey) -> bool {
+        let bits = self.0.get();
+        assert_eq!(bits & !HEADER_ONLY_STATS_BITS, 0);
+        (bits & key.stat_key().mask()) != 0
+    }
+
+    fn count(self) -> usize {
+        let bits = self.0.get();
+        assert_eq!(bits & !HEADER_ONLY_STATS_BITS, 0);
+        let count = usize::try_from(self.0.count_ones().get()).expect("stat count fits in usize");
+        assert!(count >= 1);
+        assert!(count <= HeaderStatKey::ALL.len());
+        count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockStatSelection(std::num::NonZeroU32);
+
+impl BlockStatSelection {
+    fn contains(self, key: NonUndoStatKey) -> bool {
+        let bits = self.0.get();
+        assert_eq!(bits & !NON_UNDO_STATS_BITS, 0);
+        assert_ne!(bits & BLOCK_ONLY_STATS_BITS, 0);
+        (bits & key.stat_key().mask()) != 0
+    }
+
+    fn count(self) -> usize {
+        let bits = self.0.get();
+        assert_eq!(bits & !NON_UNDO_STATS_BITS, 0);
+        assert_ne!(bits & BLOCK_ONLY_STATS_BITS, 0);
+        let count = usize::try_from(self.0.count_ones().get()).expect("stat count fits in usize");
+        assert!(count >= 1);
+        assert!(count <= NonUndoStatKey::ALL.len());
+        count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UndoStatSelection(StatSelection);
+
+impl UndoStatSelection {
+    fn as_selection(self) -> StatSelection {
+        let bits = self.0.0.get();
+        assert_eq!(bits & !STAT_SELECTION_ALL_BITS, 0);
+        assert_ne!(bits & UNDO_STATS_BITS, 0);
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockReadSelection {
+    BlockOnly(BlockStatSelection),
+    BlockAndUndo(UndoStatSelection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TieredSelection {
+    HeaderOnly(HeaderStatSelection),
+    Block(BlockReadSelection),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,16 +561,16 @@ impl StatSelection {
         count
     }
 
-    fn read_tier(self) -> ReadTier {
+    fn into_tiered(self) -> TieredSelection {
         let bits = self.0.get();
         assert_eq!(bits & !STAT_SELECTION_ALL_BITS, 0);
         if (bits & UNDO_STATS_BITS) != 0 {
-            ReadTier::BlockAndUndo
+            TieredSelection::Block(BlockReadSelection::BlockAndUndo(UndoStatSelection(self)))
         } else if (bits & BLOCK_ONLY_STATS_BITS) != 0 {
-            ReadTier::BlockOnly
+            TieredSelection::Block(BlockReadSelection::BlockOnly(BlockStatSelection(self.0)))
         } else {
             assert_eq!(bits & !HEADER_ONLY_STATS_BITS, 0);
-            ReadTier::HeaderOnly
+            TieredSelection::HeaderOnly(HeaderStatSelection(self.0))
         }
     }
 }
@@ -435,97 +629,225 @@ impl MinMax {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UtxoDeltas {
+struct UtxoCountDeltas {
     outs: i64,
     utxo_increase: i64,
-    utxo_size_inc: i64,
     utxo_increase_actual: i64,
+}
+
+impl UtxoCountDeltas {
+    fn add_output(&mut self, is_spendable: bool) -> Result<(), &'static str> {
+        assert!(self.outs >= 0);
+        assert!(self.utxo_increase <= self.outs);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        let next_outs = self.outs.checked_add(1).ok_or("Output count overflow")?;
+        let next_increase = self
+            .utxo_increase
+            .checked_add(1)
+            .ok_or("UTXO increase overflow")?;
+        let next_increase_actual = if is_spendable {
+            self.utxo_increase_actual
+                .checked_add(1)
+                .ok_or("UTXO actual increase overflow")?
+        } else {
+            self.utxo_increase_actual
+        };
+        self.outs = next_outs;
+        self.utxo_increase = next_increase;
+        self.utxo_increase_actual = next_increase_actual;
+        assert!(self.outs >= 1);
+        assert!(self.utxo_increase <= self.outs);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        Ok(())
+    }
+
+    fn spend_output(&mut self) -> Result<(), &'static str> {
+        assert!(self.outs >= 0);
+        assert!(self.utxo_increase <= self.outs);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        let next_increase = self
+            .utxo_increase
+            .checked_sub(1)
+            .ok_or("UTXO increase underflow")?;
+        let next_increase_actual = self
+            .utxo_increase_actual
+            .checked_sub(1)
+            .ok_or("UTXO actual increase underflow")?;
+        self.utxo_increase = next_increase;
+        self.utxo_increase_actual = next_increase_actual;
+        assert!(self.utxo_increase <= self.outs);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UtxoDeltas {
+    counts: UtxoCountDeltas,
+    utxo_size_inc: i64,
     utxo_size_inc_actual: i64,
 }
 
 impl UtxoDeltas {
     fn add_output(&mut self, utxo_size: i64, is_spendable: bool) -> Result<(), &'static str> {
         assert!(utxo_size >= UTXO_SIZE_BYTES_MIN);
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
         assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
-        self.outs = self.outs.checked_add(1).ok_or("Output count overflow")?;
-        self.utxo_increase = self
-            .utxo_increase
-            .checked_add(1)
-            .ok_or("UTXO increase overflow")?;
-        self.utxo_size_inc = self
+        let next_size = self
             .utxo_size_inc
             .checked_add(utxo_size)
             .ok_or("UTXO size delta overflow")?;
-        if is_spendable {
-            self.utxo_increase_actual = self
-                .utxo_increase_actual
-                .checked_add(1)
-                .ok_or("UTXO actual increase overflow")?;
-            self.utxo_size_inc_actual = self
-                .utxo_size_inc_actual
+        let next_size_actual = if is_spendable {
+            self.utxo_size_inc_actual
                 .checked_add(utxo_size)
-                .ok_or("UTXO actual size delta overflow")?;
-        }
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
+                .ok_or("UTXO actual size delta overflow")?
+        } else {
+            self.utxo_size_inc_actual
+        };
+        self.counts.add_output(is_spendable)?;
+        self.utxo_size_inc = next_size;
+        self.utxo_size_inc_actual = next_size_actual;
         assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
         Ok(())
     }
 
     fn spend_output(&mut self, utxo_size: i64) -> Result<(), &'static str> {
         assert!(utxo_size >= UTXO_SIZE_BYTES_MIN);
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
         assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
-        self.utxo_increase = self
-            .utxo_increase
-            .checked_sub(1)
-            .ok_or("UTXO increase underflow")?;
-        self.utxo_size_inc = self
+        let next_size = self
             .utxo_size_inc
             .checked_sub(utxo_size)
             .ok_or("UTXO size delta underflow")?;
-        self.utxo_increase_actual = self
-            .utxo_increase_actual
-            .checked_sub(1)
-            .ok_or("UTXO actual increase underflow")?;
-        self.utxo_size_inc_actual = self
+        let next_size_actual = self
             .utxo_size_inc_actual
             .checked_sub(utxo_size)
             .ok_or("UTXO actual size delta underflow")?;
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        self.counts.spend_output()?;
+        self.utxo_size_inc = next_size;
+        self.utxo_size_inc_actual = next_size_actual;
         assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
         Ok(())
     }
+}
 
-    fn add_output_count(&mut self, is_spendable: bool) -> Result<(), &'static str> {
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
-        self.outs = self.outs.checked_add(1).ok_or("Output count overflow")?;
-        self.utxo_increase = self
-            .utxo_increase
-            .checked_add(1)
-            .ok_or("UTXO increase overflow")?;
-        if is_spendable {
-            self.utxo_increase_actual = self
-                .utxo_increase_actual
-                .checked_add(1)
-                .ok_or("UTXO actual increase overflow")?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderStats {
+    blockhash: bitcoin_hashes::sha256d::Hash,
+    height: u64,
+    mediantime: u64,
+    subsidy: i64,
+    time: u64,
+}
+
+impl HeaderStats {
+    fn field_value(&self, key: HeaderStatKey) -> crate::json::Value {
+        use crate::json::Value;
+
+        match key {
+            HeaderStatKey::BlockHash => {
+                Value::String(crate::chain::hash_display(self.blockhash).to_string())
+            }
+            HeaderStatKey::Height => Value::unsigned(self.height),
+            HeaderStatKey::MedianTime => Value::unsigned(self.mediantime),
+            HeaderStatKey::Subsidy => Value::integer(self.subsidy),
+            HeaderStatKey::Time => Value::unsigned(self.time),
         }
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
-        Ok(())
     }
 
-    fn spend_output_count(&mut self) -> Result<(), &'static str> {
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
-        self.utxo_increase = self
-            .utxo_increase
-            .checked_sub(1)
-            .ok_or("UTXO increase underflow")?;
-        self.utxo_increase_actual = self
-            .utxo_increase_actual
-            .checked_sub(1)
-            .ok_or("UTXO actual increase underflow")?;
-        assert!(self.utxo_increase_actual <= self.utxo_increase);
-        Ok(())
+    fn to_json_value(&self, selection: HeaderStatSelection) -> crate::json::Value {
+        let expected_fields = selection.count();
+        let mut fields = Vec::with_capacity(expected_fields);
+        for key in HeaderStatKey::ALL {
+            if !selection.contains(key) {
+                continue;
+            }
+            fields.push((String::from(key.stat_key().as_str()), self.field_value(key)));
+        }
+        assert_eq!(fields.len(), expected_fields);
+        assert!(!fields.is_empty());
+        crate::json::Value::Object(fields)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockOnlyNonCoinbaseStats {
+    avgtxsize: i64,
+    ins: i64,
+    maxtxsize: i64,
+    mediantxsize: i64,
+    mintxsize: i64,
+    swtotal_size: i64,
+    swtotal_weight: i64,
+    swtxs: i64,
+    total_out: i64,
+    total_size: i64,
+    total_weight: i64,
+}
+
+impl BlockOnlyNonCoinbaseStats {
+    const ZERO: BlockOnlyNonCoinbaseStats = BlockOnlyNonCoinbaseStats {
+        avgtxsize: 0,
+        ins: 0,
+        maxtxsize: 0,
+        mediantxsize: 0,
+        mintxsize: 0,
+        swtotal_size: 0,
+        swtotal_weight: 0,
+        swtxs: 0,
+        total_out: 0,
+        total_size: 0,
+        total_weight: 0,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockOnlyStats {
+    header: HeaderStats,
+    outs: i64,
+    txs: i64,
+    utxo_increase: i64,
+    utxo_increase_actual: i64,
+    non_coinbase: BlockOnlyNonCoinbaseStats,
+}
+
+impl BlockOnlyStats {
+    fn block_field_value(&self, key: BlockOnlyStatKey) -> crate::json::Value {
+        use crate::json::Value;
+
+        match key {
+            BlockOnlyStatKey::AvgTxSize => Value::integer(self.non_coinbase.avgtxsize),
+            BlockOnlyStatKey::Ins => Value::integer(self.non_coinbase.ins),
+            BlockOnlyStatKey::MaxTxSize => Value::integer(self.non_coinbase.maxtxsize),
+            BlockOnlyStatKey::MedianTxSize => Value::integer(self.non_coinbase.mediantxsize),
+            BlockOnlyStatKey::MinTxSize => Value::integer(self.non_coinbase.mintxsize),
+            BlockOnlyStatKey::Outs => Value::integer(self.outs),
+            BlockOnlyStatKey::SwTotalSize => Value::integer(self.non_coinbase.swtotal_size),
+            BlockOnlyStatKey::SwTotalWeight => Value::integer(self.non_coinbase.swtotal_weight),
+            BlockOnlyStatKey::SwTxs => Value::integer(self.non_coinbase.swtxs),
+            BlockOnlyStatKey::TotalOut => Value::integer(self.non_coinbase.total_out),
+            BlockOnlyStatKey::TotalSize => Value::integer(self.non_coinbase.total_size),
+            BlockOnlyStatKey::TotalWeight => Value::integer(self.non_coinbase.total_weight),
+            BlockOnlyStatKey::Txs => Value::integer(self.txs),
+            BlockOnlyStatKey::UtxoIncrease => Value::integer(self.utxo_increase),
+            BlockOnlyStatKey::UtxoIncreaseActual => Value::integer(self.utxo_increase_actual),
+        }
+    }
+
+    fn to_json_value(&self, selection: BlockStatSelection) -> crate::json::Value {
+        let expected_fields = selection.count();
+        let mut fields = Vec::with_capacity(expected_fields);
+        for key in NonUndoStatKey::ALL {
+            if !selection.contains(key) {
+                continue;
+            }
+            let value = match key {
+                NonUndoStatKey::Header(header_key) => self.header.field_value(header_key),
+                NonUndoStatKey::BlockOnly(block_key) => self.block_field_value(block_key),
+            };
+            fields.push((String::from(key.stat_key().as_str()), value));
+        }
+        assert_eq!(fields.len(), expected_fields);
+        assert!(!fields.is_empty());
+        crate::json::Value::Object(fields)
     }
 }
 
@@ -780,6 +1102,8 @@ fn scan_block_transactions_without_undo<'a>(
     if count > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX {
         return Err("Block data has too many transactions");
     }
+    assert!(count > 0);
+    assert!(count <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
     let capacity = count.min(
         input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
     );
@@ -804,6 +1128,7 @@ fn scan_block_transactions_without_undo<'a>(
     if first.coinbase_input().is_none() {
         return Err("Block data has no coinbase input");
     }
+    assert!(first.coinbase_input().is_some());
     Ok(ScannedRawBlockTransactions { first, rest })
 }
 
@@ -837,7 +1162,7 @@ fn apply_coinbase_outputs(
     deltas: &mut UtxoDeltas,
 ) -> Result<(), &'static str> {
     assert!(first.transaction().coinbase_input().is_some());
-    assert_eq!(deltas.outs, 0);
+    assert_eq!(deltas.counts.outs, 0);
     let txid = first.txid();
     let outputs = first.transaction().outputs();
     for (vout, output) in (0_u32..).zip(outputs) {
@@ -859,7 +1184,7 @@ fn apply_coinbase_outputs(
         }
     }
     assert_eq!(
-        usize::try_from(deltas.outs).expect("coinbase output count fits in usize"),
+        usize::try_from(deltas.counts.outs).expect("coinbase output count fits in usize"),
         outputs.len()
     );
     Ok(())
@@ -868,7 +1193,7 @@ fn apply_coinbase_outputs(
 fn apply_coinbase_outputs_without_undo(
     first: &crate::transaction::Transaction,
     is_genesis: bool,
-    deltas: &mut UtxoDeltas,
+    deltas: &mut UtxoCountDeltas,
 ) -> Result<(), &'static str> {
     assert!(first.coinbase_input().is_some());
     assert_eq!(deltas.outs, 0);
@@ -878,7 +1203,7 @@ fn apply_coinbase_outputs_without_undo(
             .map_err(|_| "Transaction output amount is out of range")?;
         let is_spendable =
             !is_genesis && crate::transaction::is_spendable_script(&output.script_pubkey);
-        deltas.add_output_count(is_spendable)?;
+        deltas.add_output(is_spendable)?;
     }
     assert_eq!(
         usize::try_from(deltas.outs).expect("coinbase output count fits in usize"),
@@ -1091,8 +1416,8 @@ fn compute_non_coinbase_stats(
 
 fn compute_non_coinbase_stats_without_undo(
     rest: Vec<crate::transaction::RawTransactionSpan<'_>>,
-    deltas: &mut UtxoDeltas,
-) -> Result<NonCoinbaseStats, &'static str> {
+    deltas: &mut UtxoCountDeltas,
+) -> Result<BlockOnlyNonCoinbaseStats, &'static str> {
     assert!(!rest.is_empty());
     assert!(rest.len() < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
 
@@ -1120,9 +1445,7 @@ fn compute_non_coinbase_stats_without_undo(
             .ok_or("Transaction weight overflow")?;
         let tx_weight =
             i64::try_from(tx_weight_usize).map_err(|_| "Transaction weight overflow")?;
-        if tx_weight <= 0 {
-            return Err("Transaction weight is non-positive");
-        }
+        assert!(tx_weight > 0);
 
         total_size = total_size
             .checked_add(tx_size)
@@ -1143,7 +1466,7 @@ fn compute_non_coinbase_stats_without_undo(
 
         for _ in tx.inputs() {
             ins = ins.checked_add(1).ok_or("Input count overflow")?;
-            deltas.spend_output_count()?;
+            deltas.spend_output()?;
         }
 
         let mut tx_out_total = 0_i64;
@@ -1154,7 +1477,7 @@ fn compute_non_coinbase_stats_without_undo(
                 .checked_add(value.satoshis())
                 .ok_or("Output value sum overflow")?;
             let is_spendable = crate::transaction::is_spendable_script(&output.script_pubkey);
-            deltas.add_output_count(is_spendable)?;
+            deltas.add_output(is_spendable)?;
         }
 
         total_out = total_out
@@ -1187,7 +1510,7 @@ fn compute_non_coinbase_stats_without_undo(
     assert!(txsize_range.min <= mediantxsize);
     assert!(mediantxsize <= txsize_range.max);
 
-    Ok(NonCoinbaseStats {
+    Ok(BlockOnlyNonCoinbaseStats {
         avgtxsize,
         ins,
         maxtxsize: txsize_range.max,
@@ -1199,28 +1522,24 @@ fn compute_non_coinbase_stats_without_undo(
         total_out,
         total_size,
         total_weight,
-        ..NonCoinbaseStats::ZERO
     })
 }
 
 fn compute_header_block_stats(
     info: crate::chain::HeaderInfo,
     network: crate::chainparams::Network,
-) -> BlockStats {
+) -> HeaderStats {
     assert_eq!(info.header.hash(), info.hash);
-    BlockStats {
+    assert!(matches!(
+        info.status,
+        crate::chain::HeaderStatus::Connected { .. }
+    ));
+    HeaderStats {
         blockhash: info.hash,
         height: super::usize_to_u64(info.height),
         mediantime: u64::from(info.median_time),
-        outs: 0,
         subsidy: block_subsidy_satoshis(network, info.height),
         time: u64::from(info.header.time),
-        txs: 0,
-        utxo_increase: 0,
-        utxo_size_inc: 0,
-        utxo_increase_actual: 0,
-        utxo_size_inc_actual: 0,
-        non_coinbase: NonCoinbaseStats::ZERO,
     }
 }
 
@@ -1228,36 +1547,34 @@ fn compute_block_stats_without_undo(
     raw: &[u8],
     info: crate::chain::HeaderInfo,
     network: crate::chainparams::Network,
-) -> Result<BlockStats, &'static str> {
+) -> Result<BlockOnlyStats, &'static str> {
+    let header = compute_header_block_stats(info, network);
     let scanned = scan_block_transactions_without_undo(raw, info)?;
     let count = scanned.rest.len() + 1;
+    assert!(count <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
     let txs = i64::try_from(count).map_err(|_| "Transaction count overflow")?;
 
-    let mut deltas = UtxoDeltas::default();
+    let mut deltas = UtxoCountDeltas::default();
     let is_genesis = info.height == 0;
     apply_coinbase_outputs_without_undo(&scanned.first, is_genesis, &mut deltas)?;
 
     let non_coinbase = if scanned.rest.is_empty() {
-        NonCoinbaseStats::ZERO
+        BlockOnlyNonCoinbaseStats::ZERO
     } else {
         compute_non_coinbase_stats_without_undo(scanned.rest, &mut deltas)?
     };
 
     assert!(txs >= 1);
+    assert!(deltas.outs >= 0);
+    assert!(deltas.utxo_increase <= deltas.outs);
     assert!(deltas.utxo_increase_actual <= deltas.utxo_increase);
 
-    Ok(BlockStats {
-        blockhash: info.hash,
-        height: super::usize_to_u64(info.height),
-        mediantime: u64::from(info.median_time),
+    Ok(BlockOnlyStats {
+        header,
         outs: deltas.outs,
-        subsidy: block_subsidy_satoshis(network, info.height),
-        time: u64::from(info.header.time),
         txs,
         utxo_increase: deltas.utxo_increase,
-        utxo_size_inc: 0,
         utxo_increase_actual: deltas.utxo_increase_actual,
-        utxo_size_inc_actual: 0,
         non_coinbase,
     })
 }
@@ -1294,20 +1611,20 @@ fn compute_block_stats(
         return Err("Undo data has unspent outputs");
     }
     assert!(txs >= 1);
-    assert!(deltas.utxo_increase_actual <= deltas.utxo_increase);
+    assert!(deltas.counts.utxo_increase_actual <= deltas.counts.utxo_increase);
     assert!(deltas.utxo_size_inc_actual <= deltas.utxo_size_inc);
 
     Ok(BlockStats {
         blockhash: info.hash,
         height: super::usize_to_u64(info.height),
         mediantime: u64::from(info.median_time),
-        outs: deltas.outs,
+        outs: deltas.counts.outs,
         subsidy: block_subsidy_satoshis(network, info.height),
         time: u64::from(info.header.time),
         txs,
-        utxo_increase: deltas.utxo_increase,
+        utxo_increase: deltas.counts.utxo_increase,
         utxo_size_inc: deltas.utxo_size_inc,
-        utxo_increase_actual: deltas.utxo_increase_actual,
+        utxo_increase_actual: deltas.counts.utxo_increase_actual,
         utxo_size_inc_actual: deltas.utxo_size_inc_actual,
         non_coinbase,
     })
@@ -1316,7 +1633,7 @@ fn compute_block_stats(
 fn execute_get_block_stats(
     plan: &crate::chain::BlockReadPlan,
     network: crate::chainparams::Network,
-    selection: StatSelection,
+    selection: BlockReadSelection,
     target: super::ReplyTarget,
 ) -> Result<super::DispatchReply, super::DispatchError> {
     let value = execute_get_block_stats_value(
@@ -1331,21 +1648,20 @@ fn execute_get_block_stats(
 fn execute_get_block_stats_value(
     plan: &crate::chain::BlockReadPlan,
     network: crate::chainparams::Network,
-    selection: StatSelection,
+    selection: BlockReadSelection,
     undo_len_max: u32,
 ) -> Result<crate::json::Value, super::RpcError> {
     let info = plan.info();
     assert_eq!(info.header.hash(), info.hash);
-    let stats = match selection.read_tier() {
-        ReadTier::HeaderOnly => {
-            unreachable!("header-only selection is served without reading block data")
-        }
-        ReadTier::BlockOnly => {
+    match selection {
+        BlockReadSelection::BlockOnly(selection) => {
             let raw = plan.read_raw().map_err(super::read_stored_block_error)?;
-            compute_block_stats_without_undo(&raw, info, network)
-                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?
+            let stats = compute_block_stats_without_undo(&raw, info, network)
+                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?;
+            assert_eq!(stats.header.blockhash, info.hash);
+            Ok(stats.to_json_value(selection))
         }
-        ReadTier::BlockAndUndo => {
+        BlockReadSelection::BlockAndUndo(selection) => {
             let Some((raw, spent)) = plan
                 .read_raw_and_spent(undo_len_max)
                 .map_err(super::read_stored_block_error)?
@@ -1355,12 +1671,12 @@ fn execute_get_block_stats_value(
                     "The outputs that the block spends exceed the 4 MiB undo limit for getblockstats; retry with stats limited to non-undo fields",
                 ));
             };
-            compute_block_stats(&raw, spent, info, network)
-                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?
+            let stats = compute_block_stats(&raw, spent, info, network)
+                .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?;
+            assert_eq!(stats.blockhash, info.hash);
+            Ok(stats.to_json_value(selection.as_selection()))
         }
-    };
-    assert_eq!(stats.blockhash, info.hash);
-    Ok(stats.to_json_value(selection))
+    }
 }
 
 impl super::Server {
@@ -1368,10 +1684,9 @@ impl super::Server {
         &self,
         hash_or_height: HashOrHeight,
         network: crate::chainparams::Network,
-        selection: StatSelection,
+        selection: HeaderStatSelection,
         target: super::ReplyTarget,
     ) -> Result<super::DispatchReply, super::DispatchError> {
-        assert_eq!(selection.read_tier(), ReadTier::HeaderOnly);
         let info = match hash_or_height {
             HashOrHeight::Hash(hash) => {
                 let info = self
@@ -1385,14 +1700,16 @@ impl super::Server {
                         super::RpcError::new(super::RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
                     })?;
                 assert_eq!(info.hash, hash);
-                if !matches!(info.status, crate::chain::HeaderStatus::Connected { .. }) {
-                    return Err(super::RpcError::new(
-                        super::RPC_MISC_ERROR,
-                        "Block not available (not stored)",
-                    )
-                    .into());
+                match info.status {
+                    crate::chain::HeaderStatus::Connected { .. } => info,
+                    crate::chain::HeaderStatus::Unconnected => {
+                        return Err(super::RpcError::new(
+                            super::RPC_MISC_ERROR,
+                            "Block not available (not stored)",
+                        )
+                        .into());
+                    }
                 }
-                info
             }
             HashOrHeight::Height(height) => {
                 let info = self
@@ -1432,24 +1749,25 @@ impl super::Server {
         let hash_or_height = parse_hash_or_height(hash_or_height_value.as_ref())?;
         let selection = StatSelection::parse(stats_value.as_ref())?;
         let network = self.chain.network();
-        if selection.read_tier() == ReadTier::HeaderOnly {
-            return self
-                .get_header_block_stats(hash_or_height, network, selection, target)
-                .await;
-        }
-        match hash_or_height {
-            HashOrHeight::Hash(hash) => {
-                self.with_block(hash, move |plan| {
-                    execute_get_block_stats(&plan, network, selection, target)
-                })
-                .await
+        match selection.into_tiered() {
+            TieredSelection::HeaderOnly(selection) => {
+                self.get_header_block_stats(hash_or_height, network, selection, target)
+                    .await
             }
-            HashOrHeight::Height(height) => {
-                self.with_block_by_height(height, move |plan| {
-                    execute_get_block_stats(&plan, network, selection, target)
-                })
-                .await
-            }
+            TieredSelection::Block(selection) => match hash_or_height {
+                HashOrHeight::Hash(hash) => {
+                    self.with_block(hash, move |plan| {
+                        execute_get_block_stats(&plan, network, selection, target)
+                    })
+                    .await
+                }
+                HashOrHeight::Height(height) => {
+                    self.with_block_by_height(height, move |plan| {
+                        execute_get_block_stats(&plan, network, selection, target)
+                    })
+                    .await
+                }
+            },
         }
     }
 }
@@ -2199,54 +2517,64 @@ mod tests {
         };
 
         for key in header_keys {
-            assert_eq!(select_keys(&[key]).read_tier(), super::ReadTier::HeaderOnly);
+            assert!(matches!(
+                select_keys(&[key]).into_tiered(),
+                super::TieredSelection::HeaderOnly(_)
+            ));
         }
         for key in block_keys {
-            assert_eq!(select_keys(&[key]).read_tier(), super::ReadTier::BlockOnly);
+            assert!(matches!(
+                select_keys(&[key]).into_tiered(),
+                super::TieredSelection::Block(super::BlockReadSelection::BlockOnly(_))
+            ));
         }
         for key in undo_keys {
-            assert_eq!(
-                select_keys(&[key]).read_tier(),
-                super::ReadTier::BlockAndUndo
-            );
+            assert!(matches!(
+                select_keys(&[key]).into_tiered(),
+                super::TieredSelection::Block(super::BlockReadSelection::BlockAndUndo(_))
+            ));
         }
 
-        assert_eq!(
-            select_keys(&header_keys).read_tier(),
-            super::ReadTier::HeaderOnly
-        );
-        assert_eq!(
-            select_keys(&block_keys).read_tier(),
-            super::ReadTier::BlockOnly
-        );
-        assert_eq!(
-            select_keys(&[super::StatKey::Height, super::StatKey::Txs]).read_tier(),
-            super::ReadTier::BlockOnly
-        );
-        assert_eq!(
-            select_keys(&[super::StatKey::Height, super::StatKey::TotalFee]).read_tier(),
-            super::ReadTier::BlockAndUndo
-        );
-        assert_eq!(
-            select_keys(&[super::StatKey::Txs, super::StatKey::UtxoSizeInc]).read_tier(),
-            super::ReadTier::BlockAndUndo
-        );
-        assert_eq!(
-            super::StatSelection::ALL.read_tier(),
-            super::ReadTier::BlockAndUndo
-        );
+        assert!(matches!(
+            select_keys(&header_keys).into_tiered(),
+            super::TieredSelection::HeaderOnly(_)
+        ));
+        assert!(matches!(
+            select_keys(&block_keys).into_tiered(),
+            super::TieredSelection::Block(super::BlockReadSelection::BlockOnly(_))
+        ));
+        assert!(matches!(
+            select_keys(&[super::StatKey::Height, super::StatKey::Txs]).into_tiered(),
+            super::TieredSelection::Block(super::BlockReadSelection::BlockOnly(_))
+        ));
+        assert!(matches!(
+            select_keys(&[super::StatKey::Height, super::StatKey::TotalFee]).into_tiered(),
+            super::TieredSelection::Block(super::BlockReadSelection::BlockAndUndo(_))
+        ));
+        assert!(matches!(
+            select_keys(&[super::StatKey::Txs, super::StatKey::UtxoSizeInc]).into_tiered(),
+            super::TieredSelection::Block(super::BlockReadSelection::BlockAndUndo(_))
+        ));
+        assert!(matches!(
+            super::StatSelection::ALL.into_tiered(),
+            super::TieredSelection::Block(super::BlockReadSelection::BlockAndUndo(_))
+        ));
     }
 
     #[test]
     fn header_only_and_block_only_stats_match_full_compute_block_stats() {
         let header_only =
             super::StatSelection(std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS).unwrap());
-        let non_undo = super::StatSelection(
-            std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS | super::BLOCK_ONLY_STATS_BITS)
-                .unwrap(),
-        );
-        assert_eq!(header_only.read_tier(), super::ReadTier::HeaderOnly);
-        assert_eq!(non_undo.read_tier(), super::ReadTier::BlockOnly);
+        let non_undo =
+            super::StatSelection(std::num::NonZeroU32::new(super::NON_UNDO_STATS_BITS).unwrap());
+        let super::TieredSelection::HeaderOnly(header_selection) = header_only.into_tiered() else {
+            panic!("expected header-only selection");
+        };
+        let super::TieredSelection::Block(super::BlockReadSelection::BlockOnly(block_selection)) =
+            non_undo.into_tiered()
+        else {
+            panic!("expected block-only selection");
+        };
 
         let mainnet = crate::chainparams::Network::Mainnet;
         let genesis_raw = mainnet.genesis_block_bytes();
@@ -2258,11 +2586,13 @@ mod tests {
         let genesis_block_only =
             super::compute_block_stats_without_undo(&genesis_raw, genesis_info, mainnet).unwrap();
         assert_eq!(
-            genesis_header_stats.to_json_value(header_only).to_json(),
+            genesis_header_stats
+                .to_json_value(header_selection)
+                .to_json(),
             genesis_full.to_json_value(header_only).to_json()
         );
         assert_eq!(
-            genesis_block_only.to_json_value(non_undo).to_json(),
+            genesis_block_only.to_json_value(block_selection).to_json(),
             genesis_full.to_json_value(non_undo).to_json()
         );
 
@@ -2315,12 +2645,112 @@ mod tests {
         let header_stats = super::compute_header_block_stats(info, regtest);
         let block_only = super::compute_block_stats_without_undo(&raw, info, regtest).unwrap();
         assert_eq!(
-            header_stats.to_json_value(header_only).to_json(),
+            header_stats.to_json_value(header_selection).to_json(),
             full.to_json_value(header_only).to_json()
         );
         assert_eq!(
-            block_only.to_json_value(non_undo).to_json(),
+            block_only.to_json_value(block_selection).to_json(),
             full.to_json_value(non_undo).to_json()
+        );
+    }
+
+    #[test]
+    fn compute_block_stats_without_undo_rejects_corrupt_blocks() {
+        let network = crate::chainparams::Network::Regtest;
+        let p2pkh = p2pkh_script();
+        let coinbase = coinbase_tx(vec![tx_out(5_000_000_000, p2pkh.clone())]);
+        let prev = outpoint(bitcoin_hashes::sha256d::Hash::hash(b"prev"), 0);
+        let tx = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(prev)],
+            vec![tx_out(2_000, p2pkh.clone())],
+            0,
+        )
+        .unwrap();
+        let header = network.genesis();
+        let info = header_info(header, 1, header.time, 2);
+
+        let mut empty_raw = header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut empty_raw, 0);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&empty_raw, info, network),
+            Err("Block data has no transactions")
+        );
+
+        let mut empty_trailing = empty_raw.clone();
+        empty_trailing.push(0x00);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&empty_trailing, info, network),
+            Err("Block data could not be decoded")
+        );
+
+        let mut wrong_header = header;
+        wrong_header.nonce = wrong_header.nonce.wrapping_add(1);
+        let mut empty_wrong_hash = wrong_header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut empty_wrong_hash, 0);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&empty_wrong_hash, info, network),
+            Err("Block data hash mismatch")
+        );
+
+        let mut too_many_raw = header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(
+            &mut too_many_raw,
+            crate::block::BLOCK_TRANSACTIONS_COUNT_MAX + 1,
+        );
+        assert_eq!(
+            super::compute_block_stats_without_undo(&too_many_raw, info, network),
+            Err("Block data has too many transactions")
+        );
+
+        let mut trailing_raw = build_raw_block(header, &[coinbase.clone(), tx.clone()]);
+        trailing_raw.push(0x00);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&trailing_raw, info, network),
+            Err("Block data could not be decoded")
+        );
+
+        let wrong_hash_raw = build_raw_block(wrong_header, &[coinbase.clone(), tx.clone()]);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&wrong_hash_raw, info, network),
+            Err("Block data hash mismatch")
+        );
+
+        let mismatch_count_info = header_info(header, 1, header.time, 3);
+        let valid_raw = build_raw_block(header, &[coinbase.clone(), tx.clone()]);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&valid_raw, mismatch_count_info, network),
+            Err("Block data transaction count mismatch")
+        );
+
+        let no_coinbase_raw = build_raw_block(header, &[tx.clone(), tx]);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&no_coinbase_raw, info, network),
+            Err("Block data has no coinbase input")
+        );
+
+        let neg_coinbase = coinbase_tx(vec![tx_out(-1, p2pkh.clone())]);
+        let neg_coinbase_raw = build_raw_block(header, &[neg_coinbase]);
+        assert_eq!(
+            super::compute_block_stats_without_undo(
+                &neg_coinbase_raw,
+                header_info(header, 1, header.time, 1),
+                network,
+            ),
+            Err("Transaction output amount is out of range")
+        );
+
+        let neg_tx = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(prev)],
+            vec![tx_out(-100, p2pkh)],
+            0,
+        )
+        .unwrap();
+        let neg_tx_raw = build_raw_block(header, &[coinbase, neg_tx]);
+        assert_eq!(
+            super::compute_block_stats_without_undo(&neg_tx_raw, info, network),
+            Err("Transaction output amount is out of range")
         );
     }
 
@@ -2471,13 +2901,12 @@ mod tests {
         let shared = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
-        let mut inner =
+        let mut chain =
             crate::chain::Chain::open_with_storage(network, Box::new(shared), 1_700_000_000)
-                .unwrap()
-                .into_inner();
-        inner.set_segment_sectors_max(1);
-        inner.set_prune_mode(crate::storage::PruneMode::Manual);
-        let chain = crate::chain_owner::test_support::TestChain::from_inner(inner);
+                .unwrap();
+        chain.set_segment_sectors_max_for_test(1);
+        chain.set_prune_mode_for_test(crate::storage::PruneMode::Manual);
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let _runner = super::super::tests::connect_and_index(&chain, &blocks);
         chain.flush();
 
@@ -2562,20 +2991,25 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let non_undo = super::StatSelection(
-            std::num::NonZeroU32::new(super::HEADER_ONLY_STATS_BITS | super::BLOCK_ONLY_STATS_BITS)
-                .unwrap(),
-        );
+        let non_undo =
+            super::StatSelection(std::num::NonZeroU32::new(super::NON_UNDO_STATS_BITS).unwrap());
+        let super::TieredSelection::Block(full_selection) = super::StatSelection::ALL.into_tiered()
+        else {
+            panic!("expected block read selection");
+        };
+        let super::TieredSelection::Block(non_undo_selection) = non_undo.into_tiered() else {
+            panic!("expected block read selection");
+        };
         let full_value = super::execute_get_block_stats_value(
             &plan,
             network,
-            super::StatSelection::ALL,
+            full_selection,
             super::super::block_details::UNDO_LENGTH_MAX,
         )
         .unwrap();
 
         let block_only_value =
-            super::execute_get_block_stats_value(&plan, network, non_undo, 0).unwrap();
+            super::execute_get_block_stats_value(&plan, network, non_undo_selection, 0).unwrap();
         let crate::json::Value::Object(entries) = &block_only_value else {
             panic!("expected JSON object");
         };
@@ -2602,8 +3036,11 @@ mod tests {
         ];
         for key in undo_keys {
             let selection = super::StatSelection(std::num::NonZeroU32::new(key.mask()).unwrap());
-            let rpc_err =
-                super::execute_get_block_stats_value(&plan, network, selection, 0).unwrap_err();
+            let super::TieredSelection::Block(undo_selection) = selection.into_tiered() else {
+                panic!("expected block read selection");
+            };
+            let rpc_err = super::execute_get_block_stats_value(&plan, network, undo_selection, 0)
+                .unwrap_err();
             assert_eq!(rpc_err.code, super::super::RPC_MISC_ERROR);
             assert!(rpc_err.message.contains("4 MiB"));
             assert!(rpc_err.message.contains("non-undo"));
