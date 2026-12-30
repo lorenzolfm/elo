@@ -556,6 +556,8 @@ level=info event=stop signal=SIGTERM
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
+| `p2p_failure` | `warn` | `kind`: a P2P listener `accept` error occurred, at most one line each 5 s |
+| `p2p_saturated` | `warn` | `connections` `limit`: pending inbound P2P handshakes reached the cap, once per saturation episode |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `utreexo_bridge` | `info` | `height` `blocks_per_sec` `grid_blocks`: Utreexo bridge consumer progress (forest tip `height`, processing rate in `blocks_per_sec`, and allocated `grid_blocks` in `utreexo_grid`), at most one line each 5 s during catch-up and immediately on catch-up or rewind |
 | `utreexo_rebuild` | `warn` | `height` `undo_bound` `reason`: Utreexo bridge consumer truncated `utreexo_grid` and started rebuilding from genesis because a reorganization exceeded the `undo_bound` (288-block) undo history |
@@ -676,6 +678,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
 | `elo_electrum_connections` | gauge | The open Electrum client connections, at most 64 |
 | `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the 64-connection cap. A clean client disconnect does not count |
+| `elo_p2p_inbound_failures_total` | counter | The inbound P2P connections that failed before handshake completion. The `kind` label is `accept` for a non-transient accept error, `banned` for a connection dropped because the peer IP is banned or discouraged, or `handshake` for a failed inbound handshake |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received

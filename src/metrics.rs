@@ -436,6 +436,11 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
     "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
 );
 
+const P2P_INBOUND_FAILURES: Definition = Definition::counter(
+    "elo_p2p_inbound_failures_total",
+    "The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.",
+);
+
 fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
     let updated = counter.try_update(
         std::sync::atomic::Ordering::Relaxed,
@@ -533,6 +538,7 @@ pub struct Metrics {
     zmq_failures: [std::cell::Cell<u64>; crate::zmq::Failure::ALL.len()],
     electrum_connections: std::cell::Cell<usize>,
     electrum_failures: [std::cell::Cell<u64>; crate::electrum::Failure::ALL.len()],
+    p2p_inbound_failures: [std::cell::Cell<u64>; crate::node::P2pInboundFailure::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -733,6 +739,8 @@ impl Metrics {
             electrum_connections: std::cell::Cell::new(0),
             electrum_failures: [const { std::cell::Cell::new(0) };
                 crate::electrum::Failure::ALL.len()],
+            p2p_inbound_failures: [const { std::cell::Cell::new(0) };
+                crate::node::P2pInboundFailure::ALL.len()],
         }
     }
 
@@ -949,6 +957,15 @@ impl Metrics {
         let index = failure.index();
         assert!(index < self.electrum_failures.len());
         let failures = &self.electrum_failures[index];
+        let before = failures.get();
+        failures.set(before.saturating_add(1));
+        assert!(failures.get() >= before);
+    }
+
+    pub fn p2p_inbound_failed(&self, failure: crate::node::P2pInboundFailure) {
+        let index = failure.index();
+        assert!(index < self.p2p_inbound_failures.len());
+        let failures = &self.p2p_inbound_failures[index];
         let before = failures.get();
         failures.set(before.saturating_add(1));
         assert!(failures.get() >= before);
@@ -1357,6 +1374,14 @@ impl Metrics {
                 "kind",
                 failure.name(),
                 self.electrum_failures[failure.index()].get(),
+            );
+        }
+        let mut family = text.family(P2P_INBOUND_FAILURES);
+        for failure in crate::node::P2pInboundFailure::ALL {
+            family.sample_labelled(
+                "kind",
+                failure.name(),
+                self.p2p_inbound_failures[failure.index()].get(),
             );
         }
         let mut family = text.family(METRICS_FAILURES);
@@ -2029,6 +2054,14 @@ elo_electrum_failures_total{kind=\"timeout\"} 0
 elo_electrum_failures_total{kind=\"busy\"} 0
 ";
 
+    const EXPECTED_P2P_INBOUND_ZERO: &str = "\
+# HELP elo_p2p_inbound_failures_total The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.
+# TYPE elo_p2p_inbound_failures_total counter
+elo_p2p_inbound_failures_total{kind=\"accept\"} 0
+elo_p2p_inbound_failures_total{kind=\"banned\"} 0
+elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
+";
+
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
         "\
 # HELP elo_peer_received_messages_total The messages from the peer that elo read whole and checked, by command: other for each command that elo does not know.
@@ -2369,9 +2402,29 @@ elo_electrum_failures_total{kind=\"busy\"} 0
     }
 
     #[test]
+    fn text_has_the_p2p_inbound_failures_of_each_kind() {
+        let metrics = metrics();
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Accept);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for line in [
+            "elo_p2p_inbound_failures_total{kind=\"accept\"} 1\n",
+            "elo_p2p_inbound_failures_total{kind=\"banned\"} 2\n",
+            "elo_p2p_inbound_failures_total{kind=\"handshake\"} 3\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+    }
+
+    #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_P2P_INBOUND_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; COMMAND_NAMES.len()]),
             traffic(1, [0; COMMAND_NAMES.len()]),

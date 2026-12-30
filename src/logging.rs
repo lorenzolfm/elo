@@ -255,6 +255,12 @@ pub enum Event<'a> {
         inbound_slots: std::num::NonZeroUsize,
         max_connections: std::num::NonZeroUsize,
     },
+    P2pFailure {
+        kind: crate::node::P2pInboundFailure,
+    },
+    P2pSaturated {
+        limit: std::num::NonZeroUsize,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -387,6 +393,8 @@ impl Event<'_> {
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
             Event::P2pListen { .. } => "p2p_listen",
+            Event::P2pFailure { .. } => "p2p_failure",
+            Event::P2pSaturated { .. } => "p2p_saturated",
             Event::Index { .. } => "index",
             Event::UtreexoBridge { .. } => "utreexo_bridge",
             Event::UtreexoRebuild { .. } => "utreexo_rebuild",
@@ -448,6 +456,8 @@ impl Event<'_> {
             | Event::ElectrumExposed { .. }
             | Event::ElectrumFailure { .. }
             | Event::ElectrumSaturated { .. }
+            | Event::P2pFailure { .. }
+            | Event::P2pSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
             | Event::MempoolSave { .. }
@@ -748,6 +758,11 @@ impl Event<'_> {
                 line.field("address", address);
                 line.field("inbound_slots", inbound_slots);
                 line.field("max_connections", max_connections);
+            }
+            Event::P2pFailure { kind } => line.field("kind", kind.name()),
+            Event::P2pSaturated { limit } => {
+                line.field("connections", limit);
+                line.field("limit", limit);
             }
             Event::Index { name, height } => {
                 line.field("name", name);
@@ -1658,6 +1673,30 @@ mod tests {
                     limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=electrum_saturated connections=64 limit=64",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Accept,
+                },
+                "level=warn event=p2p_failure kind=accept",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Banned,
+                },
+                "level=warn event=p2p_failure kind=banned",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Handshake,
+                },
+                "level=warn event=p2p_failure kind=handshake",
+            ),
+            (
+                super::Event::P2pSaturated {
+                    limit: std::num::NonZeroUsize::new(32).unwrap(),
+                },
+                "level=warn event=p2p_saturated connections=32 limit=32",
             ),
             (
                 super::Event::Index {
