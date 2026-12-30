@@ -686,6 +686,7 @@ struct PendingDialTask {
 }
 
 struct PendingInboundTask {
+    addr: crate::net::NetSocketAddr,
     tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     handle: tokio::task::JoinHandle<()>,
     permissions: crate::net_permissions::NetPermissions,
@@ -3616,6 +3617,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         match self.pending_inbounds.insert(
             peer_id,
             PendingInboundTask {
+                addr: crate::net::NetSocketAddr::from(addr),
                 tx,
                 handle,
                 permissions,
@@ -5121,9 +5123,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 error,
             } => {
                 self.record_handshake_traffic(&handshake_sent, &handshake_received);
-                let Some(_pending) = self.pending_inbounds.remove(peer_id) else {
+                let Some(pending) = self.pending_inbounds.remove(peer_id) else {
                     return Ok(());
                 };
+                if !pending
+                    .permissions
+                    .has(crate::net_permissions::NetPermissions::NO_BAN)
+                    && let Some(violation) = crate::misbehavior::Violation::of_handshake(&error)
+                {
+                    self.peer_manager.record_dial_misbehavior(
+                        pending.addr,
+                        crate::peer_manager::PeerRole::Inbound,
+                        violation,
+                    );
+                }
                 self.metrics
                     .p2p_inbound_failed(P2pInboundFailure::Handshake);
                 let end = PeerEnd::Handshake(error);
@@ -18033,6 +18046,7 @@ mod tests {
                 node.pending_inbounds.insert(
                     inbound_id,
                     super::PendingInboundTask {
+                        addr: crate::net::NetSocketAddr::from(inbound_addr),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
                         permissions: crate::net_permissions::NetPermissions::NONE,
@@ -21470,6 +21484,9 @@ mod tests {
                 node.pending_inbounds.insert(
                     inbound_id,
                     super::PendingInboundTask {
+                        addr: crate::net::NetSocketAddr::from(
+                            "127.0.0.1:41000".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending()),
                         permissions: crate::net_permissions::NetPermissions::NONE,
@@ -22729,10 +22746,12 @@ mod tests {
                 let peer_id = crate::peer_manager::PeerId::new(u64::try_from(idx + 1).unwrap());
                 let (tx, rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                 let handle = tokio::spawn(std::future::pending::<()>());
+                let net_sock = crate::net::NetSocketAddr::from(addr);
                 assert_eq!(
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
+                            addr: net_sock,
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -22740,7 +22759,6 @@ mod tests {
                     ),
                     super::PendingInboundInsert::BelowCap
                 );
-                let net_sock = crate::net::NetSocketAddr::from(addr);
                 let peer_addr = crate::net::PeerAddress::from_net_socket(net_sock).unwrap();
                 node.handle_conn_event(
                     crate::net::ConnToOwner::Connected {
@@ -23203,6 +23221,7 @@ mod tests {
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
+                            addr: net_sock,
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -24458,10 +24477,12 @@ mod tests {
                     let peer_id = crate::peer_manager::PeerId::new(raw_id);
                     let (tx, rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                     let handle = tokio::spawn(std::future::pending::<()>());
+                    let net_sock = crate::net::NetSocketAddr::from(addr);
                     assert_eq!(
                         node.pending_inbounds.insert(
                             peer_id,
                             super::PendingInboundTask {
+                                addr: net_sock,
                                 tx,
                                 handle,
                                 permissions,
@@ -24469,7 +24490,6 @@ mod tests {
                         ),
                         super::PendingInboundInsert::BelowCap
                     );
-                    let net_sock = crate::net::NetSocketAddr::from(addr);
                     let version = crate::net_processing::our_version(
                         net_sock,
                         crate::net::timestamp(),
@@ -26109,10 +26129,13 @@ mod tests {
                 let peer_id = crate::peer_manager::PeerId::new(u64::try_from(i).unwrap());
                 let (tx, _rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                 let handle = tokio::spawn(std::future::pending::<()>());
+                let addr: std::net::SocketAddr =
+                    format!("127.0.0.1:{}", 41_000 + i).parse().unwrap();
                 assert_eq!(
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
+                            addr: crate::net::NetSocketAddr::from(addr),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -26338,10 +26361,12 @@ mod tests {
                 let peer_id = crate::peer_manager::PeerId::new(id);
                 let (tx, _rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                 let handle = tokio::spawn(std::future::pending::<()>());
+                let addr: std::net::SocketAddr = format!("127.0.0.{id}:4100{id}").parse().unwrap();
                 assert_eq!(
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
+                            addr: crate::net::NetSocketAddr::from(addr),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -26383,6 +26408,126 @@ mod tests {
             assert!(text.contains("elo_p2p_inbound_failures_total{kind=\"handshake\"} 2\n"));
             assert!(text.contains("elo_peer_misbehavior_total 1\n"));
             assert!(node.pending_inbounds.is_empty());
+        });
+    }
+
+    #[test]
+    fn inbound_handshake_violation_discourages_and_rejects_next_accept() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let addrman =
+                crate::addrman::AddrMan::new([13_u8; 32], network, LoopbackOctetGroup::distinct());
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Standalone,
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(95),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+
+            let benign_addr: std::net::SocketAddr = "127.0.0.3:41003".parse().unwrap();
+            let benign_peer_id = crate::peer_manager::PeerId::new(node.next_peer_id);
+            let _client1 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server1, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server1,
+                benign_addr,
+                crate::net_permissions::NetPermissions::NONE,
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.pending_inbounds.len(), 1);
+            node.handle_conn_event(
+                crate::net::ConnToOwner::InboundFailed {
+                    peer_id: benign_peer_id,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::Closed,
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(node.pending_inbounds.is_empty());
+            assert!(
+                !node
+                    .peer_manager
+                    .discouraged()
+                    .contains(crate::net::NetAddr::from(benign_addr.ip()))
+            );
+
+            let bad_addr: std::net::SocketAddr = "127.0.0.4:41004".parse().unwrap();
+            let bad_peer_id = crate::peer_manager::PeerId::new(node.next_peer_id);
+            let _client2 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server2, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server2,
+                bad_addr,
+                crate::net_permissions::NetPermissions::NONE,
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.pending_inbounds.len(), 1);
+            node.handle_conn_event(
+                crate::net::ConnToOwner::InboundFailed {
+                    peer_id: bad_peer_id,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::NetProcessing(
+                        crate::net::PeerHandshakeError::PreHandshakeMessage,
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(node.pending_inbounds.is_empty());
+            assert!(
+                node.peer_manager
+                    .discouraged()
+                    .contains(crate::net::NetAddr::from(bad_addr.ip()))
+            );
+
+            let _client3 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server3, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server3,
+                bad_addr,
+                crate::net_permissions::NetPermissions::NONE,
+                &mut on_log,
+            )
+            .unwrap();
+            assert!(node.pending_inbounds.is_empty());
+            assert!(
+                metrics
+                    .text()
+                    .contains("elo_p2p_inbound_failures_total{kind=\"banned\"} 1\n")
+            );
+            node.abort_all_tasks();
         });
     }
 
@@ -28429,6 +28574,7 @@ mod tests {
                 node.pending_inbounds.insert(
                     inbound_id,
                     super::PendingInboundTask {
+                        addr: inbound_addr.into(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
                         permissions: crate::net_permissions::NetPermissions::NONE,

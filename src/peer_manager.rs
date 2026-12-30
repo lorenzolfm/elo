@@ -133,6 +133,10 @@ impl ActiveRole {
     const fn is_automatic_outbound(self) -> bool {
         matches!(self, Self::Automatic(_))
     }
+
+    const fn is_discourageable(self) -> bool {
+        matches!(self, Self::Automatic(_) | Self::Inbound)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2002,11 +2006,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 if no_ban {
                     return;
                 }
-                if active.role.is_automatic_outbound() {
+                if active.role.is_discourageable() {
                     let sock = active
                         .addr
                         .net_socket_addr()
-                        .expect("automatic peer has concrete socket address");
+                        .expect("discourageable peer has concrete socket address");
                     self.discouraged
                         .punish(sock.addr(), crate::misbehavior::Violation::of_addr(error));
                 }
@@ -2187,11 +2191,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return;
         }
         let active = self.remove_peer(peer).expect("peer checked above");
-        if active.role.is_automatic_outbound() {
+        if active.role.is_discourageable() {
             let sock = active
                 .addr
                 .net_socket_addr()
-                .expect("automatic peer has concrete socket address");
+                .expect("discourageable peer has concrete socket address");
             self.discouraged.punish(sock.addr(), Some(violation));
         }
         actions.push(PeerAction::Disconnect {
