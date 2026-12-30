@@ -15291,12 +15291,15 @@ mod tests {
             let inbound_dest = crate::net::Destination::Address(
                 crate::net::PeerAddress::new(inbound_addr).unwrap(),
             );
-            node.pending_inbounds.insert(
-                inbound_id,
-                super::PendingInboundTask {
-                    tx: inbound_tx,
-                    handle: tokio::spawn(std::future::pending::<()>()),
-                },
+            assert_eq!(
+                node.pending_inbounds.insert(
+                    inbound_id,
+                    super::PendingInboundTask {
+                        tx: inbound_tx,
+                        handle: tokio::spawn(std::future::pending::<()>()),
+                    },
+                ),
+                super::PendingInboundInsert::BelowCap
             );
             let mut inbound_relay_version = fake_version();
             inbound_relay_version.relay = true;
