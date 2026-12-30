@@ -1634,8 +1634,9 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
 }
 
 fn extract_usize_const(source: &str, name: &str) -> Result<usize, String> {
+    assert!(!source.is_empty());
     assert!(!name.is_empty());
-    let marker = format!("const {name}: usize = ");
+    let marker = format!("const {name}: usize =");
     let start = source
         .find(&marker)
         .ok_or_else(|| format!("missing '{marker}' in source"))?;
@@ -1650,6 +1651,7 @@ fn extract_usize_const(source: &str, name: &str) -> Result<usize, String> {
 }
 
 fn extract_duration_secs_const(source: &str, name: &str) -> Result<u64, String> {
+    assert!(!source.is_empty());
     assert!(!name.is_empty());
     let marker = format!("const {name}: std::time::Duration =");
     let start = source
@@ -1693,6 +1695,9 @@ fn check_protocol_p2p_parity(reference: &str, p2p_bounds_rs: &str) -> Result<(),
     let cfilters_max = extract_usize_const(p2p_bounds_rs, "CFILTERS_COUNT_MAX")?;
     let cfheaders_max = extract_usize_const(p2p_bounds_rs, "CFHEADERS_COUNT_MAX")?;
     let cfcheckpt_interval = extract_usize_const(p2p_bounds_rs, "CFCHECKPT_INTERVAL")?;
+    assert!(cfilters_max >= 1);
+    assert!(cfheaders_max >= 1);
+    assert!(cfcheckpt_interval >= 1);
     let filter_paragraph = section
         .split("\n\n")
         .find(|paragraph| {
@@ -1703,23 +1708,60 @@ fn check_protocol_p2p_parity(reference: &str, p2p_bounds_rs: &str) -> Result<(),
         .ok_or_else(|| {
             "docs/reference.md Protocol section missing BIP157 filter serving paragraph".to_owned()
         })?;
-    let mut cursor = filter_paragraph;
-    for (command, bound_name, value) in [
-        ("`getcfilters`", "CFILTERS_COUNT_MAX", cfilters_max),
-        ("`getcfheaders`", "CFHEADERS_COUNT_MAX", cfheaders_max),
-        ("`getcfcheckpt`", "CFCHECKPT_INTERVAL", cfcheckpt_interval),
+    let bounds_sentence = filter_paragraph
+        .split(". ")
+        .find(|sentence| {
+            sentence.contains("`getcfilters`")
+                && sentence.contains("`getcfheaders`")
+                && sentence.contains("`getcfcheckpt`")
+                && sentence.contains("at most")
+        })
+        .ok_or_else(|| {
+            "docs/reference.md Protocol BIP157 paragraph missing filter bounds sentence".to_owned()
+        })?;
+    let (_, after_getcfilters) = bounds_sentence.split_once("`getcfilters`").ok_or_else(|| {
+        "docs/reference.md Protocol BIP157 bounds sentence missing '`getcfilters`'".to_owned()
+    })?;
+    let (cfilters_clause, after_getcfheaders) =
+        after_getcfilters
+            .split_once("`getcfheaders`")
+            .ok_or_else(|| {
+                "docs/reference.md Protocol BIP157 bounds sentence missing '`getcfheaders`' after '`getcfilters`'"
+                    .to_owned()
+            })?;
+    let (cfheaders_clause, cfcheckpt_clause) =
+        after_getcfheaders
+            .split_once("`getcfcheckpt`")
+            .ok_or_else(|| {
+                "docs/reference.md Protocol BIP157 bounds sentence missing '`getcfcheckpt`' after '`getcfheaders`'"
+                    .to_owned()
+            })?;
+    for (command, bound_name, value, clause) in [
+        (
+            "`getcfilters`",
+            "CFILTERS_COUNT_MAX",
+            cfilters_max,
+            cfilters_clause,
+        ),
+        (
+            "`getcfheaders`",
+            "CFHEADERS_COUNT_MAX",
+            cfheaders_max,
+            cfheaders_clause,
+        ),
+        (
+            "`getcfcheckpt`",
+            "CFCHECKPT_INTERVAL",
+            cfcheckpt_interval,
+            cfcheckpt_clause,
+        ),
     ] {
         let formatted = format_grouped_usize(value);
-        let cmd_pos = cursor.rfind(command).ok_or_else(|| {
-            format!("docs/reference.md Protocol BIP157 paragraph missing '{command}' before bound")
-        })?;
-        let after_cmd = &cursor[cmd_pos + command.len()..];
-        let val_pos = after_cmd.find(&formatted).ok_or_else(|| {
-            format!(
-                "docs/reference.md Protocol BIP157 paragraph missing {bound_name} value '{formatted}' for {command}"
-            )
-        })?;
-        cursor = &after_cmd[val_pos + formatted.len()..];
+        if !backtick_tokens(clause).contains(&formatted.as_str()) {
+            return Err(format!(
+                "docs/reference.md Protocol BIP157 bounds sentence missing {bound_name} value '`{formatted}`' for {command}"
+            ));
+        }
     }
     Ok(())
 }
@@ -1737,6 +1779,9 @@ fn check_tx_relay_parity(reference: &str, tx_relay_rs: &str) -> Result<(), Strin
     let outbound_secs = extract_duration_secs_const(tx_relay_rs, "OUTBOUND_INV_INTERVAL_MEAN")?;
     let inbound_secs = extract_duration_secs_const(tx_relay_rs, "INBOUND_INV_INTERVAL_MEAN")?;
     let nonpreferred_secs = extract_duration_secs_const(tx_relay_rs, "NONPREFERRED_REQUEST_DELAY")?;
+    assert!(outbound_secs >= 1);
+    assert!(inbound_secs >= 1);
+    assert!(nonpreferred_secs >= 1);
 
     let outbound_token = format!("{outbound_secs} s");
     let inbound_token = format!("{inbound_secs} s");
@@ -1749,7 +1794,7 @@ fn check_tx_relay_parity(reference: &str, tx_relay_rs: &str) -> Result<(), Strin
             "docs/reference.md Transaction relay section does not document non-preferred request delay"
                 .to_owned()
         })?;
-    if !delay_paragraph.contains(&nonpreferred_token) {
+    if !contains_phrase_case_insensitive(delay_paragraph, &nonpreferred_token) {
         return Err(format!(
             "docs/reference.md Transaction relay non-preferred delay paragraph missing '{nonpreferred_token}'"
         ));
@@ -1767,21 +1812,32 @@ fn check_tx_relay_parity(reference: &str, tx_relay_rs: &str) -> Result<(), Strin
             "docs/reference.md Transaction relay section missing trickle announcement sentence"
                 .to_owned()
         })?;
-    if !contains_phrase_case_insensitive(trickle_sentence, "inbound") {
+    let (outbound_clause, inbound_clause) =
+        trickle_sentence.split_once(" and ").ok_or_else(|| {
+            "docs/reference.md Transaction relay trickle sentence missing outbound/inbound split"
+                .to_owned()
+        })?;
+    if !contains_phrase_case_insensitive(outbound_clause, "outbound") {
         return Err(
-            "docs/reference.md Transaction relay trickle sentence does not document inbound trickle"
+            "docs/reference.md Transaction relay trickle sentence missing outbound clause"
                 .to_owned(),
         );
     }
-    for (name, token) in [
-        ("OUTBOUND_INV_INTERVAL_MEAN", outbound_token.as_str()),
-        ("INBOUND_INV_INTERVAL_MEAN", inbound_token.as_str()),
-    ] {
-        if !trickle_sentence.contains(token) {
-            return Err(format!(
-                "docs/reference.md Transaction relay trickle sentence missing {name} ('{token}')"
-            ));
-        }
+    if !contains_phrase_case_insensitive(outbound_clause, &outbound_token) {
+        return Err(format!(
+            "docs/reference.md Transaction relay outbound trickle clause missing OUTBOUND_INV_INTERVAL_MEAN ('{outbound_token}')"
+        ));
+    }
+    if !contains_phrase_case_insensitive(inbound_clause, "inbound") {
+        return Err(
+            "docs/reference.md Transaction relay trickle sentence missing inbound clause"
+                .to_owned(),
+        );
+    }
+    if !contains_phrase_case_insensitive(inbound_clause, &inbound_token) {
+        return Err(format!(
+            "docs/reference.md Transaction relay inbound trickle clause missing INBOUND_INV_INTERVAL_MEAN ('{inbound_token}')"
+        ));
     }
     Ok(())
 }
@@ -1796,7 +1852,9 @@ fn format_setting_error(
             self.0.fmt_with(self.1, f)
         }
     }
-    Formatted(error, style).to_string()
+    let rendered = Formatted(error, style).to_string();
+    assert!(!rendered.is_empty());
+    rendered
 }
 
 fn check_standalone_regtest_parity(
@@ -1843,6 +1901,23 @@ fn check_standalone_regtest_parity(
         }
     }
 
+    let (_, help_configuration) = help
+        .split_once("\nConfiguration files use TOML")
+        .ok_or_else(|| "elo --help missing Configuration files paragraph".to_owned())?;
+    let help_config_standalone = help_configuration
+        .split(". ")
+        .find(|sentence| sentence.contains("on regtest, elo then runs standalone"))
+        .ok_or_else(|| {
+            "elo --help Configuration paragraph missing standalone regtest sentence".to_owned()
+        })?;
+    for token in ["rpc", "listen", "bind"] {
+        if !contains_phrase_case_insensitive(help_config_standalone, token) {
+            return Err(format!(
+                "elo --help Configuration standalone regtest sentence missing '{token}'"
+            ));
+        }
+    }
+
     let cli_section = markdown_section(reference, "CLI");
     let standalone_paragraph = cli_section
         .split("\n\n")
@@ -1863,6 +1938,21 @@ fn check_standalone_regtest_parity(
         if !standalone_paragraph.contains(token) {
             return Err(format!(
                 "docs/reference.md standalone regtest paragraph missing '{token}'"
+            ));
+        }
+    }
+
+    let config_section = markdown_section(reference, "Configuration");
+    let config_standalone_sentence = config_section
+        .split(". ")
+        .find(|sentence| sentence.contains("standalone mode on regtest"))
+        .ok_or_else(|| {
+            "docs/reference.md Configuration section missing standalone regtest sentence".to_owned()
+        })?;
+    for token in ["`rpc`", "`listen`", "`bind`"] {
+        if !config_standalone_sentence.contains(token) {
+            return Err(format!(
+                "docs/reference.md Configuration standalone regtest sentence missing '{token}'"
             ));
         }
     }
@@ -2107,26 +2197,51 @@ fn p2p_and_standalone_drift_checks_detect_staleness() {
     let tx_relay_rs = manifest_file("src/tx_relay.rs");
     let help = run_help();
 
-    for (from, to) in [
-        ("`sendcmpct`", "`other`"),
-        ("`cmpctblock`", "`other`"),
-        ("`getblocktxn`", "`other`"),
-        ("`blocktxn`", "`other`"),
-        ("`getcfilters`", "`other`"),
-        ("`getcfheaders`", "`other`"),
-        ("`getcfcheckpt`", "`other`"),
-        ("at most `1,000`\nfilters", "at most `500`\nfilters"),
+    for (from, to, expected_error) in [
+        ("`sendcmpct`", "`other`", "`sendcmpct`"),
+        ("`cmpctblock`", "`other`", "`cmpctblock`"),
+        ("`getblocktxn`", "`other`", "`getblocktxn`"),
+        ("`blocktxn`", "`other`", "`blocktxn`"),
+        ("`getcfilters`", "`other`", "`getcfilters`"),
+        ("`getcfheaders`", "`other`", "`getcfheaders`"),
+        ("`getcfcheckpt`", "`other`", "`getcfcheckpt`"),
+        (
+            "at\nmost `1,000` filters",
+            "at\nmost `500` filters",
+            "CFILTERS_COUNT_MAX",
+        ),
+        (
+            "at\nmost `1,000` filters",
+            "at\nmost `11,000` filters",
+            "CFILTERS_COUNT_MAX",
+        ),
         (
             "at most `2,000` filter headers",
             "at most `500` filter headers",
+            "CFHEADERS_COUNT_MAX",
         ),
-        ("every `1,000` blocks", "every `500` blocks"),
+        (
+            "at most `2,000` filter headers",
+            "at most `12,000` filter headers",
+            "CFHEADERS_COUNT_MAX",
+        ),
+        (
+            "every `1,000` blocks",
+            "every `500` blocks",
+            "CFCHECKPT_INTERVAL",
+        ),
+        (
+            "every `1,000` blocks",
+            "every `11,000` blocks",
+            "CFCHECKPT_INTERVAL",
+        ),
     ] {
         let stale = reference.replace(from, to);
         assert_ne!(stale, reference, "{from} -> {to}");
+        let error = check_protocol_p2p_parity(&stale, &p2p_bounds_rs).unwrap_err();
         assert!(
-            check_protocol_p2p_parity(&stale, &p2p_bounds_rs).is_err(),
-            "{from} -> {to}"
+            error.contains(expected_error),
+            "{from} -> {to}: expected '{expected_error}' in '{error}'"
         );
     }
 
@@ -2153,9 +2268,16 @@ fn p2p_and_standalone_drift_checks_detect_staleness() {
 
     for (from, to) in [
         ("2 s non-preferred", "9 s non-preferred"),
+        ("2 s non-preferred", "12 s non-preferred"),
         ("non-preferred request delay", "custom request delay"),
         ("2 s on average", "9 s on average"),
+        ("2 s on average", "12 s on average"),
         ("5 s on average", "9 s on average"),
+        ("5 s on average", "15 s on average"),
+        (
+            "2 s on average per outbound or manual peer and 5 s on average",
+            "5 s on average per outbound or manual peer and 2 s on average",
+        ),
         ("across inbound peers", "across manual peers"),
     ] {
         let stale = mutated(&reference, from, to);
@@ -2186,50 +2308,77 @@ fn p2p_and_standalone_drift_checks_detect_staleness() {
         );
     }
 
-    for (from, to) in [
+    for (from, to, expected_error) in [
         (
             "or --listen\n      or --bind",
             "or --other\n      or --bind",
+            "'--listen'",
         ),
         (
             "or --listen\n      or --bind",
             "or --listen\n      or --other",
+            "'--bind'",
+        ),
+        (
+            "requires rpc,\nlisten, or bind.",
+            "requires rpc,\nother, or bind.",
+            "'listen'",
+        ),
+        (
+            "requires rpc,\nlisten, or bind.",
+            "requires rpc,\nlisten, or other.",
+            "'bind'",
         ),
     ] {
         let stale_help = mutated(&help, from, to);
+        let error = check_standalone_regtest_parity(&readme, &reference, &stale_help).unwrap_err();
         assert!(
-            check_standalone_regtest_parity(&readme, &reference, &stale_help).is_err(),
-            "{from} -> {to}"
+            error.contains(expected_error),
+            "{from} -> {to}: expected {expected_error} in '{error}'"
         );
     }
 
-    for (from, to) in [
-        ("`--listen`/`--bind`", "`--other`/`--bind`"),
-        ("`--listen`/`--bind`", "`--listen`/`--other`"),
-        ("`listen`, or `bind`", "`other`, or `bind`"),
-        ("`listen`, or `bind`", "`listen`, or `other`"),
+    for (from, to, expected_error) in [
+        ("`--listen`/`--bind`", "`--other`/`--bind`", "`--listen`"),
+        ("`--listen`/`--bind`", "`--listen`/`--other`", "`--bind`"),
+        ("`listen`, or `bind`", "`other`, or `bind`", "`listen`"),
+        ("`listen`, or `bind`", "`listen`, or `other`", "`bind`"),
+        (
+            "standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).",
+            "standalone mode on regtest (which requires `rpc`, `other`, or `bind`).",
+            "Configuration standalone regtest sentence missing '`listen`'",
+        ),
+        (
+            "standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).",
+            "standalone mode on regtest (which requires `rpc`, `listen`, or `other`).",
+            "Configuration standalone regtest sentence missing '`bind`'",
+        ),
     ] {
         let stale_reference = mutated(&reference, from, to);
+        let error = check_standalone_regtest_parity(&readme, &stale_reference, &help).unwrap_err();
         assert!(
-            check_standalone_regtest_parity(&readme, &stale_reference, &help).is_err(),
-            "{from} -> {to}"
+            error.contains(expected_error),
+            "{from} -> {to}: expected '{expected_error}' in '{error}'"
         );
     }
 
-    for (from, to) in [
+    for (from, to, expected_error) in [
         (
             "requires `--rpc` or `--listen`/`--bind`",
             "requires `--rpc` or `--other`/`--bind`",
+            "`--listen`",
         ),
         (
             "requires `--rpc` or `--listen`/`--bind`",
             "requires `--rpc` or `--listen`/`--other`",
+            "`--bind`",
         ),
     ] {
         let stale_readme = mutated(&readme, from, to);
+        let error = check_standalone_regtest_parity(&stale_readme, &reference, &help).unwrap_err();
         assert!(
-            check_standalone_regtest_parity(&stale_readme, &reference, &help).is_err(),
-            "{from} -> {to}"
+            error.contains(expected_error),
+            "{from} -> {to}: expected '{expected_error}' in '{error}'"
         );
     }
 }
@@ -2325,6 +2474,8 @@ fn drift_checks_detect_removed_interfaces() {
         ("`loadtxoutset`", "`other`"),
         ("`dumptxoutset`", "`other`"),
         ("`getblocktemplate`", "`other`"),
+        ("BIP152", "BIP000"),
+        ("BIP157", "BIP000"),
     ] {
         let stale = mutated(&readme, from, to);
         assert!(

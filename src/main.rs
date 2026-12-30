@@ -276,14 +276,14 @@ single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
 ipv6, or onion values), for rpc-auth (1 to 16 entries), for rpc-allowip or
 rpc-whitelist (up to 64 entries; an empty array clears inherited entries), and
 for peer or connect (up to 8 targets per section). An empty peer array clears
-inherited targets; on regtest, elo then runs standalone and requires rpc. A
-connect array must have at least one target. signetchallenge and signetseednode
-(a string array) go under [signet], or at top level when the network is signet.
-An empty signetseednode array clears inherited seed nodes, and changing
-signetchallenge in [signet] or on the CLI clears inherited seed nodes. CLI
-flags override the active network section, then global settings, then built-in
-defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet, peer, connect, or
-signetseednode setting replaces the inherited list.
+inherited targets; on regtest, elo then runs standalone and requires rpc,
+listen, or bind. A connect array must have at least one target. signetchallenge
+and signetseednode (a string array) go under [signet], or at top level when the
+network is signet. An empty signetseednode array clears inherited seed nodes,
+and changing signetchallenge in [signet] or on the CLI clears inherited seed
+nodes. CLI flags override the active network section, then global settings,
+then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet,
+peer, connect, or signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)

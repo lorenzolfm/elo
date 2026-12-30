@@ -153,19 +153,20 @@ is running, elo announces each newly connected block to inbound peers (`headers`
 extension when the peer sent `sendheaders`, otherwise `inv`) only after the bridge commits that
 block's proof.
 
-For BIP152 compact blocks, elo sends low-bandwidth `sendcmpct` version 2 after the handshake and
-tracks whether a peer negotiates `sendcmpct` version 2 in low-bandwidth or high-bandwidth mode.
+For BIP152 compact blocks, elo sends low-bandwidth `sendcmpct` version 2 after an outbound
+handshake and tracks whether a peer negotiates `sendcmpct` version 2 in low-bandwidth or
+high-bandwidth mode.
 When a peer requests a stored block with `getdata` (`MSG_CMPCT_BLOCK`), elo serves an on-demand
 `cmpctblock` reply (or `notfound` if the block is unavailable). When a peer requests missing
 transactions with `getblocktxn`, elo replies with `blocktxn`; malformed `getblocktxn` payloads or
 invalid differential transaction indices disconnect the peer and discourage its IP.
 
-When `--blockfilterindex` is enabled (`NODE_COMPACT_FILTERS`), elo serves BIP157 basic block
-filters in response to `getcfilters`, `getcfheaders`, and `getcfcheckpt` (and ignores those
-messages when the filter index is disabled). A `getcfilters` request may ask for at most `1,000`
-filters, `getcfheaders` may ask for at most `2,000` filter headers, and `getcfcheckpt` returns
-checkpoints every `1,000` blocks. Malformed filter requests, ranges where `start_height` exceeds
-the stop height, or ranges over those bounds disconnect the peer and discourage its IP.
+When listening with `--blockfilterindex` enabled (`NODE_COMPACT_FILTERS`), elo serves BIP157 basic
+block filters in response to `getcfilters`, `getcfheaders`, and `getcfcheckpt` (and ignores those
+messages when `NODE_COMPACT_FILTERS` is not advertised). A `getcfilters` request may ask for at
+most `1,000` filters, `getcfheaders` may ask for at most `2,000` filter headers, and `getcfcheckpt`
+returns checkpoints every `1,000` blocks. Malformed filter requests, ranges where `start_height`
+exceeds the stop height, or ranges over those bounds disconnect the peer and discourage its IP.
 
 ## CLI
 
@@ -443,7 +444,7 @@ so a global list can contain a duplicate on one network and be valid on another.
 The active network's list replaces the global list. CLI `--peer` or `--connect`
 replaces the entire configured list and selects the corresponding mode.
 `peer = []` clears inherited targets and restores automatic discovery, or
-standalone mode on regtest (which requires `rpc`).
+standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).
 `connect` requires at least one target and disables automatic discovery.
 
 `signetchallenge` takes a hex string, and `signetseednode` takes an array of
