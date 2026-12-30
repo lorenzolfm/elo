@@ -12333,6 +12333,357 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hostile_outbound_peer_cannot_stall_honest_inbound_tx_relay() {
+        let make_tx = |seed: u32, vout: u32| {
+            let mut txid_bytes = [0_u8; 32];
+            txid_bytes[..4].copy_from_slice(&seed.to_le_bytes());
+            let parent = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint { txid: parent, vout },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[vec![1]]),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let now = std::time::Instant::now();
+        let hostile = crate::p2p_bounds::PeerId::new(1);
+        let honest = crate::p2p_bounds::PeerId::new(2);
+
+        {
+            let mut relay = crate::tx_relay::TxRelay::new(now);
+            relay.add_peer(
+                hostile,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Outbound,
+                now,
+            );
+            relay.add_peer(
+                honest,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Inbound,
+                now,
+            );
+
+            let txs: std::collections::HashMap<
+                crate::protocol::TxHash,
+                crate::transaction::Transaction,
+            > = (0..100_u32)
+                .map(|tag| {
+                    let tx = make_tx(1, tag);
+                    (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx)
+                })
+                .collect();
+            let entries: Vec<crate::protocol::TxEntry> = txs
+                .values()
+                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+                .collect();
+            relay.receive_inv(hostile, &entries, now);
+            relay.receive_inv(honest, &entries, now);
+            relay.tick(
+                &crate::tx_relay::Conditions {
+                    now,
+                    is_initial_download: false,
+                    min_sat_per_kvb: 0,
+                },
+                || u64::MAX,
+            );
+
+            let mut clock = now;
+            let end =
+                now + crate::p2p_bounds::TX_REQUEST_TIMEOUT + std::time::Duration::from_secs(10);
+            let early_deadline = now + std::time::Duration::from_secs(5);
+            let mut accepted = std::collections::HashSet::new();
+            let mut early_accepted = 0_usize;
+            let mut hostile_requests: std::collections::HashMap<crate::protocol::TxHash, usize> =
+                std::collections::HashMap::new();
+
+            for _ in 0..5_000 {
+                let conditions = crate::tx_relay::Conditions {
+                    now: clock,
+                    is_initial_download: false,
+                    min_sat_per_kvb: 0,
+                };
+                match relay.next_job(&conditions, |_| true) {
+                    Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) => {
+                        let unknown: Vec<crate::protocol::TxHash> = hashes
+                            .iter()
+                            .copied()
+                            .filter(|hash| !accepted.contains(hash))
+                            .collect();
+                        let done = crate::tx_relay::JobDone::FoundUnknown {
+                            peer,
+                            hashes,
+                            unknown: unknown.clone(),
+                        };
+                        let outbounds = relay.finish_job(done, clock).unwrap();
+                        if !outbounds.is_empty() {
+                            if peer == hostile {
+                                for hash in &unknown {
+                                    let count = hostile_requests.entry(*hash).or_insert(0);
+                                    *count += 1;
+                                    assert_eq!(*count, 1);
+                                }
+                            } else {
+                                assert_eq!(peer, honest);
+                                for hash in &unknown {
+                                    let tx = txs.get(hash).unwrap().clone();
+                                    relay.receive_transaction(honest, tx, None);
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::tx_relay::Job::Accept(received)) => {
+                        let hash = crate::protocol::TxHash::Wtxid(received.wtxid());
+                        let done = crate::tx_relay::JobDone::Accepted(received, Ok(()));
+                        relay.finish_job(done, clock).unwrap();
+                        accepted.insert(hash);
+                        if clock <= early_deadline {
+                            early_accepted = accepted.len();
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if accepted.len() == txs.len() {
+                            break;
+                        }
+                        if clock >= now + crate::p2p_bounds::TX_REQUEST_TIMEOUT {
+                            relay.receive_inv(hostile, &entries, clock);
+                        }
+                        let Some(next) = relay.next_wake(clock, false) else {
+                            break;
+                        };
+                        if next > end {
+                            break;
+                        }
+                        clock = next.max(clock + std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+
+            assert!(early_accepted >= 95);
+            assert_eq!(accepted.len(), 100);
+        }
+
+        {
+            let mut relay = crate::tx_relay::TxRelay::new(now);
+            relay.add_peer(
+                hostile,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Outbound,
+                now,
+            );
+            relay.add_peer(
+                honest,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Inbound,
+                now,
+            );
+
+            let txs: std::collections::HashMap<
+                crate::protocol::TxHash,
+                crate::transaction::Transaction,
+            > = (0..60_u32)
+                .map(|tag| {
+                    let tx = make_tx(2, tag);
+                    (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx)
+                })
+                .collect();
+            let entries: Vec<crate::protocol::TxEntry> = txs
+                .values()
+                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+                .collect();
+            relay.receive_inv(hostile, &entries, now);
+            relay.receive_inv(honest, &entries, now);
+            relay.tick(
+                &crate::tx_relay::Conditions {
+                    now,
+                    is_initial_download: false,
+                    min_sat_per_kvb: 0,
+                },
+                || u64::MAX,
+            );
+
+            let mut clock = now;
+            let end = now + std::time::Duration::from_secs(10);
+            let mut accepted = std::collections::HashSet::new();
+            let mut hostile_requests: std::collections::HashMap<crate::protocol::TxHash, usize> =
+                std::collections::HashMap::new();
+
+            for _ in 0..5_000 {
+                let conditions = crate::tx_relay::Conditions {
+                    now: clock,
+                    is_initial_download: false,
+                    min_sat_per_kvb: 0,
+                };
+                match relay.next_job(&conditions, |_| true) {
+                    Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) => {
+                        let unknown: Vec<crate::protocol::TxHash> = hashes
+                            .iter()
+                            .copied()
+                            .filter(|hash| !accepted.contains(hash))
+                            .collect();
+                        let done = crate::tx_relay::JobDone::FoundUnknown {
+                            peer,
+                            hashes,
+                            unknown: unknown.clone(),
+                        };
+                        let outbounds = relay.finish_job(done, clock).unwrap();
+                        if !outbounds.is_empty() {
+                            if peer == hostile {
+                                let nf_entries: Vec<crate::protocol::TxEntry> = unknown
+                                    .iter()
+                                    .filter_map(|hash| match hash {
+                                        crate::protocol::TxHash::Wtxid(wtxid) => {
+                                            Some(crate::protocol::TxEntry::Wtxid(*wtxid))
+                                        }
+                                        crate::protocol::TxHash::Txid(_) => None,
+                                    })
+                                    .collect();
+                                for hash in &unknown {
+                                    let count = hostile_requests.entry(*hash).or_insert(0);
+                                    *count += 1;
+                                    assert_eq!(*count, 1);
+                                }
+                                relay.receive_not_found(hostile, &nf_entries, clock);
+                                relay.receive_inv(hostile, &nf_entries, clock);
+                            } else {
+                                assert_eq!(peer, honest);
+                                for hash in &unknown {
+                                    let tx = txs.get(hash).unwrap().clone();
+                                    relay.receive_transaction(honest, tx, None);
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::tx_relay::Job::Accept(received)) => {
+                        let hash = crate::protocol::TxHash::Wtxid(received.wtxid());
+                        let done = crate::tx_relay::JobDone::Accepted(received, Ok(()));
+                        relay.finish_job(done, clock).unwrap();
+                        accepted.insert(hash);
+                    }
+                    Some(_) => {}
+                    None => {
+                        if accepted.len() == txs.len() {
+                            break;
+                        }
+                        let Some(next) = relay.next_wake(clock, false) else {
+                            break;
+                        };
+                        if next > end {
+                            break;
+                        }
+                        clock = next.max(clock + std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+
+            assert_eq!(accepted.len(), 60);
+            assert!(clock <= end);
+        }
+    }
+
+    #[test]
+    fn ancpkginfo_ignores_fee_rejected_tx_and_unsolicited_notfound_preserves_quota() {
+        let now = std::time::Instant::now();
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        let peer = crate::p2p_bounds::PeerId::new(1);
+        relay.add_peer(
+            peer,
+            crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+            crate::tx_relay::PeerDirection::Outbound,
+            now,
+        );
+
+        let parent = bitcoin_hashes::sha256d::Hash::from_byte_array([0x33; 32]);
+        let low_fee_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: parent,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(&[vec![1]]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let low_fee_wtxid = low_fee_tx.wtxid();
+        let conditions = crate::tx_relay::Conditions {
+            now,
+            is_initial_download: false,
+            min_sat_per_kvb: 0,
+        };
+
+        relay.receive_ancpkginfo(peer, crate::protocol::AncPkgInfo::new(low_fee_wtxid), now);
+        let Some(crate::tx_relay::Job::FindUnknown {
+            peer: req_peer,
+            hashes,
+        }) = relay.next_job(&conditions, |_| true)
+        else {
+            panic!("expected FindUnknown for initial ancpkginfo");
+        };
+        assert_eq!(req_peer, peer);
+        assert_eq!(hashes, vec![crate::protocol::TxHash::Wtxid(low_fee_wtxid)]);
+        let outbounds = relay
+            .finish_job(
+                crate::tx_relay::JobDone::FoundUnknown {
+                    peer: req_peer,
+                    hashes: hashes.clone(),
+                    unknown: hashes,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(outbounds.len(), 1);
+
+        relay.receive_transaction(peer, low_fee_tx, None);
+        let Some(crate::tx_relay::Job::Accept(received)) = relay.next_job(&conditions, |_| true)
+        else {
+            panic!("expected Accept job for delivered transaction");
+        };
+        let fee_reject = Err(crate::mempool_accept::Error::Reject(
+            crate::mempool_accept::Reject::Detailed(
+                crate::mempool_accept::RejectDetail::BelowMinRelayFee {
+                    fee: crate::transaction::Amount::ZERO,
+                    fee_sats_min: 100,
+                },
+            ),
+        ));
+        relay
+            .finish_job(
+                crate::tx_relay::JobDone::Accepted(received, fee_reject),
+                now,
+            )
+            .unwrap();
+
+        relay.receive_ancpkginfo(peer, crate::protocol::AncPkgInfo::new(low_fee_wtxid), now);
+        assert!(relay.next_job(&conditions, |_| true).is_none());
+
+        let tracked_wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x44; 32]);
+        relay.receive_ancpkginfo(peer, crate::protocol::AncPkgInfo::new(tracked_wtxid), now);
+        assert_eq!(relay.peer_package_info_request_count(peer), 1);
+
+        relay.receive_not_found(peer, &[crate::protocol::TxEntry::Wtxid(tracked_wtxid)], now);
+        assert_eq!(relay.peer_package_info_request_count(peer), 1);
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SwiftSyncSimBehavior {
         Honest,
