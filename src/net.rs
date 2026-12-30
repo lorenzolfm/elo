@@ -3530,12 +3530,19 @@ async fn drive_handshake_machine(
     socket: &mut PeerSocket,
     mut machine: crate::net_processing::HandshakeMachine,
     traffic: &mut HandshakeTraffic,
+    budget: Option<&PeerReceiveBudget>,
 ) -> Result<HandshakeNegotiated, HandshakeError> {
     assert!(traffic.sent.len() <= 1);
     assert!(traffic.received.is_empty());
     let relay = machine.relay();
     for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
-        let message = socket.receive().await?;
+        let (message, _permit) = match budget {
+            Some(peer_budget) => {
+                let (message, permit) = socket.receive_bounded(peer_budget).await?;
+                (message, Some(permit))
+            }
+            None => (socket.receive().await?, None),
+        };
         traffic
             .received
             .push((message.msg_type(), message.wire_length()));
@@ -3627,7 +3634,7 @@ async fn run_connection_handshake(
             .send_handshake_outbound(&outbound, &mut traffic.sent)
             .await
             .map_err(HandshakeError::Io)?;
-        let negotiated = drive_handshake_machine(&mut socket, machine, &mut traffic).await?;
+        let negotiated = drive_handshake_machine(&mut socket, machine, &mut traffic, None).await?;
         let mut payload = Vec::new();
         crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
         let len = socket
@@ -3661,7 +3668,7 @@ async fn run_connection_handshake(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "inbound handshake needs socket, address, relay mode, transport, local version fields, network, and traffic log"
+    reason = "inbound handshake needs socket, address, relay mode, transport, local version fields, network, traffic log, and receive byte budget"
 )]
 async fn exchange_inbound_handshake(
     stream: tokio::net::TcpStream,
@@ -3672,6 +3679,7 @@ async fn exchange_inbound_handshake(
     start_height: i32,
     network: crate::chainparams::Network,
     traffic: &mut HandshakeTraffic,
+    peer_budget: &PeerReceiveBudget,
 ) -> Result<(PeerSocket, HandshakeNegotiated), HandshakeError> {
     let mut socket = accept_transport(stream, network, transport).await?;
     let machine = crate::net_processing::HandshakeMachine::begin_inbound(
@@ -3682,7 +3690,8 @@ async fn exchange_inbound_handshake(
         local_services,
         start_height,
     );
-    let negotiated = drive_handshake_machine(&mut socket, machine, traffic).await?;
+    let negotiated =
+        drive_handshake_machine(&mut socket, machine, traffic, Some(peer_budget)).await?;
     Ok((socket, negotiated))
 }
 
@@ -3737,7 +3746,7 @@ async fn finish_connected_peer(
     peer: ConnectedPeer,
     from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
-    receive_budget: ReceiveBudget,
+    peer_budget: PeerReceiveBudget,
 ) {
     assert!(peer.handshake.sent.len() >= HANDSHAKE_CORE_SENT_COUNT_MIN);
     assert!(peer.handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT_MAX + 1);
@@ -3796,7 +3805,7 @@ async fn finish_connected_peer(
         peer.socket,
         from_owner,
         to_owner,
-        receive_budget,
+        peer_budget,
     )
     .await;
 }
@@ -3940,6 +3949,7 @@ async fn run_connection(
             return;
         }
     };
+    let peer_budget = receive_budget.register_peer(peer_id).await;
     finish_connected_peer(
         ConnectedPeer {
             peer_id,
@@ -3954,7 +3964,7 @@ async fn run_connection(
         },
         from_owner,
         to_owner,
-        receive_budget,
+        peer_budget,
     )
     .await;
 }
@@ -3977,9 +3987,9 @@ async fn run_inbound_connection(
 ) {
     let net_socket = NetSocketAddr::from_socket_addr(peer_addr);
     let mut handshake = HandshakeTraffic::default();
-    let exchanged = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        exchange_inbound_handshake(
+    let exchanged = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let peer_budget = receive_budget.register_peer(peer_id).await;
+        let (socket, negotiated) = exchange_inbound_handshake(
             stream,
             RemoteAddr::Socket(net_socket),
             crate::peer_manager::PeerRole::Inbound.relay(),
@@ -3988,12 +3998,15 @@ async fn run_inbound_connection(
             start_height,
             network,
             &mut handshake,
-        ),
-    )
+            &peer_budget,
+        )
+        .await?;
+        Ok::<_, HandshakeError>((socket, negotiated, peer_budget))
+    })
     .await
     .map_err(|_| HandshakeError::HandshakeTimeout)
     .and_then(|result| result);
-    let (socket, negotiated) = match exchanged {
+    let (socket, negotiated, peer_budget) = match exchanged {
         Ok(ready) => ready,
         Err(error) => {
             send_inbound_failed(&to_owner, peer_id, handshake, error).await;
@@ -4017,7 +4030,7 @@ async fn run_inbound_connection(
         },
         from_owner,
         to_owner,
-        receive_budget,
+        peer_budget,
     )
     .await;
 }
@@ -4027,9 +4040,9 @@ async fn run_connected_loop(
     mut socket: PeerSocket,
     mut from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
-    receive_budget: ReceiveBudget,
+    peer_budget: PeerReceiveBudget,
 ) {
-    let peer_budget = receive_budget.register_peer(peer_id).await;
+    assert_eq!(peer_budget.peer_id, peer_id);
 
     loop {
         match next_conn_event(&mut from_owner, &mut socket, &peer_budget).await {

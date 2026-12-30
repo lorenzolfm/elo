@@ -36,6 +36,8 @@ const V2_CIPHERTEXT_OVERHEAD: usize = crate::bip324::HEADER_LEN + crate::bip324:
 
 pub(crate) const V2_READ_BUF_LEN: usize = 4096;
 
+pub(crate) const PAYLOAD_ALLOC_CHUNK_BYTES: usize = 16 * 1024;
+
 const READ_POLL_STEPS_MAX: usize = 64;
 
 const V2_SHORT_IDS: [crate::protocol::MessageType; 30] = [
@@ -86,6 +88,9 @@ const _: () = assert!(V2_HANDSHAKE_REPLY_LEN == 36);
 const _: () = assert!(V2_CIPHERTEXT_OVERHEAD == 17);
 const _: () = assert!(V2_SHORT_IDS.len() < u8::MAX as usize);
 const _: () = assert!(V2_READ_BUF_LEN > 0);
+const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES > 0);
+const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES <= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES.is_power_of_two());
 const _: () = assert!(READ_POLL_STEPS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,7 +497,16 @@ impl ReadTarget<'_> {
             }
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
-                let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
+                if buf.len() == buf.capacity() {
+                    let grow = buf
+                        .capacity()
+                        .max(PAYLOAD_ALLOC_CHUNK_BYTES)
+                        .min(remaining);
+                    buf.reserve_exact(grow);
+                }
+                let spare = buf.capacity() - buf.len();
+                assert!(spare > 0);
+                let limit = u64::try_from(remaining.min(spare)).unwrap_or(u64::MAX);
                 stream.take(limit).read_buf(buf).await
             }
         }
@@ -550,7 +564,7 @@ impl PartialV2Packet {
         if let Self::PendingPayload { ciphertext_len } = *self {
             assert!(ciphertext_len >= V2_CIPHERTEXT_OVERHEAD);
             *self = Self::Payload {
-                ciphertext: Vec::with_capacity(ciphertext_len),
+                ciphertext: Vec::with_capacity(ciphertext_len.min(PAYLOAD_ALLOC_CHUNK_BYTES)),
                 target_len: ciphertext_len,
             };
         }
@@ -1160,7 +1174,7 @@ impl PartialV1Frame {
                 ..
             }
         ));
-        let payload = Vec::with_capacity(header.payload_length());
+        let payload = Vec::with_capacity(header.payload_length().min(PAYLOAD_ALLOC_CHUNK_BYTES));
         *self = Self::Payload { header, payload };
     }
 
@@ -3753,5 +3767,107 @@ mod tests {
             error.to_string(),
             "wrong network: peer sent signet, expected signet_a5df2dcb"
         );
+    }
+
+    #[test]
+    fn v1_begin_payload_allocates_incrementally_for_max_length_header() {
+        let network = crate::chainparams::Network::Regtest;
+        let max_len = super::PAYLOAD_LENGTH_MAX as usize;
+        let mut header_bytes = [0u8; super::MESSAGE_HEADER_SIZE];
+        header_bytes[..4].copy_from_slice(&network.magic());
+        header_bytes[4..16].copy_from_slice(crate::protocol::VERSION.as_bytes());
+        header_bytes[16..20].copy_from_slice(&super::PAYLOAD_LENGTH_MAX.to_le_bytes());
+
+        let mut frame = super::PartialV1Frame::new();
+        let mut input: &[u8] = &header_bytes;
+        frame.read_target().fill(&mut input);
+        assert!(input.is_empty());
+        let header = frame.decoded_header(network).unwrap().unwrap();
+        assert_eq!(header.payload_length(), max_len);
+        frame.begin_payload(header);
+        match &frame {
+            super::PartialV1Frame::Payload { payload, .. } => {
+                assert!(payload.is_empty());
+                assert!(payload.capacity() <= super::PAYLOAD_ALLOC_CHUNK_BYTES);
+            }
+            super::PartialV1Frame::Header { .. } => unreachable!(),
+        }
+
+        let payload_len = super::PAYLOAD_ALLOC_CHUNK_BYTES * 3 + 17;
+        let full_payload = vec![0x5a_u8; payload_len];
+        let encoded = super::encode(network, crate::protocol::PING, &full_payload);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cursor: &[u8] = &encoded;
+            let mut framing = super::PeerFraming::v1(network);
+            let msg = framing.read_message(&mut cursor).await.unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::PING);
+            assert_eq!(msg.payload(), full_payload.as_slice());
+        });
+    }
+
+    #[test]
+    fn v2_packet_allocates_incrementally_for_max_length_prefix() {
+        let init_kp = {
+            let mut sk_bytes = [1u8; crate::bip324::KEY_LEN];
+            sk_bytes[0] = 1;
+            let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).unwrap();
+            crate::bip324::KeyPair::new(sk, [2u8; crate::bip324::KEY_LEN])
+        };
+        let resp_kp = {
+            let mut sk_bytes = [3u8; crate::bip324::KEY_LEN];
+            sk_bytes[0] = 3;
+            let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).unwrap();
+            crate::bip324::KeyPair::new(sk, [4u8; crate::bip324::KEY_LEN])
+        };
+        let init_pub = init_kp.pubkey();
+        let resp_pub = resp_kp.pubkey();
+        let mut init_cipher = init_kp.derive_cipher(
+            &resp_pub,
+            crate::chainparams::Network::Regtest,
+            crate::bip324::Role::Initiator,
+        );
+        let resp_cipher = resp_kp.derive_cipher(
+            &init_pub,
+            crate::chainparams::Network::Regtest,
+            crate::bip324::Role::Responder,
+        );
+        let (_resp_send, mut resp_recv) = resp_cipher.split();
+
+        let big_contents = vec![0x11_u8; super::V2_CONTENTS_LEN_MAX];
+        let mut encrypted = vec![0u8; big_contents.len() + crate::bip324::PACKET_EXPANSION];
+        init_cipher
+            .encrypt(
+                &big_contents,
+                &[],
+                crate::bip324::PacketKind::Genuine,
+                &mut encrypted,
+            )
+            .unwrap();
+
+        let mut packet = super::PartialV2Packet::new();
+        let mut prefix: &[u8] = &encrypted[..crate::bip324::LENGTH_LEN + 1];
+        let result = packet
+            .feed(
+                &mut resp_recv,
+                &[],
+                super::V2PacketLimit::Standard,
+                &mut prefix,
+            )
+            .unwrap();
+        assert!(result.is_none());
+        match &packet {
+            super::PartialV2Packet::Payload {
+                ciphertext,
+                target_len,
+            } => {
+                assert_eq!(*target_len, super::V2_CONTENTS_LEN_MAX + super::V2_CIPHERTEXT_OVERHEAD);
+                assert_eq!(ciphertext.len(), 1);
+                assert!(ciphertext.capacity() <= super::PAYLOAD_ALLOC_CHUNK_BYTES);
+            }
+            _ => unreachable!(),
+        }
     }
 }
