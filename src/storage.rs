@@ -1117,6 +1117,7 @@ pub enum FileId {
     ElectrumGrid,
     UtxoGrid,
     SnapshotUtxoGrid,
+    UtreexoGrid,
     BlockSegment(u32),
     UndoSegment(u32),
     FilterSegment(u32),
@@ -1143,6 +1144,7 @@ impl FileId {
             FileId::ElectrumGrid => "electrum_grid",
             FileId::UtxoGrid => "utxo_grid",
             FileId::SnapshotUtxoGrid => "snapshot_utxo_grid",
+            FileId::UtreexoGrid => "utreexo_grid",
             FileId::BlockSegment(_) => "block_segment",
             FileId::UndoSegment(_) => "undo_segment",
             FileId::FilterSegment(_) => "filter_segment",
@@ -1774,6 +1776,117 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     fn block_sector_reader(&self) -> BlockSectorReader;
 
     fn index_sector_reader(&self) -> IndexSectorReader;
+}
+
+impl Storage for Box<dyn Storage> {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        (**self).io_scratch()
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        (**self).read_sectors(file, start_sector, out)
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        (**self).read_aligned_bytes(file, start_sector, out)
+    }
+
+    fn sector_reader(&self, file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
+        (**self).sector_reader(file)
+    }
+
+    fn segment_reader(&self) -> Option<Box<dyn SegmentReader>> {
+        (**self).segment_reader()
+    }
+
+    fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
+        (**self).index_storage(name)
+    }
+
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+        (**self).utxo_grid_storage()
+    }
+
+    fn block_storage(&self) -> Option<Box<dyn Storage>> {
+        (**self).block_storage()
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        (**self).write_sectors(file, start_sector, data)
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        (**self).write_aligned_bytes(file, start_sector, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        (**self).write_padded_bytes(file, start_sector, data)
+    }
+
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        (**self).sync(file)
+    }
+
+    fn sync_files(&mut self, files: &[FileId]) -> Result<(), StorageError> {
+        (**self).sync_files(files)
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        (**self).truncate_sectors(file, sector_count)
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        (**self).file_bytes(file)
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        kind: SegmentKind,
+        max_segment: u32,
+    ) -> Result<(), StorageError> {
+        (**self).remove_segments_above(kind, max_segment)
+    }
+
+    fn remove_segments_below(
+        &mut self,
+        kind: SegmentKind,
+        min_segment: u32,
+    ) -> Result<(), StorageError> {
+        (**self).remove_segments_below(kind, min_segment)
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        (**self).block_sector_reader()
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        (**self).index_sector_reader()
+    }
 }
 
 #[must_use]
@@ -3734,6 +3847,7 @@ impl PosixStorage {
             FileId::Directory
             | FileId::Lock
             | FileId::SnapshotUtxoGrid
+            | FileId::UtreexoGrid
             | FileId::FilterMeta
             | FileId::TxposMeta
             | FileId::TxposDir
@@ -4303,6 +4417,143 @@ fn sector_byte_offset(sector: u64) -> u64 {
 fn sectors_for_bytes(byte_len: u32) -> u32 {
     assert!(byte_len > 0);
     byte_len.div_ceil(SECTOR_SIZE as u32)
+}
+
+#[derive(Debug)]
+pub(crate) struct PosixGridFile {
+    file: std::fs::File,
+    file_id: FileId,
+    io_scratch: IoScratch,
+}
+
+impl PosixGridFile {
+    pub(crate) fn open(dir: &std::path::Path, file_id: FileId) -> Result<Self, StorageError> {
+        assert_eq!(file_id, FileId::UtreexoGrid);
+        let path = dir.join(file_id.name());
+        let file = open_or_create_data_file(&path, dir, file_id)?;
+        Ok(Self {
+            file,
+            file_id,
+            io_scratch: IoScratch::default(),
+        })
+    }
+}
+
+impl Storage for PosixGridFile {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(&self.io_scratch)
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        assert!(!out.is_empty());
+        read_sectors_from_handle(
+            &self.file,
+            file,
+            start_sector,
+            out,
+            IoScratchSource::from_option(self.io_scratch()),
+        )
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        read_aligned_bytes_from_handle(&self.file, file, start_sector, out)
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        write_sectors_to_handle(&self.file, file, range, data, &self.io_scratch)
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        write_aligned_bytes_to_handle(&self.file, file, range, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        write_padded_bytes_to_handle(&self.file, file, range, data, &self.io_scratch)
+    }
+
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        self.file
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        assert_eq!(file, self.file_id);
+        let byte_len = sector_byte_offset(sector_count);
+        self.file
+            .set_len(byte_len)
+            .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        assert_eq!(file, self.file_id);
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+        Ok(metadata.len())
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        _kind: SegmentKind,
+        _max_segment: u32,
+    ) -> Result<(), StorageError> {
+        unreachable!("single grid file has no segments")
+    }
+
+    fn remove_segments_below(
+        &mut self,
+        _kind: SegmentKind,
+        _min_segment: u32,
+    ) -> Result<(), StorageError> {
+        unreachable!("single grid file has no segments")
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        unreachable!("single grid file has no block reader")
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        unreachable!("single grid file has no index reader")
+    }
 }
 
 impl Storage for PosixStorage {
@@ -16504,6 +16755,7 @@ pub(crate) mod test_support {
         ElectrumGrid,
         UtxoGrid,
         SnapshotUtxoGrid,
+        UtreexoGrid,
         BlockSegment(u32),
         UndoSegment(u32),
         FilterSegment(u32),
@@ -16526,6 +16778,7 @@ pub(crate) mod test_support {
                 super::FileId::ElectrumGrid => FileKey::ElectrumGrid,
                 super::FileId::UtxoGrid => FileKey::UtxoGrid,
                 super::FileId::SnapshotUtxoGrid => FileKey::SnapshotUtxoGrid,
+                super::FileId::UtreexoGrid => FileKey::UtreexoGrid,
                 super::FileId::BlockSegment(segment) => FileKey::BlockSegment(segment),
                 super::FileId::UndoSegment(segment) => FileKey::UndoSegment(segment),
                 super::FileId::FilterSegment(segment) => FileKey::FilterSegment(segment),

@@ -1619,7 +1619,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         matches!(self.state, GridState::NeedsRecovery)
     }
 
-    #[cfg(test)]
     pub(crate) fn into_storage(self) -> S {
         self.storage
     }

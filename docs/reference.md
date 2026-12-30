@@ -137,7 +137,7 @@ and `role=inbound` in logs.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -218,11 +218,11 @@ inbound slots (`1..=135`, default `135`); both require `--listen` or `--bind`. I
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
-`--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
+`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
-`--no-blockfilterindex`, `--no-txindex`, and `--no-electrumindex` disable those indexes when enabled in
-configuration. `--script-threads <count>` sets the script verification thread count,
+`--no-blockfilterindex`, `--no-txindex`, `--no-electrumindex`, and `--no-utreexobridge` disable those features when enabled in
+configuration. With `--utreexobridge`, elo runs a background Utreexo bridge consumer that maintains a live Utreexo Merkle forest in its own `<datadir>/<network>/utreexo_grid` file, catches up from stored blocks and undo records in checkpointed batches without holding back block validation, follows reorganizations through its bounded 288-block undo history (rebuilding from genesis if a reorganization goes deeper), waits for blocks from genesis under AssumeUTXO instead of starting from a snapshot, and verifies the known signet checkpoint at block 331,881 (stopping only the bridge consumer on mismatch while keeping the node running). With `--utreexobridge` off, elo creates no `utreexo_grid` file and does no extra work. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
 disables ASMap, or restores the embedded ASMap (`no-asmap = false` in `elo.toml`).
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
@@ -344,8 +344,8 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 45 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
+Supported TOML keys match the 46 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `electrumindex`, `utreexobridge`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
@@ -521,6 +521,10 @@ level=info event=stop signal=SIGTERM
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
+| `utreexo_bridge` | `info` | `height` `blocks_per_sec` `grid_blocks`: Utreexo bridge consumer progress (forest tip `height`, processing rate in `blocks_per_sec`, and allocated `grid_blocks` in `utreexo_grid`), at most one line each 5 s during catch-up and immediately on catch-up or rewind |
+| `utreexo_rebuild` | `warn` | `height` `undo_bound` `reason`: Utreexo bridge consumer truncated `utreexo_grid` and started rebuilding from genesis because a reorganization exceeded the `undo_bound` (288-block) undo history |
+| `utreexo_checkpoint` | `info` | `result` `height` `hash` `leaves`: Utreexo bridge known checkpoint check at `height` (`result` is `match` or `mismatch`, with block `hash` and cumulative `leaves`) |
+| `utreexo_stopped` | `error` | `height` `reason`: Utreexo bridge consumer stopped at `height` (for example after a checkpoint mismatch) while the node keeps running |
 | `prune` | `info` | `mode` `prune_height` `size_on_disk_bytes`: block and undo pruning deleted one or more sealed segments and advanced `prune_height` (`mode` is `auto` for automatic pruning or `manual` for `pruneblockchain` RPC) |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
@@ -581,6 +585,11 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, `txid`, or `electrum`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
+| `elo_utreexo_bridge_enabled` | gauge | Whether the Utreexo bridge consumer is enabled (1) or disabled (0) |
+| `elo_utreexo_bridge_height` | gauge | The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis |
+| `elo_utreexo_bridge_blocks_per_second` | gauge | The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle |
+| `elo_utreexo_bridge_grid_blocks` | gauge | The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled |
+| `elo_utreexo_bridge_leaves` | gauge | Total leaves ever added to the Utreexo bridge forest, or 0 when disabled |
 | `elo_storage_size_bytes` | gauge | The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage |
 | `elo_prune_height` | gauge | The height of the highest block pruned from storage, or 0 when unpruned |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
@@ -811,6 +820,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `gettxoutproof ["txid",...] ( "blockhash" )` | Returns a hex-encoded proof that "txid" was included in a block. Omitting blockhash requires --txindex. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
+| `Blockchain` | `getutreexoroots ( height )` | Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge. |
 | `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
@@ -864,6 +874,15 @@ do not have this field.
 enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.
 During a reorganization, an index whose tip has left the active chain reports height 0
 and `synced: false` until it rewinds to an active block.
+
+`getutreexoroots` requires `--utreexobridge` (returning error `-1` when disabled or when the
+bridge consumer has stopped). It returns `height`, `blockhash` (display byte order), `num_leaves`
+(total leaves ever added to the forest), and `roots` (32-byte SHA-512/256 hashes in forward byte
+order, ordered from largest subtree / highest row / most significant set bit of `num_leaves` down
+to smallest subtree / lowest row / least significant set bit of `num_leaves`; empty subtree roots
+are encoded as 64 zero hex characters). When `height` is provided, elo serves it from the forest's
+288-block undo history (or from the current tip if equal), and refuses heights above the forest
+tip or older than the retained undo history with error `-8`.
 
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
 the genesis coinbase. With a block hash, it searches only the specified connected block, even when

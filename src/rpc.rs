@@ -177,6 +177,7 @@ enum RpcMethod {
     GetTxOutProof,
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
+    GetUtreexoRoots,
     LoadTxOutSet,
     PruneBlockchain,
     VerifyTxOutProof,
@@ -334,6 +335,16 @@ const GET_INDEX_INFO_ARGS: [HelpArg; 1] = [HelpArg {
     arg_type: "string",
     requirement: Requirement::Optional { default: "\"\"" },
     description: "Return txindex, basic block filter index, electrumindex, or all enabled indexes for an empty name",
+}];
+
+const GET_UTREEXO_ROOTS_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "height",
+    aliases: &[],
+    arg_type: "numeric",
+    requirement: Requirement::Optional {
+        default: "current forest tip height",
+    },
+    description: "Optional block height to query from the Utreexo forest undo history.",
 }];
 
 const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
@@ -511,6 +522,7 @@ impl RpcMethod {
         RpcMethod::GetTxOutProof,
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
+        RpcMethod::GetUtreexoRoots,
         RpcMethod::LoadTxOutSet,
         RpcMethod::PruneBlockchain,
         RpcMethod::VerifyTxOutProof,
@@ -845,6 +857,23 @@ For verbose = true:
     \"best_block_height\": n         (numeric) The block height to which the index is synced
   },
   ...
+}",
+            },
+            RpcMethod::GetUtreexoRoots => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getutreexoroots",
+                synopsis: "getutreexoroots ( height )",
+                description: "Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge.",
+                args: &GET_UTREEXO_ROOTS_ARGS,
+                result: "\
+{
+  \"height\": n,                     (numeric) The block height of the forest state
+  \"blockhash\": \"hex\",              (string) The block hash at height
+  \"num_leaves\": n,                 (numeric) Total number of leaves ever added to the forest
+  \"roots\": [                       (json array) Forest roots ordered from largest to smallest subtree
+    \"hex\",                         (string) 32-byte SHA-512/256 root hash in forward byte order (64 zeros if empty)
+    ...
+  ]
 }",
             },
             RpcMethod::Help => HelpEntry {
@@ -1906,6 +1935,7 @@ pub struct Server {
     local_services: crate::protocol::ServiceFlags,
     local_addresses: Vec<std::net::SocketAddr>,
     indexes: crate::index::IndexConfig,
+    utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     zmq_notifications: crate::zmq::Notifications,
     stop: tokio::sync::watch::Sender<bool>,
     waits: tokio::sync::Semaphore,
@@ -1976,6 +2006,7 @@ impl Server {
             local_services: crate::protocol::ServiceFlags::NONE,
             local_addresses: Vec::new(),
             indexes: crate::index::IndexConfig::default(),
+            utreexo_bridge: None,
             zmq_notifications: crate::zmq::Notifications::default(),
             stop: tokio::sync::watch::Sender::new(false),
             waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
@@ -2018,6 +2049,15 @@ impl Server {
     pub fn with_indexes(mut self, indexes: crate::index::IndexConfig) -> Self {
         assert!(indexes.txindex || !indexes.electrumindex);
         self.indexes = indexes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_utreexo_bridge(
+        mut self,
+        bridge: crate::utreexo_bridge::UtreexoBridgeHandle,
+    ) -> Self {
+        self.utreexo_bridge = Some(bridge);
         self
     }
 
@@ -2822,6 +2862,7 @@ impl Server {
                 self.get_difficulty()
             }
             RpcMethod::GetIndexInfo => self.get_index_info(params)?,
+            RpcMethod::GetUtreexoRoots => self.get_utreexo_roots(params).await?,
             RpcMethod::GetMempoolAncestors => self.get_mempool_ancestors(params).await?,
             RpcMethod::GetMempoolCluster => self.get_mempool_cluster(params).await?,
             RpcMethod::GetMempoolDescendants => self.get_mempool_descendants(params).await?,
@@ -3518,6 +3559,71 @@ impl Server {
         assert!(!entries.is_empty());
         assert!(entries.len() <= crate::index::RpcIndex::COUNT);
         Ok(crate::json::Value::Object(entries))
+    }
+
+    async fn get_utreexo_roots(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [height_value] = take_params(params, &GET_UTREEXO_ROOTS_ARGS)?;
+        let height = match height_value {
+            None | Some(crate::json::Value::Null) => None,
+            Some(value) => {
+                let Some(raw) = value.as_i64() else {
+                    return Err(RpcError::new(
+                        RPC_TYPE_ERROR,
+                        "JSON value is not an integer as expected",
+                    ));
+                };
+                let Ok(parsed) = u32::try_from(raw) else {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "Block height out of range",
+                    ));
+                };
+                Some(parsed)
+            }
+        };
+        let Some(bridge) = &self.utreexo_bridge else {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Utreexo bridge is not enabled (start with --utreexobridge)",
+            ));
+        };
+        let roots = bridge.roots_at(height).await.map_err(|error| match error {
+            crate::utreexo_bridge::UtreexoBridgeQueryError::HeightAboveTip { .. }
+            | crate::utreexo_bridge::UtreexoBridgeQueryError::HeightOutsideUndoHistory { .. } => {
+                RpcError::new(RPC_INVALID_PARAMETER, error.to_string())
+            }
+            crate::utreexo_bridge::UtreexoBridgeQueryError::Stopped(_) => {
+                RpcError::new(RPC_MISC_ERROR, error.to_string())
+            }
+            crate::utreexo_bridge::UtreexoBridgeQueryError::Unavailable
+            | crate::utreexo_bridge::UtreexoBridgeQueryError::Storage(_) => {
+                RpcError::new(RPC_INTERNAL_ERROR, error.to_string())
+            }
+        })?;
+        let roots_json: Vec<crate::json::Value> = roots
+            .roots
+            .into_iter()
+            .map(|root| {
+                crate::json::Value::String(crate::utreexo_bridge::format_utreexo_root_hex(root))
+            })
+            .collect();
+        Ok(crate::json::Value::Object(vec![
+            (
+                String::from("height"),
+                crate::json::Value::unsigned(u64::from(roots.height)),
+            ),
+            (
+                String::from("blockhash"),
+                crate::json::Value::String(
+                    crate::chain::hash_display(roots.block_hash).to_string(),
+                ),
+            ),
+            (
+                String::from("num_leaves"),
+                crate::json::Value::unsigned(roots.num_leaves),
+            ),
+            (String::from("roots"), crate::json::Value::Array(roots_json)),
+        ]))
     }
 
     async fn get_block_filter(
@@ -6370,6 +6476,7 @@ pub(crate) mod fuzz {
                 local_services: crate::protocol::ServiceFlags::NONE,
                 local_addresses: Vec::new(),
                 indexes: crate::index::IndexConfig::default(),
+            utreexo_bridge: None,
                 zmq_notifications: crate::zmq::Notifications::default(),
                 stop: tokio::sync::watch::Sender::new(false),
                 waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),

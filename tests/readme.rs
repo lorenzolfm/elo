@@ -704,6 +704,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-blockfilterindex",
     "--no-txindex",
     "--no-electrumindex",
+    "--no-utreexobridge",
     "--no-rest",
     "--no-rpc-allowip",
     "--no-rpc-whitelist",

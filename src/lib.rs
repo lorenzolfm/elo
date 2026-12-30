@@ -71,7 +71,7 @@ mod txgraph;
 mod txindex;
 mod undo;
 mod utreexo;
-mod utreexo_bridge;
+pub mod utreexo_bridge;
 #[cfg(test)]
 mod utreexo_client;
 mod utreexo_forest;
