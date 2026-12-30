@@ -48,7 +48,6 @@ const _: () = assert!(
         > FILTER_BYTES_MAX as u64
 );
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
     TooLarge { length: usize, max: usize },
@@ -60,7 +59,6 @@ pub(crate) enum DecodeError {
     TrailingData,
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -81,7 +79,6 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for DecodeError {}
 
 fn siphash_keys(block_hash: bitcoin_hashes::sha256d::Hash) -> (u64, u64) {
@@ -193,14 +190,12 @@ impl BitWriter<'_> {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 struct BitReader<'a> {
     bytes: &'a [u8],
     buffer: u8,
     remaining_bits: u8,
 }
 
-#[cfg(any(test, fuzzing))]
 impl<'a> BitReader<'a> {
     fn new(bytes: &'a [u8]) -> BitReader<'a> {
         BitReader {
@@ -280,7 +275,6 @@ pub(crate) fn filter_header(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BasicFilter {
     block_hash: bitcoin_hashes::sha256d::Hash,
-    #[cfg(any(test, fuzzing))]
     count: usize,
     encoded: Vec<u8>,
 }
@@ -408,13 +402,11 @@ impl BasicFilter {
         assert!(encoded.len() <= FILTER_BYTES_MAX);
         BasicFilter {
             block_hash,
-            #[cfg(any(test, fuzzing))]
             count,
             encoded,
         }
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(
         block_hash: bitcoin_hashes::sha256d::Hash,
         bytes: &[u8],
@@ -479,7 +471,6 @@ impl BasicFilter {
         filter_header(self.filter_hash(), prev_header)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn match_script(&self, script: &[u8]) -> bool {
         let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
@@ -489,7 +480,6 @@ impl BasicFilter {
         self.match_sorted_hashes(count, &[query])
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn match_any<'a>(&self, scripts: impl IntoIterator<Item = &'a [u8]>) -> bool {
         let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
@@ -504,7 +494,6 @@ impl BasicFilter {
         self.match_sorted_hashes(count, &hashes)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn match_sorted_hashes(&self, count: std::num::NonZeroUsize, sorted_hashes: &[u64]) -> bool {
         assert_eq!(count.get(), self.count);
         assert!(sorted_hashes.is_sorted());

@@ -215,7 +215,7 @@ const UTXO_UPDATE_PSBT_ARGS: [super::HelpArg; 2] = [
         aliases: &[],
         arg_type: "json array",
         requirement: super::Requirement::Optional { default: "null" },
-        description: "Optional output descriptors (unsupported; omit or pass null)",
+        description: "Optional output descriptors or objects with desc and range",
     },
 ];
 
@@ -351,10 +351,10 @@ pub(super) const JOIN_PSBTS_HELP: super::HelpEntry = super::HelpEntry {
 pub(super) const UTXO_UPDATE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "utxoupdatepsbt",
-    synopsis: "utxoupdatepsbt \"psbt\" ( descriptors )",
-    description: "Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo.",
+    synopsis: "utxoupdatepsbt \"psbt\" ( [\"\",{\"desc\":\"str\",\"range\":n or [n,n]},...] )",
+    description: "Updates PSBT inputs and outputs with data from output descriptors, the UTXO set, and the mempool. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo.",
     args: &UTXO_UPDATE_PSBT_ARGS,
-    result: "\"str\"    (string) The base64-encoded partially signed transaction with inputs updated.",
+    result: "\"str\"    (string) The base64-encoded partially signed transaction with inputs and outputs updated.",
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4058,14 +4058,7 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [psbt_value, descriptors_value] = super::take_params(params, &UTXO_UPDATE_PSBT_ARGS)?;
         match descriptors_value.as_ref() {
-            None | Some(crate::json::Value::Null) => {}
-            Some(crate::json::Value::Array(items)) if items.is_empty() => {}
-            Some(crate::json::Value::Array(_)) => {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    "Descriptor expansion in utxoupdatepsbt is not supported",
-                ));
-            }
+            None | Some(crate::json::Value::Null) | Some(crate::json::Value::Array(_)) => {}
             Some(_) => {
                 return Err(super::RpcError::new(
                     super::RPC_TYPE_ERROR,
@@ -4074,9 +4067,23 @@ impl super::Server {
             }
         }
 
-        let mut psbt = super::run_blocking(move || {
+        let network = self.chain.network();
+        let (mut psbt, descriptor_map) = super::run_blocking(move || {
             let encoded = super::require_str_param(psbt_value.as_ref(), "psbt")?;
-            Psbt::decode_base64_str(encoded)
+            let psbt = Psbt::decode_base64_str(encoded)?;
+            let mut map = std::collections::HashMap::new();
+            if let Some(crate::json::Value::Array(items)) = descriptors_value.as_ref()
+                && !items.is_empty()
+            {
+                let expanded =
+                    crate::descriptor::expand_scan_objects(items, network).map_err(|error| {
+                        super::RpcError::new(super::RPC_INVALID_PARAMETER, error.to_string())
+                    })?;
+                for entry in expanded {
+                    map.entry(entry.script_pubkey.clone()).or_insert(entry);
+                }
+            }
+            Ok::<_, super::RpcError>((psbt, map))
         })
         .await??;
 
@@ -4099,6 +4106,11 @@ impl super::Server {
                 continue;
             }
             let outpoint = psbt.unsigned_tx.inputs()[input_index].previous_output;
+            if let Some(existing_prevout) = psbt.inputs[input_index].prevout(outpoint.vout)
+                && let Some(expanded) = descriptor_map.get(&existing_prevout.script_pubkey)
+            {
+                apply_descriptor_to_input(&mut psbt.inputs[input_index], expanded);
+            }
             let Some(non_null) = crate::transaction::NonNullOutPoint::new(outpoint) else {
                 continue;
             };
@@ -4120,6 +4132,9 @@ impl super::Server {
                 && existing != &coin_utxo
             {
                 continue;
+            }
+            if let Some(expanded) = descriptor_map.get(&coin_utxo.script_pubkey) {
+                apply_descriptor_to_input(&mut psbt.inputs[input_index], expanded);
             }
 
             let script_kind = classify_psbt_input_script(
@@ -4167,6 +4182,14 @@ impl super::Server {
                     && psbt.inputs[input_index].witness_utxo.is_none()
                 {
                     psbt.inputs[input_index].witness_utxo = Some(coin_utxo);
+                }
+            }
+        }
+
+        if !descriptor_map.is_empty() {
+            for (txout, psbt_out) in psbt.unsigned_tx.outputs().iter().zip(&mut psbt.outputs) {
+                if let Some(expanded) = descriptor_map.get(&txout.script_pubkey) {
+                    apply_descriptor_to_output(psbt_out, expanded);
                 }
             }
         }
@@ -4322,6 +4345,100 @@ fn map_psbt_block_read_error(
             NonWitnessUtxoNeed::Optional,
         ) => Ok(None),
         (other, _) => Err(super::read_stored_block_error(other)),
+    }
+}
+
+fn apply_descriptor_to_input(
+    psbt_in: &mut PsbtInput,
+    expanded: &crate::descriptor::ExpandedScript,
+) {
+    if psbt_in.redeem_script.is_none() {
+        psbt_in.redeem_script = expanded.redeem_script.clone();
+    }
+    if psbt_in.witness_script.is_none() {
+        psbt_in.witness_script = expanded.witness_script.clone();
+    }
+    for (pk_bytes, origin) in &expanded.bip32_derivations {
+        if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
+            psbt_in
+                .bip32_derivs
+                .entry(key)
+                .or_insert_with(|| KeyOrigin {
+                    fingerprint: origin.fingerprint,
+                    path: origin.path.clone(),
+                });
+        }
+    }
+    if psbt_in.tap_internal_key.is_none() {
+        psbt_in.tap_internal_key = expanded.tap_internal_key;
+    }
+    if psbt_in.tap_merkle_root.is_none() {
+        psbt_in.tap_merkle_root = expanded.tap_merkle_root;
+    }
+    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+        psbt_in
+            .tap_bip32_derivs
+            .entry(*xonly)
+            .or_insert_with(|| TapKeyOrigin {
+                leaf_hashes: leaf_hashes.clone(),
+                origin: KeyOrigin {
+                    fingerprint: origin.fingerprint,
+                    path: origin.path.clone(),
+                },
+            });
+    }
+}
+
+fn apply_descriptor_to_output(
+    psbt_out: &mut PsbtOutput,
+    expanded: &crate::descriptor::ExpandedScript,
+) {
+    if psbt_out.redeem_script.is_none() {
+        psbt_out.redeem_script = expanded.redeem_script.clone();
+    }
+    if psbt_out.witness_script.is_none() {
+        psbt_out.witness_script = expanded.witness_script.clone();
+    }
+    for (pk_bytes, origin) in &expanded.bip32_derivations {
+        if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
+            psbt_out
+                .bip32_derivs
+                .entry(key)
+                .or_insert_with(|| KeyOrigin {
+                    fingerprint: origin.fingerprint,
+                    path: origin.path.clone(),
+                });
+        }
+    }
+    if psbt_out.tap_internal_key.is_none() {
+        psbt_out.tap_internal_key = expanded.tap_internal_key;
+    }
+    if psbt_out.tap_tree.is_none()
+        && let Some(leaves) = &expanded.tap_tree
+    {
+        let mapped: Vec<TapTreeLeaf> = leaves
+            .iter()
+            .map(|(depth, leaf_version, script)| TapTreeLeaf {
+                depth: *depth,
+                leaf_version: *leaf_version,
+                script: script.clone(),
+            })
+            .collect();
+        if !mapped.is_empty() {
+            psbt_out.tap_tree = Some(mapped);
+        }
+    }
+    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+        psbt_out
+            .tap_bip32_derivs
+            .entry(*xonly)
+            .or_insert_with(|| TapKeyOrigin {
+                leaf_hashes: leaf_hashes.clone(),
+                origin: KeyOrigin {
+                    fingerprint: origin.fingerprint,
+                    path: origin.path.clone(),
+                },
+            });
     }
 }
 
@@ -5300,6 +5417,93 @@ mod tests {
         let multi_updated =
             Psbt::decode_base64_str(&multi_updated_b64).expect("decode multi updated psbt");
         assert_eq!(multi_updated.inputs[1].non_witness_utxo, Some(coinbase1));
+    }
+
+    #[test]
+    fn utxoupdatepsbt_expands_descriptors_and_populates_script_and_derivation_metadata() {
+        let rpc = Rpc::new();
+        let xpub = "xpub68Gmy5EdvgibQVfPdqkBBCHxA5htiqg55crXYuXoQRKfDBFA1WEjWgP6LHhwBZeNK1VTsfTFUHCdrfp1bgwQ9xv5ski8PX9rL2dZXvgGDnw";
+        let sh_wpkh_desc = format!("sh(wpkh([aabbccdd/49'/0'/0']{xpub}/0/*))");
+        let tr_desc = format!("tr([11223344/86'/0'/0']{xpub}/0/*)");
+
+        let sh_expanded = crate::descriptor::Descriptor::parse(
+            &sh_wpkh_desc,
+            crate::chainparams::Network::Regtest,
+            false,
+        )
+        .unwrap()
+        .expand_range(Some((0, 1)))
+        .unwrap();
+        let tr_expanded = crate::descriptor::Descriptor::parse(
+            &tr_desc,
+            crate::chainparams::Network::Regtest,
+            false,
+        )
+        .unwrap()
+        .expand_range(Some((0, 1)))
+        .unwrap();
+
+        let sh_spk = sh_expanded[0].script_pubkey.clone();
+        let tr_spk = tr_expanded[1].script_pubkey.clone();
+        let tr_addr =
+            crate::address::from_script_pubkey(&tr_spk, crate::chainparams::Network::Regtest)
+                .unwrap();
+
+        let funding = spend(
+            &[coin(0)],
+            vec![
+                crate::transaction::TxOut {
+                    value: 4_000_000,
+                    script_pubkey: sh_spk,
+                },
+                output(900_000),
+            ],
+        );
+        rpc.result("sendrawtransaction", &format!(r#"["{}",0]"#, hex(&funding)));
+        let funding_txid = txid(&funding);
+
+        let psbt_b64 = parse_json_str(&rpc.result(
+            "createpsbt",
+            &format!(
+                r#"[
+                    [{{"txid":"{funding_txid}","vout":0}}],
+                    [{{"{tr_addr}":0.03}}]
+                ]"#
+            ),
+        ));
+
+        let updated_b64 = parse_json_str(&rpc.result(
+            "utxoupdatepsbt",
+            &format!(
+                r#"["{psbt_b64}",[{{"desc":"{sh_wpkh_desc}","range":[0,2]}},{{"desc":"{tr_desc}","range":2}}]]"#
+            ),
+        ));
+        let updated = Psbt::decode_base64_str(&updated_b64).expect("updated psbt");
+        assert!(updated.inputs[0].witness_utxo.is_some());
+        assert_eq!(
+            updated.inputs[0].redeem_script,
+            sh_expanded[0].redeem_script
+        );
+        assert_eq!(updated.inputs[0].bip32_derivs.len(), 1);
+        let (_, origin) = updated.inputs[0].bip32_derivs.iter().next().unwrap();
+        assert_eq!(origin.fingerprint, [0xaa, 0xbb, 0xcc, 0xdd]);
+
+        assert_eq!(
+            updated.outputs[0].tap_internal_key,
+            tr_expanded[1].tap_internal_key
+        );
+        assert_eq!(updated.outputs[0].tap_bip32_derivs.len(), 1);
+        let (_, tap_origin) = updated.outputs[0].tap_bip32_derivs.iter().next().unwrap();
+        assert_eq!(tap_origin.origin.fingerprint, [0x11, 0x22, 0x33, 0x44]);
+
+        assert_eq!(
+            rpc.error(
+                "utxoupdatepsbt",
+                &format!(r#"["{psbt_b64}","not-an-array"]"#)
+            )
+            .0,
+            super::super::RPC_TYPE_ERROR
+        );
     }
 
     #[test]

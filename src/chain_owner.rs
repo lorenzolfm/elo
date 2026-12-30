@@ -1538,6 +1538,63 @@ impl ChainHandle {
         Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
     }
 
+    pub(crate) async fn scan_tx_out_set(
+        &self,
+        scripts: std::sync::Arc<std::collections::HashMap<Vec<u8>, String>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress_per_mille: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Result<crate::utxo::TxOutSetScanResult, crate::chain::ReadUtxoError>, ChainCallError>
+    {
+        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        let slot = std::sync::Arc::new(slot);
+        let cancel_guard = StopOnDrop(std::sync::Arc::clone(&stop));
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            if cancel_guard.0.load(std::sync::atomic::Ordering::Relaxed) {
+                let snapshot = self.snapshot();
+                return Ok(Ok(crate::utxo::TxOutSetScanResult {
+                    success: false,
+                    txouts: 0,
+                    height: snapshot.block_count(),
+                    best_block: snapshot.best_block_hash(),
+                    unspents: Vec::new(),
+                    total_amount: 0,
+                }));
+            }
+            let scan = self
+                .call(|reply| ChainCommand::UtxoScan {
+                    stop: std::sync::Arc::clone(&cancel_guard.0),
+                    reply,
+                })
+                .await?;
+            let scan = match scan {
+                Ok(scan) => scan,
+                Err(error) => return Ok(Err(error)),
+            };
+            let version = scan.version();
+            let slot = std::sync::Arc::clone(&slot);
+            let scripts = std::sync::Arc::clone(&scripts);
+            let stop_flag = std::sync::Arc::clone(&cancel_guard.0);
+            let progress = std::sync::Arc::clone(&progress_per_mille);
+            let scanned = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                scan.scan_scripts(&scripts, &stop_flag, &progress)
+            })
+            .await;
+            let error = match scanned {
+                Ok(Ok(result)) => return Ok(Ok(result)),
+                Ok(Err(error)) => error,
+                Err(_) => return Ok(Err(crate::chain::ReadUtxoError::ScanTaskFailed)),
+            };
+            let current = self
+                .call(|reply| ChainCommand::ForestVersion { reply })
+                .await?;
+            if version == current {
+                return Ok(Err(error.into()));
+            }
+        }
+        Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
+    }
+
     pub(crate) async fn chain_states(
         &self,
         clock: u64,
