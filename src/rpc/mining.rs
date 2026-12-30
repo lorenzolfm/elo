@@ -13,16 +13,12 @@ const LONGPOLLID_SEQUENCE_DIGITS_MAX: usize = 20;
 const LONGPOLLID_LENGTH_MIN: usize = LONGPOLLID_HASH_HEX_BYTES + 1;
 const LONGPOLLID_LENGTH_MAX: usize = LONGPOLLID_HASH_HEX_BYTES + LONGPOLLID_SEQUENCE_DIGITS_MAX;
 
-const TAPROOT_HEIGHT_MAINNET: usize = 709_632;
-
 const _: () = assert!(TEMPLATE_RULES_MAX >= 1);
 const _: () = assert!(TEMPLATE_CAPABILITIES_MAX >= 1);
 const _: () = assert!(LONGPOLLID_HASH_HEX_BYTES == 64);
 const _: () = assert!(LONGPOLLID_SEQUENCE_DIGITS_MAX == 20);
 const _: () = assert!(LONGPOLLID_LENGTH_MIN == 65);
 const _: () = assert!(LONGPOLLID_LENGTH_MAX == 84);
-const _: () =
-    assert!(TAPROOT_HEIGHT_MAINNET > crate::chainparams::Network::Mainnet.segwit_height());
 
 const GET_BLOCK_TEMPLATE_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     name: "template_request",
@@ -691,7 +687,7 @@ fn format_block_template(
     if segwit_active {
         rules.push(crate::json::Value::String(String::from("!segwit")));
     }
-    if network != crate::chainparams::Network::Mainnet || height >= TAPROOT_HEIGHT_MAINNET {
+    if height >= network.taproot_height() {
         rules.push(crate::json::Value::String(String::from("taproot")));
     }
 

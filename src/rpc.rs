@@ -13,6 +13,7 @@ pub(crate) mod mempool;
 mod mining;
 mod peer_control;
 mod psbt;
+mod signmessage;
 mod utxo;
 
 pub use auth::{
@@ -166,6 +167,8 @@ enum RpcMethod {
     GetBlockStats,
     GetChainStates,
     GetChainTips,
+    GetChainTxStats,
+    GetDeploymentInfo,
     GetDescriptorActivity,
     GetDifficulty,
     GetIndexInfo,
@@ -231,6 +234,7 @@ enum RpcMethod {
     GetRawTransaction,
     JoinPsbts,
     SendRawTransaction,
+    SignRawTransactionWithKey,
     SubmitPackage,
     TestMempoolAccept,
     UtxoUpdatePsbt,
@@ -238,7 +242,9 @@ enum RpcMethod {
     DeriveAddresses,
     EstimateSmartFee,
     GetDescriptorInfo,
+    SignMessageWithPrivkey,
     ValidateAddress,
+    VerifyMessage,
     GetZmqNotifications,
     Wait(WaitMethod),
 }
@@ -560,6 +566,8 @@ impl RpcMethod {
         RpcMethod::GetBlockStats,
         RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
+        RpcMethod::GetChainTxStats,
+        RpcMethod::GetDeploymentInfo,
         RpcMethod::GetDescriptorActivity,
         RpcMethod::GetDifficulty,
         RpcMethod::GetIndexInfo,
@@ -628,6 +636,7 @@ impl RpcMethod {
         RpcMethod::GetRawTransaction,
         RpcMethod::JoinPsbts,
         RpcMethod::SendRawTransaction,
+        RpcMethod::SignRawTransactionWithKey,
         RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
         RpcMethod::UtxoUpdatePsbt,
@@ -635,7 +644,9 @@ impl RpcMethod {
         RpcMethod::DeriveAddresses,
         RpcMethod::EstimateSmartFee,
         RpcMethod::GetDescriptorInfo,
+        RpcMethod::SignMessageWithPrivkey,
         RpcMethod::ValidateAddress,
+        RpcMethod::VerifyMessage,
         RpcMethod::GetZmqNotifications,
     ];
 
@@ -1235,6 +1246,85 @@ For verbose = true:
     n,                             (numeric) index of a potential error
     ...
   ]
+}",
+            },
+            RpcMethod::VerifyMessage => HelpEntry {
+                category: HelpCategory::Util,
+                name: "verifymessage",
+                synopsis: "verifymessage \"address\" \"signature\" \"message\"",
+                description: "Verify a signed message.",
+                args: &signmessage::VERIFY_MESSAGE_ARGS,
+                result: "true|false    (boolean) If the signature is verified or not.",
+            },
+            RpcMethod::SignMessageWithPrivkey => HelpEntry {
+                category: HelpCategory::Util,
+                name: "signmessagewithprivkey",
+                synopsis: "signmessagewithprivkey \"privkey\" \"message\"",
+                description: "Sign a message with the private key of an address.",
+                args: &signmessage::SIGN_MESSAGE_WITH_PRIVKEY_ARGS,
+                result: "\"str\"    (string) The signature of the message encoded in base 64.",
+            },
+            RpcMethod::SignRawTransactionWithKey => HelpEntry {
+                category: HelpCategory::Rawtransactions,
+                name: "signrawtransactionwithkey",
+                synopsis: "signrawtransactionwithkey \"hexstring\" [\"privatekey\",...] ( [{\"txid\":\"hex\",\"vout\":n,\"scriptPubKey\":\"hex\",\"redeemScript\":\"hex\",\"witnessScript\":\"hex\",\"amount\":amount},...] \"sighashtype\" )",
+                description: "Sign inputs for raw transaction (serialized, hex-encoded).",
+                args: &psbt::SIGN_RAW_TRANSACTION_WITH_KEY_ARGS,
+                result: "\
+{
+  \"hex\": \"hex\",                    (string) The hex-encoded raw transaction with signature(s)
+  \"complete\": true|false,          (boolean) If the transaction has a complete set of signatures
+  \"errors\": [                      (json array, optional) Script verification errors (if there are any)
+    {
+      \"txid\": \"hex\",             (string) The hash of the referenced, previous transaction
+      \"vout\": n,                   (numeric) The index of the output to spent and used as input
+      \"witness\": [                 (json array)
+        \"hex\",                     (string) The hex-encoded witness data
+        ...
+      ],
+      \"scriptSig\": \"hex\",        (string) The hex-encoded signature script
+      \"sequence\": n,               (numeric) Script sequence number
+      \"error\": \"str\"             (string) Verification or signing error related to the input
+    },
+    ...
+  ]
+}",
+            },
+            RpcMethod::GetChainTxStats => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getchaintxstats",
+                synopsis: "getchaintxstats ( nblocks \"blockhash\" )",
+                description: "Compute statistics about the total number and rate of transactions in the chain.",
+                args: &block_details::GET_CHAIN_TX_STATS_ARGS,
+                result: "\
+{
+  \"time\": xxx,                     (numeric) The timestamp for the final block in the window, expressed in UNIX epoch time
+  \"txcount\": n,                    (numeric) The total number of transactions in the chain up to that point
+  \"window_final_block_hash\": \"hex\", (string) The hash of the final block in the window
+  \"window_final_block_height\": n,  (numeric) The height of the final block in the window
+  \"window_block_count\": n,         (numeric) Size of the window in number of blocks
+  \"window_interval\": n,            (numeric, optional) The elapsed time in the window in seconds
+  \"window_tx_count\": n,            (numeric, optional) The number of transactions in the window
+  \"txrate\": n                      (numeric, optional) The average rate of transactions per second in the window
+}",
+            },
+            RpcMethod::GetDeploymentInfo => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getdeploymentinfo",
+                synopsis: "getdeploymentinfo ( \"blockhash\" )",
+                description: "Returns an object containing various state info regarding deployments of consensus changes.",
+                args: &block_details::GET_DEPLOYMENT_INFO_ARGS,
+                result: "\
+{
+  \"hash\": \"hex\",                 (string) Requested block hash (or tip)
+  \"height\": n,                     (numeric) Requested block height (or tip)
+  \"script_flags\": [                (json array) Script verification flags active for the block
+    \"str\",
+    ...
+  ],
+  \"deployments\": {                 (json object) Consensus deployment status keyed by deployment name
+    ...
+  }
 }",
             },
             RpcMethod::GetRawTransaction => HelpEntry {
@@ -3106,6 +3196,8 @@ impl Server {
                 require_no_params(params)?;
                 self.get_chain_tips()
             }
+            RpcMethod::GetChainTxStats => self.get_chain_tx_stats(params).await?,
+            RpcMethod::GetDeploymentInfo => self.get_deployment_info(params).await?,
             RpcMethod::GetDescriptorActivity => self.get_descriptor_activity(params).await?,
             RpcMethod::GetDifficulty => {
                 require_no_params(params)?;
@@ -3137,6 +3229,9 @@ impl Server {
             RpcMethod::GetTxSpendingPrevout => self.get_tx_spending_prevout(params).await?,
             RpcMethod::VerifyTxOutProof => self.verify_tx_out_proof(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
+            RpcMethod::SignRawTransactionWithKey => {
+                self.sign_raw_transaction_with_key(params).await?
+            }
             RpcMethod::SubmitPackage => self.submit_package(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
@@ -3212,7 +3307,9 @@ impl Server {
             RpcMethod::CreateMultiSig => self.create_multisig(params).await?,
             RpcMethod::DeriveAddresses => self.derive_addresses(params).await?,
             RpcMethod::GetDescriptorInfo => self.get_descriptor_info(params).await?,
+            RpcMethod::SignMessageWithPrivkey => self.sign_message_with_privkey(params)?,
             RpcMethod::ValidateAddress => self.validate_address(params)?,
+            RpcMethod::VerifyMessage => self.verify_message(params)?,
             RpcMethod::Uptime => {
                 require_no_params(params)?;
                 self.uptime()

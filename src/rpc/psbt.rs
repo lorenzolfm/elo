@@ -135,6 +135,39 @@ const COMBINE_RAW_TRANSACTION_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     description: "A json array of hex strings of partially signed raw transactions",
 }];
 
+pub(super) const SIGN_RAW_TRANSACTION_WITH_KEY_ARGS: [super::HelpArg; 4] = [
+    super::HelpArg {
+        name: "hexstring",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The transaction hex string",
+    },
+    super::HelpArg {
+        name: "privkeys",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: super::Requirement::Required,
+        description: "The base58-encoded private keys for signing",
+    },
+    super::HelpArg {
+        name: "prevtxs",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: super::Requirement::Optional { default: "null" },
+        description: "The previous dependent transaction outputs",
+    },
+    super::HelpArg {
+        name: "sighashtype",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "\"DEFAULT\"",
+        },
+        description: "The signature hash type. Must be one of: \"DEFAULT\", \"ALL\", \"NONE\", \"SINGLE\", \"ALL|ANYONECANPAY\", \"NONE|ANYONECANPAY\", \"SINGLE|ANYONECANPAY\"",
+    },
+];
+
 const CREATE_PSBT_ARGS: [super::HelpArg; 5] = CREATE_RAW_TRANSACTION_ARGS;
 
 const CONVERT_TO_PSBT_ARGS: [super::HelpArg; 3] = [
@@ -3873,6 +3906,82 @@ impl super::Server {
         .await?
     }
 
+    pub(super) async fn sign_raw_transaction_with_key(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [hex_val, privkeys_val, prevtxs_val, sighash_val] =
+            super::take_params(params, &SIGN_RAW_TRANSACTION_WITH_KEY_ARGS)?;
+        let network = self.chain.network();
+        let hex = super::require_str_param(hex_val.as_ref(), "hexstring")?.to_owned();
+        if hex.len() > super::BODY_LENGTH_MAX {
+            return Err(deserialization_error("TX decode failed: hex too large"));
+        }
+        let raw =
+            super::hex_bytes(&hex).ok_or_else(|| deserialization_error("TX decode failed"))?;
+        let hashed = super::decode_transaction_with_mode(&raw, None)
+            .ok_or_else(|| deserialization_error("TX decode failed"))?;
+        let tx = hashed.transaction().clone();
+        let privkeys = parse_privkeys_param(privkeys_val.as_ref(), network)?;
+        let sighash = parse_sighash_type(sighash_val.as_ref())?;
+        let prevtx_entries = parse_prevtxs_param(prevtxs_val.as_ref())?;
+
+        let mut prevouts: std::collections::HashMap<crate::transaction::OutPoint, PrevoutInfo> =
+            std::collections::HashMap::new();
+        for input in tx.inputs() {
+            let outpoint = input.previous_output;
+            if prevouts.contains_key(&outpoint) {
+                continue;
+            }
+            if let Some(non_null) = crate::transaction::NonNullOutPoint::new(outpoint)
+                && let Some(coin) = self
+                    .chain
+                    .unspent_output(non_null, crate::mempool_desk::CoinView::ChainAndMempool)
+                    .await
+                    .map_err(super::chain_unavailable)?
+                    .map_err(super::utxo::read_error)?
+            {
+                prevouts.insert(
+                    outpoint,
+                    PrevoutInfo {
+                        amount: Some(coin.value),
+                        script_pubkey: coin.script_pubkey,
+                        redeem_script: None,
+                        witness_script: None,
+                    },
+                );
+            }
+        }
+
+        for (outpoint, entry) in prevtx_entries {
+            if let Some(existing) = prevouts.get_mut(&outpoint) {
+                if existing.script_pubkey != entry.script_pubkey {
+                    return Err(deserialization_error(
+                        "Previous output scriptPubKey mismatch",
+                    ));
+                }
+                if let (Some(a), Some(b)) = (existing.amount, entry.amount)
+                    && a != b
+                {
+                    return Err(deserialization_error("Previous output amount mismatch"));
+                }
+                if existing.amount.is_none() {
+                    existing.amount = entry.amount;
+                }
+                if entry.redeem_script.is_some() {
+                    existing.redeem_script = entry.redeem_script;
+                }
+                if entry.witness_script.is_some() {
+                    existing.witness_script = entry.witness_script;
+                }
+            } else {
+                prevouts.insert(outpoint, entry);
+            }
+        }
+
+        super::run_blocking(move || sign_raw_tx_blocking(tx, &privkeys, &prevouts, sighash)).await?
+    }
+
     pub(super) async fn create_psbt(
         &self,
         params: super::Params,
@@ -4572,6 +4681,808 @@ fn apply_descriptor_to_output(
     for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
         merge_tap_bip32_deriv(&mut psbt_out.tap_bip32_derivs, *xonly, leaf_hashes, origin);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigningHashType {
+    Default,
+    All,
+    None,
+    Single,
+    AllAnyoneCanPay,
+    NoneAnyoneCanPay,
+    SingleAnyoneCanPay,
+}
+
+impl SigningHashType {
+    fn ecdsa_byte(self) -> u8 {
+        match self {
+            SigningHashType::Default | SigningHashType::All => 0x01,
+            SigningHashType::None => 0x02,
+            SigningHashType::Single => 0x03,
+            SigningHashType::AllAnyoneCanPay => 0x81,
+            SigningHashType::NoneAnyoneCanPay => 0x82,
+            SigningHashType::SingleAnyoneCanPay => 0x83,
+        }
+    }
+
+    fn schnorr_byte(self) -> u8 {
+        match self {
+            SigningHashType::Default => 0x00,
+            SigningHashType::All => 0x01,
+            SigningHashType::None => 0x02,
+            SigningHashType::Single => 0x03,
+            SigningHashType::AllAnyoneCanPay => 0x81,
+            SigningHashType::NoneAnyoneCanPay => 0x82,
+            SigningHashType::SingleAnyoneCanPay => 0x83,
+        }
+    }
+
+    fn anyone_can_pay(self) -> bool {
+        matches!(
+            self,
+            SigningHashType::AllAnyoneCanPay
+                | SigningHashType::NoneAnyoneCanPay
+                | SigningHashType::SingleAnyoneCanPay
+        )
+    }
+}
+
+fn parse_sighash_type(
+    value: Option<&crate::json::Value>,
+) -> Result<SigningHashType, super::RpcError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(SigningHashType::Default);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not a string as expected",
+        ));
+    };
+    match text {
+        "DEFAULT" => Ok(SigningHashType::Default),
+        "ALL" => Ok(SigningHashType::All),
+        "NONE" => Ok(SigningHashType::None),
+        "SINGLE" => Ok(SigningHashType::Single),
+        "ALL|ANYONECANPAY" => Ok(SigningHashType::AllAnyoneCanPay),
+        "NONE|ANYONECANPAY" => Ok(SigningHashType::NoneAnyoneCanPay),
+        "SINGLE|ANYONECANPAY" => Ok(SigningHashType::SingleAnyoneCanPay),
+        other => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("'{other}' is not a valid sighash parameter."),
+        )),
+    }
+}
+
+fn parse_privkeys_param(
+    value: Option<&crate::json::Value>,
+    network: crate::chainparams::Network,
+) -> Result<Vec<super::signmessage::DecodedWifKey>, super::RpcError> {
+    let Some(crate::json::Value::Array(items)) = value else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value for privkeys is not an array",
+        ));
+    };
+    if items.len() > PSBT_ARRAY_ITEMS_MAX {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "privkeys array exceeds maximum length",
+        ));
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(wif) = item.as_str() else {
+            return Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value in privkeys is not a string",
+            ));
+        };
+        keys.push(super::signmessage::decode_wif(wif, network)?);
+    }
+    Ok(keys)
+}
+
+#[derive(Clone, Debug)]
+struct PrevoutInfo {
+    amount: Option<crate::transaction::Amount>,
+    script_pubkey: Vec<u8>,
+    redeem_script: Option<Vec<u8>>,
+    witness_script: Option<Vec<u8>>,
+}
+
+fn parse_prevtxs_param(
+    value: Option<&crate::json::Value>,
+) -> Result<Vec<(crate::transaction::OutPoint, PrevoutInfo)>, super::RpcError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let crate::json::Value::Array(items) = value else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value for prevtxs is not an array",
+        ));
+    };
+    if items.len() > PSBT_ARRAY_ITEMS_MAX {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "prevtxs array exceeds maximum length",
+        ));
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let crate::json::Value::Object(fields) = item else {
+            return Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "expected object with {\"txid\",\"vout\",\"scriptPubKey\"}",
+            ));
+        };
+        let mut txid_val: Option<&str> = None;
+        let mut vout_val: Option<u32> = None;
+        let mut script_pubkey_val: Option<Vec<u8>> = None;
+        let mut redeem_script_val: Option<Vec<u8>> = None;
+        let mut witness_script_val: Option<Vec<u8>> = None;
+        let mut amount_val: Option<crate::transaction::Amount> = None;
+
+        for (key, val) in fields {
+            match key.as_str() {
+                "txid" => {
+                    txid_val = Some(val.as_str().ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not a string as expected",
+                        )
+                    })?);
+                }
+                "vout" => {
+                    let raw = val.as_i64().ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not an integer as expected",
+                        )
+                    })?;
+                    vout_val = Some(u32::try_from(raw).map_err(|_| {
+                        super::RpcError::new(
+                            super::RPC_INVALID_PARAMETER,
+                            "vout cannot be negative",
+                        )
+                    })?);
+                }
+                "scriptPubKey" => {
+                    let text = val.as_str().ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not a string as expected",
+                        )
+                    })?;
+                    script_pubkey_val = Some(super::hex_bytes(text).ok_or_else(|| {
+                        deserialization_error("scriptPubKey must be hexadecimal")
+                    })?);
+                }
+                "redeemScript" if !val.is_null() => {
+                    let text = val.as_str().ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not a string as expected",
+                        )
+                    })?;
+                    redeem_script_val = Some(super::hex_bytes(text).ok_or_else(|| {
+                        deserialization_error("redeemScript must be hexadecimal")
+                    })?);
+                }
+                "witnessScript" if !val.is_null() => {
+                    let text = val.as_str().ok_or_else(|| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not a string as expected",
+                        )
+                    })?;
+                    witness_script_val = Some(super::hex_bytes(text).ok_or_else(|| {
+                        deserialization_error("witnessScript must be hexadecimal")
+                    })?);
+                }
+                "amount" if !val.is_null() => {
+                    amount_val = Some(parse_btc_amount(val)?);
+                }
+                _ => {}
+            }
+        }
+
+        let txid_str = txid_val.ok_or_else(|| {
+            super::RpcError::new(super::RPC_TYPE_ERROR, "Missing txid in prevtxs")
+        })?;
+        let txid = super::parse_display_hash(txid_str).map_err(|_| {
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "txid must be hexadecimal string",
+            )
+        })?;
+        let vout = vout_val.ok_or_else(|| {
+            super::RpcError::new(super::RPC_TYPE_ERROR, "Missing vout in prevtxs")
+        })?;
+        let script_pubkey = script_pubkey_val.ok_or_else(|| {
+            super::RpcError::new(super::RPC_TYPE_ERROR, "Missing scriptPubKey in prevtxs")
+        })?;
+        entries.push((
+            crate::transaction::OutPoint { txid, vout },
+            PrevoutInfo {
+                amount: amount_val,
+                script_pubkey,
+                redeem_script: redeem_script_val,
+                witness_script: witness_script_val,
+            },
+        ));
+    }
+    Ok(entries)
+}
+
+struct SigningKeyStore {
+    by_pubkey: std::collections::HashMap<Vec<u8>, (secp256k1::SecretKey, bool)>,
+    by_hash160: std::collections::HashMap<[u8; 20], (secp256k1::SecretKey, Vec<u8>, bool)>,
+    by_taproot_output_key: std::collections::HashMap<[u8; 32], secp256k1::Keypair>,
+    p2sh_p2wpkh_by_hash160: std::collections::HashMap<[u8; 20], Vec<u8>>,
+}
+
+impl SigningKeyStore {
+    fn from_keys(keys: &[super::signmessage::DecodedWifKey]) -> Self {
+        let mut by_pubkey = std::collections::HashMap::with_capacity(keys.len());
+        let mut by_hash160 = std::collections::HashMap::with_capacity(keys.len());
+        let mut by_taproot_output_key = std::collections::HashMap::with_capacity(keys.len());
+        let mut p2sh_p2wpkh_by_hash160 = std::collections::HashMap::with_capacity(keys.len());
+
+        for key in keys {
+            let pubkey = secp256k1::PublicKey::from_secret_key(&key.secret_key);
+            let serialized = if key.compressed {
+                pubkey.serialize().to_vec()
+            } else {
+                pubkey.serialize_uncompressed().to_vec()
+            };
+            let pkh = bitcoin_hashes::hash160::Hash::hash(&serialized).to_byte_array();
+            by_pubkey.insert(serialized.clone(), (key.secret_key, key.compressed));
+            by_hash160.insert(pkh, (key.secret_key, serialized, key.compressed));
+
+            if key.compressed {
+                let mut witness_prog = Vec::with_capacity(P2WPKH_SCRIPT_SIZE);
+                witness_prog.push(crate::script::OP_0);
+                witness_prog.push(20);
+                witness_prog.extend_from_slice(&pkh);
+                let sh = bitcoin_hashes::hash160::Hash::hash(&witness_prog).to_byte_array();
+                p2sh_p2wpkh_by_hash160.insert(sh, witness_prog);
+
+                let keypair = secp256k1::Keypair::from_secret_key(&key.secret_key);
+                let (xonly, _) = keypair.x_only_public_key();
+                let tweak_bytes = crate::script::taproot_key_path_tweak(xonly.to_byte_array());
+                if let Ok(tweak) = secp256k1::Scalar::from_be_bytes(tweak_bytes)
+                    && let Ok(tweaked) = keypair.add_xonly_tweak(&tweak)
+                {
+                    let (output_key, _) = tweaked.x_only_public_key();
+                    by_taproot_output_key.insert(output_key.to_byte_array(), tweaked);
+                }
+            }
+        }
+
+        Self {
+            by_pubkey,
+            by_hash160,
+            by_taproot_output_key,
+            p2sh_p2wpkh_by_hash160,
+        }
+    }
+}
+
+enum InnerScriptKind {
+    P2pk(Vec<u8>),
+    P2pkh([u8; 20]),
+    Multisig {
+        required: usize,
+        pubkeys: Vec<Vec<u8>>,
+    },
+    Unknown,
+}
+
+fn classify_inner_script(script: &[u8]) -> InnerScriptKind {
+    if script.len() == 25
+        && script[0] == crate::script::OP_DUP
+        && script[1] == crate::script::OP_HASH160
+        && script[2] == 20
+        && script[23] == crate::script::OP_EQUALVERIFY
+        && script[24] == crate::script::OP_CHECKSIG
+        && let Ok(hash) = <[u8; 20]>::try_from(&script[3..23])
+    {
+        return InnerScriptKind::P2pkh(hash);
+    }
+
+    let mut rest = script;
+    let mut ops: Vec<(u8, &[u8])> = Vec::new();
+    while !rest.is_empty() {
+        let Some(op) = crate::script::next_op(&mut rest) else {
+            return InnerScriptKind::Unknown;
+        };
+        ops.push(op);
+    }
+
+    if ops.len() == 2
+        && ops[1].0 == crate::script::OP_CHECKSIG
+        && (ops[0].1.len() == 33 || ops[0].1.len() == 65)
+    {
+        return InnerScriptKind::P2pk(ops[0].1.to_vec());
+    }
+
+    if ops.len() >= 4
+        && ops
+            .last()
+            .is_some_and(|op| op.0 == crate::script::OP_CHECKMULTISIG)
+        && let Some(m) = decode_small_int_op(ops[0].0)
+        && let Some(n) = decode_small_int_op(ops[ops.len() - 2].0)
+        && m >= 1
+        && n >= m
+        && n <= crate::script::MULTISIG_PUBKEYS_COUNT_MAX
+        && ops.len() == n + 3
+    {
+        let mut pubkeys = Vec::with_capacity(n);
+        for &(_, data) in &ops[1..=n] {
+            if data.len() != 33 && data.len() != 65 {
+                return InnerScriptKind::Unknown;
+            }
+            pubkeys.push(data.to_vec());
+        }
+        return InnerScriptKind::Multisig {
+            required: m,
+            pubkeys,
+        };
+    }
+
+    InnerScriptKind::Unknown
+}
+
+fn decode_small_int_op(opcode: u8) -> Option<usize> {
+    if (crate::script::OP_1..=crate::script::OP_16).contains(&opcode) {
+        Some(usize::from(opcode - crate::script::OP_1_OFFSET))
+    } else {
+        None
+    }
+}
+
+fn extract_p2sh_hash(script: &[u8]) -> Option<[u8; 20]> {
+    if script.len() == 23
+        && script[0] == crate::script::OP_HASH160
+        && script[1] == 20
+        && script[22] == crate::script::OP_EQUAL
+    {
+        <[u8; 20]>::try_from(&script[2..22]).ok()
+    } else {
+        None
+    }
+}
+
+fn build_p2pkh_script(hash: [u8; 20]) -> [u8; 25] {
+    let mut script = [0_u8; 25];
+    script[0] = crate::script::OP_DUP;
+    script[1] = crate::script::OP_HASH160;
+    script[2] = 20;
+    script[3..23].copy_from_slice(&hash);
+    script[23] = crate::script::OP_EQUALVERIFY;
+    script[24] = crate::script::OP_CHECKSIG;
+    script
+}
+
+fn sign_ecdsa_der(
+    secret_key: &secp256k1::SecretKey,
+    sighash: [u8; 32],
+    hash_type_byte: u8,
+) -> Vec<u8> {
+    let msg = secp256k1::Message::from_digest(sighash);
+    let sig = secret_key.sign_ecdsa(msg);
+    let mut der = sig.serialize_der().to_vec();
+    der.push(hash_type_byte);
+    der
+}
+
+fn sign_legacy_inner(
+    keys: &SigningKeyStore,
+    spending: crate::transaction::SpendingInput<'_>,
+    script_code: &[u8],
+    sighash: SigningHashType,
+) -> Option<Vec<u8>> {
+    let bounded = crate::script::bounded_script::BoundedScript::new(script_code).ok()?;
+    let hash_type_byte = sighash.ecdsa_byte();
+    let digest = crate::script::legacy_signature_hash(spending, bounded, u32::from(hash_type_byte));
+    match classify_inner_script(script_code) {
+        InnerScriptKind::P2pk(pubkey) => {
+            let (sk, _) = keys.by_pubkey.get(&pubkey)?;
+            let sig = sign_ecdsa_der(sk, digest, hash_type_byte);
+            let mut script_sig = Vec::new();
+            push_script_data(&mut script_sig, &sig);
+            Some(script_sig)
+        }
+        InnerScriptKind::P2pkh(pkh) => {
+            let (sk, pubkey, _) = keys.by_hash160.get(&pkh)?;
+            let sig = sign_ecdsa_der(sk, digest, hash_type_byte);
+            let mut script_sig = Vec::new();
+            push_script_data(&mut script_sig, &sig);
+            push_script_data(&mut script_sig, pubkey);
+            Some(script_sig)
+        }
+        InnerScriptKind::Multisig { required, pubkeys } => {
+            let mut sigs = Vec::new();
+            for pk in &pubkeys {
+                if sigs.len() == required {
+                    break;
+                }
+                if let Some((sk, _)) = keys.by_pubkey.get(pk) {
+                    sigs.push(sign_ecdsa_der(sk, digest, hash_type_byte));
+                }
+            }
+            if sigs.is_empty() {
+                return None;
+            }
+            let mut script_sig = vec![crate::script::OP_0];
+            for sig in &sigs {
+                push_script_data(&mut script_sig, sig);
+            }
+            Some(script_sig)
+        }
+        InnerScriptKind::Unknown => None,
+    }
+}
+
+fn sign_witness_v0_inner(
+    keys: &SigningKeyStore,
+    spending: crate::transaction::SpendingInput<'_>,
+    witness_script: &[u8],
+    sighash: SigningHashType,
+) -> Option<Vec<Vec<u8>>> {
+    let bounded = crate::script::bounded_script::BoundedScript::new(witness_script).ok()?;
+    let hash_type_byte = sighash.ecdsa_byte();
+    let digest =
+        crate::script::witness_v0_signature_hash(spending, bounded, u32::from(hash_type_byte));
+    match classify_inner_script(witness_script) {
+        InnerScriptKind::P2pk(pubkey) => {
+            let (sk, compressed) = keys.by_pubkey.get(&pubkey)?;
+            if !*compressed {
+                return None;
+            }
+            let sig = sign_ecdsa_der(sk, digest, hash_type_byte);
+            Some(vec![sig, witness_script.to_vec()])
+        }
+        InnerScriptKind::P2pkh(pkh) => {
+            let (sk, pubkey, compressed) = keys.by_hash160.get(&pkh)?;
+            if !*compressed {
+                return None;
+            }
+            let sig = sign_ecdsa_der(sk, digest, hash_type_byte);
+            Some(vec![sig, pubkey.clone(), witness_script.to_vec()])
+        }
+        InnerScriptKind::Multisig { required, pubkeys } => {
+            let mut sigs = Vec::new();
+            for pk in &pubkeys {
+                if sigs.len() == required {
+                    break;
+                }
+                if let Some((sk, compressed)) = keys.by_pubkey.get(pk)
+                    && *compressed
+                {
+                    sigs.push(sign_ecdsa_der(sk, digest, hash_type_byte));
+                }
+            }
+            if sigs.is_empty() {
+                return None;
+            }
+            let mut stack = Vec::with_capacity(sigs.len() + 2);
+            stack.push(Vec::new());
+            stack.extend(sigs);
+            stack.push(witness_script.to_vec());
+            Some(stack)
+        }
+        InnerScriptKind::Unknown => None,
+    }
+}
+
+fn make_spendable_output(
+    info: Option<&PrevoutInfo>,
+) -> Option<crate::transaction::SpendableOutput> {
+    let info = info?;
+    let amount = info.amount.unwrap_or(crate::transaction::Amount::ZERO);
+    let script = crate::transaction::SpendableScript::new(info.script_pubkey.clone()).ok()?;
+    Some(crate::transaction::SpendableOutput::new(amount, script))
+}
+
+fn dummy_spendable_output() -> crate::transaction::SpendableOutput {
+    let script =
+        crate::transaction::SpendableScript::new(Vec::new()).expect("empty script is spendable");
+    crate::transaction::SpendableOutput::new(crate::transaction::Amount::ZERO, script)
+}
+
+fn sign_raw_tx_blocking(
+    tx: crate::transaction::Transaction,
+    privkeys: &[super::signmessage::DecodedWifKey],
+    prevouts: &std::collections::HashMap<crate::transaction::OutPoint, PrevoutInfo>,
+    sighash: SigningHashType,
+) -> Result<crate::json::Value, super::RpcError> {
+    let keys = SigningKeyStore::from_keys(privkeys);
+
+    let mut inputs = tx.inputs().to_vec();
+    let outputs = tx.outputs().to_vec();
+    let version = tx.version();
+    let lock_time = tx.lock_time().to_u32();
+
+    let input_prevouts: Vec<Option<&PrevoutInfo>> = inputs
+        .iter()
+        .map(|input| prevouts.get(&input.previous_output))
+        .collect();
+    let all_prevouts_complete = input_prevouts
+        .iter()
+        .all(|entry| entry.is_some_and(|info| info.amount.is_some()));
+
+    let mut seen = std::collections::HashSet::new();
+    let initial_checked = crate::transaction::HashedTransaction::new(tx.clone())
+        .into_checked_regular(&mut seen)
+        .ok();
+
+    if let Some(checked) = initial_checked {
+        let spendable_list: Vec<crate::transaction::SpendableOutput> = input_prevouts
+            .iter()
+            .map(|info| make_spendable_output(*info).unwrap_or_else(dummy_spendable_output))
+            .collect();
+        let mut cursor = 0_usize;
+        if let Some(resolved) = checked.resolve_inputs(|_| {
+            let item = &spendable_list[cursor];
+            cursor += 1;
+            Some(item)
+        }) {
+            let precomputed = resolved.precompute(|o| o);
+            for (index, prevout_opt) in input_prevouts.iter().enumerate() {
+                let Some(prevout) = prevout_opt else {
+                    continue;
+                };
+                let spending = precomputed.spending_input_at(index);
+                if prevout.amount.is_some()
+                    && crate::script::verify_script(spending, crate::script::ScriptFlags::STANDARD)
+                        .is_ok()
+                {
+                    continue;
+                }
+
+                if let Some(program) = crate::script::witness_program(&prevout.script_pubkey) {
+                    match program {
+                        crate::script::WitnessProgram::Taproot(output_key) => {
+                            if (all_prevouts_complete || sighash.anyone_can_pay())
+                                && prevout.amount.is_some()
+                                && let Some(keypair) = keys.by_taproot_output_key.get(&output_key)
+                                && let Some(schnorr_ht) = crate::script::SchnorrHashType::from_byte(
+                                    sighash.schnorr_byte(),
+                                )
+                                && let Some(digest) = crate::script::schnorr_signature_hash(
+                                    spending,
+                                    schnorr_ht,
+                                    crate::script::SchnorrSpend::KeyPath,
+                                    None,
+                                )
+                            {
+                                let sig = keypair.sign_schnorr_no_aux_rand(&digest);
+                                let mut sig_bytes = sig.to_byte_array().to_vec();
+                                if sighash != SigningHashType::Default {
+                                    sig_bytes.push(sighash.schnorr_byte());
+                                }
+                                inputs[index].script_sig.clear();
+                                inputs[index].witness = build_witness(&[sig_bytes]);
+                            }
+                        }
+                        crate::script::WitnessProgram::KeyHash(pkh) => {
+                            if prevout.amount.is_some()
+                                && let Some((sk, pubkey, compressed)) = keys.by_hash160.get(&pkh)
+                                && *compressed
+                            {
+                                let script_code = build_p2pkh_script(pkh);
+                                if let Ok(bounded) =
+                                    crate::script::bounded_script::BoundedScript::new(&script_code)
+                                {
+                                    let ht = sighash.ecdsa_byte();
+                                    let digest = crate::script::witness_v0_signature_hash(
+                                        spending,
+                                        bounded,
+                                        u32::from(ht),
+                                    );
+                                    let sig = sign_ecdsa_der(sk, digest, ht);
+                                    inputs[index].script_sig.clear();
+                                    inputs[index].witness = build_witness(&[sig, pubkey.clone()]);
+                                }
+                            }
+                        }
+                        crate::script::WitnessProgram::ScriptHash(wsh) => {
+                            if prevout.amount.is_some()
+                                && let Some(witness_script) = &prevout.witness_script
+                                && bitcoin_hashes::sha256::Hash::hash(witness_script)
+                                    .to_byte_array()
+                                    == wsh
+                                && let Some(stack) =
+                                    sign_witness_v0_inner(&keys, spending, witness_script, sighash)
+                            {
+                                inputs[index].script_sig.clear();
+                                inputs[index].witness = build_witness(&stack);
+                            }
+                        }
+                        crate::script::WitnessProgram::Upgradable
+                        | crate::script::WitnessProgram::WrongLength => {}
+                    }
+                } else if let Some(sh) = extract_p2sh_hash(&prevout.script_pubkey) {
+                    let redeem_opt = match &prevout.redeem_script {
+                        Some(rs) => (bitcoin_hashes::hash160::Hash::hash(rs).to_byte_array() == sh)
+                            .then_some(rs.as_slice()),
+                        None => keys.p2sh_p2wpkh_by_hash160.get(&sh).map(Vec::as_slice),
+                    };
+                    if let Some(redeem_script) = redeem_opt {
+                        if let Some(program) = crate::script::witness_program(redeem_script) {
+                            match program {
+                                crate::script::WitnessProgram::KeyHash(pkh) => {
+                                    if prevout.amount.is_some()
+                                        && let Some((sk, pubkey, compressed)) =
+                                            keys.by_hash160.get(&pkh)
+                                        && *compressed
+                                    {
+                                        let script_code = build_p2pkh_script(pkh);
+                                        if let Ok(bounded) =
+                                            crate::script::bounded_script::BoundedScript::new(
+                                                &script_code,
+                                            )
+                                        {
+                                            let ht = sighash.ecdsa_byte();
+                                            let digest = crate::script::witness_v0_signature_hash(
+                                                spending,
+                                                bounded,
+                                                u32::from(ht),
+                                            );
+                                            let sig = sign_ecdsa_der(sk, digest, ht);
+                                            let mut script_sig = Vec::new();
+                                            push_script_data(&mut script_sig, redeem_script);
+                                            inputs[index].script_sig = script_sig;
+                                            inputs[index].witness =
+                                                build_witness(&[sig, pubkey.clone()]);
+                                        }
+                                    }
+                                }
+                                crate::script::WitnessProgram::ScriptHash(wsh) => {
+                                    if prevout.amount.is_some()
+                                        && let Some(witness_script) = &prevout.witness_script
+                                        && bitcoin_hashes::sha256::Hash::hash(witness_script)
+                                            .to_byte_array()
+                                            == wsh
+                                        && let Some(stack) = sign_witness_v0_inner(
+                                            &keys,
+                                            spending,
+                                            witness_script,
+                                            sighash,
+                                        )
+                                    {
+                                        let mut script_sig = Vec::new();
+                                        push_script_data(&mut script_sig, redeem_script);
+                                        inputs[index].script_sig = script_sig;
+                                        inputs[index].witness = build_witness(&stack);
+                                    }
+                                }
+                                crate::script::WitnessProgram::Taproot(_)
+                                | crate::script::WitnessProgram::Upgradable
+                                | crate::script::WitnessProgram::WrongLength => {}
+                            }
+                        } else if let Some(mut script_sig) =
+                            sign_legacy_inner(&keys, spending, redeem_script, sighash)
+                        {
+                            push_script_data(&mut script_sig, redeem_script);
+                            inputs[index].script_sig = script_sig;
+                            inputs[index].witness = crate::transaction::Witness::default();
+                        }
+                    }
+                } else if let Some(script_sig) =
+                    sign_legacy_inner(&keys, spending, &prevout.script_pubkey, sighash)
+                {
+                    inputs[index].script_sig = script_sig;
+                    inputs[index].witness = crate::transaction::Witness::default();
+                }
+            }
+        }
+    }
+
+    let signed_tx = build_transaction(version, inputs, outputs, lock_time)?;
+    let mut errors = Vec::new();
+
+    let mut verify_seen = std::collections::HashSet::new();
+    let verified_checked = crate::transaction::HashedTransaction::new(signed_tx.clone())
+        .into_checked_regular(&mut verify_seen)
+        .ok();
+    let spendable_list: Vec<crate::transaction::SpendableOutput> = input_prevouts
+        .iter()
+        .map(|info| make_spendable_output(*info).unwrap_or_else(dummy_spendable_output))
+        .collect();
+
+    if let Some(checked) = verified_checked {
+        let mut cursor = 0_usize;
+        if let Some(resolved) = checked.resolve_inputs(|_| {
+            let item = &spendable_list[cursor];
+            cursor += 1;
+            Some(item)
+        }) {
+            let precomputed = resolved.precompute(|o| o);
+            for (index, input) in signed_tx.inputs().iter().enumerate() {
+                let error_message = match input_prevouts[index] {
+                    None => Some(String::from("Input not found or already spent")),
+                    Some(info) => {
+                        let needs_amount = crate::script::witness_program(&info.script_pubkey)
+                            .is_some()
+                            || info
+                                .redeem_script
+                                .as_deref()
+                                .is_some_and(|rs| crate::script::witness_program(rs).is_some());
+                        if needs_amount && info.amount.is_none() {
+                            Some(String::from("Missing amount"))
+                        } else if make_spendable_output(Some(info)).is_none() {
+                            Some(String::from(
+                                "Unable to sign input, invalid stack size (possibly missing key)",
+                            ))
+                        } else {
+                            let spending = precomputed.spending_input_at(index);
+                            match crate::script::verify_script(
+                                spending,
+                                crate::script::ScriptFlags::STANDARD,
+                            ) {
+                                Ok(()) => None,
+                                Err(err) => Some(err.to_string()),
+                            }
+                        }
+                    }
+                };
+                if let Some(message) = error_message {
+                    let witness_items: Vec<crate::json::Value> = input
+                        .witness
+                        .items()
+                        .map(|item| crate::json::Value::String(hex_lower(item)))
+                        .collect();
+                    let mut entry = vec![
+                        (
+                            String::from("txid"),
+                            crate::json::Value::String(
+                                crate::chain::hash_display(input.previous_output.txid).to_string(),
+                            ),
+                        ),
+                        (
+                            String::from("vout"),
+                            crate::json::Value::unsigned(u64::from(input.previous_output.vout)),
+                        ),
+                        (
+                            String::from("witness"),
+                            crate::json::Value::Array(witness_items),
+                        ),
+                        (
+                            String::from("scriptSig"),
+                            crate::json::Value::String(hex_lower(&input.script_sig)),
+                        ),
+                        (
+                            String::from("sequence"),
+                            crate::json::Value::unsigned(u64::from(input.sequence)),
+                        ),
+                        (String::from("error"), crate::json::Value::String(message)),
+                    ];
+                    entry.shrink_to_fit();
+                    errors.push(crate::json::Value::Object(entry));
+                }
+            }
+        }
+    }
+
+    let mut raw = Vec::new();
+    signed_tx.encode(&mut raw);
+    let complete = errors.is_empty();
+    let mut fields = vec![
+        (
+            String::from("hex"),
+            crate::json::Value::String(hex_lower(&raw)),
+        ),
+        (String::from("complete"), crate::json::Value::Bool(complete)),
+    ];
+    if !errors.is_empty() {
+        fields.push((String::from("errors"), crate::json::Value::Array(errors)));
+    }
+    Ok(crate::json::Value::Object(fields))
 }
 
 #[cfg(test)]
@@ -7313,5 +8224,119 @@ mod tests {
         assert!(unknown_analysis.contains(r#""next":"signer""#));
         assert!(unknown_analysis.contains("unsupported leaf version"));
         assert!(!unknown_analysis.contains(r#""estimated_vsize""#));
+    }
+
+    #[test]
+    fn signrawtransactionwithkey_signs_legacy_segwit_p2sh_and_taproot() {
+        const WIF_1: &str = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+
+        let rpc = Rpc::new();
+        let key1 =
+            super::super::signmessage::decode_wif(WIF_1, crate::chainparams::Network::Regtest)
+                .unwrap();
+        let pk1 = secp256k1::PublicKey::from_secret_key(&key1.secret_key).serialize();
+        let pkh1 = bitcoin_hashes::hash160::Hash::hash(&pk1).to_byte_array();
+
+        let p2pkh_spk = build_p2pkh_script(pkh1).to_vec();
+        let mut p2wpkh_spk = vec![crate::script::OP_0, 20];
+        p2wpkh_spk.extend_from_slice(&pkh1);
+        let p2sh_p2wpkh_hash = bitcoin_hashes::hash160::Hash::hash(&p2wpkh_spk).to_byte_array();
+        let p2sh_p2wpkh_spk = crate::script::p2sh_script(p2sh_p2wpkh_hash);
+
+        let mut p2sh_p2pkh_redeem = build_p2pkh_script(pkh1).to_vec();
+        let p2sh_p2pkh_spk = crate::script::p2sh_script(
+            bitcoin_hashes::hash160::Hash::hash(&p2sh_p2pkh_redeem).to_byte_array(),
+        );
+
+        let wsh_inner = build_p2pkh_script(pkh1).to_vec();
+        let wsh_hash = bitcoin_hashes::sha256::Hash::hash(&wsh_inner).to_byte_array();
+        let mut p2wsh_spk = vec![crate::script::OP_0, 32];
+        p2wsh_spk.extend_from_slice(&wsh_hash);
+
+        let keypair = secp256k1::Keypair::from_secret_key(&key1.secret_key);
+        let (xonly, _) = keypair.x_only_public_key();
+        let tweak_bytes = crate::script::taproot_key_path_tweak(xonly.to_byte_array());
+        let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes).unwrap();
+        let tweaked = keypair.add_xonly_tweak(&tweak).unwrap();
+        let (output_key, _) = tweaked.x_only_public_key();
+        let mut p2tr_spk = vec![crate::script::OP_1, 32];
+        p2tr_spk.extend_from_slice(&output_key.to_byte_array());
+
+        let txid_a = "11".repeat(32);
+        let txid_b = "22".repeat(32);
+        let txid_c = "33".repeat(32);
+        let txid_d = "44".repeat(32);
+        let txid_e = "55".repeat(32);
+        let txid_f = "66".repeat(32);
+
+        let unsigned_hex = parse_json_str(&rpc.result(
+            "createrawtransaction",
+            &format!(
+                r#"[[{{"txid":"{txid_a}","vout":0}},{{"txid":"{txid_b}","vout":0}},{{"txid":"{txid_c}","vout":0}},{{"txid":"{txid_d}","vout":0}},{{"txid":"{txid_e}","vout":0}},{{"txid":"{txid_f}","vout":0}}],[{{"{REGTEST_P2WPKH_ADDR}":0.5}}]]"#
+            ),
+        ));
+
+        let prevtxs = format!(
+            r#"[
+                {{"txid":"{txid_a}","vout":0,"scriptPubKey":"{}","amount":0.1}},
+                {{"txid":"{txid_b}","vout":0,"scriptPubKey":"{}","amount":0.1}},
+                {{"txid":"{txid_c}","vout":0,"scriptPubKey":"{}","redeemScript":"{}","amount":0.1}},
+                {{"txid":"{txid_d}","vout":0,"scriptPubKey":"{}","redeemScript":"{}","amount":0.1}},
+                {{"txid":"{txid_e}","vout":0,"scriptPubKey":"{}","witnessScript":"{}","amount":0.1}},
+                {{"txid":"{txid_f}","vout":0,"scriptPubKey":"{}","amount":0.1}}
+            ]"#,
+            hex_lower(&p2pkh_spk),
+            hex_lower(&p2wpkh_spk),
+            hex_lower(&p2sh_p2wpkh_spk),
+            hex_lower(&p2wpkh_spk),
+            hex_lower(&p2sh_p2pkh_spk),
+            hex_lower(&p2sh_p2pkh_redeem),
+            hex_lower(&p2wsh_spk),
+            hex_lower(&wsh_inner),
+            hex_lower(&p2tr_spk),
+        );
+        p2sh_p2pkh_redeem.clear();
+
+        let signed = rpc.result(
+            "signrawtransactionwithkey",
+            &format!(r#"["{unsigned_hex}",["{WIF_1}"],{prevtxs},"ALL"]"#),
+        );
+        assert!(signed.contains(r#""complete":true"#), "{signed}");
+        assert!(!signed.contains(r#""errors""#), "{signed}");
+
+        let signed_default = rpc.result(
+            "signrawtransactionwithkey",
+            &format!(r#"["{unsigned_hex}",["{WIF_1}"],{prevtxs}]"#),
+        );
+        assert!(
+            signed_default.contains(r#""complete":true"#),
+            "{signed_default}"
+        );
+
+        let incomplete = rpc.result(
+            "signrawtransactionwithkey",
+            &format!(r#"["{unsigned_hex}",[],{prevtxs}]"#),
+        );
+        assert!(incomplete.contains(r#""complete":false"#), "{incomplete}");
+        assert!(incomplete.contains(r#""errors""#), "{incomplete}");
+
+        assert_eq!(
+            rpc.error(
+                "signrawtransactionwithkey",
+                &format!(r#"["{unsigned_hex}",["{WIF_1}"],{prevtxs},"BOGUS"]"#),
+            )
+            .0,
+            super::super::RPC_INVALID_PARAMETER
+        );
+        assert_eq!(
+            rpc.error(
+                "signrawtransactionwithkey",
+                &format!(
+                    r#"["{unsigned_hex}",["KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"]]"#
+                ),
+            )
+            .0,
+            super::super::RPC_INVALID_ADDRESS_OR_KEY
+        );
     }
 }

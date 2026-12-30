@@ -9303,3 +9303,118 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
     elo.process.signal("TERM");
     assert_eq!(elo.process.exit_code(), Some(0));
 }
+
+#[test]
+fn signing_and_telemetry_rpcs_match_bitcoind() {
+    const REGTEST_WIF_COMPRESSED: &str = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+    const REGTEST_WIF_UNCOMPRESSED: &str = "91avARGdfge8E4tZfYLoxeJ5sGBdNJQH4kvjJoQFacbgwmaKkrx";
+    const MAINNET_WIF_COMPRESSED: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    const ADDR_COMPRESSED: &str = "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r";
+    const ADDR_UNCOMPRESSED: &str = "mtoKs9V381UAhUia3d7Vb9GNak8Qvmcsme";
+    const BECH32_ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    const UNKNOWN_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    let pair = RelayPair::start(5);
+    pair.wait_for_same(&["getbestblockhash"]);
+
+    let genesis_hash = pair.bitcoind.cli(&["getblockhash", "0"]);
+    let genesis_hash = genesis_hash.trim();
+    let tip_hash = pair.bitcoind.cli(&["getbestblockhash"]);
+    let tip_hash = tip_hash.trim();
+
+    pair.assert_same(&["getdeploymentinfo"]);
+    pair.assert_same(&["getdeploymentinfo", genesis_hash]);
+    pair.assert_same(&["getdeploymentinfo", tip_hash]);
+    pair.assert_same(&["getdeploymentinfo", UNKNOWN_HASH]);
+
+    pair.assert_same(&["getchaintxstats"]);
+    pair.assert_same(&["getchaintxstats", "0"]);
+    pair.assert_same(&["getchaintxstats", "2"]);
+    pair.assert_same(&["getchaintxstats", "2", tip_hash]);
+    pair.assert_same(&["getchaintxstats", "0", genesis_hash]);
+    pair.assert_same(&["getchaintxstats", "1000"]);
+    pair.assert_same(&["getchaintxstats", "-1"]);
+    pair.assert_same(&["getchaintxstats", "0", UNKNOWN_HASH]);
+
+    for (wif, addr) in [
+        (REGTEST_WIF_COMPRESSED, ADDR_COMPRESSED),
+        (REGTEST_WIF_UNCOMPRESSED, ADDR_UNCOMPRESSED),
+    ] {
+        let elo_sig = pair.elo_cli(&["signmessagewithprivkey", wif, "elo parity test"]);
+        let elo_sig = elo_sig.trim();
+        let btc_sig = pair
+            .bitcoind
+            .cli(&["signmessagewithprivkey", wif, "elo parity test"]);
+        let btc_sig = btc_sig.trim();
+        assert_eq!(
+            pair.bitcoind
+                .cli(&["verifymessage", addr, elo_sig, "elo parity test"])
+                .trim(),
+            "true"
+        );
+        assert_eq!(
+            pair.elo_cli(&["verifymessage", addr, btc_sig, "elo parity test"])
+                .trim(),
+            "true"
+        );
+        pair.assert_same(&["verifymessage", addr, elo_sig, "different message"]);
+        pair.assert_same(&["verifymessage", addr, btc_sig, "elo parity test"]);
+    }
+
+    pair.assert_same(&["verifymessage", BECH32_ADDR, "AAAA", "hi"]);
+    pair.assert_same(&["verifymessage", "notanaddress", "AAAA", "hi"]);
+    pair.assert_same(&["verifymessage", ADDR_COMPRESSED, "!!!", "hi"]);
+    pair.assert_same(&["signmessagewithprivkey", MAINNET_WIF_COMPRESSED, "hi"]);
+
+    pair.bitcoind
+        .cli(&["generatetoaddress", "1", ADDR_COMPRESSED]);
+    pair.bitcoind
+        .cli(&["generatetoaddress", "100", BECH32_ADDR]);
+    pair.wait_for_same(&["getbestblockhash"]);
+
+    let funding_height = pair
+        .bitcoind
+        .cli(&["getblockcount"])
+        .trim()
+        .parse::<u64>()
+        .unwrap()
+        - 100;
+    let funding_hash = pair
+        .bitcoind
+        .cli(&["getblockhash", &funding_height.to_string()]);
+    let funding_block = pair.bitcoind.cli(&["getblock", funding_hash.trim(), "1"]);
+    let funding_txid = array_string(&funding_block, "tx", 0);
+    let raw_unsigned = pair.elo_cli(&[
+        "createrawtransaction",
+        &format!(r#"[{{"txid":"{funding_txid}","vout":0}}]"#),
+        &format!(r#"[{{"{BECH32_ADDR}":49.999}}]"#),
+    ]);
+    let raw_unsigned = raw_unsigned.trim();
+    let elo_signed = pair.elo_cli(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{REGTEST_WIF_COMPRESSED}"]"#),
+    ]);
+    assert!(
+        elo_signed.contains(r#""complete": true"#) || elo_signed.contains(r#""complete":true"#),
+        "{elo_signed}"
+    );
+    let signed_hex = string_field(&elo_signed, "hex");
+    let accept = pair
+        .bitcoind
+        .cli(&["testmempoolaccept", &format!(r#"["{signed_hex}"]"#)]);
+    assert!(accept.contains(r#""allowed": true"#), "{accept}");
+
+    pair.assert_same(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{REGTEST_WIF_COMPRESSED}"]"#),
+        "[]",
+        "BOGUS",
+    ]);
+    pair.assert_same(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{MAINNET_WIF_COMPRESSED}"]"#),
+    ]);
+}

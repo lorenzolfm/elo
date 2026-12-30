@@ -308,6 +308,7 @@ const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(388_381).expect("not 0");
 const CSV_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(419_328).expect("not 0");
+pub(crate) const TAPROOT_HEIGHT_MAINNET: usize = 709_632;
 
 const _: () = assert!(!matches!(BIP34_HASH_MAINNET, ZERO_HASH));
 const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP34_IMPLIES_BIP30_LIMIT.get());
@@ -315,6 +316,7 @@ const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP66_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP66_HEIGHT_MAINNET.get() < BIP65_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP65_HEIGHT_MAINNET.get() < CSV_HEIGHT_MAINNET.get());
 const _: () = assert!(CSV_HEIGHT_MAINNET.get() < Network::Mainnet.segwit_height());
+const _: () = assert!(Network::Mainnet.segwit_height() < TAPROOT_HEIGHT_MAINNET);
 
 const SUBSIDY_HALVING_INTERVAL_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(210_000).expect("not 0");
@@ -817,6 +819,13 @@ impl Network {
         }
     }
 
+    pub(crate) const fn taproot_height(self) -> usize {
+        match self {
+            Network::Mainnet => TAPROOT_HEIGHT_MAINNET,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => 0,
+        }
+    }
+
     pub(crate) const fn subsidy_halving_interval(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet | Network::Testnet4 | Network::Signet | Network::CustomSignet(_) => {
@@ -980,6 +989,48 @@ pub(crate) fn next_script_flags(
         height,
         crate::script::Redeem::P2shWitnessAndTaproot,
     )
+}
+
+pub(crate) fn deployment_script_flags(
+    network: Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> Vec<&'static str> {
+    let p2sh = !(network == Network::Mainnet
+        && height == BIP16_EXCEPTION_HEIGHT
+        && *hash.as_byte_array() == BIP16_EXCEPTION_HASH);
+    let taproot_not_excepted = !(network == Network::Mainnet
+        && height == TAPROOT_EXCEPTION_HEIGHT
+        && *hash.as_byte_array() == TAPROOT_EXCEPTION_HASH);
+    let dersig = height >= network.bip66_height().get();
+    let cltv = height >= network.bip65_height().get();
+    let csv = height >= network.csv_height().get();
+    let segwit = height >= network.segwit_height();
+    let taproot = taproot_not_excepted && height >= network.taproot_height();
+
+    let mut names = Vec::with_capacity(7);
+    if cltv {
+        names.push("CHECKLOCKTIMEVERIFY");
+    }
+    if csv {
+        names.push("CHECKSEQUENCEVERIFY");
+    }
+    if dersig {
+        names.push("DERSIG");
+    }
+    if segwit {
+        names.push("NULLDUMMY");
+    }
+    if p2sh {
+        names.push("P2SH");
+    }
+    if taproot {
+        names.push("TAPROOT");
+    }
+    if segwit {
+        names.push("WITNESS");
+    }
+    names
 }
 
 fn script_flags_at(

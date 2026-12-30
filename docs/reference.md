@@ -942,6 +942,8 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. Non-header fields on blocks other than genesis require --datadir; fee and UTXO-size fields fail if undo data exceeds 4 MiB. |
 | `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
+| `Blockchain` | `getchaintxstats ( nblocks "blockhash" )` | Compute statistics about the total number and rate of transactions in the chain. |
+| `Blockchain` | `getdeploymentinfo ( "blockhash" )` | Returns an object containing various state info regarding deployments of consensus changes. |
 | `Blockchain` | `getdescriptoractivity ( ["blockhash",...] [scanobjects,...] include_mempool )` | Get spend and receive activity associated with a set of descriptors for a set of blocks (requires --blockfilterindex). |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
@@ -1010,6 +1012,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `joinpsbts ["psbt",...]` | Joins multiple distinct PSBTs with different inputs and outputs into one PSBT with inputs and outputs from all of the PSBTs. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
+| `Rawtransactions` | `signrawtransactionwithkey "hexstring" ["privatekey",...] ( [{"txid":"hex","vout":n,"scriptPubKey":"hex","redeemScript":"hex","witnessScript":"hex","amount":amount},...] "sighashtype" )` | Sign inputs for raw transaction (serialized, hex-encoded). |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Rawtransactions` | `utxoupdatepsbt "psbt" ( ["",{"desc":"str","range":n or [n,n]},...] )` | Updates PSBT inputs and outputs with data from output descriptors, the UTXO set, and the mempool. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo. |
@@ -1017,7 +1020,9 @@ progress continue. Send the request again later.
 | `Util` | `deriveaddresses "descriptor" ( range )` | Derives one or more addresses corresponding to an output descriptor. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `getdescriptorinfo "descriptor"` | Analyses a descriptor. |
+| `Util` | `signmessagewithprivkey "privkey" "message"` | Sign a message with the private key of an address. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
+| `Util` | `verifymessage "address" "signature" "message"` | Verify a signed message. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
 
 On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks

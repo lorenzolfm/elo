@@ -246,6 +246,13 @@ enum ChainCommand {
         height: usize,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
+    ChainTxStats {
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        nblocks: Option<i64>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::ChainTxStats, crate::chain::ChainTxStatsError>,
+        >,
+    },
     ConnectedHeaders {
         first: bitcoin_hashes::sha256d::Hash,
         count_max: usize,
@@ -680,6 +687,7 @@ impl ChainCommand {
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
             | ChainCommand::ConnectedHeaderInfoByHeight { .. }
+            | ChainCommand::ChainTxStats { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
             | ChainCommand::ConnectedTipHeader { .. }
@@ -1262,6 +1270,20 @@ impl ChainHandle {
     ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::ConnectedHeaderInfoByHeight { height, reply })
             .await
+    }
+
+    pub(crate) async fn chain_tx_stats(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        nblocks: Option<i64>,
+    ) -> Result<Result<crate::chain::ChainTxStats, crate::chain::ChainTxStatsError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::ChainTxStats {
+            block_hash,
+            nblocks,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn connected_tip_header(
@@ -3530,6 +3552,13 @@ impl Owner {
             }
             ChainCommand::ConnectedHeaderInfoByHeight { height, reply } => {
                 let _ = reply.send(inner.connected_header_info_by_height(height));
+            }
+            ChainCommand::ChainTxStats {
+                block_hash,
+                nblocks,
+                reply,
+            } => {
+                let _ = reply.send(inner.chain_tx_stats(block_hash, nblocks));
             }
             ChainCommand::ConnectedHeaders {
                 first,

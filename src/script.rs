@@ -355,12 +355,12 @@ const _: () = assert!(OP_16 == OP_1_OFFSET + 16);
 const _: () = assert!(OP_1NEGATE + 1 == OP_1_OFFSET);
 const _: () = assert!(P2SH_HASH_SIZE < OP_PUSHDATA1);
 
-mod bounded_script {
+pub(crate) mod bounded_script {
     #[derive(Clone, Copy, Debug)]
-    pub(super) struct BoundedScript<'a>(&'a [u8]);
+    pub(crate) struct BoundedScript<'a>(&'a [u8]);
 
     impl<'a> BoundedScript<'a> {
-        pub(super) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
+        pub(crate) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
             if bytes.len() > super::SCRIPT_SIZE_MAX {
                 return Err(super::ScriptError::ScriptSize);
             }
@@ -1436,7 +1436,7 @@ struct Checker<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SignedOutputs {
+pub(crate) enum SignedOutputs {
     All,
     None,
     Single,
@@ -1504,7 +1504,7 @@ fn signed_outputs(hash_type: u32) -> SignedOutputs {
     }
 }
 
-fn witness_v0_signature_hash(
+pub(crate) fn witness_v0_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,
@@ -1563,7 +1563,7 @@ fn witness_v0_signature_hash(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SchnorrHashType {
+pub(crate) enum SchnorrHashType {
     Default,
     Explicit {
         outputs: SignedOutputs,
@@ -1589,8 +1589,7 @@ impl SchnorrHashType {
         })
     }
 
-    #[cfg(test)]
-    fn from_byte(byte: u8) -> Option<SchnorrHashType> {
+    pub(crate) fn from_byte(byte: u8) -> Option<SchnorrHashType> {
         if byte == SIGHASH_DEFAULT {
             Some(SchnorrHashType::Default)
         } else {
@@ -1676,7 +1675,7 @@ impl SchnorrSignature {
     }
 }
 
-enum SchnorrSpend<'a> {
+pub(crate) enum SchnorrSpend<'a> {
     KeyPath,
     Tapscript {
         tapleaf_hash: [u8; 32],
@@ -1685,7 +1684,7 @@ enum SchnorrSpend<'a> {
     },
 }
 
-fn schnorr_signature_hash(
+pub(crate) fn schnorr_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     hash_type: SchnorrHashType,
     mut spend: SchnorrSpend<'_>,
@@ -1833,6 +1832,12 @@ fn compute_taproot_merkle_root(
     })
 }
 
+pub(crate) fn taproot_key_path_tweak(internal_key: [u8; SCHNORR_PUBLIC_KEY_SIZE]) -> [u8; 32] {
+    let mut engine = TAP_TWEAK_MIDSTATE.to_engine();
+    engine.input(&internal_key);
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
 fn compute_taptweak_hash(
     internal_key: [u8; SCHNORR_PUBLIC_KEY_SIZE],
     merkle_root: [u8; 32],
@@ -1863,7 +1868,7 @@ pub(crate) fn verify_taproot_commitment(
     internal_key.tweak_add_check(&output_key, control.parity(), tweak)
 }
 
-fn legacy_signature_hash(
+pub(crate) fn legacy_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,

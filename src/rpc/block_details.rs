@@ -793,6 +793,291 @@ fn prevout_json(coin: &SpentCoin, network: crate::chainparams::Network) -> Value
     ])
 }
 
+pub(super) const GET_CHAIN_TX_STATS_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "nblocks",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional {
+            default: "one month",
+        },
+        description: "Size of the window in number of blocks",
+    },
+    super::HelpArg {
+        name: "blockhash",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "chain tip",
+        },
+        description: "The hash of the block that ends the window.",
+    },
+];
+
+pub(super) const GET_DEPLOYMENT_INFO_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "blockhash",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Optional {
+        default: "hash of current chain tip",
+    },
+    description: "The block hash at which to query deployment state",
+}];
+
+fn buried_deployment_json(height: usize, activation_height: usize) -> Value {
+    let active = height.saturating_add(1) >= activation_height;
+    Value::Object(vec![
+        field("type", Value::String(String::from("buried"))),
+        field("active", Value::Bool(active)),
+        field(
+            "height",
+            Value::unsigned(super::usize_to_u64(activation_height)),
+        ),
+    ])
+}
+
+fn script_flag_names(
+    network: crate::chainparams::Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> Vec<Value> {
+    crate::chainparams::deployment_script_flags(network, height, hash)
+        .into_iter()
+        .map(|name| Value::String(String::from(name)))
+        .collect()
+}
+
+fn deployment_info_json(
+    network: crate::chainparams::Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> Value {
+    let flags = script_flag_names(network, height, hash);
+    let mut deployments = vec![
+        field(
+            "bip34",
+            buried_deployment_json(height, network.bip34_height().get()),
+        ),
+        field(
+            "bip66",
+            buried_deployment_json(height, network.bip66_height().get()),
+        ),
+        field(
+            "bip65",
+            buried_deployment_json(height, network.bip65_height().get()),
+        ),
+        field(
+            "csv",
+            buried_deployment_json(height, network.csv_height().get()),
+        ),
+        field(
+            "segwit",
+            buried_deployment_json(height, network.segwit_height()),
+        ),
+    ];
+
+    if network == crate::chainparams::Network::Regtest {
+        deployments.push(field(
+            "testdummy",
+            Value::Object(vec![
+                field("type", Value::String(String::from("bip9"))),
+                field("active", Value::Bool(false)),
+                field(
+                    "bip9",
+                    Value::Object(vec![
+                        field("start_time", Value::integer(0)),
+                        field("timeout", Value::integer(i64::MAX)),
+                        field("min_activation_height", Value::unsigned(0)),
+                        field("status", Value::String(String::from("defined"))),
+                        field("since", Value::unsigned(0)),
+                        field("status_next", Value::String(String::from("defined"))),
+                    ]),
+                ),
+            ]),
+        ));
+    }
+
+    let taproot_height = network.taproot_height();
+    let taproot_active = height.saturating_add(1) >= taproot_height;
+    let taproot_entry = if network == crate::chainparams::Network::Mainnet {
+        let status = if taproot_active { "active" } else { "defined" };
+        let status_next = if height.saturating_add(2) >= taproot_height {
+            "active"
+        } else {
+            "defined"
+        };
+        let since = if taproot_active { taproot_height } else { 0 };
+        let mut entry = vec![field("type", Value::String(String::from("bip9")))];
+        if taproot_active {
+            entry.push(field(
+                "height",
+                Value::unsigned(super::usize_to_u64(taproot_height)),
+            ));
+        }
+        entry.push(field("active", Value::Bool(taproot_active)));
+        entry.push(field(
+            "bip9",
+            Value::Object(vec![
+                field("start_time", Value::integer(1_619_222_400)),
+                field("timeout", Value::integer(1_628_640_000)),
+                field(
+                    "min_activation_height",
+                    Value::unsigned(super::usize_to_u64(taproot_height)),
+                ),
+                field("status", Value::String(String::from(status))),
+                field("since", Value::unsigned(super::usize_to_u64(since))),
+                field("status_next", Value::String(String::from(status_next))),
+            ]),
+        ));
+        Value::Object(entry)
+    } else {
+        Value::Object(vec![
+            field("type", Value::String(String::from("bip9"))),
+            field("height", Value::unsigned(0)),
+            field("active", Value::Bool(true)),
+            field(
+                "bip9",
+                Value::Object(vec![
+                    field("start_time", Value::integer(-1)),
+                    field("timeout", Value::integer(i64::MAX)),
+                    field("min_activation_height", Value::unsigned(0)),
+                    field("status", Value::String(String::from("active"))),
+                    field("since", Value::unsigned(0)),
+                    field("status_next", Value::String(String::from("active"))),
+                ]),
+            ),
+        ])
+    };
+    deployments.push(field("taproot", taproot_entry));
+
+    Value::Object(vec![
+        field(
+            "hash",
+            Value::String(crate::chain::hash_display(hash).to_string()),
+        ),
+        field("height", Value::unsigned(super::usize_to_u64(height))),
+        field("script_flags", Value::Array(flags)),
+        field("deployments", Value::Object(deployments)),
+    ])
+}
+
+impl super::Server {
+    pub(super) async fn get_chain_tx_stats(
+        &self,
+        params: super::Params,
+    ) -> Result<Value, super::RpcError> {
+        let [nblocks_val, blockhash_val] = super::take_params(params, &GET_CHAIN_TX_STATS_ARGS)?;
+        let nblocks = match nblocks_val.as_ref().filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(v.as_i64().ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not an integer as expected",
+                )
+            })?),
+        };
+        let block_hash = match blockhash_val.as_ref().filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let text = v.as_str().ok_or_else(|| {
+                    super::RpcError::new(
+                        super::RPC_TYPE_ERROR,
+                        "JSON value is not a string as expected",
+                    )
+                })?;
+                Some(super::parse_display_hash(text)?)
+            }
+        };
+        let stats = self
+            .chain
+            .chain_tx_stats(block_hash, nblocks)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|err| match err {
+                crate::chain::ChainTxStatsError::BlockNotFound => {
+                    super::RpcError::new(super::RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                }
+                crate::chain::ChainTxStatsError::NotInMainChain => {
+                    super::RpcError::new(super::RPC_INVALID_PARAMETER, "Block is not in main chain")
+                }
+                crate::chain::ChainTxStatsError::InvalidBlockCount => super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    "Invalid block count: should be between 0 and the block's height - 1",
+                ),
+                crate::chain::ChainTxStatsError::Unavailable => super::RpcError::new(
+                    super::RPC_MISC_ERROR,
+                    "Transaction statistics are unavailable for this block",
+                ),
+            })?;
+
+        let mut fields = vec![
+            field("time", Value::unsigned(u64::from(stats.time))),
+            field("txcount", Value::unsigned(stats.txcount)),
+            field(
+                "window_final_block_hash",
+                Value::String(
+                    crate::chain::hash_display(stats.window_final_block_hash).to_string(),
+                ),
+            ),
+            field(
+                "window_final_block_height",
+                Value::unsigned(super::usize_to_u64(stats.window_final_block_height)),
+            ),
+            field(
+                "window_block_count",
+                Value::unsigned(super::usize_to_u64(stats.window_block_count)),
+            ),
+        ];
+        if let (Some(window_tx_count), Some(window_interval)) =
+            (stats.window_tx_count, stats.window_interval)
+        {
+            fields.push(field("window_interval", Value::integer(window_interval)));
+            fields.push(field("window_tx_count", Value::unsigned(window_tx_count)));
+            if window_interval > 0 {
+                let rate = (window_tx_count as f64) / (window_interval as f64);
+                fields.push(field("txrate", Value::float(rate)));
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    pub(super) async fn get_deployment_info(
+        &self,
+        params: super::Params,
+    ) -> Result<Value, super::RpcError> {
+        let [blockhash_val] = super::take_params(params, &GET_DEPLOYMENT_INFO_ARGS)?;
+        let (height, hash) = match blockhash_val.as_ref().filter(|v| !v.is_null()) {
+            None => {
+                let (height, header) = self
+                    .chain
+                    .connected_tip_header()
+                    .await
+                    .map_err(super::chain_unavailable)?;
+                (height, header.hash())
+            }
+            Some(v) => {
+                let text = v.as_str().ok_or_else(|| {
+                    super::RpcError::new(
+                        super::RPC_TYPE_ERROR,
+                        "JSON value is not a string as expected",
+                    )
+                })?;
+                let target_hash = super::parse_display_hash(text)?;
+                let info = self
+                    .chain
+                    .header_info(target_hash)
+                    .await
+                    .map_err(super::chain_unavailable)?
+                    .ok_or_else(|| {
+                        super::RpcError::new(super::RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                    })?;
+                (info.height, info.hash)
+            }
+        };
+        Ok(deployment_info_json(self.chain.network(), height, hash))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
@@ -1859,5 +2144,116 @@ mod tests {
         .into_spent_txouts_json()
         .unwrap();
         assert_eq!(genesis_json, "[[]]");
+    }
+
+    #[test]
+    fn deployment_info_matches_activation_heights_and_script_flags() {
+        let regtest_genesis = NETWORK.genesis().hash();
+        let genesis_info = super::deployment_info_json(NETWORK, 0, regtest_genesis).to_json();
+        assert!(genesis_info.contains(r#""height":0"#), "{genesis_info}");
+        assert!(
+            genesis_info.contains(r#""script_flags":["NULLDUMMY","P2SH","TAPROOT","WITNESS"]"#),
+            "{genesis_info}"
+        );
+        assert!(genesis_info.contains(r#""bip34":{"type":"buried","active":true,"height":1}"#));
+        assert!(genesis_info.contains(r#""segwit":{"type":"buried","active":true,"height":0}"#));
+        assert!(genesis_info.contains(r#""testdummy""#));
+
+        let later_info = super::deployment_info_json(NETWORK, 5, regtest_genesis).to_json();
+        assert!(
+            later_info.contains(
+                r#""script_flags":["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2SH","TAPROOT","WITNESS"]"#
+            ),
+            "{later_info}"
+        );
+
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let mainnet_genesis = mainnet.genesis().hash();
+        let mainnet_early =
+            super::deployment_info_json(mainnet, 100_000, mainnet_genesis).to_json();
+        assert!(
+            mainnet_early.contains(r#""script_flags":["P2SH"]"#),
+            "{mainnet_early}"
+        );
+        assert!(
+            mainnet_early.contains(r#""bip34":{"type":"buried","active":false,"height":227931}"#),
+            "{mainnet_early}"
+        );
+        assert!(!mainnet_early.contains(r#""testdummy""#));
+
+        let mainnet_post_taproot =
+            super::deployment_info_json(mainnet, 800_000, mainnet_genesis).to_json();
+        assert!(
+            mainnet_post_taproot.contains(
+                r#""script_flags":["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2SH","TAPROOT","WITNESS"]"#
+            ),
+            "{mainnet_post_taproot}"
+        );
+        assert!(
+            mainnet_post_taproot
+                .contains(r#""taproot":{"type":"bip9","height":709632,"active":true"#),
+            "{mainnet_post_taproot}"
+        );
+    }
+
+    #[test]
+    fn getchaintxstats_and_getdeploymentinfo_rpc_handle_genesis_and_errors() {
+        let rpc = super::super::mempool::tests::Rpc::new();
+        let stats = rpc.result("getchaintxstats", "[]");
+        assert!(stats.contains(r#""txcount":121"#), "{stats}");
+        assert!(
+            stats.contains(r#""window_final_block_height":120"#),
+            "{stats}"
+        );
+        assert!(stats.contains(r#""window_block_count":119"#), "{stats}");
+        assert!(stats.contains(r#""window_tx_count":119"#), "{stats}");
+
+        let genesis_hash =
+            crate::chain::hash_display(crate::chainparams::Network::Regtest.genesis().hash())
+                .to_string();
+        let genesis_stats = rpc.result("getchaintxstats", &format!(r#"[0,"{genesis_hash}"]"#));
+        assert!(genesis_stats.contains(r#""txcount":1"#), "{genesis_stats}");
+        assert!(
+            genesis_stats.contains(r#""window_final_block_height":0"#),
+            "{genesis_stats}"
+        );
+        assert!(
+            genesis_stats.contains(r#""window_block_count":0"#),
+            "{genesis_stats}"
+        );
+        assert!(
+            !genesis_stats.contains(r#""window_tx_count""#),
+            "{genesis_stats}"
+        );
+
+        assert_eq!(
+            rpc.error("getchaintxstats", "[120]").0,
+            super::super::RPC_INVALID_PARAMETER
+        );
+        assert_eq!(
+            rpc.error("getchaintxstats", "[-1]").0,
+            super::super::RPC_INVALID_PARAMETER
+        );
+        assert_eq!(
+            rpc.error(
+                "getchaintxstats",
+                r#"[0,"0000000000000000000000000000000000000000000000000000000000000000"]"#
+            )
+            .0,
+            super::super::RPC_INVALID_ADDRESS_OR_KEY
+        );
+
+        let info = rpc.result("getdeploymentinfo", "[]");
+        assert!(info.contains(r#""height":120"#), "{info}");
+        let genesis_info = rpc.result("getdeploymentinfo", &format!(r#"["{genesis_hash}"]"#));
+        assert!(genesis_info.contains(r#""height":0"#), "{genesis_info}");
+        assert_eq!(
+            rpc.error(
+                "getdeploymentinfo",
+                r#"["0000000000000000000000000000000000000000000000000000000000000000"]"#
+            )
+            .0,
+            super::super::RPC_INVALID_ADDRESS_OR_KEY
+        );
     }
 }
