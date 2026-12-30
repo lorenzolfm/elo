@@ -40,6 +40,14 @@ pub(crate) const PAYLOAD_ALLOC_CHUNK_BYTES: usize = 16 * 1024;
 
 const READ_POLL_STEPS_MAX: usize = 64;
 
+pub(crate) const V2_HANDSHAKE_CONTENTS_LEN_MAX: usize = 4096;
+
+pub(crate) const V2_HANDSHAKE_DECOY_COUNT_MAX: usize = 16;
+
+pub(crate) const V2_HANDSHAKE_DECOY_BYTES_MAX: usize = 16_384;
+
+pub(crate) const V2_CONSECUTIVE_DECOYS_MAX: usize = 64;
+
 const V2_SHORT_IDS: [crate::protocol::MessageType; 30] = [
     crate::protocol::MessageType::from_name("addr"),
     crate::protocol::BLOCK,
@@ -92,6 +100,14 @@ const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES > 0);
 const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES <= PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(PAYLOAD_ALLOC_CHUNK_BYTES.is_power_of_two());
 const _: () = assert!(READ_POLL_STEPS_MAX > 0);
+const _: () = assert!(V2_HANDSHAKE_CONTENTS_LEN_MAX > 0);
+const _: () = assert!(V2_HANDSHAKE_CONTENTS_LEN_MAX <= V2_CONTENTS_LEN_MAX);
+const _: () = assert!(V2_HANDSHAKE_DECOY_COUNT_MAX > 0);
+const _: () = assert!(V2_HANDSHAKE_DECOY_BYTES_MAX >= V2_HANDSHAKE_CONTENTS_LEN_MAX);
+const _: () = assert!(
+    V2_HANDSHAKE_DECOY_BYTES_MAX <= V2_HANDSHAKE_DECOY_COUNT_MAX * V2_HANDSHAKE_CONTENTS_LEN_MAX
+);
+const _: () = assert!(V2_CONSECUTIVE_DECOYS_MAX >= READ_POLL_STEPS_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V2PacketLimit {
@@ -175,6 +191,7 @@ pub enum Error {
     BadChecksum,
     MissingGarbageTerminator,
     PacketTooLarge(u32),
+    TooManyDecoys,
     DecryptionFailed,
     MalformedV2Message,
 }
@@ -220,6 +237,7 @@ impl std::fmt::Display for Error {
                     "v2 packet contents of {length} bytes is longer than {V2_CONTENTS_LEN_MAX}"
                 )
             }
+            Error::TooManyDecoys => write!(f, "too many v2 decoy packets"),
             Error::DecryptionFailed => write!(f, "v2 packet decryption failed"),
             Error::MalformedV2Message => write!(f, "malformed v2 message contents"),
         }
@@ -593,9 +611,8 @@ impl PartialV2Packet {
     fn finish_length(
         &mut self,
         recv: &mut crate::bip324::Bip324RecvCipher,
-        limit: V2PacketLimit,
+        contents_len_max: usize,
     ) -> Result<(), Error> {
-        let contents_len_max = limit.contents_len_max();
         if let Self::Length { bytes, filled } = self
             && *filled == crate::bip324::LENGTH_LEN
         {
@@ -630,12 +647,12 @@ impl PartialV2Packet {
         &mut self,
         recv: &mut crate::bip324::Bip324RecvCipher,
         aad: &[u8],
-        limit: V2PacketLimit,
+        contents_len_max: usize,
         input: &mut &[u8],
     ) -> Result<Option<(crate::bip324::PacketKind, Vec<u8>)>, Error> {
         while !input.is_empty() {
             self.read_target().fill(input);
-            self.finish_length(recv, limit)?;
+            self.finish_length(recv, contents_len_max)?;
             if let Some(mut buffer) = self.take_ready_ciphertext() {
                 let kind = recv
                     .decrypt_in_place(&mut buffer, aad)
@@ -704,6 +721,8 @@ pub(crate) struct V2VersionRecv {
     recv: crate::bip324::Bip324RecvCipher,
     aad: Vec<u8>,
     packet: PartialV2Packet,
+    decoy_count: usize,
+    decoy_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -723,17 +742,31 @@ pub(crate) enum V2HandshakeStep {
 impl V2VersionRecv {
     fn feed(mut self: Box<Self>, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
         assert!(self.aad.len() <= GARBAGE_LEN_MAX);
+        assert!(self.decoy_count <= V2_HANDSHAKE_DECOY_COUNT_MAX);
+        assert!(self.decoy_bytes <= V2_HANDSHAKE_DECOY_BYTES_MAX);
         while !input.is_empty() {
-            if let Some((kind, _contents)) =
-                self.packet
-                    .feed(&mut self.recv, &self.aad, V2PacketLimit::Standard, input)?
-            {
+            if let Some((kind, buffer)) = self.packet.feed(
+                &mut self.recv,
+                &self.aad,
+                V2_HANDSHAKE_CONTENTS_LEN_MAX,
+                input,
+            )? {
                 self.aad = Vec::new();
                 if kind == crate::bip324::PacketKind::Genuine {
                     return Ok(V2HandshakeStep::Ready(Box::new(V2Transport::from_halves(
                         self.send, self.recv,
                     ))));
                 }
+                let contents_len = buffer.len() - crate::bip324::HEADER_LEN;
+                let next_count = self.decoy_count + 1;
+                let next_bytes = self.decoy_bytes + contents_len;
+                if next_count > V2_HANDSHAKE_DECOY_COUNT_MAX
+                    || next_bytes > V2_HANDSHAKE_DECOY_BYTES_MAX
+                {
+                    return Err(Error::TooManyDecoys);
+                }
+                self.decoy_count = next_count;
+                self.decoy_bytes = next_bytes;
             }
         }
         Ok(V2HandshakeStep::NeedMore(V2Handshake::Version(self)))
@@ -837,6 +870,8 @@ impl V2Handshake {
                         recv,
                         aad: buffer,
                         packet: PartialV2Packet::new(),
+                        decoy_count: 0,
+                        decoy_bytes: 0,
                     })
                     .feed(input)
                 } else {
@@ -895,6 +930,7 @@ pub(crate) struct V2Transport {
     unread: Unread,
     send_limit: V2PacketLimit,
     recv_limit: V2PacketLimit,
+    consecutive_decoys: usize,
 }
 
 impl V2Transport {
@@ -909,6 +945,7 @@ impl V2Transport {
             unread: Unread::Empty,
             send_limit: V2PacketLimit::Standard,
             recv_limit: V2PacketLimit::Standard,
+            consecutive_decoys: 0,
         }
     }
 
@@ -932,6 +969,7 @@ impl V2Transport {
             unread: Unread::Empty,
             send_limit: V2PacketLimit::Utreexo,
             recv_limit: V2PacketLimit::Utreexo,
+            consecutive_decoys: 0,
         }
     }
 
@@ -1002,7 +1040,8 @@ impl V2Transport {
         let Some(recv) = self.recv.as_mut() else {
             unreachable!("v2 receive cipher must be present when reading length");
         };
-        self.packet.finish_length(recv, self.recv_limit)
+        self.packet
+            .finish_length(recv, self.recv_limit.contents_len_max())
     }
 
     pub(crate) fn take_ready_decrypt_job(&mut self) -> Option<V2DecryptJob> {
@@ -1021,7 +1060,17 @@ impl V2Transport {
     pub(crate) fn finish_decrypt(&mut self, done: V2DecryptDone) -> Result<Option<Message>, Error> {
         assert!(self.recv.is_none());
         self.recv = Some(done.recv);
-        done.decrypted
+        match done.decrypted {
+            Ok(Some(message)) => {
+                self.consecutive_decoys = 0;
+                Ok(Some(message))
+            }
+            Ok(None) => {
+                record_post_handshake_decoy(&mut self.consecutive_decoys)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn pending_wire_length(&self) -> Option<usize> {
@@ -1061,7 +1110,13 @@ impl V2Transport {
         let remaining = &bytes[*pos..];
         let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
         let start_len = slice.len();
-        let result = feed_app(recv, &mut self.packet, self.recv_limit, &mut slice);
+        let result = feed_app(
+            recv,
+            &mut self.packet,
+            self.recv_limit,
+            &mut self.consecutive_decoys,
+            &mut slice,
+        );
         let consumed = start_len - slice.len();
         assert!(consumed > 0);
         *pos += consumed;
@@ -1077,21 +1132,41 @@ impl V2Transport {
         let Some(recv) = self.recv.as_mut() else {
             unreachable!("v2 receive cipher must be present when feeding input");
         };
-        feed_app(recv, &mut self.packet, self.recv_limit, input)
+        feed_app(
+            recv,
+            &mut self.packet,
+            self.recv_limit,
+            &mut self.consecutive_decoys,
+            input,
+        )
     }
+}
+
+fn record_post_handshake_decoy(consecutive_decoys: &mut usize) -> Result<(), Error> {
+    assert!(*consecutive_decoys <= V2_CONSECUTIVE_DECOYS_MAX);
+    let next = *consecutive_decoys + 1;
+    if next > V2_CONSECUTIVE_DECOYS_MAX {
+        return Err(Error::TooManyDecoys);
+    }
+    *consecutive_decoys = next;
+    Ok(())
 }
 
 fn feed_app(
     recv: &mut crate::bip324::Bip324RecvCipher,
     packet: &mut PartialV2Packet,
     limit: V2PacketLimit,
+    consecutive_decoys: &mut usize,
     input: &mut &[u8],
 ) -> Result<Option<Message>, Error> {
+    let contents_len_max = limit.contents_len_max();
     while !input.is_empty() {
-        if let Some((kind, buffer)) = packet.feed(recv, &[], limit, input)?
-            && kind == crate::bip324::PacketKind::Genuine
-        {
-            return decode_v2_contents(buffer, limit).map(Some);
+        if let Some((kind, buffer)) = packet.feed(recv, &[], contents_len_max, input)? {
+            if kind == crate::bip324::PacketKind::Genuine {
+                *consecutive_decoys = 0;
+                return decode_v2_contents(buffer, limit).map(Some);
+            }
+            record_post_handshake_decoy(consecutive_decoys)?;
         }
     }
     Ok(None)
@@ -1814,8 +1889,12 @@ pub(crate) mod fuzz {
         }
     }
 
-    fn end_after_changed_length(changed: usize, after_length_count: usize) -> V2End {
-        if changed > super::V2_CONTENTS_LEN_MAX {
+    fn end_after_changed_length(
+        changed: usize,
+        after_length_count: usize,
+        contents_len_max: usize,
+    ) -> V2End {
+        if changed > contents_len_max {
             let length = u32::try_from(changed).expect("a changed length has 24 bits");
             return V2End::Refused {
                 error: super::Error::PacketTooLarge(length),
@@ -1939,7 +2018,11 @@ pub(crate) mod fuzz {
                 let length = packets[0].contents.len();
                 let changed = length ^ (1 << (usize::from(fault_byte) % LENGTH_BITS));
                 change_length(&mut frames[0], length, changed);
-                planted = Some(end_after_changed_length(changed, frames_count - LENGTH_LEN));
+                planted = Some(end_after_changed_length(
+                    changed,
+                    frames_count - LENGTH_LEN,
+                    super::V2_HANDSHAKE_CONTENTS_LEN_MAX,
+                ));
             }
             3 => {
                 let ciphertext = &mut frames[0][LENGTH_LEN..];
@@ -2145,6 +2228,7 @@ pub(crate) mod fuzz {
                 end = Some(end_after_changed_length(
                     changed_length,
                     changed.len() - LENGTH_LEN + after_count,
+                    super::V2_CONTENTS_LEN_MAX,
                 ));
             }
             5 => {
@@ -3224,11 +3308,213 @@ mod tests {
         for err in [
             super::Error::MissingGarbageTerminator,
             super::Error::PacketTooLarge(5_000_000),
+            super::Error::TooManyDecoys,
             super::Error::DecryptionFailed,
             super::Error::MalformedV2Message,
         ] {
             assert!(!format!("{err}").is_empty());
         }
+    }
+
+    fn enter_v2_version_recv(garbage: &[u8]) -> (super::V2Handshake, crate::bip324::Bip324Cipher) {
+        let network = crate::chainparams::Network::Regtest;
+        let init_kp = test_key_pair(0x61, 0x62);
+        let resp_kp = test_key_pair(0x63, 0x64);
+        let (handshake, init_wire) = super::V2Handshake::start(network, init_kp, Vec::new());
+        let init_pub: [u8; crate::bip324::ELLSWIFT_PUBKEY_LEN] = init_wire.try_into().unwrap();
+        let resp_pub = resp_kp.pubkey();
+        let resp_cipher = resp_kp.derive_cipher(&init_pub, network, crate::bip324::Role::Responder);
+
+        let mut cursor = resp_pub.as_slice();
+        let super::V2HandshakeStep::KeyReceived(key) = handshake.feed(&mut cursor).unwrap() else {
+            panic!("expected KeyReceived");
+        };
+        assert!(cursor.is_empty());
+        let (_, next) = key.derive_reply();
+        let mut prefix = garbage.to_vec();
+        prefix.extend_from_slice(resp_cipher.send_garbage_terminator());
+        let mut prefix_cursor = prefix.as_slice();
+        let super::V2HandshakeStep::NeedMore(version_recv) = next.feed(&mut prefix_cursor).unwrap()
+        else {
+            panic!("expected NeedMore in Version state");
+        };
+        assert!(prefix_cursor.is_empty());
+        (version_recv, resp_cipher)
+    }
+
+    #[test]
+    fn v2_handshake_caps_decoy_count_and_bytes_and_packet_size() {
+        let garbage = b"aad-check";
+        let (mut at_count_cap, mut resp_cipher) = enter_v2_version_recv(garbage);
+        for index in 0..super::V2_HANDSHAKE_DECOY_COUNT_MAX {
+            let aad = if index == 0 { garbage.as_slice() } else { &[] };
+            let mut decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[], aad, crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            let super::V2HandshakeStep::NeedMore(next) = at_count_cap.feed(&mut slice).unwrap()
+            else {
+                panic!("expected NeedMore at decoy {index}");
+            };
+            assert!(slice.is_empty());
+            at_count_cap = next;
+        }
+        let mut version = [0u8; crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(&[], &[], crate::bip324::PacketKind::Genuine, &mut version)
+            .unwrap();
+        let mut slice = version.as_slice();
+        assert!(matches!(
+            at_count_cap.feed(&mut slice).unwrap(),
+            super::V2HandshakeStep::Ready(_)
+        ));
+
+        let (mut over_count_cap, mut resp_cipher) = enter_v2_version_recv(garbage);
+        for index in 0..super::V2_HANDSHAKE_DECOY_COUNT_MAX {
+            let aad = if index == 0 { garbage.as_slice() } else { &[] };
+            let mut decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[], aad, crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            let super::V2HandshakeStep::NeedMore(next) = over_count_cap.feed(&mut slice).unwrap()
+            else {
+                panic!("expected NeedMore before count cap");
+            };
+            over_count_cap = next;
+        }
+        let mut extra_decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(&[], &[], crate::bip324::PacketKind::Decoy, &mut extra_decoy)
+            .unwrap();
+        let mut slice = extra_decoy.as_slice();
+        assert_eq!(
+            over_count_cap.feed(&mut slice).unwrap_err(),
+            super::Error::TooManyDecoys
+        );
+
+        let chunk = vec![0xaa; super::V2_HANDSHAKE_CONTENTS_LEN_MAX];
+        let full_chunks = super::V2_HANDSHAKE_DECOY_BYTES_MAX / chunk.len();
+        let (mut at_bytes_cap, mut resp_cipher) = enter_v2_version_recv(&[]);
+        for _ in 0..full_chunks {
+            let mut decoy = vec![0u8; chunk.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&chunk, &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            let super::V2HandshakeStep::NeedMore(next) = at_bytes_cap.feed(&mut slice).unwrap()
+            else {
+                panic!("expected NeedMore at bytes cap");
+            };
+            at_bytes_cap = next;
+        }
+        let mut version = vec![0u8; chunk.len() + crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(
+                &chunk,
+                &[],
+                crate::bip324::PacketKind::Genuine,
+                &mut version,
+            )
+            .unwrap();
+        let mut slice = version.as_slice();
+        assert!(matches!(
+            at_bytes_cap.feed(&mut slice).unwrap(),
+            super::V2HandshakeStep::Ready(_)
+        ));
+
+        let (mut over_bytes_cap, mut resp_cipher) = enter_v2_version_recv(&[]);
+        for _ in 0..full_chunks {
+            let mut decoy = vec![0u8; chunk.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&chunk, &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            let super::V2HandshakeStep::NeedMore(next) = over_bytes_cap.feed(&mut slice).unwrap()
+            else {
+                panic!("expected NeedMore before bytes cap");
+            };
+            over_bytes_cap = next;
+        }
+        let mut one_byte_decoy = [0u8; crate::bip324::PACKET_EXPANSION + 1];
+        resp_cipher
+            .encrypt(
+                &[0x01],
+                &[],
+                crate::bip324::PacketKind::Decoy,
+                &mut one_byte_decoy,
+            )
+            .unwrap();
+        let mut slice = one_byte_decoy.as_slice();
+        assert_eq!(
+            over_bytes_cap.feed(&mut slice).unwrap_err(),
+            super::Error::TooManyDecoys
+        );
+
+        let (oversized_version, mut resp_cipher) = enter_v2_version_recv(&[]);
+        let too_big = vec![0u8; super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1];
+        let mut pkt = vec![0u8; too_big.len() + crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(&too_big, &[], crate::bip324::PacketKind::Genuine, &mut pkt)
+            .unwrap();
+        let mut len_only = &pkt[..crate::bip324::LENGTH_LEN];
+        assert_eq!(
+            oversized_version.feed(&mut len_only).unwrap_err(),
+            super::Error::PacketTooLarge(
+                u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn v2_transport_caps_consecutive_decoys_and_resets_on_genuine_message() {
+        let (mut transport, mut resp_cipher) =
+            establish_v2_pair(crate::chainparams::Network::Regtest, Vec::new(), &[]);
+        for _ in 0..super::V2_CONSECUTIVE_DECOYS_MAX {
+            let mut decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[], &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            assert_eq!(transport.feed(&mut slice), Ok(None));
+        }
+
+        let verack_contents =
+            super::encode_v2_contents(crate::protocol::VERACK, &[], super::V2PacketLimit::Standard);
+        let mut verack_pkt = vec![0u8; verack_contents.len() + crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(
+                &verack_contents,
+                &[],
+                crate::bip324::PacketKind::Genuine,
+                &mut verack_pkt,
+            )
+            .unwrap();
+        let mut slice = verack_pkt.as_slice();
+        let msg = transport.feed(&mut slice).unwrap().unwrap();
+        assert_eq!(msg.msg_type(), crate::protocol::VERACK);
+
+        for _ in 0..super::V2_CONSECUTIVE_DECOYS_MAX {
+            let mut decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[], &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut slice = decoy.as_slice();
+            assert_eq!(transport.feed(&mut slice), Ok(None));
+        }
+
+        let mut overflow_decoy = [0u8; crate::bip324::PACKET_EXPANSION];
+        resp_cipher
+            .encrypt(
+                &[],
+                &[],
+                crate::bip324::PacketKind::Decoy,
+                &mut overflow_decoy,
+            )
+            .unwrap();
+        let mut slice = overflow_decoy.as_slice();
+        assert_eq!(transport.feed(&mut slice), Err(super::Error::TooManyDecoys));
     }
 
     #[test]

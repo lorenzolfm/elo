@@ -133,6 +133,7 @@ impl Violation {
             | crate::transport::Error::InvalidMessageType(_)
             | crate::transport::Error::BadChecksum
             | crate::transport::Error::MissingGarbageTerminator
+            | crate::transport::Error::TooManyDecoys
             | crate::transport::Error::DecryptionFailed
             | crate::transport::Error::MalformedV2Message => None,
         }

@@ -143,6 +143,7 @@ impl PeerEnd {
                     | crate::net::TransportError::BadChecksum
                     | crate::net::TransportError::MissingGarbageTerminator
                     | crate::net::TransportError::PacketTooLarge(_)
+                    | crate::net::TransportError::TooManyDecoys
                     | crate::net::TransportError::DecryptionFailed
                     | crate::net::TransportError::MalformedV2Message,
                 )
