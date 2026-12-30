@@ -256,12 +256,15 @@ impl PartialEq for Message {
 impl Message {
     pub(crate) fn from_parts(msg_type: crate::protocol::MessageType, payload: Vec<u8>) -> Self {
         let wire_length = payload.len();
-        Self {
+        assert!(wire_length <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
+        let message = Self {
             msg_type,
             payload,
             payload_offset: 0,
             wire_length,
-        }
+        };
+        assert_eq!(message.payload().len(), message.wire_length());
+        message
     }
 
     pub(crate) fn msg_type(&self) -> crate::protocol::MessageType {

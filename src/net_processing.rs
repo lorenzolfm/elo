@@ -2527,6 +2527,13 @@ impl SyncedState {
         Ok(CompactBlockHeaderReceipt::Ignored)
     }
 
+    pub(crate) fn record_unsolicited_block(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<(), PeerError> {
+        self.activity.unsolicited_block(now)
+    }
+
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
     }

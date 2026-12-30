@@ -10,7 +10,7 @@ pub(crate) const INV_COUNT_MAX: usize = crate::p2p_bounds::INV_COUNT_MAX;
 
 const INV_TYPE_TX: u32 = 1;
 
-pub(crate) const INV_TYPE_BLOCK: u32 = 2;
+const INV_TYPE_BLOCK: u32 = 2;
 
 pub(crate) const INV_TYPE_CMPCT_BLOCK: u32 = 4;
 
@@ -897,42 +897,34 @@ pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, In
     Ok(items)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+const BLOCK_INV_SINGLE_BYTES: usize = 1 + INV_ENTRY_SIZE;
+
+const _: () = assert!(BLOCK_INV_SINGLE_BYTES == 37);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockInv {
-    items: Vec<InvItem>,
+    hash: bitcoin_hashes::sha256d::Hash,
 }
 
 impl BlockInv {
-    pub(crate) fn single(hash: bitcoin_hashes::sha256d::Hash) -> Self {
-        Self {
-            items: vec![InvItem {
-                inv_type: INV_TYPE_BLOCK,
-                hash,
-            }],
-        }
+    pub(crate) const fn single(hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self { hash }
     }
 
     #[cfg(test)]
-    pub(crate) fn items(&self) -> &[InvItem] {
-        assert!(!self.items.is_empty());
-        assert!(self.items.len() <= INV_COUNT_MAX);
-        &self.items
+    pub(crate) const fn hash(self) -> bitcoin_hashes::sha256d::Hash {
+        self.hash
     }
 }
 
 impl Encode for BlockInv {
     fn encode(&self, out: &mut Vec<u8>) {
-        assert!(!self.items.is_empty());
-        assert!(self.items.len() <= INV_COUNT_MAX);
-        let entries_size = self.items.len() * INV_ENTRY_SIZE;
-        crate::serialize::write_compact_size(out, self.items.len());
-        let entries_start = out.len();
-        out.reserve(entries_size);
-        for item in &self.items {
-            item.inv_type.encode(out);
-            item.hash.encode(out);
-        }
-        assert_eq!(out.len() - entries_start, entries_size);
+        let start = out.len();
+        out.reserve(BLOCK_INV_SINGLE_BYTES);
+        crate::serialize::write_compact_size(out, 1);
+        INV_TYPE_BLOCK.encode(out);
+        self.hash.encode(out);
+        assert_eq!(out.len() - start, BLOCK_INV_SINGLE_BYTES);
     }
 }
 
@@ -4734,15 +4726,20 @@ mod tests {
     fn block_inv_and_high_bandwidth_sendcmpct_encode_and_decode() {
         let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
         let inv = super::BlockInv::single(hash);
-        assert_eq!(inv.items().len(), 1);
-        assert_eq!(inv.items()[0].inv_type, super::INV_TYPE_BLOCK);
-        assert_eq!(inv.items()[0].hash, hash);
+        assert_eq!(inv.hash(), hash);
         let mut encoded_inv = Vec::new();
         inv.encode(&mut encoded_inv);
+        assert_eq!(encoded_inv.len(), super::BLOCK_INV_SINGLE_BYTES);
         let mut input = encoded_inv.as_slice();
         let decoded = super::Inv::decode(&mut input).unwrap();
         assert!(decoded.has_block());
         assert!(input.is_empty());
+        let mut item_input = encoded_inv.as_slice();
+        let items = super::decode_getdata_items(&mut item_input).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].inv_type, super::INV_TYPE_BLOCK);
+        assert_eq!(items[0].hash, hash);
+        assert!(item_input.is_empty());
 
         let mut encoded_cmpct = Vec::new();
         super::SendCmpct::HIGH_BANDWIDTH_V2.encode(&mut encoded_cmpct);

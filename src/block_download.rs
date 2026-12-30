@@ -545,6 +545,9 @@ impl BlockDownloader {
         if offset >= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW {
             return None;
         }
+        if offset > 0 && self.is_buffer_full() {
+            return None;
+        }
         if self.is_compact_fallback(position.hash()) {
             return None;
         }

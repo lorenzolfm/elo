@@ -9104,7 +9104,8 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
         let command = std::str::from_utf8(&header[4..4 + cmd_end])
             .unwrap()
             .to_owned();
-        let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let len = usize::try_from(u32::from_le_bytes(header[16..20].try_into().unwrap())).unwrap();
+        assert!(len <= 4_000_000);
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).unwrap();
         let checksum = bitcoin_hashes::sha256d::Hash::hash(&payload);
@@ -9134,7 +9135,10 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
         stream.write_all(&frame_v1("version", &ver)).unwrap();
         let mut got_version = false;
         let mut got_verack = false;
-        while !got_version || !got_verack {
+        for _ in 0..32 {
+            if got_version && got_verack {
+                break;
+            }
             let (cmd, _) = read_v1(&mut stream);
             if cmd == "version" {
                 got_version = true;
@@ -9142,12 +9146,13 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
                 got_verack = true;
             }
         }
+        assert!(got_version && got_verack);
         stream.write_all(&frame_v1("verack", &[])).unwrap();
         stream
     }
 
     fn read_until_command(stream: &mut std::net::TcpStream, expected: &str) -> Vec<u8> {
-        loop {
+        for _ in 0..64 {
             let (cmd, payload) = read_v1(stream);
             if cmd == "ping" {
                 stream.write_all(&frame_v1("pong", &payload)).unwrap();
@@ -9157,6 +9162,24 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
                 return payload;
             }
         }
+        panic!("did not receive expected command {expected}");
+    }
+
+    fn sync_peer_ping(stream: &mut std::net::TcpStream, nonce: u64) {
+        let nonce_bytes = nonce.to_le_bytes();
+        stream.write_all(&frame_v1("ping", &nonce_bytes)).unwrap();
+        let pong = read_until_command(stream, "pong");
+        assert_eq!(pong.as_slice(), &nonce_bytes);
+    }
+
+    fn hex_hash_to_wire(hex: &str) -> [u8; 32] {
+        assert_eq!(hex.len(), 64);
+        let mut bytes = [0u8; 32];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            let start = hex.len() - 2 * (index + 1);
+            *slot = u8::from_str_radix(&hex[start..start + 2], 16).unwrap();
+        }
+        bytes
     }
 
     let source = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1"]);
@@ -9215,10 +9238,12 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
     let elo_p2p: std::net::SocketAddr = format!("{listen_ip}:{listen_port}").parse().unwrap();
 
     let mut inv_peer = handshake_v1(elo_p2p, 0x2001);
+    sync_peer_ping(&mut inv_peer, 0x3001);
     let mut headers_peer = handshake_v1(elo_p2p, 0x2002);
     headers_peer
         .write_all(&frame_v1("sendheaders", &[]))
         .unwrap();
+    sync_peer_ping(&mut headers_peer, 0x3002);
     let mut cmpct_peer = handshake_v1(elo_p2p, 0x2003);
     let mut hb_payload = Vec::with_capacity(9);
     hb_payload.push(1);
@@ -9226,6 +9251,7 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
     cmpct_peer
         .write_all(&frame_v1("sendcmpct", &hb_payload))
         .unwrap();
+    sync_peer_ping(&mut cmpct_peer, 0x3003);
 
     let follower = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1"]);
     follower.cli(&["addnode", &elo_p2p.to_string(), "onetry"]);
@@ -9238,13 +9264,28 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
     source.mine(1, WITNESS_OP_TRUE);
     let new_tip = source.cli(&["getbestblockhash"]);
     let new_tip = new_tip.trim_end();
+    let expected_tip_bytes = hex_hash_to_wire(new_tip);
 
     let inv_payload = read_until_command(&mut inv_peer, "inv");
-    assert!(!inv_payload.is_empty());
+    assert_eq!(inv_payload.len(), 37);
+    assert_eq!(inv_payload[0], 1);
+    assert_eq!(u32::from_le_bytes(inv_payload[1..5].try_into().unwrap()), 2);
+    assert_eq!(&inv_payload[5..37], &expected_tip_bytes);
+
     let headers_payload = read_until_command(&mut headers_peer, "headers");
-    assert!(!headers_payload.is_empty());
+    assert!(headers_payload.len() >= 82);
+    let header_count = usize::from(headers_payload[0]);
+    assert!(header_count >= 1);
+    let last_header_start = 1 + (header_count - 1) * 81;
+    let last_header_hash = bitcoin_hashes::sha256d::Hash::hash(
+        &headers_payload[last_header_start..last_header_start + 80],
+    );
+    assert_eq!(last_header_hash.as_byte_array(), &expected_tip_bytes);
+
     let cmpct_payload = read_until_command(&mut cmpct_peer, "cmpctblock");
-    assert!(!cmpct_payload.is_empty());
+    assert!(cmpct_payload.len() >= 88);
+    let cmpct_header_hash = bitcoin_hashes::sha256d::Hash::hash(&cmpct_payload[..80]);
+    assert_eq!(cmpct_header_hash.as_byte_array(), &expected_tip_bytes);
 
     let follow_start = std::time::Instant::now();
     while follower.cli(&["getbestblockhash"]).trim_end() != new_tip {
