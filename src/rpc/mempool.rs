@@ -1181,6 +1181,32 @@ fn estimate_mode_param(
     }
 }
 
+const IMPORT_MEMPOOL_OPTIONS_MAX: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawMempoolMode {
+    Txids,
+    TxidsWithSequence,
+    Verbose,
+}
+
+fn parse_raw_mempool_mode(
+    verbose_value: Option<&crate::json::Value>,
+    sequence_value: Option<&crate::json::Value>,
+) -> Result<RawMempoolMode, super::RpcError> {
+    let is_verbose = super::optional_bool_param(verbose_value)?.unwrap_or(false);
+    let include_sequence = super::optional_bool_param(sequence_value)?.unwrap_or(false);
+    match (is_verbose, include_sequence) {
+        (true, true) => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
+        )),
+        (true, false) => Ok(RawMempoolMode::Verbose),
+        (false, true) => Ok(RawMempoolMode::TxidsWithSequence),
+        (false, false) => Ok(RawMempoolMode::Txids),
+    }
+}
+
 fn parse_import_mempool_options(
     value: Option<&crate::json::Value>,
 ) -> Result<crate::mempool_accept::ImportOptions, super::RpcError> {
@@ -1194,7 +1220,30 @@ fn parse_import_mempool_options(
             "JSON value is not an object as expected",
         ));
     };
+    let mut seen_use_current_time = false;
+    let mut seen_apply_fee_delta_priority = false;
+    let mut seen_apply_unbroadcast_set = false;
+    let mut seen_broadcast_transactions = false;
     for (key, field_value) in entries {
+        let seen = match key.as_str() {
+            "use_current_time" => &mut seen_use_current_time,
+            "apply_fee_delta_priority" => &mut seen_apply_fee_delta_priority,
+            "apply_unbroadcast_set" => &mut seen_apply_unbroadcast_set,
+            "broadcast_transactions" => &mut seen_broadcast_transactions,
+            other => {
+                return Err(super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    format!("Unexpected key {other}"),
+                ));
+            }
+        };
+        if *seen {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Duplicate key: {key}"),
+            ));
+        }
+        *seen = true;
         match key.as_str() {
             "use_current_time" => {
                 if let Some(flag) = super::optional_bool_param(Some(field_value))? {
@@ -1219,14 +1268,10 @@ fn parse_import_mempool_options(
                     options.broadcast_transactions = flag;
                 }
             }
-            other => {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    format!("Unexpected key {other}"),
-                ));
-            }
+            _ => unreachable!("key was validated above"),
         }
     }
+    assert!(entries.len() <= IMPORT_MEMPOOL_OPTIONS_MAX);
     Ok(options)
 }
 
@@ -1418,54 +1463,49 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [verbose_value, sequence_value] = super::take_params(params, &GET_RAW_MEMPOOL_ARGS)?;
-        let is_verbose = super::optional_bool_param(verbose_value.as_ref())?.unwrap_or(false);
-        let include_sequence =
-            super::optional_bool_param(sequence_value.as_ref())?.unwrap_or(false);
-        if is_verbose && include_sequence {
-            return Err(super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
-            ));
-        }
-        if !is_verbose {
-            if include_sequence {
+        match parse_raw_mempool_mode(verbose_value.as_ref(), sequence_value.as_ref())? {
+            RawMempoolMode::Txids => {
+                let txids = self
+                    .chain
+                    .mempool_txids()
+                    .await
+                    .map_err(super::chain_unavailable)?
+                    .map_err(|error| mempool_error(&error))?;
+                Ok(hashes_value(txids))
+            }
+            RawMempoolMode::TxidsWithSequence => {
                 let (txids, mempool_sequence) = self
                     .chain
                     .mempool_txids_with_sequence()
                     .await
                     .map_err(super::chain_unavailable)?
                     .map_err(|error| mempool_error(&error))?;
-                return Ok(super::object([
+                Ok(super::object([
                     ("txids", hashes_value(txids)),
                     (
                         "mempool_sequence",
                         crate::json::Value::unsigned(mempool_sequence.get()),
                     ),
-                ]));
+                ]))
             }
-            let txids = self
-                .chain
-                .mempool_txids()
-                .await
-                .map_err(super::chain_unavailable)?
-                .map_err(|error| mempool_error(&error))?;
-            return Ok(hashes_value(txids));
+            RawMempoolMode::Verbose => {
+                let entries = self
+                    .chain
+                    .mempool_entries()
+                    .await
+                    .map_err(super::chain_unavailable)?
+                    .map_err(|error| mempool_error(&error))?;
+                Ok(crate::json::Value::Object(
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let txid = crate::chain::hash_display(entry.txid).to_string();
+                            (txid, entry_json(entry))
+                        })
+                        .collect(),
+                ))
+            }
         }
-        let entries = self
-            .chain
-            .mempool_entries()
-            .await
-            .map_err(super::chain_unavailable)?
-            .map_err(|error| mempool_error(&error))?;
-        Ok(crate::json::Value::Object(
-            entries
-                .iter()
-                .map(|entry| {
-                    let txid = crate::chain::hash_display(entry.txid).to_string();
-                    (txid, entry_json(entry))
-                })
-                .collect(),
-        ))
     }
 
     pub(super) async fn save_mempool(&self) -> Result<crate::json::Value, super::RpcError> {
@@ -1475,26 +1515,32 @@ impl super::Server {
                 "savemempool requires --datadir",
             ));
         };
+        let save_guard = std::sync::Arc::clone(&self.mempool_save).lock_owned().await;
         let entries = self
             .chain
             .mempool_snapshot()
             .await
             .map_err(super::chain_unavailable)?
             .map_err(|error| mempool_error(&error))?;
+        let entry_count = u64::try_from(entries.len()).expect("entry count fits in u64");
         let network = self.chain.network();
         let dir = datadir.join(network.dir_name());
-        let filename = dir.join(crate::mempool_persist::FILENAME);
-        let save_result = super::run_blocking(move || {
+        let (filename, report) = super::run_blocking(move || {
+            let _guard = save_guard;
             std::fs::create_dir_all(&dir)?;
-            crate::mempool_persist::save(&dir, network, &entries)
+            let report = crate::mempool_persist::save(&dir, network, &entries)?;
+            let canonical_dir = std::fs::canonicalize(&dir)?;
+            Ok::<_, std::io::Error>((canonical_dir.join(crate::mempool_persist::FILENAME), report))
         })
-        .await?;
-        save_result.map_err(|error| {
+        .await?
+        .map_err(|error| {
             super::RpcError::new(
                 super::RPC_MISC_ERROR,
                 format!("Unable to dump mempool to disk: {error}"),
             )
         })?;
+        assert!(filename.is_absolute());
+        assert_eq!(report.saved + report.omitted, entry_count);
         Ok(super::object([(
             "filename",
             crate::json::Value::String(filename.to_string_lossy().into_owned()),
@@ -1509,15 +1555,20 @@ impl super::Server {
         let path_request = super::utxo::parse_datadir_path_request(
             self.snapshot_dir.as_deref(),
             filepath_value.as_ref(),
-            "filepath",
-            "importmempool requires --datadir",
-        );
+            super::utxo::DatadirPathKind::Mempool,
+        )?;
         let options = parse_import_mempool_options(options_value.as_ref())?;
-        let resolved = super::utxo::resolve_snapshot_request(path_request).await?;
+        let resolved = super::utxo::resolve_datadir_path(path_request).await?;
         let path = resolved.into_path_buf();
         let network = self.chain.network();
-        let load_result =
-            super::run_blocking(move || crate::mempool_persist::load_path(&path, network)).await?;
+        let import_guard = std::sync::Arc::clone(&self.mempool_import)
+            .lock_owned()
+            .await;
+        let (import_guard, load_result) = super::run_blocking(move || {
+            let loaded = crate::mempool_persist::load_path(&path, network);
+            (import_guard, loaded)
+        })
+        .await?;
         let entries = match load_result {
             Ok(crate::mempool_persist::LoadResult::Loaded(entries)) => entries,
             Ok(crate::mempool_persist::LoadResult::Missing) => {
@@ -1539,7 +1590,9 @@ impl super::Server {
                 ));
             }
         };
-        let _report = self
+        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        let entry_count = u64::try_from(entries.len()).expect("entry count fits in u64");
+        let report = self
             .chain
             .import_mempool(entries, crate::net::clock(), options)
             .await
@@ -1550,6 +1603,11 @@ impl super::Server {
                     format!("Failed to import mempool: {error}"),
                 )
             })?;
+        drop(import_guard);
+        assert_eq!(
+            report.loaded + report.expired + report.rejected + report.errors,
+            entry_count
+        );
         Ok(crate::json::Value::Object(Vec::new()))
     }
 
@@ -3321,9 +3379,10 @@ pub(super) mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let expected_path = datadir
-            .join(source.chain.handle.network().dir_name())
-            .join(crate::mempool_persist::FILENAME);
+        let expected_path =
+            std::fs::canonicalize(datadir.join(source.chain.handle.network().dir_name()))
+                .unwrap()
+                .join(crate::mempool_persist::FILENAME);
         assert_eq!(saved_filename, expected_path.to_string_lossy().into_owned());
         assert!(expected_path.is_file());
 
@@ -3445,6 +3504,13 @@ pub(super) mod tests {
         let symlink_path = datadir.join("escape.dat");
         std::os::unix::fs::symlink(&outside_file, &symlink_path).unwrap();
 
+        let fifo_path = datadir.join("pipe.dat");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
         let corrupt_path = datadir.join("corrupt.dat");
         std::fs::write(&corrupt_path, b"corrupt").unwrap();
 
@@ -3460,7 +3526,15 @@ pub(super) mod tests {
             error(-1, "Missing parameter: filepath")
         );
         assert_eq!(
+            rpc.error("importmempool", r#"{"options": 42}"#),
+            error(-1, "Missing parameter: filepath")
+        );
+        assert_eq!(
             rpc.error("importmempool", "[123]"),
+            error(-3, "JSON value is not a string as expected")
+        );
+        assert_eq!(
+            rpc.error("importmempool", "[123, 42]"),
             error(-3, "JSON value is not a string as expected")
         );
         assert_eq!(
@@ -3474,13 +3548,26 @@ pub(super) mod tests {
         assert_eq!(
             rpc.error(
                 "importmempool",
+                &format!(r#"["{}"]"#, datadir.to_string_lossy())
+            ),
+            error(-8, "filepath must refer to a file, not a directory")
+        );
+        assert_eq!(
+            rpc.error(
+                "importmempool",
                 &format!(r#"["{}"]"#, outside_file.to_string_lossy())
             ),
-            error(-8, "Snapshot path must be within the node data directory")
+            error(-8, "Mempool path must be within the node data directory")
         );
         assert_eq!(
             rpc.error("importmempool", r#"["escape.dat"]"#),
-            error(-8, "Snapshot path must not be a symlink")
+            error(-8, "Mempool path must not be a symlink")
+        );
+        let (fifo_code, fifo_message) = rpc.error("importmempool", r#"["pipe.dat"]"#);
+        assert_eq!(fifo_code, -1, "{fifo_message}");
+        assert!(
+            fifo_message.contains("regular file"),
+            "unexpected FIFO error: {fifo_message}"
         );
         assert_eq!(
             rpc.error("importmempool", r#"["missing.dat"]"#),
@@ -3497,6 +3584,20 @@ pub(super) mod tests {
         assert_eq!(
             rpc.error("importmempool", r#"["corrupt.dat", {"unknown": true}]"#),
             error(-8, "Unexpected key unknown")
+        );
+        assert_eq!(
+            rpc.error(
+                "importmempool",
+                r#"["corrupt.dat", {"use_current_time": true, "use_current_time": false}]"#
+            ),
+            error(-8, "Duplicate key: use_current_time")
+        );
+        assert_eq!(
+            rpc.error(
+                "importmempool",
+                r#"["corrupt.dat", {"apply_fee_delta_priority": false, "apply_fee_delta_priority": false}]"#
+            ),
+            error(-8, "Duplicate key: apply_fee_delta_priority")
         );
         assert_eq!(
             rpc.error(
@@ -3518,5 +3619,70 @@ pub(super) mod tests {
 
         std::fs::remove_dir_all(&datadir).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn savemempool_serializes_concurrent_batch_writes_and_canonicalizes_relative_datadir() {
+        let datadir = temp_datadir("relative-batch");
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd
+            .components()
+            .filter(|component| matches!(component, std::path::Component::Normal(_)))
+            .count();
+        let mut relative_datadir = std::path::PathBuf::new();
+        for _ in 0..depth {
+            relative_datadir.push("..");
+        }
+        relative_datadir.push(datadir.strip_prefix("/").unwrap());
+        assert!(relative_datadir.is_relative());
+
+        let mut source = Rpc::new();
+        source.server = source.server.with_snapshot_dir(relative_datadir.clone());
+
+        let tx = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let tx_id = txid(&tx);
+        source.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&tx)));
+
+        let batch = (1..=8)
+            .map(|id| {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"savemempool","params":[]}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let batch_body = format!("[{batch}]");
+        let reply = ok_json(post(
+            &source.server,
+            Some(&basic_auth(&source.server)),
+            &batch_body,
+        ));
+        let crate::json::Value::Array(items) = &reply else {
+            panic!("expected batch array reply");
+        };
+        assert_eq!(items.len(), 8);
+        let expected_path =
+            std::fs::canonicalize(datadir.join(source.chain.handle.network().dir_name()))
+                .unwrap()
+                .join(crate::mempool_persist::FILENAME);
+        let expected_str = expected_path.to_string_lossy().into_owned();
+        for item in items {
+            assert!(!has_field(item, "error"), "{item:?}");
+            assert_eq!(
+                field(field(item, "result"), "filename").as_str(),
+                Some(expected_str.as_str())
+            );
+        }
+
+        let mut target = Rpc::new();
+        target.server = target.server.with_snapshot_dir(relative_datadir);
+        assert_eq!(
+            target.result("importmempool", &format!(r#"["{expected_str}"]"#)),
+            "{}"
+        );
+        assert_eq!(
+            target.result("getrawmempool", "[]"),
+            format!(r#"["{tx_id}"]"#)
+        );
+
+        std::fs::remove_dir_all(&datadir).unwrap();
     }
 }

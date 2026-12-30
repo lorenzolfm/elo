@@ -555,19 +555,23 @@ impl MempoolDesk {
                 options,
                 reply,
             } => {
-                let result = self.mempool.import(chain, entries, clock, options);
-                if let Ok(imported) = &result {
-                    for &txid in &imported.accepted_txids {
-                        if let Some(entry) = self.mempool.get(txid) {
-                            if options.broadcast_transactions {
-                                self.announce_entry(entry);
-                            }
-                            chain.publish_zmq_transaction(&entry.transaction);
+                assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+                let (accepted_txids, reply_result) =
+                    match self.mempool.import(chain, entries, clock, options) {
+                        Ok(imported) => (imported.accepted_txids, Ok(imported.report)),
+                        Err(failed) => (failed.accepted_txids, Err(failed.error)),
+                    };
+                assert!(accepted_txids.len() <= crate::mempool_persist::ENTRIES_MAX);
+                for txid in accepted_txids {
+                    if let Some(entry) = self.mempool.get(txid) {
+                        if options.broadcast_transactions {
+                            self.announce_entry(entry);
                         }
+                        chain.publish_zmq_transaction(&entry.transaction);
                     }
                 }
                 self.publish_zmq_sequence_events(chain);
-                let _ = reply.send(result.map(|imported| imported.report));
+                let _ = reply.send(reply_result);
             }
             MempoolCommand::ScriptHash { script_hash, reply } => {
                 let _ = reply.send(self.mempool.script_hash_txs(script_hash));
