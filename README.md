@@ -54,8 +54,8 @@ behavior:
   automatic v1 fallback unless `--v1` is forced), enforce two-pass anti-DoS header presync
   against low-work floods, and diversify outbound peers across full and block-relay-only
   slots using an embedded ASMap plus optional SOCKS5 / Tor v3 stream isolation.
-- **Minimal, auditable attack surface:** `Cargo.toml` has only three direct dependencies
-  (`bitcoin_hashes`, `secp256k1`, and `tokio`, all with `default-features = false`) under
+- **Minimal, auditable attack surface:** `Cargo.toml` has only five direct dependencies
+  (`bitcoin_hashes`, `rustls`, `secp256k1`, `tokio`, and `tokio-rustls`, all with `default-features = false`) under
   `#![forbid(unsafe_code)]`. Wire framing, Taproot script execution, HTTP, JSON-RPC, and
   disk storage live in-tree so every byte path can be read and audited.
 - **Operational hygiene out of the box:** Loopback-first JSON-RPC with atomic `0600` cookie

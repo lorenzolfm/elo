@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::future::Future;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::json::{Value, hex_lower};
 use crate::rpc::{hex_bytes, hex_lower_reversed, hex_reversed_32};
@@ -44,9 +44,15 @@ const READ_BUFFER_BYTES_MAX: usize = REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYT
 
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+pub const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
+
+const PEM_FILE_BYTES_MAX: u64 = 1_048_576;
+
+const TLS_CERT_CHAIN_MAX: usize = 64;
 
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -237,6 +243,10 @@ const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
 const _: () = assert!(!WRITE_TIMEOUT.is_zero());
 const _: () = assert!(WRITE_TIMEOUT.subsec_nanos() == 0);
+const _: () = assert!(!TLS_HANDSHAKE_TIMEOUT.is_zero());
+const _: () = assert!(TLS_HANDSHAKE_TIMEOUT.subsec_nanos() == 0);
+const _: () = assert!(PEM_FILE_BYTES_MAX >= 1024);
+const _: () = assert!(TLS_CERT_CHAIN_MAX >= 1);
 const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
 const _: () = assert!(IDLE_TIMEOUT_UNSUBSCRIBED.subsec_nanos() == 0);
 const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.subsec_nanos() == 0);
@@ -389,6 +399,173 @@ fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("usize fits in u64")
 }
 
+#[derive(Debug)]
+pub enum TlsConfigError {
+    ReadFile {
+        flag: &'static str,
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    FileTooLarge {
+        flag: &'static str,
+        path: std::path::PathBuf,
+    },
+    InvalidCertPem {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    EmptyCertChain {
+        path: std::path::PathBuf,
+    },
+    TooManyCerts {
+        path: std::path::PathBuf,
+    },
+    InvalidKeyPem {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    ServerConfig {
+        cert_path: std::path::PathBuf,
+        key_path: std::path::PathBuf,
+        source: rustls::Error,
+    },
+}
+
+impl std::fmt::Display for TlsConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadFile { flag, path, source } => {
+                write!(f, "{flag}: cannot read '{}': {source}", path.display())
+            }
+            Self::FileTooLarge { flag, path } => write!(
+                f,
+                "{flag}: '{}' exceeds maximum size of {PEM_FILE_BYTES_MAX} bytes",
+                path.display()
+            ),
+            Self::InvalidCertPem { path, detail } => write!(
+                f,
+                "--electrum-tls-cert: invalid PEM in '{}': {detail}",
+                path.display()
+            ),
+            Self::EmptyCertChain { path } => write!(
+                f,
+                "--electrum-tls-cert: no PEM certificates found in '{}'",
+                path.display()
+            ),
+            Self::TooManyCerts { path } => write!(
+                f,
+                "--electrum-tls-cert: '{}' exceeds maximum of {TLS_CERT_CHAIN_MAX} certificates",
+                path.display()
+            ),
+            Self::InvalidKeyPem { path, detail } => write!(
+                f,
+                "--electrum-tls-key: invalid PEM private key in '{}': {detail}",
+                path.display()
+            ),
+            Self::ServerConfig {
+                cert_path,
+                key_path,
+                source,
+            } => write!(
+                f,
+                "invalid TLS certificate '{}' and key '{}': {source}",
+                cert_path.display(),
+                key_path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TlsConfigError {}
+
+fn read_pem_file(flag: &'static str, path: &std::path::Path) -> Result<Vec<u8>, TlsConfigError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|source| TlsConfigError::ReadFile {
+        flag,
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(PEM_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| TlsConfigError::ReadFile {
+            flag,
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > PEM_FILE_BYTES_MAX {
+        return Err(TlsConfigError::FileTooLarge {
+            flag,
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(bytes)
+}
+
+pub fn load_tls_acceptor(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<tokio_rustls::TlsAcceptor, TlsConfigError> {
+    use rustls::pki_types::pem::PemObject;
+
+    let cert_bytes = read_pem_file("--electrum-tls-cert", cert_path)?;
+    let mut certs = Vec::new();
+    for entry in rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes) {
+        let cert = entry.map_err(|error| TlsConfigError::InvalidCertPem {
+            path: cert_path.to_path_buf(),
+            detail: error.to_string(),
+        })?;
+        if certs.len() >= TLS_CERT_CHAIN_MAX {
+            return Err(TlsConfigError::TooManyCerts {
+                path: cert_path.to_path_buf(),
+            });
+        }
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(TlsConfigError::EmptyCertChain {
+            path: cert_path.to_path_buf(),
+        });
+    }
+    assert!(!certs.is_empty());
+    assert!(certs.len() <= TLS_CERT_CHAIN_MAX);
+
+    let key_bytes = read_pem_file("--electrum-tls-key", key_path)?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|error| {
+        TlsConfigError::InvalidKeyPem {
+            path: key_path.to_path_buf(),
+            detail: error.to_string(),
+        }
+    })?;
+
+    #[expect(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|source| TlsConfigError::ServerConfig {
+            cert_path: cert_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+            source,
+        })?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|source| TlsConfigError::ServerConfig {
+            cert_path: cert_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+            source,
+        })?;
+
+    Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvertisedHost {
+    pub host: String,
+    pub tcp_port: Option<std::num::NonZeroU16>,
+    pub ssl_port: Option<std::num::NonZeroU16>,
+}
+
 pub fn listen(
     address: std::net::SocketAddr,
 ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
@@ -479,6 +656,7 @@ pub struct Server {
     candidates_max: usize,
     subscriptions_max: usize,
     response_bytes_max: usize,
+    advertised_host: Option<AdvertisedHost>,
 }
 
 impl Server {
@@ -495,7 +673,15 @@ impl Server {
             candidates_max: SCRIPT_HASH_CANDIDATES_MAX,
             subscriptions_max: SUBSCRIPTIONS_PER_CONNECTION_MAX,
             response_bytes_max: RESPONSE_BYTES_MAX,
+            advertised_host: None,
         }
+    }
+
+    pub fn with_advertised_host(mut self, advertised: AdvertisedHost) -> Self {
+        assert!(!advertised.host.is_empty());
+        assert!(advertised.tcp_port.is_some() || advertised.ssl_port.is_some());
+        self.advertised_host = Some(advertised);
+        self
     }
 
     #[cfg(test)]
@@ -530,7 +716,15 @@ impl Server {
     }
 
     pub fn into_runner(self, listener: tokio::net::TcpListener) -> Runner {
-        Runner::new(self, listener)
+        Runner::new(self, Some(listener), None)
+    }
+
+    pub fn into_runner_with_listeners(
+        self,
+        tcp_listener: Option<tokio::net::TcpListener>,
+        tls_listener: Option<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)>,
+    ) -> Runner {
+        Runner::new(self, tcp_listener, tls_listener)
     }
 
     #[cfg(test)]
@@ -562,13 +756,48 @@ impl Server {
     }
 }
 
+struct TlsListener {
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+enum AcceptPoll {
+    Pending,
+    BackoffDone,
+    Error,
+    Accepted(tokio::net::TcpStream),
+}
+
+fn poll_listener_accept(
+    listener: &tokio::net::TcpListener,
+    accept_wait: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    context: &mut std::task::Context<'_>,
+) -> AcceptPoll {
+    if let Some(wait) = accept_wait.as_mut() {
+        if wait.as_mut().poll(context).is_ready() {
+            *accept_wait = None;
+            return AcceptPoll::BackoffDone;
+        }
+        return AcceptPoll::Pending;
+    }
+    assert!(accept_wait.is_none());
+    match listener.poll_accept(context) {
+        std::task::Poll::Pending => AcceptPoll::Pending,
+        std::task::Poll::Ready(Err(_)) => AcceptPoll::Error,
+        std::task::Poll::Ready(Ok((stream, _peer))) => AcceptPoll::Accepted(stream),
+    }
+}
+
 struct ActiveRunner {
     server: Server,
-    listener: tokio::net::TcpListener,
+    tcp_listener: Option<tokio::net::TcpListener>,
+    tls_listener: Option<TlsListener>,
+    next_poll_tls: bool,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     active: tokio::task::JoinSet<ConnectionClose>,
-    accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    tcp_accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    tls_accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
     is_saturated: bool,
 }
@@ -583,12 +812,119 @@ impl ActiveRunner {
         }
     }
 
+    fn spawn_or_reject<E>(
+        &mut self,
+        stream: tokio::net::TcpStream,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.reap_completed(metrics);
+        if self.active.len() < CONNECTIONS_MAX {
+            assert!(!self.is_saturated);
+            let server = self.server.clone();
+            let conn_shutdown = self.shutdown_rx.clone();
+            match tls_acceptor {
+                Some(acceptor) => {
+                    self.active.spawn(serve_tls_connection(
+                        server,
+                        stream,
+                        acceptor,
+                        conn_shutdown,
+                    ));
+                }
+                None => {
+                    self.active
+                        .spawn(serve_connection(server, stream, conn_shutdown));
+                }
+            }
+            assert!(self.active.len() <= CONNECTIONS_MAX);
+            metrics.set_electrum_connections(self.active.len());
+        } else {
+            assert_eq!(self.active.len(), CONNECTIONS_MAX);
+            drop(stream);
+            metrics.electrum_failed(Failure::Busy);
+            if !self.is_saturated {
+                self.is_saturated = true;
+                on_log(&crate::logging::Event::ElectrumSaturated {
+                    limit: CONNECTIONS_MAX_NON_ZERO,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_one_listener<E>(
+        &mut self,
+        poll_tls: bool,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if poll_tls {
+            let outcome = match self.tls_listener.as_ref() {
+                Some(tls) => {
+                    poll_listener_accept(&tls.listener, &mut self.tls_accept_wait, context)
+                }
+                None => return Ok(false),
+            };
+            match outcome {
+                AcceptPoll::Pending => Ok(false),
+                AcceptPoll::BackoffDone => Ok(true),
+                AcceptPoll::Error => {
+                    record_accept_error(
+                        &mut self.accept_failure_throttle,
+                        metrics,
+                        tokio::time::Instant::now(),
+                        on_log,
+                    )?;
+                    self.tls_accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
+                    Ok(true)
+                }
+                AcceptPoll::Accepted(stream) => {
+                    let acceptor = self
+                        .tls_listener
+                        .as_ref()
+                        .expect("tls listener exists")
+                        .acceptor
+                        .clone();
+                    self.spawn_or_reject(stream, Some(acceptor), metrics, on_log)?;
+                    Ok(true)
+                }
+            }
+        } else {
+            let outcome = match self.tcp_listener.as_ref() {
+                Some(tcp) => poll_listener_accept(tcp, &mut self.tcp_accept_wait, context),
+                None => return Ok(false),
+            };
+            match outcome {
+                AcceptPoll::Pending => Ok(false),
+                AcceptPoll::BackoffDone => Ok(true),
+                AcceptPoll::Error => {
+                    record_accept_error(
+                        &mut self.accept_failure_throttle,
+                        metrics,
+                        tokio::time::Instant::now(),
+                        on_log,
+                    )?;
+                    self.tcp_accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
+                    Ok(true)
+                }
+                AcceptPoll::Accepted(stream) => {
+                    self.spawn_or_reject(stream, None, metrics, on_log)?;
+                    Ok(true)
+                }
+            }
+        }
+    }
+
     fn poll_step<E>(
         &mut self,
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
+        assert!(self.tcp_listener.is_some() || self.tls_listener.is_some());
         assert!(self.active.len() <= CONNECTIONS_MAX);
         if self.is_saturated {
             assert_eq!(self.active.len(), CONNECTIONS_MAX);
@@ -601,49 +937,15 @@ impl ActiveRunner {
                 handle_joined(joined, self.active.len(), &mut self.is_saturated, metrics);
                 continue;
             }
-            if let Some(wait) = self.accept_wait.as_mut() {
-                if wait.as_mut().poll(context).is_ready() {
-                    self.accept_wait = None;
-                    continue;
-                }
-                return Ok(());
+            let first_tls = self.next_poll_tls;
+            self.next_poll_tls = !self.next_poll_tls;
+            if self.poll_one_listener(first_tls, context, metrics, on_log)? {
+                continue;
             }
-            assert!(self.accept_wait.is_none());
-            match self.listener.poll_accept(context) {
-                std::task::Poll::Pending => return Ok(()),
-                std::task::Poll::Ready(Err(_)) => {
-                    record_accept_error(
-                        &mut self.accept_failure_throttle,
-                        metrics,
-                        tokio::time::Instant::now(),
-                        on_log,
-                    )?;
-                    self.accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
-                    continue;
-                }
-                std::task::Poll::Ready(Ok((stream, _peer))) => {
-                    self.reap_completed(metrics);
-                    if self.active.len() < CONNECTIONS_MAX {
-                        assert!(!self.is_saturated);
-                        let server = self.server.clone();
-                        let conn_shutdown = self.shutdown_rx.clone();
-                        self.active
-                            .spawn(serve_connection(server, stream, conn_shutdown));
-                        assert!(self.active.len() <= CONNECTIONS_MAX);
-                        metrics.set_electrum_connections(self.active.len());
-                    } else {
-                        assert_eq!(self.active.len(), CONNECTIONS_MAX);
-                        drop(stream);
-                        metrics.electrum_failed(Failure::Busy);
-                        if !self.is_saturated {
-                            self.is_saturated = true;
-                            on_log(&crate::logging::Event::ElectrumSaturated {
-                                limit: CONNECTIONS_MAX_NON_ZERO,
-                            })?;
-                        }
-                    }
-                }
+            if self.poll_one_listener(!first_tls, context, metrics, on_log)? {
+                continue;
             }
+            return Ok(());
         }
         context.waker().wake_by_ref();
         Ok(())
@@ -660,16 +962,25 @@ pub struct Runner {
 }
 
 impl Runner {
-    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
+    fn new(
+        server: Server,
+        tcp_listener: Option<tokio::net::TcpListener>,
+        tls_listener: Option<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)>,
+    ) -> Self {
+        assert!(tcp_listener.is_some() || tls_listener.is_some());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         Self {
             state: RunnerState::Active(Box::new(ActiveRunner {
                 server,
-                listener,
+                tcp_listener,
+                tls_listener: tls_listener
+                    .map(|(listener, acceptor)| TlsListener { listener, acceptor }),
+                next_poll_tls: false,
                 shutdown_tx,
                 shutdown_rx,
                 active: tokio::task::JoinSet::new(),
-                accept_wait: None,
+                tcp_accept_wait: None,
+                tls_accept_wait: None,
                 accept_failure_throttle: FailureLogThrottle::default(),
                 is_saturated: false,
             })),
@@ -712,7 +1023,8 @@ impl Runner {
             }
             RunnerState::Active(active_runner) => {
                 let ActiveRunner {
-                    listener,
+                    tcp_listener,
+                    tls_listener,
                     shutdown_tx,
                     shutdown_rx,
                     mut active,
@@ -723,7 +1035,8 @@ impl Runner {
                 if is_saturated {
                     assert_eq!(active.len(), CONNECTIONS_MAX);
                 }
-                drop(listener);
+                drop(tcp_listener);
+                drop(tls_listener);
                 let sent = shutdown_tx.send(true);
                 assert!(sent.is_ok());
                 drop(shutdown_rx);
@@ -838,7 +1151,7 @@ impl ConnectionState {
 }
 
 enum ConnectionEvent {
-    Readable,
+    Read(std::io::Result<usize>),
     IdleTimeout,
     SnapshotChanged,
     SnapshotClosed,
@@ -864,7 +1177,32 @@ async fn serve_connection(
         .unwrap_or(ConnectionClose::Clean)
 }
 
-async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) -> ConnectionClose {
+async fn serve_tls_connection(
+    server: Server,
+    stream: tokio::net::TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> ConnectionClose {
+    if stream.set_nodelay(true).is_err() {
+        return ConnectionClose::Failed(ConnectionFailure::Io);
+    }
+    race_shutdown(&mut shutdown, async {
+        let mut tls_stream =
+            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Io),
+                Err(_) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
+            };
+        run_connection(&server, &mut tls_stream).await
+    })
+    .await
+    .unwrap_or(ConnectionClose::Clean)
+}
+
+async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    server: &Server,
+    stream: &mut S,
+) -> ConnectionClose {
     let mut snapshot_rx = server.chain.watch_receiver();
     let mut deltas_rx: Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>> = None;
     let mut state = ConnectionState::default();
@@ -875,6 +1213,7 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) -> 
     loop {
         let event = next_connection_event(
             stream,
+            &mut chunk,
             &mut snapshot_rx,
             deltas_rx.as_mut(),
             state.has_subscriptions(),
@@ -887,39 +1226,38 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) -> 
             ConnectionEvent::IdleTimeout => {
                 return ConnectionClose::Failed(ConnectionFailure::Timeout);
             }
-            ConnectionEvent::Readable => match stream.try_read(&mut chunk) {
-                Ok(0) => return ConnectionClose::Clean,
-                Ok(n) => {
-                    assert!(n <= chunk.len());
-                    assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
-                    buffer.extend_from_slice(&chunk[..n]);
-                    assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
-                    let was_subscribed = state.has_subscriptions();
-                    match process_buffered_lines(
-                        server,
-                        &mut state,
-                        &mut deltas_rx,
-                        stream,
-                        &mut buffer,
-                    )
-                    .await
-                    {
-                        LineProcessOutcome::Close(close) => return close,
-                        LineProcessOutcome::NoRequest => {
-                            assert_eq!(state.has_subscriptions(), was_subscribed);
-                        }
-                        LineProcessOutcome::Processed => {
-                            let timeout = state.idle_timeout();
-                            assert!(!timeout.is_zero());
-                            idle_deadline
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + timeout);
-                        }
+            ConnectionEvent::Read(Ok(0)) => return ConnectionClose::Clean,
+            ConnectionEvent::Read(Ok(n)) => {
+                assert!(n <= chunk.len());
+                assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
+                buffer.extend_from_slice(&chunk[..n]);
+                assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
+                let was_subscribed = state.has_subscriptions();
+                match process_buffered_lines(
+                    server,
+                    &mut state,
+                    &mut deltas_rx,
+                    stream,
+                    &mut buffer,
+                )
+                .await
+                {
+                    LineProcessOutcome::Close(close) => return close,
+                    LineProcessOutcome::NoRequest => {
+                        assert_eq!(state.has_subscriptions(), was_subscribed);
+                    }
+                    LineProcessOutcome::Processed => {
+                        let timeout = state.idle_timeout();
+                        assert!(!timeout.is_zero());
+                        idle_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + timeout);
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return ConnectionClose::Failed(ConnectionFailure::Io),
-            },
+            }
+            ConnectionEvent::Read(Err(_)) => {
+                return ConnectionClose::Failed(ConnectionFailure::Io);
+            }
             ConnectionEvent::SnapshotChanged => {
                 if let Err(close) = handle_snapshot_change(server, &mut state, stream).await {
                     return close;
@@ -934,8 +1272,9 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) -> 
     }
 }
 
-async fn next_connection_event(
-    stream: &tokio::net::TcpStream,
+async fn next_connection_event<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    chunk: &mut [u8],
     snapshot_rx: &mut tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     deltas_rx: Option<&mut tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     has_subscriptions: bool,
@@ -951,8 +1290,13 @@ async fn next_connection_event(
         if idle_deadline.as_mut().poll(context).is_ready() {
             return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
         }
-        if stream.poll_read_ready(context).is_ready() {
-            return std::task::Poll::Ready(ConnectionEvent::Readable);
+        let mut read_buf = tokio::io::ReadBuf::new(chunk);
+        if let std::task::Poll::Ready(result) =
+            std::pin::Pin::new(&mut *stream).poll_read(context, &mut read_buf)
+        {
+            return std::task::Poll::Ready(ConnectionEvent::Read(
+                result.map(|()| read_buf.filled().len()),
+            ));
         }
         if has_subscriptions {
             match wait_snapshot.as_mut().poll(context) {
@@ -973,11 +1317,11 @@ async fn next_connection_event(
     .await
 }
 
-async fn process_buffered_lines(
+async fn process_buffered_lines<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut S,
     buffer: &mut Vec<u8>,
 ) -> LineProcessOutcome {
     assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
@@ -1036,8 +1380,8 @@ async fn process_buffered_lines(
     }
 }
 
-async fn write_line(
-    stream: &mut tokio::net::TcpStream,
+async fn write_line<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     line: &str,
 ) -> Result<(), ConnectionFailure> {
     assert!(!line.is_empty());
@@ -1059,10 +1403,10 @@ async fn write_line(
     }
 }
 
-async fn handle_snapshot_change(
+async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut S,
 ) -> Result<(), ConnectionClose> {
     if let Some(last_tip) = state.header_subscription {
         let Ok((tip_height, header)) = server.chain.connected_tip_header().await else {
@@ -1103,10 +1447,10 @@ async fn handle_snapshot_change(
     Ok(())
 }
 
-async fn handle_mempool_delta(
+async fn handle_mempool_delta<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut S,
     delta: Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>,
 ) -> Result<(), ConnectionClose> {
     if state.script_subscriptions.is_empty() {
@@ -1169,10 +1513,10 @@ async fn compute_script_hash_status_for_notify(
     Ok(script_hash_status(&combined))
 }
 
-async fn notify_script_hashes(
+async fn notify_script_hashes<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut S,
     targets: &[crate::mempool::ScriptHash],
 ) -> Result<(), ConnectionClose> {
     assert!(targets.len() <= server.subscriptions_max);
@@ -2404,12 +2748,33 @@ fn handle_scripthash_unsubscribe(
 
 fn server_features_json(server: &Server) -> Value {
     let genesis_hash = server.chain.network().genesis().hash();
+    let hosts = match &server.advertised_host {
+        Some(advertised) => {
+            assert!(!advertised.host.is_empty());
+            assert!(advertised.tcp_port.is_some() || advertised.ssl_port.is_some());
+            let mut ports = Vec::new();
+            if let Some(ssl_port) = advertised.ssl_port {
+                ports.push((
+                    String::from("ssl_port"),
+                    Value::unsigned(u64::from(ssl_port.get())),
+                ));
+            }
+            if let Some(tcp_port) = advertised.tcp_port {
+                ports.push((
+                    String::from("tcp_port"),
+                    Value::unsigned(u64::from(tcp_port.get())),
+                ));
+            }
+            Value::Object(vec![(advertised.host.clone(), Value::Object(ports))])
+        }
+        None => Value::Object(Vec::new()),
+    };
     Value::Object(vec![
         (
             String::from("genesis_hash"),
             Value::String(crate::chain::hash_display(genesis_hash).to_string()),
         ),
-        (String::from("hosts"), Value::Object(Vec::new())),
+        (String::from("hosts"), hosts),
         (
             String::from("protocol_max"),
             Value::String(String::from(PROTOCOL_VERSION_MAX)),
@@ -7331,5 +7696,487 @@ mod tests {
 
             owner.shutdown_without_flush().await.unwrap();
         });
+    }
+
+    const TEST_TLS_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBkjCCATmgAwIBAgIUNOZz1g85d27phackvSBUEv9Q/YIwCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLZWxvLXRlc3QtY2EwIBcNMjYxMjMwMTYwNTU2WhgPMjEyNjEy
+MDYxNjA1NTZaMBYxFDASBgNVBAMMC2Vsby10ZXN0LWNhMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEjOAA0wgSriQzxBy+hs2W5XNyOu8+UryFnN2+2pIeAE2xFCMO
+XiEcOTNvuDET+cgXPCGWQ/GJx25e/tuKxDt7A6NjMGEwHQYDVR0OBBYEFNc90P8Z
+xf0tjByU0JdXZR0KgrtyMB8GA1UdIwQYMBaAFNc90P8Zxf0tjByU0JdXZR0Kgrty
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0cA
+MEQCID1fu9Lox6RLyskwpRxen0jmhoS1FDKmH/gPNOIeLz5WAiBUNb0IFCKFfZKt
+CguPRTUhFDLPHDsg1jGHmqZpFiUdKg==
+-----END CERTIFICATE-----
+";
+
+    const TEST_TLS_CERT_A: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBwjCCAWegAwIBAgIUBSGtRaUPOWPd/RFrmdDyMb3GD7swCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLZWxvLXRlc3QtY2EwIBcNMjYxMjMwMTYwNTU2WhgPMjEyNjEy
+MDYxNjA1NTZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABDiZzwTWpErOC+wvsomvOLcZkd8sw04ofLP4PaDceMkFZ083kwz+
+ehtqGw0SzYNW0h2OJrb6TvJeWU71DbQj+w2jgZIwgY8wDAYDVR0TAQH/BAIwADAO
+BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJ
+bG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBSuAHARR5AuFHzfkoPZEEY0S78/KTAf
+BgNVHSMEGDAWgBTXPdD/GcX9LYwclNCXV2UdCoK7cjAKBggqhkjOPQQDAgNJADBG
+AiEA+L/BMt8bjB3zQrTssJ8h8NVZOxPATDxaqcyfJw0B98kCIQD8ewSJz3rYlxyp
+pyV6daYHGkgTvfjQOYEHkWLvb/JS0A==
+-----END CERTIFICATE-----
+";
+
+    const TEST_TLS_KEY_A: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDXybbPrEmlbCuTQBfk61elsrx55BpJqvRcRnd++ZAoyoAoGCCqGSM49
+AwEHoUQDQgAEOJnPBNakSs4L7C+yia84txmR3yzDTih8s/g9oNx4yQVnTzeTDP56
+G2obDRLNg1bSHY4mtvpO8l5ZTvUNtCP7DQ==
+-----END EC PRIVATE KEY-----
+";
+
+    const TEST_TLS_KEY_B: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgM8aX5jlXQEejeygs
+OztmHh3YLEBv6zeKmr7GjjgGH7KhRANCAASa4u5r9O+q8VBQxE079kHX8M50Epw8
+kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
+-----END PRIVATE KEY-----
+";
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("elo-electrum-{tag}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_tls_files(
+        dir: &std::path::Path,
+        cert: &str,
+        key: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let cert_path = dir.join("electrum.crt");
+        let key_path = dir.join("electrum.key");
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        (cert_path, key_path)
+    }
+
+    fn test_tls_connector(cert_pem: &str) -> tokio_rustls::TlsConnector {
+        use rustls::pki_types::pem::PemObject;
+
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[expect(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+    }
+
+    #[test]
+    fn load_tls_acceptor_rejects_missing_invalid_and_mismatched_pems() {
+        let dir = temp_dir("tls-pem-validation");
+        let missing_cert = dir.join("missing.crt");
+        let missing_key = dir.join("missing.key");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+
+        assert!(load_tls_acceptor(&cert_path, &key_path).is_ok());
+
+        let err = load_tls_acceptor(&missing_cert, &key_path).err().unwrap();
+        assert!(matches!(
+            err,
+            TlsConfigError::ReadFile {
+                flag: "--electrum-tls-cert",
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("--electrum-tls-cert"));
+
+        let err = load_tls_acceptor(&cert_path, &missing_key).err().unwrap();
+        assert!(matches!(
+            err,
+            TlsConfigError::ReadFile {
+                flag: "--electrum-tls-key",
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("--electrum-tls-key"));
+
+        let bad_cert = dir.join("bad.crt");
+        std::fs::write(&bad_cert, "not a pem file\n").unwrap();
+        let err = load_tls_acceptor(&bad_cert, &key_path).err().unwrap();
+        assert!(matches!(
+            err,
+            TlsConfigError::EmptyCertChain { .. } | TlsConfigError::InvalidCertPem { .. }
+        ));
+        assert!(err.to_string().contains("--electrum-tls-cert"));
+
+        let bad_key = dir.join("bad.key");
+        std::fs::write(&bad_key, "not a pem key\n").unwrap();
+        let err = load_tls_acceptor(&cert_path, &bad_key).err().unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
+        assert!(err.to_string().contains("--electrum-tls-key"));
+
+        let mismatch_key = dir.join("mismatch.key");
+        std::fs::write(&mismatch_key, TEST_TLS_KEY_B).unwrap();
+        let err = load_tls_acceptor(&cert_path, &mismatch_key).err().unwrap();
+        assert!(matches!(err, TlsConfigError::ServerConfig { .. }));
+        assert!(err.to_string().contains("invalid TLS certificate"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn spawn_tls_test_chain_owner() -> (crate::chain::ChainOwner, crate::chain::ChainHandle) {
+        let script_pool =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap();
+        crate::chain::ChainOwner::spawn_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::chain::DEFAULT_MEMPOOL_BYTES,
+            script_pool,
+        )
+        .unwrap()
+    }
+
+    async fn run_and_drain<E>(
+        mut runner: Runner,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        metrics: &crate::metrics::Metrics,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let result = match race_shutdown(&mut shutdown_rx, runner.run(metrics, &mut on_log)).await {
+            Some(Ok(never)) => match never {},
+            Some(Err(err)) => Err(err),
+            None => Ok(()),
+        };
+        runner.drain(metrics).await;
+        result
+    }
+
+    #[test]
+    fn tls_server_serves_version_features_and_headers_subscribe() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = temp_dir("tls-e2e");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+        let connector = test_tls_connector(TEST_TLS_CA);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let (tcp_listener, tcp_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (tls_listener, tls_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+            let serve_metrics = std::rc::Rc::clone(&metrics);
+            let server = Server::new(handle.clone(), test_clock).with_advertised_host(
+                AdvertisedHost {
+                    host: String::from("example.org"),
+                    tcp_port: std::num::NonZeroU16::new(tcp_bound.port()),
+                    ssl_port: std::num::NonZeroU16::new(tls_bound.port()),
+                },
+            );
+            let runner = server.into_runner_with_listeners(
+                Some(tcp_listener),
+                Some((tls_listener, acceptor)),
+            );
+            let serve_task = tokio::task::spawn_local(async move {
+                run_and_drain(runner, shutdown_rx, &serve_metrics, |_| {
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap();
+            });
+
+            let raw_tls = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let tls_stream = connector.connect(server_name, raw_tls).await.unwrap();
+            let (read_half, mut writer) = tokio::io::split(tls_stream);
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.version\",\"params\":[\"wallet\",\"1.4\"]}\n",
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let version_reply = crate::json::parse(line.trim().as_bytes()).unwrap();
+            let Value::Array(version_arr) = field(&version_reply, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(version_arr[0].as_str(), Some(SERVER_VERSION));
+            assert_eq!(version_arr[1].as_str(), Some("1.4"));
+
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server.features\",\"params\":[]}\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let features_reply = crate::json::parse(line.trim().as_bytes()).unwrap();
+            let host_entry = field(field(field(&features_reply, "result"), "hosts"), "example.org");
+            assert_eq!(
+                field(host_entry, "ssl_port").as_u64(),
+                Some(u64::from(tls_bound.port()))
+            );
+            assert_eq!(
+                field(host_entry, "tcp_port").as_u64(),
+                Some(u64::from(tcp_bound.port()))
+            );
+
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"blockchain.headers.subscribe\",\"params\":[]}\n",
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let headers_reply = crate::json::parse(line.trim().as_bytes()).unwrap();
+            let header_result = field(&headers_reply, "result");
+            assert_eq!(field(header_result, "height").as_u64(), Some(0));
+            assert_eq!(field(header_result, "hex").as_str().unwrap().len(), 160);
+
+            let plain_stream = tokio::net::TcpStream::connect(tcp_bound).await.unwrap();
+            let (plain_read, mut plain_write) = plain_stream.into_split();
+            let mut plain_reader = tokio::io::BufReader::new(plain_read);
+            plain_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server.ping\",\"params\":[]}\n")
+                .await
+                .unwrap();
+            plain_write.flush().await.unwrap();
+            line.clear();
+            plain_reader.read_line(&mut line).await.unwrap();
+            let ping_reply = crate::json::parse(line.trim().as_bytes()).unwrap();
+            assert_eq!(field(&ping_reply, "result"), &Value::Null);
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_plaintext_bytes_close_cleanly_and_stalled_handshake_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_dir("tls-faults");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+        let connector = test_tls_connector(TEST_TLS_CA);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let (tls_listener, tls_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+            let metrics_task = std::rc::Rc::clone(&metrics);
+            let server = Server::new(handle.clone(), test_clock);
+            let runner = server.into_runner_with_listeners(None, Some((tls_listener, acceptor)));
+            let serve_task = tokio::task::spawn_local(async move {
+                run_and_drain(runner, shutdown_rx, &metrics_task, |_| {
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap();
+            });
+
+            let mut plaintext_client = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            plaintext_client
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\"}\n")
+                .await
+                .unwrap();
+            plaintext_client.flush().await.unwrap();
+            let mut reply_bytes = Vec::new();
+            let read_result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                plaintext_client.read_to_end(&mut reply_bytes),
+            )
+            .await
+            .expect("plaintext probe on TLS port timed out");
+            assert!(matches!(read_result, Ok(_) | Err(_)));
+            assert!(!reply_bytes.windows(7).any(|window| window == b"jsonrpc"));
+            drop(plaintext_client);
+            let mut probe = [0u8; 64];
+
+            for _ in 0..50 {
+                let text = metrics.text();
+                if text.contains("elo_electrum_failures_total{kind=\"io\"} 1\n")
+                    && text.contains("elo_electrum_connections 0\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"io\"} 1\n"),
+                "{text}"
+            );
+            assert!(text.contains("elo_electrum_connections 0\n"), "{text}");
+
+            tokio::time::pause();
+            let mut stalled_client = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            for _ in 0..20 {
+                if metrics.text().contains("elo_electrum_connections 1\n") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 1\n"), "{text}");
+
+            tokio::time::advance(TLS_HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            for _ in 0..50 {
+                let text = metrics.text();
+                if text.contains("elo_electrum_connections 0\n")
+                    && text.contains("elo_electrum_failures_total{kind=\"timeout\"} 1\n")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 0\n"), "{text}");
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"timeout\"} 1\n"),
+                "{text}"
+            );
+            let stalled_read = stalled_client.read(&mut probe).await;
+            assert!(matches!(stalled_read, Ok(0) | Err(_)));
+            drop(stalled_client);
+            tokio::time::resume();
+
+            let raw_tls = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let _tls_stream = connector.connect(server_name, raw_tls).await.unwrap();
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tls_and_plaintext_share_connection_cap_and_drain() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = temp_dir("tls-shared-cap");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let (tcp_listener, tcp_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (tls_listener, tls_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+            let metrics_task = std::rc::Rc::clone(&metrics);
+            let saturated_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let saturated_task = std::rc::Rc::clone(&saturated_count);
+            let server = Server::new(handle.clone(), test_clock);
+            let runner = server
+                .into_runner_with_listeners(Some(tcp_listener), Some((tls_listener, acceptor)));
+            let serve_task = tokio::task::spawn_local(async move {
+                run_and_drain(runner, shutdown_rx, &metrics_task, |event| {
+                    if matches!(event, crate::logging::Event::ElectrumSaturated { .. }) {
+                        saturated_task.set(saturated_task.get() + 1);
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap();
+            });
+
+            let half = CONNECTIONS_MAX / 2;
+            let mut clients = Vec::with_capacity(CONNECTIONS_MAX);
+            for _ in 0..half {
+                clients.push(tokio::net::TcpStream::connect(tcp_bound).await.unwrap());
+            }
+            for _ in half..CONNECTIONS_MAX {
+                clients.push(tokio::net::TcpStream::connect(tls_bound).await.unwrap());
+            }
+            let cap_line = format!("elo_electrum_connections {CONNECTIONS_MAX}\n");
+            for _ in 0..100 {
+                if metrics.text().contains(&cap_line) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let text = metrics.text();
+            assert!(text.contains(&cap_line), "{text}");
+
+            let mut excess_tls = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            let mut byte = [0u8; 1];
+            let read_excess = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                excess_tls.read(&mut byte),
+            )
+            .await
+            .expect("excess TLS read timed out");
+            assert!(matches!(read_excess, Ok(0) | Err(_)));
+            for _ in 0..50 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"busy\"} 1\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"busy\"} 1\n"),
+                "{text}"
+            );
+            assert_eq!(saturated_count.get(), 1);
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("shared drain timed out")
+                .unwrap();
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 0\n"), "{text}");
+            drop(clients);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
