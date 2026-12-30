@@ -4156,13 +4156,14 @@ mod tests {
     #[test]
     fn property_random_add_undo_prove_matches_fresh_build_and_stump() {
         let mut rng = SplitMix64::new(0x0241_0216_0123_4567);
+        let mut inputs = Vec::with_capacity(64);
         for _ in 0..64 {
             let mut bytes = vec![0u8; 512];
             for chunk in bytes.chunks_mut(8) {
                 let word = rng.next_u64().to_le_bytes();
                 chunk.copy_from_slice(&word[..chunk.len()]);
             }
-            super::fuzz::utreexo_forest(&bytes);
+            inputs.push(bytes);
         }
 
         let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4173,12 +4174,26 @@ mod tests {
         for entry in std::fs::read_dir(&corpus_dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_file() {
-                let seed = std::fs::read(&path).unwrap();
-                super::fuzz::utreexo_forest(&seed);
+                inputs.push(std::fs::read(&path).unwrap());
                 count += 1;
             }
         }
         assert!(count > 0);
+
+        let chunk_size = inputs.len().div_ceil(4).max(1);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in inputs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    for seed in chunk {
+                        super::fuzz::utreexo_forest(seed);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 
     #[test]

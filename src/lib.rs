@@ -110,6 +110,7 @@ pub mod fuzz {
     pub use crate::storage::fuzz::storage;
     pub use crate::submission::fuzz::submission;
     pub use crate::swiftsync::fuzz::swiftsync;
+    pub use crate::swiftsync::fuzz::swiftsync_check;
     pub use crate::transport::fuzz::v2_frame;
     pub use crate::txgraph::fuzz::txgraph;
     pub use crate::utreexo::fuzz::utreexo;

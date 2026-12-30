@@ -116,13 +116,13 @@ impl Elo {
     fn send(&self, body: &str) -> std::net::TcpStream {
         let auth = rpc_auth::base64_encode(&std::fs::read(&self.cookie).unwrap());
         let mut stream = std::net::TcpStream::connect(self.address).unwrap();
+        stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        write!(
-            stream,
+        let request = format!(
             "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        stream.write_all(request.as_bytes()).unwrap();
         stream
     }
 
@@ -136,12 +136,11 @@ impl Elo {
 
     fn request(&self, method: &str, target: &str) -> (String, Vec<u8>) {
         let mut stream = std::net::TcpStream::connect(self.address).unwrap();
+        stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        write!(
-            stream,
-            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
+        let request =
+            format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
         let mut head = Vec::new();
         stream.read_to_end(&mut head).unwrap();
         let end = head.windows(4).position(|bytes| bytes == b"\r\n\r\n");
@@ -2222,6 +2221,7 @@ mod utreexo_p2p {
     impl PeerConn {
         pub fn connect_v1(addr: std::net::SocketAddr, timeout: std::time::Duration) -> Self {
             let stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
             PeerConn::V1(stream)
@@ -2233,6 +2233,7 @@ mod utreexo_p2p {
             timeout: std::time::Duration,
         ) -> Self {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
 
@@ -2311,6 +2312,7 @@ mod utreexo_p2p {
         pub fn send(&mut self, command: &str, payload: &[u8]) {
             match self {
                 PeerConn::V1(stream) => {
+                    let mut frame = Vec::with_capacity(24 + payload.len());
                     let mut header = [0u8; 24];
                     header[..4].copy_from_slice(&REGTEST_MAGIC);
                     header[4..4 + command.len()].copy_from_slice(command.as_bytes());
@@ -2318,8 +2320,9 @@ mod utreexo_p2p {
                         .copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
                     let checksum = sha256d::Hash::hash(payload);
                     header[20..24].copy_from_slice(&checksum.as_byte_array()[..4]);
-                    stream.write_all(&header).unwrap();
-                    stream.write_all(payload).unwrap();
+                    frame.extend_from_slice(&header);
+                    frame.extend_from_slice(payload);
+                    stream.write_all(&frame).unwrap();
                     stream.flush().unwrap();
                 }
                 PeerConn::V2 { stream, cipher, .. } => {
@@ -2811,6 +2814,7 @@ mod utreexo_p2p {
 
 fn scrape_metrics(addr: std::net::SocketAddr) -> String {
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_nodelay(true).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     stream
         .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -2818,6 +2822,21 @@ fn scrape_metrics(addr: std::net::SocketAddr) -> String {
     let mut body = String::new();
     stream.read_to_string(&mut body).unwrap();
     body
+}
+
+fn wait_for_metrics(addr: std::net::SocketAddr, expected: &[&str]) -> String {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let body = scrape_metrics(addr);
+        if expected.iter().all(|needle| body.contains(needle)) {
+            return body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "metrics did not contain {expected:?}; last:\n{body}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn wait_for_bridge_tip(node: &Elo, target_height: u32, expected_hash: &str) -> String {
@@ -2834,6 +2853,19 @@ fn wait_for_bridge_tip(node: &Elo, target_height: u32, expected_hash: &str) -> S
             "bridge did not reach height {target_height} ({expected_hash}); last: {reply}"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -2879,56 +2911,41 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
     );
     let big_block_hash_display = text(&big_mined, "hash").to_owned();
     let big_block_hash = utreexo_p2p::hash_from_display_hex(&big_block_hash_display);
-    let tail_hashes = elo_off.generate(2, ADDRESSES[0].0);
-    let tip_113 = tail_hashes[1].clone();
-
-    let mut chain_112_hexes = Vec::with_capacity(112);
-    for h in 1..=112u32 {
-        let hash_reply = elo_off.result("getblockhash", &format!("[{h}]"));
-        let h_str = text(&hash_reply, "result").to_owned();
-        chain_112_hexes.push(elo_off.block_hex(&h_str));
-    }
+    let _block_112 = elo_off.generate(1, ADDRESSES[0].0);
     let genesis_reply = elo_off.result("getblockhash", "[0]");
     let genesis_hash = utreexo_p2p::hash_from_display_hex(text(&genesis_reply, "result"));
     elo_off.stop();
 
-    let fork_dir_a = TempDir::new("utreexo-l3-fork-a");
-    let fork_node_a = Elo::start(&fork_dir_a, &[]);
-    for hex in &chain_112_hexes {
-        assert!(
-            fork_node_a
-                .result("submitblock", &format!(r#"["{hex}"]"#))
-                .contains("\"result\":null")
-        );
-    }
-    let fork_a_hashes = fork_node_a.generate(2, ADDRESSES[1].0);
-    let fork_a_hexes: Vec<String> = fork_a_hashes
-        .iter()
-        .map(|h| fork_node_a.block_hex(h))
-        .collect();
-    fork_node_a.stop();
-
-    let fork_dir_b = TempDir::new("utreexo-l3-fork-b");
-    let fork_node_b = Elo::start(&fork_dir_b, &[]);
-    for hex in &chain_112_hexes {
-        assert!(
-            fork_node_b
-                .result("submitblock", &format!(r#"["{hex}"]"#))
-                .contains("\"result\":null")
-        );
-    }
-    let fork_b_hashes = fork_node_b.generate(3, ADDRESSES[2].0);
-    let fork_b_hexes: Vec<String> = fork_b_hashes
-        .iter()
-        .map(|h| fork_node_b.block_hex(h))
-        .collect();
-    fork_node_b.stop();
+    let ((fork_a_hashes, fork_a_hexes), (fork_b_hashes, fork_b_hexes)) =
+        std::thread::scope(|scope| {
+            let datadir_path = &datadir.0;
+            let fork_a = scope.spawn(move || {
+                let fork_dir_a = TempDir::new("utreexo-l3-fork-a");
+                copy_dir_all(datadir_path, &fork_dir_a.0);
+                let fork_node_a = Elo::start(&fork_dir_a, &[]);
+                let hashes = fork_node_a.generate(2, ADDRESSES[1].0);
+                let hexes: Vec<String> = hashes.iter().map(|h| fork_node_a.block_hex(h)).collect();
+                fork_node_a.stop();
+                (hashes, hexes)
+            });
+            let fork_b = scope.spawn(move || {
+                let fork_dir_b = TempDir::new("utreexo-l3-fork-b");
+                copy_dir_all(datadir_path, &fork_dir_b.0);
+                let fork_node_b = Elo::start(&fork_dir_b, &[]);
+                let hashes = fork_node_b.generate(3, ADDRESSES[2].0);
+                let hexes: Vec<String> = hashes.iter().map(|h| fork_node_b.block_hex(h)).collect();
+                fork_node_b.stop();
+                (hashes, hexes)
+            });
+            (fork_a.join().unwrap(), fork_b.join().unwrap())
+        });
 
     let elo = Elo::start(
         &datadir,
         &["--utreexobridge", "--listen", "--bind", "127.0.0.1:0"],
     );
     let p2p_addr = elo.p2p.unwrap();
+    let tip_113 = elo.generate(1, ADDRESSES[0].0).remove(0);
     let roots_113_rpc = wait_for_bridge_tip(&elo, 113, &tip_113);
 
     let netinfo_at_tip = elo.result("getnetworkinfo", "[]");
@@ -2938,45 +2955,111 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
         "{netinfo_at_tip}"
     );
 
-    let mut v2 = utreexo_p2p::PeerConn::connect_v2(p2p_addr, 0x31, TIMEOUT);
-    let v2_services = v2.handshake(0x2222);
-    assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO, 0);
-    assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
-    v2.send("sendheaders", &[]);
+    let (
+        (mut v2, mut v2_chain_hashes, v2_stump_at_112),
+        (mut v1, mut v1_chain_hashes, v1_stump_at_112),
+    ) = std::thread::scope(|scope| {
+        let v1_task = scope.spawn(move || {
+            let mut v1 = utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT);
+            let v1_services = v1.handshake(0x3333);
+            assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO, 0);
+            assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
 
-    let v2_headers = utreexo_p2p::fetch_headers(&mut v2, &[genesis_hash]);
-    assert_eq!(v2_headers.len(), 113);
-    let mut v2_chain_hashes = vec![genesis_hash];
-    let mut v2_stump = elo::utreexo::Stump::new();
-    let mut v2_stump_at_112 = None;
-    let mut saw_oversized_v2_proof = false;
-    for (idx, (hash, prev)) in v2_headers.iter().enumerate() {
-        let height = u32::try_from(idx + 1).unwrap();
-        assert_eq!(*prev, *v2_chain_hashes.last().unwrap());
-        v2_chain_hashes.push(*hash);
-        let block = utreexo_p2p::fetch_block(&mut v2, hash);
-        let (proof, wire_len) =
-            utreexo_p2p::fetch_uproof_full(&mut v2, hash).expect("v2 carries every proof whole");
-        if *hash == big_block_hash {
-            assert!(
-                wire_len > utreexo_p2p::V1_PAYLOAD_MAX,
-                "expected big proof > 4MB, got {wire_len}"
+            let v1_headers = utreexo_p2p::fetch_headers(&mut v1, &[genesis_hash]);
+            assert_eq!(v1_headers.len(), 113);
+            let mut v1_chain_hashes = vec![genesis_hash];
+            let mut v1_stump = elo::utreexo::Stump::new();
+            let mut saw_v1_too_large_partial = false;
+            for (idx, (hash, prev)) in v1_headers[..112].iter().enumerate() {
+                let height = u32::try_from(idx + 1).unwrap();
+                assert_eq!(*prev, *v1_chain_hashes.last().unwrap());
+                v1_chain_hashes.push(*hash);
+                let block = utreexo_p2p::fetch_block(&mut v1, hash);
+                let proof = if *hash == big_block_hash {
+                    let nf_payload = utreexo_p2p::fetch_uproof_full(&mut v1, hash)
+                        .err()
+                        .expect("v1 full request for >4MB proof must return notfound");
+                    let mut cur = nf_payload.as_slice();
+                    assert_eq!(utreexo_p2p::read_compact_size(&mut cur), 1);
+                    assert_eq!(
+                        u32::from_le_bytes(cur[..4].try_into().unwrap()),
+                        utreexo_p2p::INV_TYPE_UTREEXO_BLOCK
+                    );
+                    assert_eq!(&cur[4..36], hash);
+
+                    let ping_nonce = 0xabcd_ef01_2345_6789u64;
+                    v1.send("ping", &ping_nonce.to_le_bytes());
+                    loop {
+                        let (cmd, payload) = v1.recv().unwrap();
+                        if cmd == "pong" {
+                            assert_eq!(payload, ping_nonce.to_le_bytes());
+                            break;
+                        }
+                    }
+                    saw_v1_too_large_partial = true;
+                    utreexo_p2p::fetch_uproof_partial_v1(&mut v1, hash)
+                } else {
+                    utreexo_p2p::fetch_uproof_full(&mut v1, hash)
+                        .expect("normal proof fits in v1")
+                        .0
+                };
+                utreexo_p2p::verify_and_apply_block(
+                    &mut v1_stump,
+                    &v1_chain_hashes,
+                    height,
+                    &block,
+                    &proof,
+                );
+            }
+            assert!(saw_v1_too_large_partial);
+            (v1, v1_chain_hashes, v1_stump)
+        });
+
+        let mut v2 = utreexo_p2p::PeerConn::connect_v2(p2p_addr, 0x31, TIMEOUT);
+        let v2_services = v2.handshake(0x2222);
+        assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO, 0);
+        assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+        v2.send("sendheaders", &[]);
+
+        let v2_headers = utreexo_p2p::fetch_headers(&mut v2, &[genesis_hash]);
+        assert_eq!(v2_headers.len(), 113);
+        let mut v2_chain_hashes = vec![genesis_hash];
+        let mut v2_stump = elo::utreexo::Stump::new();
+        let mut v2_stump_at_112 = None;
+        let mut saw_oversized_v2_proof = false;
+        for (idx, (hash, prev)) in v2_headers.iter().enumerate() {
+            let height = u32::try_from(idx + 1).unwrap();
+            assert_eq!(*prev, *v2_chain_hashes.last().unwrap());
+            v2_chain_hashes.push(*hash);
+            let block = utreexo_p2p::fetch_block(&mut v2, hash);
+            let (proof, wire_len) = utreexo_p2p::fetch_uproof_full(&mut v2, hash)
+                .expect("v2 carries every proof whole");
+            if *hash == big_block_hash {
+                assert!(
+                    wire_len > utreexo_p2p::V1_PAYLOAD_MAX,
+                    "expected big proof > 4MB, got {wire_len}"
+                );
+                saw_oversized_v2_proof = true;
+            }
+            utreexo_p2p::verify_and_apply_block(
+                &mut v2_stump,
+                &v2_chain_hashes,
+                height,
+                &block,
+                &proof,
             );
-            saw_oversized_v2_proof = true;
+            if height == 112 {
+                v2_stump_at_112 = Some(v2_stump.clone());
+            }
         }
-        utreexo_p2p::verify_and_apply_block(
-            &mut v2_stump,
-            &v2_chain_hashes,
-            height,
-            &block,
-            &proof,
-        );
-        if height == 112 {
-            v2_stump_at_112 = Some(v2_stump.clone());
-        }
-    }
-    assert!(saw_oversized_v2_proof);
-    utreexo_p2p::stump_matches_rpc(&v2_stump, &roots_113_rpc);
+        assert!(saw_oversized_v2_proof);
+        utreexo_p2p::stump_matches_rpc(&v2_stump, &roots_113_rpc);
+
+        (
+            (v2, v2_chain_hashes, v2_stump_at_112.unwrap()),
+            v1_task.join().unwrap(),
+        )
+    });
 
     assert!(
         elo.result("submitblock", &format!(r#"["{}"]"#, fork_a_hexes[0]))
@@ -3006,7 +3089,7 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
     assert_eq!(reorg_headers_v2.len(), 2);
     assert_eq!(reorg_headers_v2[0].1, v2_chain_hashes[112]);
     v2_chain_hashes.truncate(113);
-    v2_stump = v2_stump_at_112.unwrap();
+    let mut v2_stump = v2_stump_at_112;
     for (idx, (hash, prev)) in reorg_headers_v2.iter().enumerate() {
         let height = u32::try_from(113 + idx).unwrap();
         assert_eq!(*prev, *v2_chain_hashes.last().unwrap());
@@ -3026,50 +3109,17 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
     utreexo_p2p::stump_matches_rpc(&v2_stump, &roots_114_rpc);
     drop(v2);
 
-    let mut v1 = utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT);
-    let v1_services = v1.handshake(0x3333);
-    assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO, 0);
-    assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
-
-    let v1_headers = utreexo_p2p::fetch_headers(&mut v1, &[genesis_hash]);
-    assert_eq!(v1_headers.len(), 114);
-    let mut v1_chain_hashes = vec![genesis_hash];
-    let mut v1_stump = elo::utreexo::Stump::new();
-    let mut v1_stump_at_112 = None;
-    let mut saw_v1_too_large_partial = false;
-    for (idx, (hash, prev)) in v1_headers.iter().enumerate() {
-        let height = u32::try_from(idx + 1).unwrap();
+    let fork_a_headers_v1 = utreexo_p2p::fetch_headers(&mut v1, &[v1_chain_hashes[112]]);
+    assert_eq!(fork_a_headers_v1.len(), 2);
+    assert_eq!(fork_a_headers_v1[0].1, v1_chain_hashes[112]);
+    let mut v1_stump = v1_stump_at_112.clone();
+    for (idx, (hash, prev)) in fork_a_headers_v1.iter().enumerate() {
+        let height = u32::try_from(113 + idx).unwrap();
         assert_eq!(*prev, *v1_chain_hashes.last().unwrap());
         v1_chain_hashes.push(*hash);
         let block = utreexo_p2p::fetch_block(&mut v1, hash);
-        let proof = if *hash == big_block_hash {
-            let nf_payload = utreexo_p2p::fetch_uproof_full(&mut v1, hash)
-                .err()
-                .expect("v1 full request for >4MB proof must return notfound");
-            let mut cur = nf_payload.as_slice();
-            assert_eq!(utreexo_p2p::read_compact_size(&mut cur), 1);
-            assert_eq!(
-                u32::from_le_bytes(cur[..4].try_into().unwrap()),
-                utreexo_p2p::INV_TYPE_UTREEXO_BLOCK
-            );
-            assert_eq!(&cur[4..36], hash);
-
-            let ping_nonce = 0xabcd_ef01_2345_6789u64;
-            v1.send("ping", &ping_nonce.to_le_bytes());
-            loop {
-                let (cmd, payload) = v1.recv().unwrap();
-                if cmd == "pong" {
-                    assert_eq!(payload, ping_nonce.to_le_bytes());
-                    break;
-                }
-            }
-            saw_v1_too_large_partial = true;
-            utreexo_p2p::fetch_uproof_partial_v1(&mut v1, hash)
-        } else {
-            utreexo_p2p::fetch_uproof_full(&mut v1, hash)
-                .expect("normal proof fits in v1")
-                .0
-        };
+        let (proof, _) =
+            utreexo_p2p::fetch_uproof_full(&mut v1, hash).expect("normal proof fits in v1");
         utreexo_p2p::verify_and_apply_block(
             &mut v1_stump,
             &v1_chain_hashes,
@@ -3077,11 +3127,7 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
             &block,
             &proof,
         );
-        if height == 112 {
-            v1_stump_at_112 = Some(v1_stump.clone());
-        }
     }
-    assert!(saw_v1_too_large_partial);
     utreexo_p2p::stump_matches_rpc(&v1_stump, &roots_114_rpc);
 
     assert!(
@@ -3122,7 +3168,7 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
     assert_eq!(reorg_headers_v1.len(), 3);
     assert_eq!(reorg_headers_v1[0].1, v1_chain_hashes[112]);
     v1_chain_hashes.truncate(113);
-    v1_stump = v1_stump_at_112.unwrap();
+    v1_stump = v1_stump_at_112;
     for (idx, (hash, prev)) in reorg_headers_v1.iter().enumerate() {
         let height = u32::try_from(113 + idx).unwrap();
         assert_eq!(*prev, *v1_chain_hashes.last().unwrap());
@@ -3178,6 +3224,12 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
 
     let mut bad = utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT);
     let _ = bad.handshake(0x4444);
+    loop {
+        let (cmd, _) = bad.recv().unwrap();
+        if cmd == "sendheaders" {
+            break;
+        }
+    }
     bad.send("getuproof", &[0xff; 7]);
     let mut bad_disconnected = false;
     for _ in 0..16 {
@@ -3197,15 +3249,19 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
             break;
         }
     }
-    let after_bad_metrics = scrape_metrics(elo.metrics.unwrap());
-    assert!(
-        after_bad_metrics.contains("elo_peer_misbehavior_total 1\n")
-            && after_bad_metrics.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n"),
-        "{after_bad_metrics}"
+    let _ = wait_for_metrics(
+        elo.metrics.unwrap(),
+        &[
+            "elo_peer_misbehavior_total 1\n",
+            "elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n",
+        ],
     );
     drop(v1);
     elo.stop();
+}
 
+#[test]
+fn utreexo_bridge_l3_proofs_from_height_and_oversized_frame_misbehavior() {
     let pruned_dir = TempDir::new("utreexo-l3-from5");
     let elo_from5 = Elo::start(
         &pruned_dir,
@@ -3238,6 +3294,12 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
 
     let mut oversized_conn = utreexo_p2p::PeerConn::connect_v1(elo_from5.p2p.unwrap(), TIMEOUT);
     let _ = oversized_conn.handshake(0x6666);
+    loop {
+        let (cmd, _) = oversized_conn.recv().unwrap();
+        if cmd == "sendheaders" {
+            break;
+        }
+    }
     let mut oversized_header = [0u8; 24];
     oversized_header[..4].copy_from_slice(&utreexo_p2p::REGTEST_MAGIC);
     oversized_header[4..13].copy_from_slice(b"getuproof");
@@ -3265,13 +3327,13 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
             break;
         }
     }
-    let from5_metrics = scrape_metrics(elo_from5.metrics.unwrap());
-    assert!(
-        from5_metrics.contains(
-            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"below_first_height\"} 1\n"
-        ) && from5_metrics.contains("elo_peer_misbehavior_total 1\n")
-            && from5_metrics.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n"),
-        "{from5_metrics}"
+    let _ = wait_for_metrics(
+        elo_from5.metrics.unwrap(),
+        &[
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"below_first_height\"} 1\n",
+            "elo_peer_misbehavior_total 1\n",
+            "elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n",
+        ],
     );
     drop(from5_conn);
     elo_from5.stop();

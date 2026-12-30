@@ -1477,7 +1477,7 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `fee_persist`, `machines`,
-`mempool`, `mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`,
+`mempool`, `mempool_accept`, `mempool_persist`, `policy`, `simulator`, `swiftsync_check`, `txgraph`, `utreexo_forest`,
 `utxo`, `v2_frame` and `zmq`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These
 tests run in `elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add
 a seed for each outcome that is missing.
