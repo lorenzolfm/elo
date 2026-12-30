@@ -311,6 +311,14 @@ pub enum Event<'a> {
     RelayLag {
         skipped: u64,
     },
+    FilterServeError {
+        kind: &'static str,
+        reason: &'a dyn std::fmt::Display,
+    },
+    FilterServeDropped {
+        peer: crate::net::RemoteAddrRef<'a>,
+        limit: usize,
+    },
     Migrate(crate::storage::MigrationEvent),
     #[cfg(test)]
     ProofFailed {
@@ -414,6 +422,8 @@ impl Event<'_> {
             Event::MempoolSave { .. } => "mempool_save",
             Event::FeeEstimatesReload(_) => "fee_estimates_reload",
             Event::RelayLag { .. } => "relay_lag",
+            Event::FilterServeError { .. } => "filter_serve_error",
+            Event::FilterServeDropped { .. } => "filter_serve_dropped",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
             Event::ProofFailed { .. } => "proof_failed",
@@ -470,6 +480,8 @@ impl Event<'_> {
             | Event::MempoolError { .. }
             | Event::MempoolSave { .. }
             | Event::RelayLag { .. }
+            | Event::FilterServeError { .. }
+            | Event::FilterServeDropped { .. }
             | Event::PeerCache(_)
             | Event::End { .. }
             | Event::UtreexoRebuild { .. } => Level::Warn,
@@ -865,6 +877,14 @@ impl Event<'_> {
                 line.field("gap", report.gap());
             }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
+            Event::FilterServeError { kind, reason } => {
+                line.field("kind", kind);
+                line.field("reason", reason);
+            }
+            Event::FilterServeDropped { peer, limit } => {
+                line.field("peer", peer);
+                line.field("limit", limit);
+            }
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
                     from,
@@ -2559,6 +2579,29 @@ mod tests {
             )
         );
         assert!(max.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn filter_serve_warning_events_format_at_warn_within_limits() {
+        let error = line(super::Event::FilterServeError {
+            kind: "corrupt",
+            reason: &"corrupt block filter at height 7",
+        });
+        assert_eq!(
+            error,
+            "level=warn event=filter_serve_error kind=corrupt reason=\"corrupt block filter at height 7\"\n"
+        );
+        assert!(error.len() <= super::LINE_LENGTH_MAX);
+
+        let dropped = line(super::Event::FilterServeDropped {
+            peer: crate::net::RemoteAddrRef::Socket(PEER.into()),
+            limit: 4,
+        });
+        assert_eq!(
+            dropped,
+            "level=warn event=filter_serve_dropped peer=127.0.0.1:18444 limit=4\n"
+        );
+        assert!(dropped.len() <= super::LINE_LENGTH_MAX);
     }
 
     #[test]

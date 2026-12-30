@@ -283,7 +283,7 @@ inbound slots (`1..=135`, default `135`); both require `--listen` or `--bind`. I
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
-`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--serve-bspent`, `--swiftsync <hintsfile>`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
+`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--serve-bspent`, `--swiftsync <hintsfile>`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--blockfilterindex` advertises `NODE_COMPACT_FILTERS` and serves BIP157 compact filters over P2P only when `--listen` or `--bind` is active (otherwise it serves RPC `getblockfilter` only). `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex`, `--no-txindex`, `--no-electrumindex`, `--no-utreexobridge`, and `--no-serve-bspent` disable those features when enabled in
@@ -619,6 +619,8 @@ level=info event=stop signal=SIGTERM
 | `mempool_save` | `warn` | `saved` `omitted` `bytes`: `mempool.dat` hit its 300 MB limit on shutdown and omitted the lowest fee-rate transactions |
 | `fee_estimates_reload` | `info` | `best_height` `gap`: summary of fee estimation history reloaded from `fee_estimates.dat` at startup (`best_height` is the saved tip height and `gap` is the number of blocks decayed to the connected tip) |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
+| `filter_serve_error` | `warn` | `kind` `reason`: a storage fault (`corrupt` or `io`) occurred while serving a BIP157 filter, filter headers, or filter checkpoints request, at most one line each 5 s |
+| `filter_serve_dropped` | `warn` | `peer` `limit`: a BIP157 filter request from `peer` was dropped because its per-peer serve queue reached `limit` (4), at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write or an interactive `banlist.json` write failed (`action=save`) or elo reset an unusable `addrman.dat`, `anchors.dat`, `banlist.json`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat`, `anchors.dat` and `banlist.json`, the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`, and either the specific decode failure, `stale`, or `rollback` for `fee_estimates.dat`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
@@ -686,6 +688,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, `txid`, or `electrum`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
+| `elo_filter_serve_errors_total` | counter | The storage faults hit while serving BIP157 compact block filters, headers, or checkpoints to peers, by `kind` (`corrupt` or `io`) |
+| `elo_filter_serve_dropped_total` | counter | The BIP157 compact block filter requests dropped because a peer's filter serve queue was full |
 | `elo_utreexo_bridge_enabled` | gauge | Whether the Utreexo bridge consumer is enabled (1) or disabled (0) |
 | `elo_utreexo_bridge_height` | gauge | The active tip height of the Utreexo bridge forest, or 0 when disabled or at genesis |
 | `elo_utreexo_bridge_blocks_per_second` | gauge | The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle |

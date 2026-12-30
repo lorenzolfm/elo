@@ -9269,6 +9269,14 @@ impl FilterHeadersReadPlan {
         self.epoch
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_checkpoints_plan_for_test(self) -> FilterCheckpointsReadPlan {
+        FilterCheckpointsReadPlan {
+            epoch: self.epoch,
+            plans: self.plans,
+        }
+    }
+
     pub(crate) fn read(&self) -> Result<Option<FilterHeadersResult>, crate::index::IndexError> {
         assert!(!self.plans.is_empty());
         assert!(crate::p2p_bounds::check_cfheaders_count(self.plans.len()).is_ok());

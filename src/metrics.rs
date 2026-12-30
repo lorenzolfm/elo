@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 48 * 1024;
+const BODY_LENGTH_MAX: usize = 64 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -226,6 +226,16 @@ const INDEX_HEIGHT: Definition = Definition::gauge(
 const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
     "elo_index_lag_blocks",
     "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
+);
+
+const FILTER_SERVE_ERRORS: Definition = Definition::counter(
+    "elo_filter_serve_errors_total",
+    "The storage faults hit while serving BIP157 compact block filters, headers, or checkpoints to peers, by kind.",
+);
+
+const FILTER_SERVE_DROPPED: Definition = Definition::counter(
+    "elo_filter_serve_dropped_total",
+    "The BIP157 compact block filter requests dropped because a peer's filter serve queue was full.",
 );
 
 const UTREEXO_BRIDGE_ENABLED: Definition = Definition::gauge(
@@ -503,6 +513,8 @@ pub struct Metrics {
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
+    filter_serve_errors: [std::cell::Cell<u64>; FilterServeErrorKind::ALL.len()],
+    filter_serve_dropped: std::cell::Cell<u64>,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     utreexo_serve: std::sync::Arc<UtreexoServeCounters>,
     blocks_disconnected: std::cell::Cell<u64>,
@@ -591,6 +603,32 @@ impl PeerPoolSnapshot {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterServeErrorKind {
+    Corrupt,
+    Io,
+}
+
+impl FilterServeErrorKind {
+    const ALL: [Self; 2] = [Self::Corrupt, Self::Io];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Corrupt => 0,
+            Self::Io => 1,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Corrupt => "corrupt",
+            Self::Io => "io",
+        }
+    }
+}
+
+const _: () = assert!(FilterServeErrorKind::ALL.len() == 2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisconnectCause {
@@ -702,6 +740,9 @@ impl Metrics {
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
+            filter_serve_errors: [const { std::cell::Cell::new(0) };
+                FilterServeErrorKind::ALL.len()],
+            filter_serve_dropped: std::cell::Cell::new(0),
             utreexo_bridge: None,
             utreexo_serve: std::sync::Arc::new(UtreexoServeCounters::default()),
             blocks_disconnected: std::cell::Cell::new(0),
@@ -850,6 +891,16 @@ impl Metrics {
                 .get()
                 .saturating_add(skipped),
         );
+    }
+
+    pub(crate) fn record_filter_serve_error(&self, kind: FilterServeErrorKind) {
+        let counter = &self.filter_serve_errors[kind.index()];
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    pub(crate) fn record_filter_serve_dropped(&self) {
+        self.filter_serve_dropped
+            .set(self.filter_serve_dropped.get().saturating_add(1));
     }
 
     pub fn rpc_failed(&self, failure: crate::rpc::Failure) {
@@ -1173,6 +1224,16 @@ impl Metrics {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
         }
+        let mut family = text.family(FILTER_SERVE_ERRORS);
+        for kind in FilterServeErrorKind::ALL {
+            family.sample_labelled(
+                "kind",
+                kind.name(),
+                self.filter_serve_errors[kind.index()].get(),
+            );
+        }
+        text.family(FILTER_SERVE_DROPPED)
+            .sample(self.filter_serve_dropped.get());
         let (
             bridge_enabled,
             bridge_height,
@@ -1884,6 +1945,13 @@ elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
 elo_index_lag_blocks{name=\"electrum\"} 0
+# HELP elo_filter_serve_errors_total The storage faults hit while serving BIP157 compact block filters, headers, or checkpoints to peers, by kind.
+# TYPE elo_filter_serve_errors_total counter
+elo_filter_serve_errors_total{kind=\"corrupt\"} 0
+elo_filter_serve_errors_total{kind=\"io\"} 0
+# HELP elo_filter_serve_dropped_total The BIP157 compact block filter requests dropped because a peer's filter serve queue was full.
+# TYPE elo_filter_serve_dropped_total counter
+elo_filter_serve_dropped_total 0
 # HELP elo_utreexo_bridge_enabled Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.
 # TYPE elo_utreexo_bridge_enabled gauge
 elo_utreexo_bridge_enabled 0
@@ -3021,15 +3089,15 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
             let mut text = super::Text::new();
             let mut family = text.family(super::Definition::gauge(
                 "elo_a",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             ));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(1_817).len() + 1_817 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(1_818));
+        assert_eq!(text(2_425).len() + 2_425 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(2_426));
         assert!(ended.is_err());
     }
 
@@ -3805,6 +3873,36 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
             after_text.contains(&format!("elo_prune_height {pruned_height}\n")),
             "{after_text}"
         );
+    }
+
+    #[test]
+    fn filter_serve_counters_start_at_zero_and_increment() {
+        let metrics = metrics();
+        let before = metrics.text();
+        for expected in [
+            "elo_filter_serve_errors_total{kind=\"corrupt\"} 0\n",
+            "elo_filter_serve_errors_total{kind=\"io\"} 0\n",
+            "elo_filter_serve_dropped_total 0\n",
+        ] {
+            assert!(before.contains(expected), "{expected}: {before}");
+        }
+
+        metrics.record_filter_serve_error(super::FilterServeErrorKind::Corrupt);
+        metrics.record_filter_serve_error(super::FilterServeErrorKind::Corrupt);
+        metrics.record_filter_serve_error(super::FilterServeErrorKind::Io);
+        metrics.record_filter_serve_dropped();
+        metrics.record_filter_serve_dropped();
+        metrics.record_filter_serve_dropped();
+
+        let after = metrics.text();
+        assert!(after.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            "elo_filter_serve_errors_total{kind=\"corrupt\"} 2\n",
+            "elo_filter_serve_errors_total{kind=\"io\"} 1\n",
+            "elo_filter_serve_dropped_total 3\n",
+        ] {
+            assert!(after.contains(expected), "{expected}: {after}");
+        }
     }
 
     #[test]
