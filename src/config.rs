@@ -296,6 +296,7 @@ pub struct Section {
     pub txindex: Option<Spanned<bool>>,
     pub electrumindex: Option<Spanned<bool>>,
     pub utreexobridge: Option<Spanned<bool>>,
+    pub utreexoproofsfrom: Option<Spanned<u32>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
     pub prune: Option<Spanned<crate::storage::PruneMode>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
@@ -498,11 +499,13 @@ pub enum SettingError {
         min: usize,
     },
     InvalidPrune(String),
+    InvalidUtreexoProofsFrom(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
     IncompatibleWithPrune(&'static str),
     RequiresElectrumindex(&'static str),
+    RequiresUtreexobridge(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
     InvalidRpcAuth,
@@ -646,6 +649,11 @@ impl SettingError {
                 "invalid value '{value}' for '{prefix}prune' (expected 0, 1, or >= {})",
                 crate::storage::PRUNE_TARGET_MIN_MIB
             ),
+            SettingError::InvalidUtreexoProofsFrom(value) => write!(
+                f,
+                "invalid value '{value}' for '{prefix}utreexoproofsfrom' (expected 0..={})",
+                u32::MAX
+            ),
             SettingError::InvalidScriptThreads(value) => write!(
                 f,
                 "invalid value '{value}' for '{prefix}script-threads' (expected 1..={})",
@@ -665,6 +673,11 @@ impl SettingError {
             SettingError::RequiresElectrumindex(setting) => write!(
                 f,
                 "'{}' requires '{prefix}electrumindex'",
+                style.setting(setting)
+            ),
+            SettingError::RequiresUtreexobridge(setting) => write!(
+                f,
+                "'{}' requires '{prefix}utreexobridge'",
                 style.setting(setting)
             ),
             SettingError::RpcRequiresCredentials => write!(
@@ -1228,6 +1241,16 @@ impl Config {
         if section_enables_via_bind {
             assert!(listen.is_none_or(|entry| entry.value));
         }
+        let section_disables_utreexobridge =
+            specific.utreexobridge.is_some_and(|entry| !entry.value);
+        let utreexoproofsfrom = if section_disables_utreexobridge {
+            specific.utreexoproofsfrom
+        } else {
+            specific.utreexoproofsfrom.or(self.global.utreexoproofsfrom)
+        };
+        if section_disables_utreexobridge {
+            assert_eq!(utreexoproofsfrom, specific.utreexoproofsfrom);
+        }
         Section {
             datadir: specific
                 .datadir
@@ -1237,6 +1260,7 @@ impl Config {
             txindex: specific.txindex.or(self.global.txindex),
             electrumindex: specific.electrumindex.or(self.global.electrumindex),
             utreexobridge: specific.utreexobridge.or(self.global.utreexobridge),
+            utreexoproofsfrom,
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
             prune: specific.prune.or(self.global.prune),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
@@ -1928,6 +1952,13 @@ fn expect_prune(value: TomlValue) -> Result<crate::storage::PruneMode, ConfigErr
         .ok_or(ConfigErrorKind::Setting(SettingError::InvalidPrune(value)))
 }
 
+fn expect_utreexo_proofs_from(value: TomlValue) -> Result<u32, ConfigErrorKind> {
+    let value = expect_integer("utreexoproofsfrom", value)?;
+    value
+        .parse::<u32>()
+        .map_err(|_| ConfigErrorKind::Setting(SettingError::InvalidUtreexoProofsFrom(value)))
+}
+
 fn apply_key(
     section: &mut Section,
     key: &str,
@@ -1959,6 +1990,15 @@ fn apply_key(
         "utreexobridge" => {
             let flag = expect_bool("utreexobridge", value)?;
             set_once(&mut section.utreexobridge, "utreexobridge", flag, line)
+        }
+        "utreexoproofsfrom" => {
+            let height = expect_utreexo_proofs_from(value)?;
+            set_once(
+                &mut section.utreexoproofsfrom,
+                "utreexoproofsfrom",
+                height,
+                line,
+            )
         }
         "nursery-bytes" => {
             let bytes = expect_bytes("nursery-bytes", value)?;
@@ -2253,6 +2293,7 @@ pub(crate) mod fuzz {
             txindex,
             electrumindex,
             utreexobridge,
+            utreexoproofsfrom,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2312,6 +2353,9 @@ pub(crate) mod fuzz {
         }
         if let Some(utreexobridge) = utreexobridge {
             assert!(utreexobridge.line.get() <= line_count);
+        }
+        if let Some(utreexoproofsfrom) = utreexoproofsfrom {
+            assert!(utreexoproofsfrom.line.get() <= line_count);
         }
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
@@ -2434,6 +2478,7 @@ pub(crate) mod fuzz {
             txindex,
             electrumindex,
             utreexobridge,
+            utreexoproofsfrom,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2470,6 +2515,7 @@ pub(crate) mod fuzz {
         assert_eq!(value(txindex), value(&right.txindex));
         assert_eq!(value(electrumindex), value(&right.electrumindex));
         assert_eq!(value(utreexobridge), value(&right.utreexobridge));
+        assert_eq!(value(utreexoproofsfrom), value(&right.utreexoproofsfrom));
         assert_eq!(value(nursery_bytes), value(&right.nursery_bytes));
         assert_eq!(value(prune), value(&right.prune));
         assert_eq!(value(mempool_bytes), value(&right.mempool_bytes));
@@ -2646,6 +2692,7 @@ pub(crate) mod fuzz {
             txindex,
             electrumindex,
             utreexobridge,
+            utreexoproofsfrom,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2733,6 +2780,11 @@ pub(crate) mod fuzz {
             } else {
                 "utreexobridge = false\n"
             });
+        }
+        if let Some(utreexoproofsfrom) = utreexoproofsfrom {
+            out.push_str("utreexoproofsfrom = ");
+            out.push_str(&utreexoproofsfrom.value.to_string());
+            out.push('\n');
         }
         if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");
@@ -5470,7 +5522,10 @@ rpc-whitelist = ['alice:uptime']
 
     #[test]
     fn utreexobridge_parses_in_top_level_and_network_sections() {
-        let parsed = parse("utreexobridge = true\n[regtest]\nutreexobridge = false\n").unwrap();
+        let parsed = parse(
+            "utreexobridge = true\nutreexoproofsfrom = 800000\n[regtest]\nutreexobridge = false\nutreexoproofsfrom = 10\n",
+        )
+        .unwrap();
         let main_merged = parsed.for_network(crate::chainparams::Network::Mainnet);
         let regtest_merged = parsed.for_network(crate::chainparams::Network::Regtest);
         assert_eq!(
@@ -5478,8 +5533,41 @@ rpc-whitelist = ['alice:uptime']
             Some(true)
         );
         assert_eq!(
+            main_merged.utreexoproofsfrom.map(|value| value.value),
+            Some(800_000)
+        );
+        assert_eq!(
             regtest_merged.utreexobridge.map(|value| value.value),
             Some(false)
+        );
+        assert_eq!(
+            regtest_merged.utreexoproofsfrom.map(|value| value.value),
+            Some(10)
+        );
+
+        let disabled_section = parse(
+            "utreexobridge = true\nutreexoproofsfrom = 800000\n[regtest]\nutreexobridge = false\n",
+        )
+        .unwrap();
+        let disabled_regtest = disabled_section.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(
+            disabled_regtest.utreexobridge.map(|value| value.value),
+            Some(false)
+        );
+        assert_eq!(disabled_regtest.utreexoproofsfrom, None);
+
+        let max_valid = parse("utreexoproofsfrom = 4294967295\n").unwrap();
+        assert_eq!(
+            max_valid.global.utreexoproofsfrom.map(|value| value.value),
+            Some(u32::MAX)
+        );
+
+        let overflow = parse("utreexoproofsfrom = 4294967296\n").unwrap_err();
+        assert_eq!(
+            overflow.kind,
+            super::ConfigErrorKind::Setting(super::SettingError::InvalidUtreexoProofsFrom(
+                "4294967296".to_owned()
+            ))
         );
     }
 }

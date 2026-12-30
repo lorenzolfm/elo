@@ -2653,7 +2653,7 @@ mod tests {
                 continue;
             }
             let request = crate::protocol::GetUtreexoProof::from_bytes(message.payload()).unwrap();
-            let Some(proof) =
+            let Ok(Some(proof)) =
                 crate::utreexo_bridge::ProofLookup::lookup_proof(&store, &request.block_hash())
             else {
                 let not_found = crate::protocol::NotFound::utreexo_proof(request.block_hash());

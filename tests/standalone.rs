@@ -1715,17 +1715,25 @@ fn electrum_broadcast_package_accepts_1p1c_cpfp() {
 fn utreexobridge_off_creates_no_file_and_on_survives_reorg_restart_and_sigkill() {
     let datadir = TempDir::new("utreexobridge");
     let utreexo_grid_path = datadir.0.join("regtest").join("utreexo_grid");
+    let uproof_meta_path = datadir.0.join("regtest").join("uproof_meta");
+    let uproofs_dir_path = datadir.0.join("regtest").join("uproofs");
 
     let elo_off = Elo::start(&datadir, &[]);
     assert!(!utreexo_grid_path.exists());
+    assert!(!uproof_meta_path.exists());
+    assert!(!uproofs_dir_path.exists());
     let off_roots = elo_off.call("getutreexoroots", "[]");
     assert!(off_roots.contains("\"code\":-1"), "{off_roots}");
 
     let hashes = elo_off.generate(120, ADDRESSES[0].0);
     let block_hexes: Vec<String> = hashes.iter().map(|h| elo_off.block_hex(h)).collect();
     assert!(!utreexo_grid_path.exists());
+    assert!(!uproof_meta_path.exists());
+    assert!(!uproofs_dir_path.exists());
     elo_off.stop();
     assert!(!utreexo_grid_path.exists());
+    assert!(!uproof_meta_path.exists());
+    assert!(!uproofs_dir_path.exists());
 
     let mut elo_kill = Elo::start(&datadir, &["--utreexobridge"]);
     let kill_deadline = std::time::Instant::now() + TIMEOUT;
@@ -1808,9 +1816,25 @@ fn utreexobridge_off_creates_no_file_and_on_survives_reorg_restart_and_sigkill()
             && metrics_body.contains("elo_utreexo_bridge_height 121\n")
             && metrics_body.contains("elo_utreexo_bridge_leaves 121\n")
             && metrics_body.contains("elo_utreexo_bridge_blocks_per_second ")
-            && metrics_body.contains("elo_utreexo_bridge_grid_blocks "),
+            && metrics_body.contains("elo_utreexo_bridge_grid_blocks ")
+            && metrics_body.contains("elo_utreexo_bridge_proof_height 121\n")
+            && metrics_body.contains("elo_utreexo_bridge_proof_first_height 1\n")
+            && metrics_body.contains("elo_utreexo_bridge_proof_bytes "),
         "{metrics_body}"
     );
+    let proof_bytes_line = metrics_body
+        .lines()
+        .find(|line| line.starts_with("elo_utreexo_bridge_proof_bytes "))
+        .unwrap();
+    let proof_bytes: u64 = proof_bytes_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(proof_bytes > 0, "{metrics_body}");
+    assert!(uproofs_dir_path.is_dir());
+    assert!(uproof_meta_path.is_file());
 
     let log = elo_on.stop();
     assert!(
@@ -1835,4 +1859,103 @@ fn utreexobridge_off_creates_no_file_and_on_survives_reorg_restart_and_sigkill()
     let fresh_roots = wait_for_bridge_height(&fresh, 121);
     assert_eq!(reorged_roots, fresh_roots);
     fresh.stop();
+}
+
+#[test]
+fn utreexoproofsfrom_reports_metrics_and_refuses_lowering() {
+    let datadir = TempDir::new("utreexoproofsfrom");
+    let elo = Elo::start(&datadir, &["--utreexobridge", "--utreexoproofsfrom", "5"]);
+    let _hashes = elo.generate(10, ADDRESSES[0].0);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let reply = elo.result("getutreexoroots", "[]");
+        if reply.contains("\"height\":10,") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bridge did not reach height 10; last reply: {reply}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let mut metrics_stream = std::net::TcpStream::connect(elo.metrics.unwrap()).unwrap();
+    metrics_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    use std::io::{Read, Write};
+    metrics_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut metrics_body = String::new();
+    metrics_stream.read_to_string(&mut metrics_body).unwrap();
+    assert!(
+        metrics_body.contains("elo_utreexo_bridge_proof_height 10\n")
+            && metrics_body.contains("elo_utreexo_bridge_proof_first_height 5\n")
+            && metrics_body.contains("elo_utreexo_bridge_proof_bytes "),
+        "{metrics_body}"
+    );
+    let proof_bytes: u64 = metrics_body
+        .lines()
+        .find(|line| line.starts_with("elo_utreexo_bridge_proof_bytes "))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(proof_bytes > 0);
+    elo.stop();
+
+    let lowered = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args([
+            "--no-conf",
+            "--datadir",
+            datadir.0.to_str().unwrap(),
+            "--rpc",
+            "127.0.0.1:0",
+            "--utreexobridge",
+            "--utreexoproofsfrom",
+            "4",
+            "regtest",
+        ])
+        .output()
+        .unwrap();
+    assert!(!lowered.status.success());
+    let lowered_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&lowered.stdout),
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    assert!(
+        lowered_out.contains("--utreexoproofsfrom"),
+        "expected clear refusal message, got: {lowered_out}"
+    );
+
+    let default_zero = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args([
+            "--no-conf",
+            "--datadir",
+            datadir.0.to_str().unwrap(),
+            "--rpc",
+            "127.0.0.1:0",
+            "--utreexobridge",
+            "regtest",
+        ])
+        .output()
+        .unwrap();
+    assert!(!default_zero.status.success());
+    let zero_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&default_zero.stdout),
+        String::from_utf8_lossy(&default_zero.stderr)
+    );
+    assert!(
+        zero_out.contains("--utreexoproofsfrom"),
+        "expected clear refusal message, got: {zero_out}"
+    );
+
+    let restarted = Elo::start(&datadir, &["--utreexobridge", "--utreexoproofsfrom", "5"]);
+    let roots = restarted.result("getutreexoroots", "[]");
+    assert!(roots.contains("\"height\":10,"), "{roots}");
+    restarted.stop();
 }

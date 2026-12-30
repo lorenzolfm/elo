@@ -2180,13 +2180,6 @@ pub(crate) fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactScriptBytes(Vec<u8>);
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 impl CompactScriptBytes {
     pub(crate) fn new(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         if script.len() > crate::script::SCRIPT_SIZE_MAX {
@@ -2213,13 +2206,6 @@ pub(crate) enum CompactScriptPubKey {
     WitnessV0ScriptHash,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 impl CompactScriptPubKey {
     pub(crate) fn other(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         CompactScriptBytes::new(script).map(Self::Other)
@@ -2293,13 +2279,6 @@ pub(crate) struct CompactLeafData {
     script_pubkey: CompactScriptPubKey,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 impl CompactLeafData {
     pub(crate) fn new(
         height: u32,
@@ -2547,13 +2526,6 @@ fn read_limited_bitmap(
     Ok(bytes.to_vec())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UtreexoProofError {
     Payload(crate::serialize::Error),
