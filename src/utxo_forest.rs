@@ -137,11 +137,11 @@ pub(crate) const FOREST_LEVELS_COUNT: usize = 7;
 const TABLE_ENTRY_ENCODED_SIZE_MAX: usize =
     OUTPOINT_ENCODED_SIZE + 1 + COIN_FIXED_ENCODED_SIZE + 3 + crate::script::SCRIPT_SIZE_MAX;
 
-const FOREST_TABLE_BYTES_MAX: usize = 32 * 1024 * 1024;
+const FOREST_TABLE_BYTES_MAX: usize = 45 * 1024 * 1024;
 
 const FOREST_FLUSH_BYTES_MAX: usize = FOREST_TABLE_BYTES_MAX;
 
-const FOREST_COMPACTION_BYTES_MAX: u64 = 128 * 1024 * 1024;
+const FOREST_COMPACTION_BYTES_MAX: u64 = 512 * 1024 * 1024;
 
 const _: () = assert!(BLOCK_POINTER_ENCODED_SIZE == 40);
 const _: () = assert!(TABLE_DATA_HEADER_SIZE == 4 + 2 * size_of::<u32>());
@@ -170,8 +170,8 @@ const _: () = assert!(MANIFEST_INDEX_CHUNKS_MAX == 1_636);
 const _: () = assert!(MANIFEST_CHUNK_DATA_MAX == 65_456);
 const _: () = assert!(FOREST_LEVELS_COUNT >= 2);
 const _: () = assert!(TABLE_ENTRY_ENCODED_SIZE_MAX == 10_058);
-const _: () = assert!(FOREST_TABLE_BYTES_MAX == 33_554_432);
-const _: () = assert!(FOREST_COMPACTION_BYTES_MAX == 134_217_728);
+const _: () = assert!(FOREST_TABLE_BYTES_MAX == 47_185_920);
+const _: () = assert!(FOREST_COMPACTION_BYTES_MAX == 536_870_912);
 const _: () = assert!(
     FOREST_TABLE_BYTES_MAX
         / (crate::grid::BLOCK_PAYLOAD_MAX
@@ -232,12 +232,145 @@ pub(crate) struct FilterProbeCounters {
 }
 
 #[cfg(test)]
+const COMPACTION_SOURCE_LEVELS_COUNT: usize = FOREST_LEVELS_COUNT - 1;
+
+#[cfg(test)]
+const _: () = assert!(COMPACTION_SOURCE_LEVELS_COUNT >= 1);
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactionLevelStats {
+    steps: u64,
+    split_steps: u64,
+    source_bytes_read: u64,
+    overlap_bytes_rewritten: u64,
+    dest_bytes_written: u64,
+    remainder_bytes_written: u64,
+    tombstones_dropped: u64,
+    coins_annihilated: u64,
+    source_tables_total: u64,
+    dest_tables_total: u64,
+}
+
+#[cfg(test)]
+impl CompactionLevelStats {
+    fn bytes_read(self) -> u64 {
+        self.source_bytes_read
+            .saturating_add(self.overlap_bytes_rewritten)
+    }
+
+    fn bytes_written(self) -> u64 {
+        self.dest_bytes_written
+            .saturating_add(self.remainder_bytes_written)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactionStepKind {
+    Full,
+    Split { remainder_bytes_written: u64 },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactionStepRecord {
+    kind: CompactionStepKind,
+    source_bytes_read: u64,
+    overlap_bytes_rewritten: u64,
+    dest_bytes_written: u64,
+    tombstones_dropped: u64,
+    coins_annihilated: u64,
+    source_tables_count: u64,
+    dest_tables_count: u64,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static FILTER_PROBE_COUNTERS: std::cell::Cell<FilterProbeCounters> =
         const { std::cell::Cell::new(FilterProbeCounters {
             key_hashes: 0,
             filter_probes: 0,
         }) };
+    static COMPACTION_LEVEL_STATS: std::cell::RefCell<
+        [CompactionLevelStats; COMPACTION_SOURCE_LEVELS_COUNT],
+    > = const {
+        std::cell::RefCell::new(
+            [CompactionLevelStats {
+                steps: 0,
+                split_steps: 0,
+                source_bytes_read: 0,
+                overlap_bytes_rewritten: 0,
+                dest_bytes_written: 0,
+                remainder_bytes_written: 0,
+                tombstones_dropped: 0,
+                coins_annihilated: 0,
+                source_tables_total: 0,
+                dest_tables_total: 0,
+            }; COMPACTION_SOURCE_LEVELS_COUNT],
+        )
+    };
+}
+
+#[cfg(test)]
+fn take_compaction_level_stats() -> [CompactionLevelStats; COMPACTION_SOURCE_LEVELS_COUNT] {
+    COMPACTION_LEVEL_STATS.with(|cell| {
+        std::mem::replace(
+            &mut *cell.borrow_mut(),
+            [CompactionLevelStats::default(); COMPACTION_SOURCE_LEVELS_COUNT],
+        )
+    })
+}
+
+#[cfg(test)]
+fn record_compaction_level_step(source_level: usize, step: CompactionStepRecord) {
+    assert!(source_level < COMPACTION_SOURCE_LEVELS_COUNT);
+    assert!(step.source_tables_count >= 1);
+    assert!(
+        step.source_tables_count
+            .saturating_add(step.dest_tables_count)
+            <= usize_to_u64(COMPACTION_TABLES_MAX)
+    );
+    let (split_increment, remainder_bytes_written) = match step.kind {
+        CompactionStepKind::Full => (0u64, 0u64),
+        CompactionStepKind::Split {
+            remainder_bytes_written,
+        } => {
+            assert_eq!(step.source_tables_count, 1);
+            (1u64, remainder_bytes_written)
+        }
+    };
+    COMPACTION_LEVEL_STATS.with(|cell| {
+        let mut stats = cell.borrow_mut();
+        let entry = &mut stats[source_level];
+        entry.steps = entry.steps.saturating_add(1);
+        entry.split_steps = entry.split_steps.saturating_add(split_increment);
+        assert!(entry.split_steps <= entry.steps);
+        entry.source_bytes_read = entry
+            .source_bytes_read
+            .saturating_add(step.source_bytes_read);
+        entry.overlap_bytes_rewritten = entry
+            .overlap_bytes_rewritten
+            .saturating_add(step.overlap_bytes_rewritten);
+        entry.dest_bytes_written = entry
+            .dest_bytes_written
+            .saturating_add(step.dest_bytes_written);
+        entry.remainder_bytes_written = entry
+            .remainder_bytes_written
+            .saturating_add(remainder_bytes_written);
+        entry.tombstones_dropped = entry
+            .tombstones_dropped
+            .saturating_add(step.tombstones_dropped);
+        entry.coins_annihilated = entry
+            .coins_annihilated
+            .saturating_add(step.coins_annihilated);
+        entry.source_tables_total = entry
+            .source_tables_total
+            .saturating_add(step.source_tables_count);
+        entry.dest_tables_total = entry
+            .dest_tables_total
+            .saturating_add(step.dest_tables_count);
+    });
 }
 
 #[cfg(test)]
@@ -1405,23 +1538,26 @@ impl Nursery {
         let mut current = Vec::new();
         let mut current_bytes: usize = 0;
         for (outpoint, slot) in self.sorted_slots() {
-            let entry_mem = slot.state.memory_bytes();
-            if !current.is_empty()
-                && (current_bytes.saturating_add(entry_mem) > flush_bytes_max
-                    || current.len() >= entries_max_usize)
-            {
-                batches.push(current);
-                current = Vec::new();
-                current_bytes = 0;
-            }
-            current_bytes = current_bytes.saturating_add(entry_mem);
             let value = match &slot.state {
                 NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => {
                     TableValue::Coin(coin.clone())
                 }
                 NurseryState::Tombstone => TableValue::Tombstone,
             };
-            current.push(TableEntry::new(outpoint, value));
+            let entry = TableEntry::new(outpoint, value);
+            let entry_bytes = encoded_table_entry_size(&entry);
+            assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+            assert!(entry_bytes <= TABLE_ENTRY_ENCODED_SIZE_MAX);
+            if !current.is_empty()
+                && (current_bytes.saturating_add(entry_bytes) > flush_bytes_max
+                    || current.len() >= entries_max_usize)
+            {
+                batches.push(current);
+                current = Vec::new();
+                current_bytes = 0;
+            }
+            current_bytes = current_bytes.saturating_add(entry_bytes);
+            current.push(entry);
         }
         if !current.is_empty() {
             batches.push(current);
@@ -7447,13 +7583,21 @@ fn plan_source_split_from_prepared(
     }
 }
 
+struct KwayMergeOutcome {
+    popped: usize,
+    #[cfg(test)]
+    tombstones_dropped: u64,
+    #[cfg(test)]
+    coins_annihilated: u64,
+}
+
 fn stream_kway_merge<G: GridReader + GridWriter>(
     grid: &mut G,
     readers: &mut [StreamingTableReader<'_>],
     max_input_entries: usize,
     mode: CompactionMode,
     writer: &mut StreamingTableWriter,
-) -> Result<usize, ForestError> {
+) -> Result<KwayMergeOutcome, ForestError> {
     assert!(readers.len() <= COMPACTION_TABLES_MAX);
     for reader in readers.iter() {
         assert_eq!(reader.yielded_entries(), 0);
@@ -7470,6 +7614,10 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
 
     let mut popped: usize = 0;
     let mut merged_entries: usize = 0;
+    #[cfg(test)]
+    let mut tombstones_dropped: u64 = 0;
+    #[cfg(test)]
+    let mut coins_annihilated: u64 = 0;
     for _ in 0..max_input_entries {
         let Some(std::cmp::Reverse((outpoint, winner_index))) = heap.pop() else {
             break;
@@ -7484,6 +7632,8 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
             heap.push(std::cmp::Reverse((next_outpoint, winner_index)));
         }
 
+        #[cfg(test)]
+        let winner_is_tombstone = matches!(winner_entry.value, TableValue::Tombstone);
         for _ in 0..readers.len() {
             let Some(std::cmp::Reverse((peek_outpoint, dup_index))) = heap.peek().copied() else {
                 break;
@@ -7499,6 +7649,10 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
                 .take_entry(&*grid)?
                 .expect("heap reader has duplicate entry");
             assert_eq!(discarded.outpoint(), outpoint);
+            #[cfg(test)]
+            if winner_is_tombstone && matches!(discarded.value, TableValue::Coin(_)) {
+                coins_annihilated = coins_annihilated.saturating_add(1);
+            }
             if let Some(next_outpoint) = readers[dup_index].peek_outpoint(&*grid)? {
                 assert!(next_outpoint > outpoint);
                 heap.push(std::cmp::Reverse((next_outpoint, dup_index)));
@@ -7525,7 +7679,12 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
                     merged_entries += 1;
                     writer.push_entry(grid, winner_entry)?;
                 }
-                CompactionMode::BottomLevel => {}
+                CompactionMode::BottomLevel => {
+                    #[cfg(test)]
+                    {
+                        tombstones_dropped = tombstones_dropped.saturating_add(1);
+                    }
+                }
             },
         }
     }
@@ -7537,7 +7696,21 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     }
     assert_eq!(popped, total_yielded);
     assert!(popped <= max_input_entries);
-    Ok(popped)
+    #[cfg(test)]
+    {
+        assert!(tombstones_dropped <= usize_to_u64(popped));
+        assert!(coins_annihilated <= usize_to_u64(popped));
+        if matches!(mode, CompactionMode::Intermediate) {
+            assert_eq!(tombstones_dropped, 0);
+        }
+    }
+    Ok(KwayMergeOutcome {
+        popped,
+        #[cfg(test)]
+        tombstones_dropped,
+        #[cfg(test)]
+        coins_annihilated,
+    })
 }
 
 #[derive(Debug)]
@@ -8389,7 +8562,7 @@ impl ForestWriter {
                 let mut grid_io = self.grid.as_writer(storage);
                 let mut dest_writer =
                     StreamingTableWriter::new(target_table_bytes, working_manifest.next_table_id);
-                let popped_entries = stream_kway_merge(
+                let merge_outcome = stream_kway_merge(
                     &mut grid_io,
                     &mut readers,
                     max_merge_entries,
@@ -8400,11 +8573,12 @@ impl ForestWriter {
                 for reader in &readers {
                     expected_popped = expected_popped.saturating_add(reader.yielded_entries());
                 }
-                assert_eq!(popped_entries, expected_popped);
+                assert_eq!(merge_outcome.popped, expected_popped);
+                let overlap_bytes = sum_table_bytes(consumed_dest_slice);
+                #[cfg(test)]
+                let source_bytes_total = sum_table_bytes(source_slice);
                 let step_input_bytes = if split_plan.is_some() {
-                    readers[0]
-                        .yielded_bytes()
-                        .saturating_add(sum_table_bytes(consumed_dest_slice))
+                    readers[0].yielded_bytes().saturating_add(overlap_bytes)
                 } else {
                     total_unsplit_bytes
                 };
@@ -8441,9 +8615,10 @@ impl ForestWriter {
                             rem_writer.push_entry(&mut grid_io, entry)?;
                         }
                         source_reader.verify_exhausted(&grid_io)?;
-                        let (mut rem_metas, updated_next_id, _) =
+                        let (mut rem_metas, updated_next_id, rem_bytes) =
                             rem_writer.finish(&mut grid_io)?;
                         assert_eq!(rem_metas.len(), 1);
+                        assert_eq!(rem_metas[0].byte_size, rem_bytes);
                         next_id = updated_next_id;
                         rem_metas.pop()
                     } else {
@@ -8456,6 +8631,33 @@ impl ForestWriter {
                     }
                     None
                 };
+
+                #[cfg(test)]
+                {
+                    let step_kind = if split_plan.is_some() {
+                        CompactionStepKind::Split {
+                            remainder_bytes_written: remaining_meta
+                                .as_ref()
+                                .map_or(0, |meta| meta.byte_size),
+                        }
+                    } else {
+                        assert!(remaining_meta.is_none());
+                        CompactionStepKind::Full
+                    };
+                    record_compaction_level_step(
+                        source_level,
+                        CompactionStepRecord {
+                            kind: step_kind,
+                            source_bytes_read: source_bytes_total,
+                            overlap_bytes_rewritten: overlap_bytes,
+                            dest_bytes_written: output_bytes,
+                            tombstones_dropped: merge_outcome.tombstones_dropped,
+                            coins_annihilated: merge_outcome.coins_annihilated,
+                            source_tables_count: usize_to_u64(prepared_sources.len()),
+                            dest_tables_count: usize_to_u64(prepared_dests.len()),
+                        },
+                    );
+                }
 
                 working_manifest.next_table_id = next_id;
                 match remaining_meta {
@@ -14927,6 +15129,11 @@ mod tests {
         assert_eq!(super::DEFAULT_NURSERY_BYTES_BUDGET.get(), 64 * 1024 * 1024);
         let cfg_chain = super::ForestConfig::for_chain(std::num::NonZeroUsize::new(4096).unwrap());
         assert_eq!(cfg_chain.nursery_bytes_budget, 4096);
+        assert_eq!(cfg_chain.flush_bytes_max, super::FOREST_FLUSH_BYTES_MAX);
+        assert_eq!(
+            cfg_chain.compaction_bytes_max,
+            super::FOREST_COMPACTION_BYTES_MAX
+        );
         assert_eq!(cfg_chain.target_table_bytes, 8 * 1024 * 1024);
         assert_eq!(cfg_chain.l1_bytes_max, 256 * 1024 * 1024);
 
@@ -14937,22 +15144,44 @@ mod tests {
         let c1 = make_coin(100, vec![0x51; 10], 1, false, 0);
         let c2 = make_coin(200, vec![0x51; 10], 1, false, 1);
         let c3 = make_coin(300, vec![0x51; 10], 1, false, 2);
+        let single_encoded = super::encoded_coin_entry_size(&c1);
         let _ = nursery.apply_block(super::BlockChanges {
             created: vec![(op1, c1), (op2, c2), (op3, c3)],
             spent: Vec::new(),
             overwritten: Vec::new(),
         });
-        let total_mem = nursery.bytes_used();
-        let single_mem = total_mem / 3;
+        let total_encoded = single_encoded * 3;
+        assert!(nursery.bytes_used() > total_encoded);
+        let single_batch_by_encoded = nursery.plan_flush_all(total_encoded, 10);
+        assert_eq!(single_batch_by_encoded.len(), 1);
+        assert_eq!(single_batch_by_encoded[0].len(), 3);
         let tiny_batches = nursery.plan_flush_all(1, 10);
         assert_eq!(tiny_batches.len(), 3);
-        let exact_two = nursery.plan_flush_all(single_mem * 2, 10);
+        let exact_two = nursery.plan_flush_all(single_encoded * 2, 10);
         assert_eq!(exact_two.len(), 2);
         assert_eq!(exact_two[0].len(), 2);
         assert_eq!(exact_two[1].len(), 1);
-        let by_entries_max = nursery.plan_flush_all(total_mem * 4, 2);
+        let by_entries_max = nursery.plan_flush_all(total_encoded * 4, 2);
         assert_eq!(by_entries_max.len(), 2);
         assert_eq!(by_entries_max[0].len(), 2);
+
+        let op4 = make_outpoint(4, 0);
+        let op5 = make_outpoint(5, 0);
+        let tomb_coin = make_coin(400, vec![0x51; 10], 1, false, 3);
+        let mut tomb_nursery = super::Nursery::new(1024);
+        let _ = tomb_nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(op4, tomb_coin.clone()), (op5, tomb_coin)],
+            overwritten: Vec::new(),
+        });
+        assert!(tomb_nursery.bytes_used() > super::TABLE_ENTRY_ENCODED_SIZE_MIN * 2);
+        let two_tombstones_fit =
+            tomb_nursery.plan_flush_all(super::TABLE_ENTRY_ENCODED_SIZE_MIN * 2, 10);
+        assert_eq!(two_tombstones_fit.len(), 1);
+        assert_eq!(two_tombstones_fit[0].len(), 2);
+        let split_tombstones =
+            tomb_nursery.plan_flush_all(super::TABLE_ENTRY_ENCODED_SIZE_MIN * 2 - 1, 10);
+        assert_eq!(split_tombstones.len(), 2);
 
         let file = crate::storage::FileId::UtxoGrid;
         let capacity = 256u64;
@@ -20845,5 +21074,369 @@ mod tests {
         let report = forest.finish_compact_step(compact_prep);
         assert!(report.compacted);
         assert_eq!(report.steps, 1);
+    }
+
+    fn bitcoin_workload_scaled_config(scale_divisor: usize) -> super::ForestConfig {
+        assert!(scale_divisor >= 1);
+        let base = super::ForestConfig::for_chain(super::DEFAULT_NURSERY_BYTES_BUDGET);
+        let divisor_u64 = super::usize_to_u64(scale_divisor);
+        assert!(base.nursery_bytes_budget.is_multiple_of(scale_divisor));
+        assert!(base.flush_bytes_max.is_multiple_of(scale_divisor));
+        assert!(base.compaction_bytes_max.is_multiple_of(divisor_u64));
+        assert!(base.target_table_bytes.is_multiple_of(scale_divisor));
+        assert!(base.l1_bytes_max.is_multiple_of(divisor_u64));
+        let config = super::ForestConfig {
+            nursery_bytes_budget: base.nursery_bytes_budget / scale_divisor,
+            flush_bytes_max: base.flush_bytes_max / scale_divisor,
+            compaction_bytes_max: base.compaction_bytes_max / divisor_u64,
+            target_table_bytes: base.target_table_bytes / scale_divisor,
+            l0_tables_max: base.l0_tables_max,
+            l1_bytes_max: base.l1_bytes_max / divisor_u64,
+            level_size_multiplier: base.level_size_multiplier,
+        };
+        assert!(config.is_valid());
+        config
+    }
+
+    struct WriteAmpWorkloadReport {
+        flushes: u64,
+        flush_bytes_total: u64,
+        compaction_bytes_total: u64,
+        compaction_steps_total: u64,
+        created_coins: u64,
+        spent_coins: u64,
+        live_coins: usize,
+        level_stats: [super::CompactionLevelStats; super::COMPACTION_SOURCE_LEVELS_COUNT],
+        level_table_counts: [usize; super::FOREST_LEVELS_COUNT],
+        level_bytes: [u64; super::FOREST_LEVELS_COUNT],
+        hit_lookup_stats: super::ForestLookupStats,
+        miss_lookup_stats: super::ForestLookupStats,
+    }
+
+    fn run_bitcoin_lifetime_workload(
+        config: super::ForestConfig,
+        seed: u64,
+        nursery_windows: usize,
+        blocks_per_window: usize,
+    ) -> WriteAmpWorkloadReport {
+        assert!(config.is_valid());
+        assert!(nursery_windows >= 1);
+        assert!(blocks_per_window >= 1);
+        let _ = super::take_compaction_level_stats();
+        let l2_bytes_max = super::manifest_level_bytes_max(&config, 2);
+        let approx_coin_nursery_bytes = super::NURSERY_COIN_FIXED_BYTES + 26;
+        let coins_per_window = (config.nursery_bytes_budget / approx_coin_nursery_bytes).max(1);
+        let coins_per_block = (coins_per_window / blocks_per_window).max(1);
+        let max_blocks = nursery_windows
+            .checked_mul(blocks_per_window)
+            .expect("workload block count fits in usize");
+        let tables_upper = (l2_bytes_max / super::usize_to_u64(config.target_table_bytes).max(1))
+            .saturating_mul(16)
+            .max(4_096);
+        let block_count_max = ((l2_bytes_max * 8)
+            / super::usize_to_u64(crate::grid::BLOCK_PAYLOAD_MAX))
+        .max(tables_upper)
+        .clamp(crate::grid::GRID_BLOCKS_MIN, crate::grid::GRID_BLOCKS_MAX);
+
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut forest = super::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            block_count_max,
+            config,
+        )
+        .unwrap();
+
+        let mut rng = DeterministicRng::new(seed);
+        let mut scheduled_spends: std::collections::BTreeMap<
+            usize,
+            Vec<(crate::transaction::NonNullOutPoint, super::ForestCoin)>,
+        > = std::collections::BTreeMap::new();
+        let mut sample_live: Vec<crate::transaction::NonNullOutPoint> = Vec::new();
+        let mut sample_spent: Vec<crate::transaction::NonNullOutPoint> = Vec::new();
+
+        let mut next_out_num: u64 = 0;
+        let mut flushes: u64 = 0;
+        let mut flush_bytes_total: u64 = 0;
+        let mut compaction_bytes_total: u64 = 0;
+        let mut compaction_steps_total: u64 = 0;
+        let mut created_coins: u64 = 0;
+        let mut spent_coins: u64 = 0;
+        let mut live_coins: usize = 0;
+
+        let t0 = (blocks_per_window as f64) * 0.1;
+        let inv_alpha = 1.0 / 0.28;
+
+        for block_idx in 1..=max_blocks {
+            let spent = scheduled_spends.remove(&block_idx).unwrap_or_default();
+            spent_coins = spent_coins.saturating_add(super::usize_to_u64(spent.len()));
+            live_coins = live_coins
+                .checked_sub(spent.len())
+                .expect("spent coins cannot exceed live coins");
+            for (op, _) in &spent {
+                if sample_spent.len() < 1_000 {
+                    sample_spent.push(*op);
+                }
+            }
+
+            let mut created = Vec::with_capacity(coins_per_block);
+            let mut remaining = coins_per_block;
+            while remaining > 0 {
+                let tx_outputs = (1 + rng.next_usize(3)).min(remaining);
+                let mut txid_bytes = [0u8; 32];
+                for chunk in txid_bytes.as_chunks_mut::<8>().0 {
+                    *chunk = rng.next_u64().to_le_bytes();
+                }
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+                for vout in 0..tx_outputs {
+                    let outpoint =
+                        crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+                            txid,
+                            vout: super::usize_to_u32(vout),
+                        })
+                        .unwrap();
+                    let script_len = match rng.next_usize(10) {
+                        0..=4 => 22,
+                        5..=6 => 25,
+                        _ => 34,
+                    };
+                    let mut script = vec![0x51u8; script_len];
+                    script[script_len - 1] = next_out_num.to_le_bytes()[0];
+                    let coin = make_coin(
+                        10_000 + i64::try_from(next_out_num % 1_000_000).unwrap(),
+                        script,
+                        super::usize_to_u32(block_idx),
+                        vout == 0 && remaining == coins_per_block,
+                        next_out_num,
+                    );
+                    next_out_num += 1;
+
+                    let u_raw = rng.next_u64() >> 11;
+                    let u = ((u_raw as f64) + 0.5) / ((1u64 << 53) as f64);
+                    let lifetime_f = t0 * (u.powf(-inv_alpha) - 1.0);
+                    let spend_block = if lifetime_f.is_finite() && lifetime_f < (max_blocks as f64)
+                    {
+                        assert!(lifetime_f >= 0.0);
+                        let delta = (lifetime_f.ceil() as usize).max(1);
+                        block_idx.checked_add(delta).filter(|&b| b <= max_blocks)
+                    } else {
+                        None
+                    };
+                    if let Some(spend_block) = spend_block {
+                        scheduled_spends
+                            .entry(spend_block)
+                            .or_default()
+                            .push((outpoint, coin.clone()));
+                    } else if sample_live.len() < 2_000 {
+                        sample_live.push(outpoint);
+                    }
+                    created.push((outpoint, coin));
+                }
+                remaining -= tx_outputs;
+            }
+            created_coins = created_coins.saturating_add(super::usize_to_u64(created.len()));
+            live_coins += created.len();
+
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent,
+                overwritten: Vec::new(),
+            });
+
+            if forest.needs_flush() {
+                if let Some(prep) = forest.prepare_flush_all(&mut storage, true).unwrap() {
+                    let (f_count, f_bytes) = forest.finish_flush(prep);
+                    flushes = flushes.saturating_add(f_count);
+                    flush_bytes_total = flush_bytes_total.saturating_add(f_bytes);
+                }
+                if let Some(compact_prep) = forest.prepare_compact_batch(&mut storage, 16).unwrap()
+                {
+                    let report = forest.finish_compact_step(compact_prep);
+                    compaction_bytes_total =
+                        compaction_bytes_total.saturating_add(report.output_bytes);
+                    compaction_steps_total = compaction_steps_total.saturating_add(report.steps);
+                }
+            }
+        }
+
+        if let Some(prep) = forest.prepare_flush_all(&mut storage, true).unwrap() {
+            let (f_count, f_bytes) = forest.finish_flush(prep);
+            flushes = flushes.saturating_add(f_count);
+            flush_bytes_total = flush_bytes_total.saturating_add(f_bytes);
+        }
+        let drain_batches_max = nursery_windows.max(256);
+        for _ in 0..drain_batches_max {
+            let Some(compact_prep) = forest.prepare_compact_batch(&mut storage, 16).unwrap() else {
+                break;
+            };
+            let report = forest.finish_compact_step(compact_prep);
+            compaction_bytes_total = compaction_bytes_total.saturating_add(report.output_bytes);
+            compaction_steps_total = compaction_steps_total.saturating_add(report.steps);
+        }
+        assert!(forest.needs_compaction().is_none());
+
+        let level_stats = super::take_compaction_level_stats();
+        let level_table_counts = forest.level_table_counts();
+        let level_bytes =
+            std::array::from_fn(|level| super::sum_table_bytes(&forest.manifest.levels[level]));
+
+        let hit_sample_count = sample_live.len().min(500);
+        let mut hit_lookup_stats = super::ForestLookupStats::default();
+        for &op in &sample_live[..hit_sample_count] {
+            let batch = forest.prefetch(&storage, &[op], 1).unwrap();
+            assert!(batch.get(op).unwrap().is_some());
+            let s = batch.stats();
+            hit_lookup_stats.lookups += s.lookups;
+            hit_lookup_stats.grid_reads += s.grid_reads;
+            hit_lookup_stats.filter_false_positives += s.filter_false_positives;
+        }
+
+        let miss_sample_count = sample_spent.len().min(500);
+        let mut miss_lookup_stats = super::ForestLookupStats::default();
+        for &op in &sample_spent[..miss_sample_count] {
+            let batch = forest.prefetch(&storage, &[op], 1).unwrap();
+            assert!(batch.get(op).unwrap().is_none());
+            let s = batch.stats();
+            miss_lookup_stats.lookups += s.lookups;
+            miss_lookup_stats.grid_reads += s.grid_reads;
+            miss_lookup_stats.filter_false_positives += s.filter_false_positives;
+        }
+
+        WriteAmpWorkloadReport {
+            flushes,
+            flush_bytes_total,
+            compaction_bytes_total,
+            compaction_steps_total,
+            created_coins,
+            spent_coins,
+            live_coins,
+            level_stats,
+            level_table_counts,
+            level_bytes,
+            hit_lookup_stats,
+            miss_lookup_stats,
+        }
+    }
+
+    fn print_and_check_write_amp_report(
+        scale: usize,
+        config: super::ForestConfig,
+        report: &WriteAmpWorkloadReport,
+    ) {
+        assert!(scale >= 1);
+        assert!(config.is_valid());
+        assert!(report.flush_bytes_total > 0);
+        assert!(report.hit_lookup_stats.lookups > 0);
+        assert!(report.miss_lookup_stats.lookups > 0);
+        let l2_max = super::manifest_level_bytes_max(&config, 2);
+        let wa_counter = report.compaction_bytes_total as f64 / report.flush_bytes_total as f64;
+        let total_steps_all: u64 = report.level_stats.iter().map(|s| s.steps).sum();
+        let total_dest_written_all: u64 = report
+            .level_stats
+            .iter()
+            .map(|s| s.dest_bytes_written)
+            .sum();
+        let total_written_all: u64 = report.level_stats.iter().map(|s| s.bytes_written()).sum();
+        let total_rem_all: u64 = report
+            .level_stats
+            .iter()
+            .map(|s| s.remainder_bytes_written)
+            .sum();
+        let total_tombstones_dropped: u64 = report
+            .level_stats
+            .iter()
+            .map(|s| s.tombstones_dropped)
+            .sum();
+        assert_eq!(report.compaction_steps_total, total_steps_all);
+        assert_eq!(report.compaction_bytes_total, total_dest_written_all);
+        let wa_including_rem = total_written_all as f64 / report.flush_bytes_total as f64;
+        let total_wa =
+            (report.flush_bytes_total + total_written_all) as f64 / report.flush_bytes_total as f64;
+        eprintln!(
+            "WORKLOAD scale=1/{scale} flushes={} created={} spent={} live={} flush_bytes={} compaction_bytes={} rem_bytes={} steps={} wa_counter={:.2}x wa_with_rem={:.2}x total_wa={:.2}x",
+            report.flushes,
+            report.created_coins,
+            report.spent_coins,
+            report.live_coins,
+            report.flush_bytes_total,
+            report.compaction_bytes_total,
+            total_rem_all,
+            report.compaction_steps_total,
+            wa_counter,
+            wa_including_rem,
+            total_wa,
+        );
+        for level in 0..super::COMPACTION_SOURCE_LEVELS_COUNT {
+            let s = report.level_stats[level];
+            if s.steps > 0 || report.level_table_counts[level] > 0 {
+                eprintln!(
+                    "  L{}->L{}: steps={} splits={} src_tbls={} dst_tbls={} read={} (src={} overlap={}) written={} (dest={} rem={}) tomb_dropped={} coins_annih={} | end_L{}: {} tbls {} B",
+                    level,
+                    level + 1,
+                    s.steps,
+                    s.split_steps,
+                    s.source_tables_total,
+                    s.dest_tables_total,
+                    s.bytes_read(),
+                    s.source_bytes_read,
+                    s.overlap_bytes_rewritten,
+                    s.bytes_written(),
+                    s.dest_bytes_written,
+                    s.remainder_bytes_written,
+                    s.tombstones_dropped,
+                    s.coins_annihilated,
+                    level,
+                    report.level_table_counts[level],
+                    report.level_bytes[level],
+                );
+            }
+        }
+        eprintln!(
+            "  end_L{}: {} tbls {} B | hit_reads/lookup={:.4} (fp={}/{}) miss_reads/lookup={:.4} (fp={}/{})",
+            super::FOREST_LEVELS_COUNT - 1,
+            report.level_table_counts[super::FOREST_LEVELS_COUNT - 1],
+            report.level_bytes[super::FOREST_LEVELS_COUNT - 1],
+            report.hit_lookup_stats.grid_reads as f64 / report.hit_lookup_stats.lookups as f64,
+            report.hit_lookup_stats.filter_false_positives,
+            report.hit_lookup_stats.lookups,
+            report.miss_lookup_stats.grid_reads as f64 / report.miss_lookup_stats.lookups as f64,
+            report.miss_lookup_stats.filter_false_positives,
+            report.miss_lookup_stats.lookups,
+        );
+        assert!(report.level_bytes[2] >= (l2_max * 9) / 10);
+        assert!(report.level_bytes[3] > 0);
+        assert!(report.level_stats[2].steps > 0);
+        assert!(total_tombstones_dropped > 0);
+        assert_eq!(report.level_stats[0].split_steps, 0);
+        assert_eq!(total_rem_all, 0);
+        assert!(
+            u128::from(report.compaction_bytes_total) * 10
+                <= u128::from(report.flush_bytes_total) * 50,
+            "compaction write amplification exceeded 5.0x: {wa_counter:.2}x ({}/{})",
+            report.compaction_bytes_total,
+            report.flush_bytes_total
+        );
+        assert!(
+            u128::from(total_written_all) * 10 <= u128::from(report.flush_bytes_total) * 50,
+            "total compaction writes including remainders exceeded 5.0x: {wa_including_rem:.2}x"
+        );
+        assert!(
+            u128::from(report.hit_lookup_stats.grid_reads) * 100
+                <= u128::from(report.hit_lookup_stats.lookups) * 105,
+            "single-key hit lookups exceeded 1.05 grid reads: {:?}",
+            report.hit_lookup_stats
+        );
+        assert!(
+            u128::from(report.miss_lookup_stats.grid_reads) * 100
+                <= u128::from(report.miss_lookup_stats.lookups) * 5,
+            "single-key miss lookups exceeded 0.05 grid reads: {:?}",
+            report.miss_lookup_stats
+        );
+    }
+
+    #[test]
+    fn coin_store_compaction_write_amplification_measurement() {
+        let config = bitcoin_workload_scaled_config(4096);
+        let report = run_bitcoin_lifetime_workload(config, 0x0765_0001, 550, 16);
+        print_and_check_write_amp_report(4096, config, &report);
     }
 }
