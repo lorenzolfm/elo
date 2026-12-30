@@ -28,6 +28,8 @@ pub enum Violation {
     InvalidBlockSpentRequest,
     InvalidBlockSpentReply,
     InvalidSpentCoins,
+    HeadersTimeout,
+    HeadersSyncTimeout,
 }
 
 impl std::fmt::Display for Violation {
@@ -51,6 +53,8 @@ impl std::fmt::Display for Violation {
             Violation::InvalidBlockSpentRequest => "invalid block spent request",
             Violation::InvalidBlockSpentReply => "invalid block spent reply",
             Violation::InvalidSpentCoins => "invalid spent coins",
+            Violation::HeadersTimeout => "headers timeout",
+            Violation::HeadersSyncTimeout => "headers sync timeout",
         };
         f.write_str(text)
     }
@@ -75,7 +79,9 @@ impl Violation {
             | Violation::InvalidUtreexoProofRequest
             | Violation::InvalidBlockSpentRequest
             | Violation::InvalidBlockSpentReply
-            | Violation::InvalidSpentCoins => Penalty::DisconnectAndDiscourage,
+            | Violation::InvalidSpentCoins
+            | Violation::HeadersTimeout
+            | Violation::HeadersSyncTimeout => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -228,6 +234,10 @@ impl Violation {
             crate::net_processing::PeerError::InvalidSpentCoins => {
                 Some(Violation::InvalidSpentCoins)
             }
+            crate::net_processing::PeerError::HeadersTimeout => Some(Violation::HeadersTimeout),
+            crate::net_processing::PeerError::HeadersSyncTimeout => {
+                Some(Violation::HeadersSyncTimeout)
+            }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
                 | crate::chain::ExtendError::NotOnBranch
@@ -252,8 +262,6 @@ impl Violation {
             | crate::net_processing::PeerError::PongNonce
             | crate::net_processing::PeerError::PingTimeout
             | crate::net_processing::PeerError::UnsolicitedHeaders
-            | crate::net_processing::PeerError::HeadersTimeout
-            | crate::net_processing::PeerError::HeadersSyncTimeout
             | crate::net_processing::PeerError::ChainSyncTimeout
             | crate::net_processing::PeerError::ChainWorkTooLow
             | crate::net_processing::PeerError::SecondLowWorkSync
@@ -383,6 +391,14 @@ mod tests {
                 super::Violation::InvalidPackageRelay,
                 super::Penalty::DisconnectAndDiscourage,
             ),
+            (
+                super::Violation::HeadersTimeout,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::HeadersSyncTimeout,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
         ] {
             assert_eq!(violation.penalty(), penalty, "{violation:?}");
             let mut discouraged = super::Discouraged::new();
@@ -467,8 +483,6 @@ mod tests {
             crate::net_processing::PeerError::TooManyPendingBlockReplies,
             crate::net_processing::PeerError::BlockTimeout,
             crate::net_processing::PeerError::BlockStallTimeout(std::time::Duration::from_secs(2)),
-            crate::net_processing::PeerError::HeadersTimeout,
-            crate::net_processing::PeerError::HeadersSyncTimeout,
             crate::net_processing::PeerError::ChainSyncTimeout,
             crate::net_processing::PeerError::PingTimeout,
         ] {
@@ -617,6 +631,14 @@ mod tests {
                 ),
                 super::Violation::InvalidBlockFilterRequest,
             ),
+            (
+                crate::net_processing::PeerError::HeadersTimeout,
+                super::Violation::HeadersTimeout,
+            ),
+            (
+                crate::net_processing::PeerError::HeadersSyncTimeout,
+                super::Violation::HeadersSyncTimeout,
+            ),
         ] {
             assert_eq!(
                 super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
@@ -672,6 +694,8 @@ mod tests {
             super::Violation::OversizedInvMessage,
             super::Violation::InvalidPackageRelay,
             super::Violation::InvalidBlockFilterRequest,
+            super::Violation::HeadersTimeout,
+            super::Violation::HeadersSyncTimeout,
         ];
         let mut texts = std::collections::BTreeSet::new();
         for violation in all {

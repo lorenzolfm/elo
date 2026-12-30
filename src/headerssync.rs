@@ -182,6 +182,10 @@ impl Presync {
         self.last.hash
     }
 
+    pub(crate) fn start_height(&self) -> usize {
+        self.start.height
+    }
+
     pub(crate) fn height(&self) -> std::num::NonZeroUsize {
         assert!(self.last.height > self.start.height);
         std::num::NonZeroUsize::MIN.saturating_add(self.last.height - 1)
