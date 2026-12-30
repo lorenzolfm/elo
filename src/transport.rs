@@ -498,10 +498,7 @@ impl ReadTarget<'_> {
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
                 if buf.len() == buf.capacity() {
-                    let grow = buf
-                        .capacity()
-                        .max(PAYLOAD_ALLOC_CHUNK_BYTES)
-                        .min(remaining);
+                    let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(remaining);
                     buf.reserve_exact(grow);
                 }
                 let spare = buf.capacity() - buf.len();
@@ -3863,7 +3860,10 @@ mod tests {
                 ciphertext,
                 target_len,
             } => {
-                assert_eq!(*target_len, super::V2_CONTENTS_LEN_MAX + super::V2_CIPHERTEXT_OVERHEAD);
+                assert_eq!(
+                    *target_len,
+                    super::V2_CONTENTS_LEN_MAX + super::V2_CIPHERTEXT_OVERHEAD
+                );
                 assert_eq!(ciphertext.len(), 1);
                 assert!(ciphertext.capacity() <= super::PAYLOAD_ALLOC_CHUNK_BYTES);
             }

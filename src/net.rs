@@ -22,6 +22,11 @@ const _: () = assert!(!BLOCK_PROGRESS_INTERVAL.is_zero());
 
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
+const INBOUND_HANDSHAKE_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+const _: () = assert!(!INBOUND_HANDSHAKE_PROGRESS_TIMEOUT.is_zero());
+const _: () = assert!(INBOUND_HANDSHAKE_PROGRESS_TIMEOUT.as_secs() < HANDSHAKE_TIMEOUT.as_secs());
+
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3531,17 +3536,26 @@ async fn drive_handshake_machine(
     mut machine: crate::net_processing::HandshakeMachine,
     traffic: &mut HandshakeTraffic,
     budget: Option<&PeerReceiveBudget>,
+    step_timeout: Option<std::time::Duration>,
 ) -> Result<HandshakeNegotiated, HandshakeError> {
     assert!(traffic.sent.len() <= 1);
     assert!(traffic.received.is_empty());
     let relay = machine.relay();
     for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
-        let (message, _permit) = match budget {
-            Some(peer_budget) => {
-                let (message, permit) = socket.receive_bounded(peer_budget).await?;
-                (message, Some(permit))
+        let receive_fut = async {
+            match budget {
+                Some(peer_budget) => {
+                    let (message, permit) = socket.receive_bounded(peer_budget).await?;
+                    Ok::<_, HandshakeError>((message, Some(permit)))
+                }
+                None => Ok((socket.receive().await?, None)),
             }
-            None => (socket.receive().await?, None),
+        };
+        let (message, _permit) = match step_timeout {
+            Some(limit) => tokio::time::timeout(limit, receive_fut)
+                .await
+                .map_err(|_| HandshakeError::HandshakeTimeout)??,
+            None => receive_fut.await?,
         };
         traffic
             .received
@@ -3634,7 +3648,8 @@ async fn run_connection_handshake(
             .send_handshake_outbound(&outbound, &mut traffic.sent)
             .await
             .map_err(HandshakeError::Io)?;
-        let negotiated = drive_handshake_machine(&mut socket, machine, &mut traffic, None).await?;
+        let negotiated =
+            drive_handshake_machine(&mut socket, machine, &mut traffic, None, None).await?;
         let mut payload = Vec::new();
         crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
         let len = socket
@@ -3681,7 +3696,12 @@ async fn exchange_inbound_handshake(
     traffic: &mut HandshakeTraffic,
     peer_budget: &PeerReceiveBudget,
 ) -> Result<(PeerSocket, HandshakeNegotiated), HandshakeError> {
-    let mut socket = accept_transport(stream, network, transport).await?;
+    let mut socket = tokio::time::timeout(
+        INBOUND_HANDSHAKE_PROGRESS_TIMEOUT,
+        accept_transport(stream, network, transport),
+    )
+    .await
+    .map_err(|_| HandshakeError::HandshakeTimeout)??;
     let machine = crate::net_processing::HandshakeMachine::begin_inbound(
         address,
         timestamp(),
@@ -3690,8 +3710,14 @@ async fn exchange_inbound_handshake(
         local_services,
         start_height,
     );
-    let negotiated =
-        drive_handshake_machine(&mut socket, machine, traffic, Some(peer_budget)).await?;
+    let negotiated = drive_handshake_machine(
+        &mut socket,
+        machine,
+        traffic,
+        Some(peer_budget),
+        Some(INBOUND_HANDSHAKE_PROGRESS_TIMEOUT),
+    )
+    .await?;
     Ok((socket, negotiated))
 }
 
@@ -3800,14 +3826,7 @@ async fn finish_connected_peer(
         return;
     }
 
-    run_connected_loop(
-        peer.peer_id,
-        peer.socket,
-        from_owner,
-        to_owner,
-        peer_budget,
-    )
-    .await;
+    run_connected_loop(peer.peer_id, peer.socket, from_owner, to_owner, peer_budget).await;
 }
 
 async fn send_dial_failed(

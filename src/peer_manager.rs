@@ -1354,6 +1354,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         &self.discouraged
     }
 
+    pub fn discourage(&mut self, addr: impl Into<crate::net::NetAddr>) {
+        self.assert_invariants();
+        self.discouraged.discourage(addr);
+        self.assert_invariants();
+    }
+
     pub fn group(&self, addr: impl Into<crate::net::NetAddr>) -> crate::netgroup::NetGroup {
         self.addrman.group_net(addr.into())
     }
