@@ -5828,7 +5828,7 @@ fn metrics_migration_datadir(tag: &str) -> TempDir {
 }
 
 #[test]
-fn metrics_bind_failure_follows_migration_and_preserves_anchors() {
+fn metrics_bind_failure_precedes_migration_and_preserves_anchors() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap().to_string();
     let datadir = metrics_migration_datadir("busy");
@@ -5861,12 +5861,12 @@ fn metrics_bind_failure_follows_migration_and_preserves_anchors() {
         "{exit}"
     );
     assert_eq!(elo.process.exit_code(), Some(1));
-    assert_eq!(
-        elo.events("migrate").last().unwrap(),
-        "level=info event=migrate phase=done from=3 to=7 headers=105 blocks=105"
-    );
+    assert!(elo.events("migrate").is_empty());
     assert!(elo.events("metrics").is_empty());
+    assert!(elo.events("ready").is_empty());
     assert_eq!(std::fs::read(&anchors).unwrap(), saved);
+    let superblock = std::fs::read(regtest_dir.join("superblock")).unwrap();
+    assert_eq!(u32::from_le_bytes(superblock[4..8].try_into().unwrap()), 3);
 
     let mut retry = Elo::start_with(&[
         "--datadir",
@@ -5880,15 +5880,17 @@ fn metrics_bind_failure_follows_migration_and_preserves_anchors() {
         "regtest",
     ]);
     retry.event("metrics", SYNC_TIMEOUT);
+    assert_eq!(
+        retry.events("migrate").last().unwrap(),
+        "level=info event=migrate phase=done from=3 to=7 headers=105 blocks=105"
+    );
     assert!(!anchors.try_exists().unwrap());
     retry.process.signal("TERM");
     assert_eq!(retry.process.exit_code(), Some(0));
 }
 
 #[test]
-fn signal_during_anchor_loading_stops_before_metrics_bind() {
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = taken.local_addr().unwrap().to_string();
+fn signal_during_anchor_loading_stops_before_metrics_event() {
     let datadir = TempDir(
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("elo-metrics-signal-{}", std::process::id())),
@@ -5906,7 +5908,7 @@ fn signal_during_anchor_loading_stops_before_metrics_bind() {
         "--datadir",
         datadir.0.to_str().unwrap(),
         "--metrics",
-        &address,
+        "0",
         "--peer",
         "127.0.0.1:1",
         "regtest",
@@ -5934,6 +5936,7 @@ fn signal_during_anchor_loading_stops_before_metrics_bind() {
     );
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(elo.events("metrics").is_empty());
+    assert!(elo.events("ready").is_empty());
 }
 
 #[test]
