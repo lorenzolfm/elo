@@ -201,93 +201,30 @@ impl FailureLogThrottle {
     }
 }
 
-trait MetricsSink {
-    fn set_connections(&self, count: usize);
-
-    fn record_failure(&self, failure: Failure);
-}
-
-impl MetricsSink for &crate::metrics::Metrics {
-    fn set_connections(&self, count: usize) {
-        self.set_electrum_connections(count);
-    }
-
-    fn record_failure(&self, failure: Failure) {
-        self.electrum_failed(failure);
-    }
-}
-
-trait Telemetry: MetricsSink {
-    type Error;
-
-    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error>;
-}
-
-struct NoopTelemetry;
-
-impl MetricsSink for NoopTelemetry {
-    fn set_connections(&self, _count: usize) {}
-
-    fn record_failure(&self, _failure: Failure) {}
-}
-
-impl Telemetry for NoopTelemetry {
-    type Error = std::convert::Infallible;
-
-    fn log(&mut self, _event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-struct LiveTelemetry<'a, F> {
-    metrics: &'a crate::metrics::Metrics,
-    on_log: F,
-}
-
-impl<F> MetricsSink for LiveTelemetry<'_, F> {
-    fn set_connections(&self, count: usize) {
-        self.metrics.set_electrum_connections(count);
-    }
-
-    fn record_failure(&self, failure: Failure) {
-        self.metrics.electrum_failed(failure);
-    }
-}
-
-impl<E, F> Telemetry for LiveTelemetry<'_, F>
-where
-    F: FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-{
-    type Error = E;
-
-    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
-        (self.on_log)(event)
-    }
-}
-
-fn record_accept_error<T: Telemetry>(
+fn record_accept_error<E>(
     throttle: &mut FailureLogThrottle,
-    telemetry: &mut T,
+    metrics: &crate::metrics::Metrics,
     now: tokio::time::Instant,
-) -> Result<(), T::Error> {
-    telemetry.record_failure(Failure::Accept);
+    on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    metrics.electrum_failed(Failure::Accept);
     if throttle.should_emit(now) {
-        telemetry.log(&crate::logging::Event::ElectrumFailure {
+        on_log(&crate::logging::Event::ElectrumFailure {
             kind: Failure::Accept,
         })?;
     }
     Ok(())
 }
 
-fn handle_joined<M: MetricsSink>(
+fn handle_joined(
     joined: Result<ConnectionClose, tokio::task::JoinError>,
     active_len: usize,
     is_saturated: &mut bool,
-    metrics: &M,
+    metrics: &crate::metrics::Metrics,
 ) {
     assert!(active_len < CONNECTIONS_MAX);
     match joined {
-        Ok(ConnectionClose::Failed(failure)) => metrics.record_failure(failure.into_failure()),
+        Ok(ConnectionClose::Failed(failure)) => metrics.electrum_failed(failure.into_failure()),
         Ok(ConnectionClose::Clean) => {}
         Err(error) => {
             if error.is_panic() {
@@ -295,7 +232,7 @@ fn handle_joined<M: MetricsSink>(
             }
         }
     }
-    metrics.set_connections(active_len);
+    metrics.set_electrum_connections(active_len);
     *is_saturated = false;
 }
 
@@ -376,18 +313,23 @@ impl Server {
         Runner::new(self, listener)
     }
 
-    pub async fn serve(
+    #[cfg(test)]
+    async fn serve(
         self,
         listener: tokio::net::TcpListener,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
+        let metrics = crate::metrics::Metrics::from_handle(&self.chain);
         let Ok(()) = self
             .into_runner(listener)
-            .serve_until_shutdown(shutdown, NoopTelemetry)
+            .serve_until_shutdown(shutdown, &metrics, |_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
             .await;
     }
 
-    pub async fn serve_with_telemetry<E>(
+    #[cfg(test)]
+    async fn serve_with_telemetry<E>(
         self,
         listener: tokio::net::TcpListener,
         shutdown: tokio::sync::watch::Receiver<bool>,
@@ -395,18 +337,12 @@ impl Server {
         on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.into_runner(listener)
-            .serve_until_shutdown(shutdown, LiveTelemetry { metrics, on_log })
+            .serve_until_shutdown(shutdown, metrics, on_log)
             .await
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunnerState {
-    Running,
-    Aborted,
-}
-
-pub struct Runner {
+struct ActiveRunner {
     server: Server,
     listener: tokio::net::TcpListener,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -415,70 +351,10 @@ pub struct Runner {
     accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
     is_saturated: bool,
-    state: RunnerState,
 }
 
-impl Runner {
-    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        Self {
-            server,
-            listener,
-            shutdown_tx,
-            shutdown_rx,
-            active: tokio::task::JoinSet::new(),
-            accept_wait: None,
-            accept_failure_throttle: FailureLogThrottle::default(),
-            is_saturated: false,
-            state: RunnerState::Running,
-        }
-    }
-
-    pub async fn run<E>(
-        &mut self,
-        metrics: &crate::metrics::Metrics,
-        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-    ) -> Result<std::convert::Infallible, E> {
-        let mut telemetry = LiveTelemetry { metrics, on_log };
-        self.run_with(&mut telemetry).await
-    }
-
-    pub async fn drain(self, metrics: &crate::metrics::Metrics) {
-        self.drain_with(&metrics).await;
-    }
-
-    async fn serve_until_shutdown<T: Telemetry>(
-        mut self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-        mut telemetry: T,
-    ) -> Result<(), T::Error> {
-        let outcome = race_shutdown(&mut shutdown, self.run_with(&mut telemetry)).await;
-        self.drain_with(&telemetry).await;
-        match outcome {
-            None => Ok(()),
-            Some(Ok(never)) => match never {},
-            Some(Err(error)) => Err(error),
-        }
-    }
-
-    async fn run_with<T: Telemetry>(
-        &mut self,
-        telemetry: &mut T,
-    ) -> Result<std::convert::Infallible, T::Error> {
-        assert_eq!(self.state, RunnerState::Running);
-        telemetry.set_connections(self.active.len());
-        std::future::poll_fn(|context| match self.poll_step(context, telemetry) {
-            Ok(()) => std::task::Poll::Pending,
-            Err(error) => {
-                self.active.abort_all();
-                self.state = RunnerState::Aborted;
-                std::task::Poll::Ready(Err(error))
-            }
-        })
-        .await
-    }
-
-    fn reap_completed<M: MetricsSink>(&mut self, metrics: &M) {
+impl ActiveRunner {
+    fn reap_completed(&mut self, metrics: &crate::metrics::Metrics) {
         let mut reaped = 0usize;
         while let Some(joined) = self.active.try_join_next() {
             reaped += 1;
@@ -487,19 +363,22 @@ impl Runner {
         }
     }
 
-    fn poll_step<T: Telemetry>(
+    fn poll_step<E>(
         &mut self,
         context: &mut std::task::Context<'_>,
-        telemetry: &mut T,
-    ) -> Result<(), T::Error> {
-        assert_eq!(self.state, RunnerState::Running);
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         assert!(self.active.len() <= CONNECTIONS_MAX);
+        if self.is_saturated {
+            assert_eq!(self.active.len(), CONNECTIONS_MAX);
+        }
         for _ in 0..EVENTS_PER_POLL_MAX {
-            self.reap_completed(telemetry);
+            self.reap_completed(metrics);
             if !self.active.is_empty()
                 && let std::task::Poll::Ready(Some(joined)) = self.active.poll_join_next(context)
             {
-                handle_joined(joined, self.active.len(), &mut self.is_saturated, telemetry);
+                handle_joined(joined, self.active.len(), &mut self.is_saturated, metrics);
                 continue;
             }
             if let Some(wait) = self.accept_wait.as_mut() {
@@ -515,28 +394,30 @@ impl Runner {
                 std::task::Poll::Ready(Err(_)) => {
                     record_accept_error(
                         &mut self.accept_failure_throttle,
-                        telemetry,
+                        metrics,
                         tokio::time::Instant::now(),
+                        on_log,
                     )?;
                     self.accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
                     continue;
                 }
                 std::task::Poll::Ready(Ok((stream, _peer))) => {
-                    self.reap_completed(telemetry);
+                    self.reap_completed(metrics);
                     if self.active.len() < CONNECTIONS_MAX {
+                        assert!(!self.is_saturated);
                         let server = self.server.clone();
                         let conn_shutdown = self.shutdown_rx.clone();
                         self.active
                             .spawn(serve_connection(server, stream, conn_shutdown));
                         assert!(self.active.len() <= CONNECTIONS_MAX);
-                        telemetry.set_connections(self.active.len());
+                        metrics.set_electrum_connections(self.active.len());
                     } else {
                         assert_eq!(self.active.len(), CONNECTIONS_MAX);
                         drop(stream);
-                        telemetry.record_failure(Failure::Busy);
+                        metrics.electrum_failed(Failure::Busy);
                         if !self.is_saturated {
                             self.is_saturated = true;
-                            telemetry.log(&crate::logging::Event::ElectrumSaturated {
+                            on_log(&crate::logging::Event::ElectrumSaturated {
                                 limit: CONNECTIONS_MAX_NON_ZERO,
                             })?;
                         }
@@ -547,30 +428,119 @@ impl Runner {
         context.waker().wake_by_ref();
         Ok(())
     }
+}
 
-    async fn drain_with<M: MetricsSink>(mut self, metrics: &M) {
-        if self.state == RunnerState::Aborted {
-            abort_and_join_all(&mut self.active).await;
-            metrics.set_connections(0);
-            return;
+enum RunnerState {
+    Active(Box<ActiveRunner>),
+    Aborted(tokio::task::JoinSet<ConnectionClose>),
+}
+
+pub struct Runner {
+    state: RunnerState,
+}
+
+impl Runner {
+    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        Self {
+            state: RunnerState::Active(Box::new(ActiveRunner {
+                server,
+                listener,
+                shutdown_tx,
+                shutdown_rx,
+                active: tokio::task::JoinSet::new(),
+                accept_wait: None,
+                accept_failure_throttle: FailureLogThrottle::default(),
+                is_saturated: false,
+            })),
         }
-        let sent = self.shutdown_tx.send(true);
-        assert!(sent.is_ok());
-        let active = &mut self.active;
-        let is_saturated = &mut self.is_saturated;
-        let drain = async {
-            while let Some(joined) = active.join_next().await {
-                handle_joined(joined, active.len(), is_saturated, metrics);
-            }
+    }
+
+    pub async fn run<E>(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<std::convert::Infallible, E> {
+        let RunnerState::Active(active_runner) = &self.state else {
+            panic!("electrum runner cannot run after aborting");
         };
-        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
-            abort_and_join_all(active).await;
+        assert!(active_runner.active.len() <= CONNECTIONS_MAX);
+        metrics.set_electrum_connections(active_runner.active.len());
+        std::future::poll_fn(|context| match &mut self.state {
+            RunnerState::Active(active_runner) => {
+                match active_runner.poll_step(context, metrics, &mut on_log) {
+                    Ok(()) => std::task::Poll::Pending,
+                    Err(error) => {
+                        let mut active = std::mem::take(&mut active_runner.active);
+                        active.abort_all();
+                        self.state = RunnerState::Aborted(active);
+                        std::task::Poll::Ready(Err(error))
+                    }
+                }
+            }
+            RunnerState::Aborted(_) => panic!("electrum runner polled after aborting"),
+        })
+        .await
+    }
+
+    pub async fn drain(self, metrics: &crate::metrics::Metrics) {
+        match self.state {
+            RunnerState::Aborted(mut active) => {
+                assert!(active.len() <= CONNECTIONS_MAX);
+                abort_and_join_all(&mut active).await;
+                metrics.set_electrum_connections(0);
+            }
+            RunnerState::Active(active_runner) => {
+                let ActiveRunner {
+                    listener,
+                    shutdown_tx,
+                    shutdown_rx,
+                    mut active,
+                    mut is_saturated,
+                    ..
+                } = *active_runner;
+                assert!(active.len() <= CONNECTIONS_MAX);
+                if is_saturated {
+                    assert_eq!(active.len(), CONNECTIONS_MAX);
+                }
+                drop(listener);
+                let sent = shutdown_tx.send(true);
+                assert!(sent.is_ok());
+                drop(shutdown_rx);
+                let drain = async {
+                    let mut drained = 0usize;
+                    while let Some(joined) = active.join_next().await {
+                        drained += 1;
+                        assert!(drained <= CONNECTIONS_MAX);
+                        handle_joined(joined, active.len(), &mut is_saturated, metrics);
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+                    .await
+                    .is_err()
+                {
+                    abort_and_join_all(&mut active).await;
+                }
+                assert!(active.is_empty());
+                metrics.set_electrum_connections(0);
+            }
         }
-        assert!(self.active.is_empty());
-        metrics.set_connections(0);
+    }
+
+    #[cfg(test)]
+    async fn serve_until_shutdown<E>(
+        mut self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        metrics: &crate::metrics::Metrics,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let outcome = race_shutdown(&mut shutdown, self.run(metrics, on_log)).await;
+        self.drain(metrics).await;
+        match outcome {
+            None => Ok(()),
+            Some(Ok(never)) => match never {},
+            Some(Err(error)) => Err(error),
+        }
     }
 }
 
@@ -3035,7 +3005,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3050,7 +3021,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock).with_limits(16, 2, 1024 * 1024);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3471,7 +3442,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3486,7 +3458,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3605,7 +3577,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3634,7 +3607,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3690,7 +3663,7 @@ mod tests {
             let (small_shutdown_tx, small_shutdown_rx) = tokio::sync::watch::channel(false);
             let small_server = Server::new(handle.clone(), test_clock).with_limits(16, 16, 512);
             let small_serve_task =
-                tokio::spawn(small_server.serve(small_listener, small_shutdown_rx));
+                tokio::task::spawn_local(small_server.serve(small_listener, small_shutdown_rx));
 
             let small_stream = tokio::net::TcpStream::connect(small_bound).await.unwrap();
             let (small_read_half, mut small_writer) = small_stream.into_split();
@@ -3767,7 +3740,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3782,7 +3756,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let start = tokio::time::Instant::now();
             let mut client = tokio::net::TcpStream::connect(bound).await.unwrap();
@@ -3813,7 +3787,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3828,7 +3803,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -3884,7 +3859,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3899,7 +3875,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let mut idle_clients = Vec::with_capacity(CONNECTIONS_MAX);
             for _ in 0..CONNECTIONS_MAX {
@@ -3979,7 +3955,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -3994,7 +3971,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream_a = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_a, mut writer_a) = stream_a.into_split();
@@ -4306,7 +4283,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let network = crate::chainparams::Network::Regtest;
             let genesis = network.genesis();
             let script_a = vec![0x51, 0x01, 0xaa];
@@ -4354,7 +4332,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle.clone(), test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (read_half, mut writer) = stream.into_split();
@@ -4672,27 +4650,30 @@ mod tests {
             .unwrap();
             let metrics = crate::metrics::Metrics::from_handle(&handle);
             let mut logs = Vec::new();
-            let mut telemetry = LiveTelemetry {
-                metrics: &metrics,
-                on_log: |event: &crate::logging::Event<'_>| -> Result<(), std::io::Error> {
-                    let mut out = Vec::new();
-                    event.write(&mut out)?;
-                    logs.push(String::from_utf8(out).unwrap());
-                    Ok(())
-                },
+            let mut on_log = |event: &crate::logging::Event<'_>| -> Result<(), std::io::Error> {
+                let mut out = Vec::new();
+                event.write(&mut out)?;
+                logs.push(String::from_utf8(out).unwrap());
+                Ok(())
             };
             let mut throttle = FailureLogThrottle::default();
             let start = tokio::time::Instant::now();
 
-            record_accept_error(&mut throttle, &mut telemetry, start).unwrap();
+            record_accept_error(&mut throttle, &metrics, start, &mut on_log).unwrap();
             record_accept_error(
                 &mut throttle,
-                &mut telemetry,
+                &metrics,
                 start + std::time::Duration::from_secs(4),
+                &mut on_log,
             )
             .unwrap();
-            record_accept_error(&mut throttle, &mut telemetry, start + FAILURE_LOG_INTERVAL)
-                .unwrap();
+            record_accept_error(
+                &mut throttle,
+                &metrics,
+                start + FAILURE_LOG_INTERVAL,
+                &mut on_log,
+            )
+            .unwrap();
 
             assert_eq!(
                 logs,
@@ -5058,7 +5039,10 @@ mod tests {
                         .await;
                 assert!(first_poll.is_pending());
             }
-            let accepted_after_one_poll = runner.active.len();
+            let accepted_after_one_poll = match &runner.state {
+                RunnerState::Active(active_runner) => active_runner.active.len(),
+                RunnerState::Aborted(_) => panic!("expected active runner after first poll"),
+            };
             assert!(accepted_after_one_poll <= EVENTS_PER_POLL_MAX);
             assert!(accepted_after_one_poll > 0);
 
@@ -5075,7 +5059,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-            assert_eq!(runner.state, RunnerState::Aborted);
+            assert!(matches!(runner.state, RunnerState::Aborted(_)));
+            let connect_after_abort = tokio::net::TcpStream::connect(bound).await.unwrap_err();
+            assert_eq!(
+                connect_after_abort.kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
 
             runner.drain(&metrics).await;
             let text = metrics.text();
