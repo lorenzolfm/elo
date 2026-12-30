@@ -159,6 +159,7 @@ enum RpcMethod {
     GetBlockchainInfo,
     GetBlockCount,
     GetBlockFilter,
+    GetBlockFromPeer,
     GetBlockHash,
     GetBlockHeader,
     GetBlockStats,
@@ -180,9 +181,13 @@ enum RpcMethod {
     GetTxSpendingPrevout,
     GetUtreexoRoots,
     ImportMempool,
+    InvalidateBlock,
     LoadTxOutSet,
+    PreciousBlock,
     PruneBlockchain,
+    ReconsiderBlock,
     SaveMempool,
+    VerifyChain,
     VerifyTxOutProof,
     Help,
     Stop,
@@ -245,6 +250,36 @@ const BLOCK_HASH_ARG: HelpArg = HelpArg {
     requirement: Requirement::Required,
     description: "The block hash as 64 hexadecimal digits",
 };
+
+const BLOCK_HASH_ONLY_ARGS: [HelpArg; 1] = [BLOCK_HASH_ARG];
+
+const GET_BLOCK_FROM_PEER_ARGS: [HelpArg; 2] = [
+    BLOCK_HASH_ARG,
+    HelpArg {
+        name: "peer_id",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Required,
+        description: "The peer to fetch it from (see getpeerinfo for peer IDs)",
+    },
+];
+
+const VERIFY_CHAIN_ARGS: [HelpArg; 2] = [
+    HelpArg {
+        name: "checklevel",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Optional { default: "3" },
+        description: "How thorough the block verification is (0-4)",
+    },
+    HelpArg {
+        name: "nblocks",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Optional { default: "6" },
+        description: "The number of blocks to check (0 for all)",
+    },
+];
 
 const WAIT_TIMEOUT_ARG: HelpArg = HelpArg {
     name: "timeout",
@@ -512,6 +547,7 @@ impl RpcMethod {
         RpcMethod::GetBlockchainInfo,
         RpcMethod::GetBlockCount,
         RpcMethod::GetBlockFilter,
+        RpcMethod::GetBlockFromPeer,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
         RpcMethod::GetBlockStats,
@@ -533,9 +569,13 @@ impl RpcMethod {
         RpcMethod::GetTxSpendingPrevout,
         RpcMethod::GetUtreexoRoots,
         RpcMethod::ImportMempool,
+        RpcMethod::InvalidateBlock,
         RpcMethod::LoadTxOutSet,
+        RpcMethod::PreciousBlock,
         RpcMethod::PruneBlockchain,
+        RpcMethod::ReconsiderBlock,
         RpcMethod::SaveMempool,
+        RpcMethod::VerifyChain,
         RpcMethod::VerifyTxOutProof,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
@@ -766,6 +806,46 @@ For verbosity = 3:
                 args: &PRUNE_BLOCKCHAIN_ARGS,
                 result: "n    (numeric) Height of the last block pruned.",
             },
+            RpcMethod::GetBlockFromPeer => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockfrompeer",
+                synopsis: "getblockfrompeer \"blockhash\" peer_id",
+                description: "Attempt to fetch block from a given peer.",
+                args: &GET_BLOCK_FROM_PEER_ARGS,
+                result: "{}    (empty JSON object)",
+            },
+            RpcMethod::InvalidateBlock => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "invalidateblock",
+                synopsis: "invalidateblock \"blockhash\"",
+                description: "Permanently marks a block as invalid, as if it violated a consensus rule.",
+                args: &BLOCK_HASH_ONLY_ARGS,
+                result: "null",
+            },
+            RpcMethod::ReconsiderBlock => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "reconsiderblock",
+                synopsis: "reconsiderblock \"blockhash\"",
+                description: "Removes invalidity status of a block, its ancestors and its descendants, reconsider them for activation.",
+                args: &BLOCK_HASH_ONLY_ARGS,
+                result: "null",
+            },
+            RpcMethod::PreciousBlock => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "preciousblock",
+                synopsis: "preciousblock \"blockhash\"",
+                description: "Treats a block as if it were received before others with the same work.",
+                args: &BLOCK_HASH_ONLY_ARGS,
+                result: "null",
+            },
+            RpcMethod::VerifyChain => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "verifychain",
+                synopsis: "verifychain ( checklevel nblocks )",
+                description: "Verifies blockchain database.",
+                args: &VERIFY_CHAIN_ARGS,
+                result: "true|false    (boolean) Verified or not",
+            },
             RpcMethod::GetBlockFilter => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockfilter",
@@ -821,7 +901,7 @@ For verbose = true:
     \"height\": n,                 (numeric) Height of the chain tip
     \"hash\": \"hex\",               (string) Block hash of the tip
     \"branchlen\": n,              (numeric) Zero for main chain, otherwise length of branch connecting the tip to the main chain
-    \"status\": \"str\"              (string) Status of the chain tip (active or headers-only)
+    \"status\": \"str\"              (string) Status of the chain tip (active, headers-only, or invalid)
   },
   ...
 ]",
@@ -2963,6 +3043,7 @@ impl Server {
             }
             RpcMethod::GetBlock => return self.get_block(params, target).await,
             RpcMethod::GetBlockFilter => return self.get_block_filter(params, target).await,
+            RpcMethod::GetBlockFromPeer => self.get_block_from_peer(params).await?,
             RpcMethod::GetBlockHash => self.get_block_hash(params).await?,
             RpcMethod::GetBlockHeader => self.get_block_header(params).await?,
             RpcMethod::GetBlockStats => return self.get_block_stats(params, target).await,
@@ -2970,7 +3051,11 @@ impl Server {
                 require_no_params(params)?;
                 self.get_blockchain_info()
             }
+            RpcMethod::InvalidateBlock => self.invalidate_block(params).await?,
+            RpcMethod::PreciousBlock => self.precious_block(params).await?,
             RpcMethod::PruneBlockchain => self.prune_blockchain(params).await?,
+            RpcMethod::ReconsiderBlock => self.reconsider_block(params).await?,
+            RpcMethod::VerifyChain => self.verify_chain(params).await?,
             RpcMethod::GetChainStates => {
                 require_no_params(params)?;
                 self.get_chain_states().await?
@@ -3259,6 +3344,196 @@ impl Server {
                 }
             })?;
         Ok(crate::json::Value::unsigned(pruned_height))
+    }
+
+    async fn invalidate_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value] = take_params(params, &BLOCK_HASH_ONLY_ARGS)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        let rewound_height = self
+            .chain
+            .invalidate_block(hash)
+            .await
+            .map_err(chain_unavailable)?
+            .map_err(|error| match error {
+                crate::chain::InvalidateBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                }
+                crate::chain::InvalidateBlockError::Genesis => {
+                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate genesis block")
+                }
+                crate::chain::InvalidateBlockError::SnapshotBacked => RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Cannot invalidate below assumeutxo snapshot base height",
+                ),
+                crate::chain::InvalidateBlockError::Pruned => {
+                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate into pruned blocks")
+                }
+                crate::chain::InvalidateBlockError::CapacityReached => RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Invalidated block tracking capacity reached",
+                ),
+                crate::chain::InvalidateBlockError::Storage(_) => {
+                    RpcError::new(RPC_INTERNAL_ERROR, "Failed to invalidate block")
+                }
+            })?;
+        if let Some(fork_height) = rewound_height
+            && let Some(controller) = &self.peer_controller
+        {
+            let _ = controller
+                .call(|reply| crate::peer_control::Command::RewindPeers { fork_height, reply })
+                .await;
+        }
+        Ok(crate::json::Value::Null)
+    }
+
+    async fn reconsider_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value] = take_params(params, &BLOCK_HASH_ONLY_ARGS)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        self.chain
+            .reconsider_block(hash)
+            .await
+            .map_err(chain_unavailable)?
+            .map_err(|crate::chain::ReconsiderBlockError::NotFound| {
+                RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+            })?;
+        Ok(crate::json::Value::Null)
+    }
+
+    async fn precious_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value] = take_params(params, &BLOCK_HASH_ONLY_ARGS)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        self.chain
+            .precious_block(hash)
+            .await
+            .map_err(chain_unavailable)?;
+        Ok(crate::json::Value::Null)
+    }
+
+    async fn verify_chain(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [check_level_value, num_blocks_value] = take_params(params, &VERIFY_CHAIN_ARGS)?;
+        let check_level = match check_level_value {
+            None | Some(crate::json::Value::Null) => 3u8,
+            Some(value) => {
+                let Some(level) = value.as_i64() else {
+                    return Err(RpcError::new(
+                        RPC_TYPE_ERROR,
+                        "JSON value is not an integer as expected",
+                    ));
+                };
+                let Ok(level) = u8::try_from(level) else {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "checklevel out of range",
+                    ));
+                };
+                if level > crate::chain::VERIFY_CHAIN_LEVEL_MAX {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "checklevel out of range",
+                    ));
+                }
+                level
+            }
+        };
+        let num_blocks = match num_blocks_value {
+            None | Some(crate::json::Value::Null) => 6usize,
+            Some(value) => {
+                let Some(count) = value.as_i64() else {
+                    return Err(RpcError::new(
+                        RPC_TYPE_ERROR,
+                        "JSON value is not an integer as expected",
+                    ));
+                };
+                let Ok(count) = usize::try_from(count) else {
+                    return Err(RpcError::new(RPC_INVALID_PARAMETER, "nblocks out of range"));
+                };
+                count
+            }
+        };
+        let verified = self
+            .chain
+            .verify_chain(check_level, num_blocks)
+            .await
+            .map_err(chain_unavailable)?;
+        Ok(crate::json::Value::Bool(verified))
+    }
+
+    async fn get_block_from_peer(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value, peer_id_value] = take_params(params, &GET_BLOCK_FROM_PEER_ARGS)?;
+        let block_hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        let peer_id_value = peer_id_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: peer_id"))?;
+        let Some(peer_id_i64) = peer_id_value.as_i64() else {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "JSON value is not an integer as expected",
+            ));
+        };
+        let Some(header_info) = self
+            .chain
+            .header_info(block_hash)
+            .await
+            .map_err(chain_unavailable)?
+        else {
+            return Err(RpcError::new(RPC_MISC_ERROR, "Block header missing"));
+        };
+        let read_plan = self
+            .chain
+            .block_read_plan(block_hash)
+            .await
+            .map_err(chain_unavailable)?;
+        match read_plan {
+            Ok(_) => {
+                return Err(RpcError::new(RPC_MISC_ERROR, "Block already downloaded"));
+            }
+            Err(crate::chain::ReadStoredBlockError::NoDatadir)
+                if matches!(
+                    header_info.status,
+                    crate::chain::HeaderStatus::Connected { .. }
+                ) =>
+            {
+                return Err(RpcError::new(RPC_MISC_ERROR, "Block already downloaded"));
+            }
+            Err(
+                crate::chain::ReadStoredBlockError::Pruned
+                | crate::chain::ReadStoredBlockError::NotStored
+                | crate::chain::ReadStoredBlockError::NoDatadir
+                | crate::chain::ReadStoredBlockError::NotFound
+                | crate::chain::ReadStoredBlockError::ReadFailed,
+            ) => {}
+        }
+        let Ok(peer_id_u64) = u64::try_from(peer_id_i64) else {
+            return Err(RpcError::new(RPC_MISC_ERROR, "Peer does not exist"));
+        };
+        let Some(controller) = &self.peer_controller else {
+            return Err(RpcError::new(RPC_MISC_ERROR, "Peer does not exist"));
+        };
+        let peer_id = crate::peer_manager::PeerId::new(peer_id_u64);
+        let outcome = controller
+            .call(|reply| crate::peer_control::Command::GetBlockFromPeer {
+                block_hash,
+                peer_id,
+                reply,
+            })
+            .await
+            .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "Peer service unavailable"))?;
+        match outcome {
+            Ok(()) => Ok(crate::json::Value::Object(Vec::new())),
+            Err(crate::peer_control::GetBlockFromPeerError::PeerNotFound) => {
+                Err(RpcError::new(RPC_MISC_ERROR, "Peer does not exist"))
+            }
+            Err(crate::peer_control::GetBlockFromPeerError::PeerNotReady) => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Peer is not ready to serve blocks",
+            )),
+            Err(crate::peer_control::GetBlockFromPeerError::AlreadyRequested) => Err(
+                RpcError::new(RPC_MISC_ERROR, "In-flight block request already exists"),
+            ),
+            Err(crate::peer_control::GetBlockFromPeerError::SendFailed) => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Failed to request block from peer",
+            )),
+        }
     }
 
     async fn submit_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -3626,7 +3901,7 @@ impl Server {
 
     fn get_chain_tips(&self) -> crate::json::Value {
         let tips = self.chain.snapshot().chain_tips();
-        let mut items = Vec::with_capacity(2);
+        let mut items = Vec::with_capacity(2 + crate::chain::INVALID_TIPS_MAX);
         if let Some(headers_only) = tips.headers_only {
             items.push(chain_tip_json(
                 headers_only.height,
@@ -3641,6 +3916,14 @@ impl Server {
             0,
             "active",
         ));
+        for invalid in tips.invalid.iter() {
+            items.push(chain_tip_json(
+                invalid.height,
+                invalid.hash,
+                invalid.branch_len.get(),
+                "invalid",
+            ));
+        }
         crate::json::Value::Array(items)
     }
 
@@ -16847,5 +17130,230 @@ mod tests {
         let error = super::index_error(crate::chain::ReadIndexError::ElectrumIndexSyncing);
         assert_eq!(error.code, super::RPC_INTERNAL_ERROR);
         assert_eq!(error.message, "Electrum index is syncing");
+    }
+
+    #[test]
+    fn chain_control_verify_and_getblockfrompeer_rpcs_match_bitcoind_semantics() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let block_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x31; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let block_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.hash(),
+            merkle_root: [0x32; 32],
+            time: block_1.time + 1,
+            ..genesis
+        });
+        let mut raw_chain = crate::chain::Chain::new(regtest);
+        raw_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1, block_2]),
+                u64::from(block_2.time),
+            )
+            .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+        let (peer_controller, mut peer_commands) = crate::peer_control::channel();
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("chain-control-rpcs"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_peer_controller(peer_controller);
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+
+        let genesis_hex = crate::chain::hash_display(genesis.hash()).to_string();
+        let block_1_hex = crate::chain::hash_display(block_1.hash()).to_string();
+        let block_2_hex = crate::chain::hash_display(block_2.hash()).to_string();
+        let unknown_hex = "00".repeat(32);
+
+        let verify_default = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":1,"method":"verifychain","params":[]}"#,
+        ));
+        assert_eq!(field(&verify_default, "result").as_bool(), Some(true));
+
+        let verify_bad_level = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":2,"method":"verifychain","params":[5, 0]}"#,
+        ));
+        assert_eq!(
+            field(field(&verify_bad_level, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let inv_genesis = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"invalidateblock","params":["{genesis_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&inv_genesis, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let inv_unknown = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"invalidateblock","params":["{unknown_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&inv_unknown, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let peer_responder = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                while let Some(command) =
+                    std::future::poll_fn(|cx| peer_commands.poll_next(cx)).await
+                {
+                    match command {
+                        crate::peer_control::Command::RewindPeers { reply, .. } => {
+                            reply.send(());
+                        }
+                        crate::peer_control::Command::GetBlockFromPeer {
+                            peer_id, reply, ..
+                        } => {
+                            if peer_id == crate::peer_manager::PeerId::new(7) {
+                                reply.send(Ok(()));
+                            } else {
+                                reply.send(Err(
+                                    crate::peer_control::GetBlockFromPeerError::PeerNotFound,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        });
+
+        let gbfp_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"getblockfrompeer","params":["{block_1_hex}", 7]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&gbfp_ok, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let gbfp_missing_peer = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"getblockfrompeer","params":["{block_1_hex}", 99]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&gbfp_missing_peer, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let gbfp_missing_header = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"getblockfrompeer","params":["{unknown_hex}", 7]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&gbfp_missing_header, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let gbfp_already_downloaded = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"getblockfrompeer","params":["{genesis_hex}", 7]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&gbfp_already_downloaded, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let inv_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&inv_ok, "result"), &crate::json::Value::Null);
+
+        let tips = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":10,"method":"getchaintips","params":[]}"#,
+        ));
+        let crate::json::Value::Array(tip_items) = field(&tips, "result") else {
+            panic!("expected array from getchaintips");
+        };
+        assert!(tip_items.iter().any(|item| {
+            field(item, "status").as_str() == Some("invalid")
+                && field(item, "hash").as_str() == Some(block_2_hex.as_str())
+                && field(item, "height").as_i64() == Some(2)
+                && field(item, "branchlen").as_i64() == Some(2)
+        }));
+
+        let precious_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":11,"method":"preciousblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&precious_ok, "result"), &crate::json::Value::Null);
+
+        let recon_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":12,"method":"reconsiderblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&recon_ok, "result"), &crate::json::Value::Null);
+
+        let tips_after = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":13,"method":"getchaintips","params":[]}"#,
+        ));
+        let crate::json::Value::Array(tip_items_after) = field(&tips_after, "result") else {
+            panic!("expected array from getchaintips");
+        };
+        assert!(
+            !tip_items_after
+                .iter()
+                .any(|item| field(item, "status").as_str() == Some("invalid"))
+        );
+
+        drop(server);
+        peer_responder.join().unwrap();
     }
 }

@@ -53,6 +53,7 @@ fn write_header_reject(
         ExtendError::TimeTimewarpAttack => "time-timewarp-attack",
         ExtendError::TimeTooNew => "time-too-new",
         ExtendError::VersionTooLow => return write!(f, "bad-version(0x{version:08x})"),
+        ExtendError::Invalidated => "invalid",
         ExtendError::Storage(_) => "rejected",
     })
 }

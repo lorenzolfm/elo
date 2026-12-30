@@ -914,6 +914,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
 | `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
+| `Blockchain` | `getblockfrompeer "blockhash" peer_id` | Attempt to fetch block from a given peer. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
 | `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. Non-header fields on blocks other than genesis require --datadir; fee and UTXO-size fields fail if undo data exceeds 4 MiB. |
@@ -935,9 +936,13 @@ progress continue. Send the request again later.
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
 | `Blockchain` | `getutreexoroots ( height )` | Returns the Utreexo forest block height, block hash, total leaf count, and roots ordered from largest subtree (highest row / most significant set bit of num_leaves) to smallest subtree (lowest row / least significant set bit of num_leaves). Empty subtree roots are encoded as 64 zero hex characters. Requires --utreexobridge. |
 | `Blockchain` | `importmempool "filepath" ( options )` | Imports a mempool file from inside --datadir into the live mempool. Requires --datadir. |
+| `Blockchain` | `invalidateblock "blockhash"` | Permanently marks a block as invalid, as if it violated a consensus rule. |
 | `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch. |
+| `Blockchain` | `preciousblock "blockhash"` | Treats a block as if it were received before others with the same work. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
+| `Blockchain` | `reconsiderblock "blockhash"` | Removes invalidity status of a block, its ancestors and its descendants, reconsider them for activation. |
 | `Blockchain` | `savemempool` | Dumps the mempool to disk under --datadir. Requires --datadir. |
+| `Blockchain` | `verifychain ( checklevel nblocks )` | Verifies blockchain database. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |

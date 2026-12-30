@@ -285,6 +285,24 @@ enum ChainCommand {
         height_or_timestamp: u64,
         reply: tokio::sync::oneshot::Sender<Result<u64, crate::chain::PruneBlockchainError>>,
     },
+    InvalidateBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply:
+            tokio::sync::oneshot::Sender<Result<Option<usize>, crate::chain::InvalidateBlockError>>,
+    },
+    ReconsiderBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::ReconsiderBlockError>>,
+    },
+    PreciousBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    VerifyChain {
+        check_level: u8,
+        num_blocks: usize,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
@@ -684,12 +702,16 @@ impl ChainCommand {
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
             | ChainCommand::HintsScan { .. }
+            | ChainCommand::VerifyChain { .. }
             | ChainCommand::MiningBase { .. }
             | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
             | ChainCommand::BlockTemplate { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
+            | ChainCommand::InvalidateBlock { .. }
+            | ChainCommand::ReconsiderBlock { .. }
+            | ChainCommand::PreciousBlock { .. }
             | ChainCommand::LoadTxOutSet { .. }
             | ChainCommand::ConnectBackgroundBlock { .. }
             | ChainCommand::RestartIfBelow { .. }
@@ -1302,6 +1324,43 @@ impl ChainHandle {
     ) -> Result<Result<u64, crate::chain::PruneBlockchainError>, ChainCallError> {
         self.call(|reply| ChainCommand::PruneBlockchain {
             height_or_timestamp,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn invalidate_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<Option<usize>, crate::chain::InvalidateBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::InvalidateBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn reconsider_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<(), crate::chain::ReconsiderBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::ReconsiderBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn precious_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::PreciousBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn verify_chain(
+        &self,
+        check_level: u8,
+        num_blocks: usize,
+    ) -> Result<bool, ChainCallError> {
+        self.call(|reply| ChainCommand::VerifyChain {
+            check_level,
+            num_blocks,
             reply,
         })
         .await
@@ -3392,6 +3451,25 @@ impl Owner {
                     Err(error) => Err(error),
                 };
                 let _ = reply.send(result);
+            }
+            ChainCommand::InvalidateBlock { hash, reply } => {
+                let result = inner.invalidate_block(hash);
+                let _ = reply.send(result);
+            }
+            ChainCommand::ReconsiderBlock { hash, reply } => {
+                let result = inner.reconsider_block(hash);
+                let _ = reply.send(result);
+            }
+            ChainCommand::PreciousBlock { hash, reply } => {
+                inner.precious_block(hash);
+                let _ = reply.send(());
+            }
+            ChainCommand::VerifyChain {
+                check_level,
+                num_blocks,
+                reply,
+            } => {
+                let _ = reply.send(inner.verify_chain(check_level, num_blocks));
             }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();

@@ -1375,6 +1375,14 @@ impl SendHeadersState {
         matches!(self, Self::Sent { .. })
     }
 
+    fn has_pending_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        matches!(
+            self,
+            Self::Sent { pending_replies }
+                if pending_replies.iter().any(|entry| entry.hash == hash)
+        )
+    }
+
     fn record_request(&mut self, request: &crate::protocol::GetData) -> Result<(), PeerError> {
         assert!(request.count() >= 1);
         let Self::Sent { pending_replies } = self else {
@@ -2373,6 +2381,10 @@ impl SyncedState {
 
     pub(crate) fn has_sent_headers(&self) -> bool {
         self.send_headers.is_sent()
+    }
+
+    pub(crate) fn has_pending_block_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.has_pending_reply(hash)
     }
 
     pub(crate) fn supports_compact_block_v2(&self) -> bool {

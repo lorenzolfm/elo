@@ -232,6 +232,7 @@ impl Violation {
                 crate::chain::ExtendError::NotOnTip
                 | crate::chain::ExtendError::NotOnBranch
                 | crate::chain::ExtendError::TimeTooNew
+                | crate::chain::ExtendError::Invalidated
                 | crate::chain::ExtendError::Storage(_),
             )
             | crate::net_processing::PeerError::HeadersSync(
