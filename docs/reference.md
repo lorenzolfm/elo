@@ -1229,9 +1229,10 @@ elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol version `1.4` over plain TCP as
-newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds `127.0.0.1:<port>` without
-a DNS lookup. Before it dials, elo logs an `electrum` line with the bound `address`.
+With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over
+plain TCP as newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds
+`127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs an `electrum` line with the
+bound `address`.
 
 `--electrum` requires `--electrumindex`, which in turn requires `--txindex` and `--datadir` (and
 cannot be combined with `--prune`). For example:
@@ -1243,14 +1244,14 @@ elo --datadir /path/to/datadir --txindex --electrumindex --electrum 127.0.0.1:50
 The listener speaks plain TCP only and has no built-in TLS. Keep `--electrum` on loopback and
 terminate TLS in front of it with a reverse proxy when remote access is needed.
 
-`server.version` negotiates protocol `1.4` only and rejects other versions. elo implements these
-Electrum 1.4 method families:
+`server.version` negotiates protocol `1.4` through `1.6` and rejects other versions. elo implements
+these Electrum method families:
 
 | Family | Methods |
 | --- | --- |
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
 | `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |
-| `mempool.get_fee_histogram` | `mempool.get_fee_histogram` |
+| `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info` |
 
 These operational limits are fixed at compile time:
 

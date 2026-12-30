@@ -1470,10 +1470,15 @@ fn check_electrum_limits_table(rows: &[Vec<String>]) -> Result<(), String> {
 fn check_electrum_parity(reference: &str) -> Result<(), String> {
     assert!(!reference.is_empty());
     let section = markdown_section(reference, "Electrum");
-    let protocol_version = format!("protocol version `{}`", elo::electrum::PROTOCOL_VERSION);
+    let protocol_version = format!(
+        "protocol versions `{}` through `{}`",
+        elo::electrum::PROTOCOL_VERSION_MIN,
+        elo::electrum::PROTOCOL_VERSION_MAX,
+    );
     let negotiated_version = format!(
-        "negotiates protocol `{}` only",
-        elo::electrum::PROTOCOL_VERSION
+        "negotiates protocol `{}` through `{}`",
+        elo::electrum::PROTOCOL_VERSION_MIN,
+        elo::electrum::PROTOCOL_VERSION_MAX,
     );
     for required in [
         protocol_version.as_str(),
@@ -2714,10 +2719,13 @@ fn drift_checks_detect_removed_interfaces() {
     }
 
     for (from, to) in [
-        ("protocol version `1.4`", "protocol version `1.5`"),
         (
-            "negotiates protocol `1.4` only",
-            "negotiates protocol `1.5` only",
+            "protocol versions `1.4` through `1.6`",
+            "protocol versions `1.4` through `1.5`",
+        ),
+        (
+            "negotiates protocol `1.4` through `1.6`",
+            "negotiates protocol `1.4` through `1.5`",
         ),
         (", `server.features`", ""),
         ("`server.features`", "`server.features`, `server.stale`"),
