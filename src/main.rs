@@ -295,14 +295,16 @@ Options:
       Repeatable up to 8 times. Exempt from automatic slot and network-group limits.
       Mutually exclusive with --connect, --no-peer, and --no-connect.
   --no-peer
-      Clear inherited peer or connect targets (overrides config).
+      Clear inherited peer or connect targets (overrides config) and restore
+      automatic discovery, or standalone mode on regtest.
       Mutually exclusive with --peer, --connect, and --no-connect.
   --connect <host[:port]>
       Connect only to the specified peer as IPv4, [IPv6], or hostname with optional :port.
       Repeatable up to 8 times. Disables automatic outbound connections, seeds, and anchors.
       Mutually exclusive with --peer, --no-peer, and --no-connect.
   --no-connect
-      Clear inherited peer or connect targets (overrides config).
+      Clear inherited peer or connect targets (overrides config) and restore
+      automatic discovery, or standalone mode on regtest.
       Mutually exclusive with --peer, --connect, and --no-peer.
   --signetchallenge <hex>
       Block challenge script of a custom signet, as hex. Signet only.
@@ -8478,6 +8480,8 @@ peer = [
                 ..
             }))
         ));
+        let cleared_regtest = parse_options(&["--conf", conf_str, "--listen", "regtest"]).unwrap();
+        assert!(cleared_regtest.peers.is_standalone());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -11534,6 +11538,22 @@ no-rpc-auth = true
                 true
             )
         );
+        let cli_default_cookie = parse_options(&["--conf", conf_str, "--no-rpc-cookie", "mainnet"])
+            .unwrap()
+            .rpc
+            .unwrap();
+        assert_eq!(
+            cli_default_cookie.auth.cookie(),
+            Some(
+                elo::chainparams::Network::Mainnet
+                    .cookie_path(&datadir)
+                    .as_path()
+            )
+        );
+
+        std::fs::write(&conf_path, "no-rpc-cookie = true\n").unwrap();
+        let toml_no_cookie_without_rpc = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(toml_no_cookie_without_rpc.rpc, None);
 
         std::fs::write(
             &conf_path,
@@ -11677,18 +11697,15 @@ no-rpc-auth = true
             }
         );
 
-        assert_eq!(
-            parse_result(&[
-                "--conf",
-                conf_str,
-                "--no-onlynet",
-                "--no-connect",
-                "regtest"
-            ]),
-            Err(super::ParseError::Setting(
-                elo::config::SettingError::StandaloneRequiresRpc
-            ))
-        );
+        for flag in ["--no-peer", "--no-connect"] {
+            assert_eq!(
+                parse_result(&["--conf", conf_str, "--no-onlynet", flag, "regtest"]),
+                Err(super::ParseError::Setting(
+                    elo::config::SettingError::StandaloneRequiresRpc
+                )),
+                "{flag}"
+            );
+        }
         let regtest_standalone = parse_options(&[
             "--conf",
             conf_str,
