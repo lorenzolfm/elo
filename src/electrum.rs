@@ -6520,7 +6520,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
             let script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
@@ -6535,7 +6536,7 @@ mod tests {
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let server = Server::new(handle, test_clock);
-            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
 
             for with_newline in [true, false] {
                 let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
