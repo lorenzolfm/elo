@@ -616,6 +616,14 @@ enum DriveDialsOutcome {
 
 const PENDING_INBOUND_MAX: usize = 32;
 
+const PENDING_INBOUND_PER_IP_MAX: usize = 4;
+
+const PENDING_INBOUND_PER_NETGROUP_MAX: usize = 8;
+
+const _: () = assert!(PENDING_INBOUND_PER_IP_MAX >= 1);
+const _: () = assert!(PENDING_INBOUND_PER_IP_MAX <= PENDING_INBOUND_PER_NETGROUP_MAX);
+const _: () = assert!(PENDING_INBOUND_PER_NETGROUP_MAX <= PENDING_INBOUND_MAX);
+
 const PENDING_INBOUND_MAX_NON_ZERO: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(PENDING_INBOUND_MAX).unwrap();
 
@@ -687,6 +695,8 @@ struct PendingDialTask {
 
 struct PendingInboundTask {
     addr: crate::net::NetSocketAddr,
+    group: crate::netgroup::NetGroup,
+    accepted_at: tokio::time::Instant,
     tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     handle: tokio::task::JoinHandle<()>,
     permissions: crate::net_permissions::NetPermissions,
@@ -710,6 +720,25 @@ struct PendingInbounds {
 }
 
 impl PendingInbounds {
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_invariants(&self) {
+        assert!(self.tasks.len() <= PENDING_INBOUND_MAX);
+        let mut ip_counts: std::collections::BTreeMap<crate::net::NetAddr, usize> =
+            std::collections::BTreeMap::new();
+        let mut group_counts: std::collections::BTreeMap<crate::netgroup::NetGroup, usize> =
+            std::collections::BTreeMap::new();
+        for task in self.tasks.values() {
+            let canonical = task.addr.addr();
+            assert_eq!(canonical, canonical.to_canonical());
+            let ip_count = ip_counts.entry(canonical).or_insert(0);
+            *ip_count += 1;
+            assert!(*ip_count <= PENDING_INBOUND_PER_IP_MAX);
+            let group_count = group_counts.entry(task.group).or_insert(0);
+            *group_count += 1;
+            assert!(*group_count <= PENDING_INBOUND_PER_NETGROUP_MAX);
+        }
+    }
+
     fn len(&self) -> usize {
         assert!(self.tasks.len() <= PENDING_INBOUND_MAX);
         self.tasks.len()
@@ -723,15 +752,74 @@ impl PendingInbounds {
         self.len() == PENDING_INBOUND_MAX
     }
 
+    fn ip_count(&self, addr: crate::net::NetAddr) -> usize {
+        let canonical = addr.to_canonical();
+        self.tasks
+            .values()
+            .filter(|task| task.addr.addr() == canonical)
+            .count()
+    }
+
+    fn group_count(&self, group: crate::netgroup::NetGroup) -> usize {
+        self.tasks
+            .values()
+            .filter(|task| task.group == group)
+            .count()
+    }
+
+    fn can_accept(&self, addr: crate::net::NetAddr, group: crate::netgroup::NetGroup) -> bool {
+        self.assert_invariants();
+        let canonical = addr.to_canonical();
+        self.ip_count(canonical) < PENDING_INBOUND_PER_IP_MAX
+            && self.group_count(group) < PENDING_INBOUND_PER_NETGROUP_MAX
+    }
+
+    fn select_eviction_candidate(&self) -> Option<crate::peer_manager::PeerId> {
+        self.assert_invariants();
+        let mut group_counts: std::collections::BTreeMap<crate::netgroup::NetGroup, usize> =
+            std::collections::BTreeMap::new();
+        for task in self.tasks.values() {
+            *group_counts.entry(task.group).or_insert(0) += 1;
+        }
+        let max_count = group_counts.values().copied().max()?;
+        assert!(max_count >= 1);
+        let mut best: Option<(tokio::time::Instant, crate::peer_manager::PeerId)> = None;
+        for (&peer_id, task) in &self.tasks {
+            if group_counts.get(&task.group).copied() != Some(max_count) {
+                continue;
+            }
+            let key = (task.accepted_at, peer_id);
+            if best.is_none_or(|current| key > current) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, peer_id)| peer_id)
+    }
+
+    fn evict_one(&mut self) -> Option<crate::peer_manager::PeerId> {
+        self.assert_invariants();
+        let victim_id = self.select_eviction_candidate()?;
+        let victim = self.tasks.remove(&victim_id)?;
+        victim.handle.abort();
+        assert!(self.tasks.len() < PENDING_INBOUND_MAX);
+        self.assert_invariants();
+        Some(victim_id)
+    }
+
     fn insert(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         task: PendingInboundTask,
     ) -> PendingInboundInsert {
+        self.assert_invariants();
         assert!(self.tasks.len() < PENDING_INBOUND_MAX);
+        let canonical = task.addr.addr();
+        assert_eq!(canonical, canonical.to_canonical());
+        assert!(self.ip_count(canonical) < PENDING_INBOUND_PER_IP_MAX);
+        assert!(self.group_count(task.group) < PENDING_INBOUND_PER_NETGROUP_MAX);
         let previous = self.tasks.insert(peer_id, task);
         assert!(previous.is_none());
-        assert!(self.tasks.len() <= PENDING_INBOUND_MAX);
+        self.assert_invariants();
         if self.tasks.len() == PENDING_INBOUND_MAX {
             PendingInboundInsert::ReachedCap
         } else {
@@ -740,16 +828,17 @@ impl PendingInbounds {
     }
 
     fn remove(&mut self, peer_id: crate::peer_manager::PeerId) -> Option<PendingInboundTask> {
-        assert!(self.tasks.len() <= PENDING_INBOUND_MAX);
+        self.assert_invariants();
         let removed = self.tasks.remove(&peer_id);
         if removed.is_some() {
             assert!(self.tasks.len() < PENDING_INBOUND_MAX);
         }
+        self.assert_invariants();
         removed
     }
 
     fn abort_all(&mut self) {
-        assert!(self.tasks.len() <= PENDING_INBOUND_MAX);
+        self.assert_invariants();
         for (_, pending) in std::mem::take(&mut self.tasks) {
             pending.handle.abort();
         }
@@ -3549,7 +3638,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             && !self.p2p_listeners.is_empty()
             && self.accept_backoff_until.is_none()
             && self.peer_manager.inbound_slots_limit() > 0
-            && !self.pending_inbounds.is_full()
     }
 
     fn handle_inbound_accept_error(
@@ -3587,9 +3675,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     ) -> Result<(), std::io::Error> {
         assert!(self.network_active);
         assert!(self.peer_manager.inbound_slots_limit() > 0);
-        assert!(!self.pending_inbounds.is_full());
-        let now_secs = self.now_secs(tokio::time::Instant::now());
-        let net_addr = crate::net::NetAddr::from(addr.ip());
+        let now = tokio::time::Instant::now();
+        let now_secs = self.now_secs(now);
+        let net_addr = crate::net::NetAddr::from(addr.ip()).to_canonical();
         let effective = self
             .peer_manager
             .effective_permissions(net_addr, permissions);
@@ -3601,6 +3689,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             self.metrics.p2p_inbound_failed(P2pInboundFailure::Banned);
             return Ok(());
         }
+        let group = self.peer_manager.group(net_addr);
+        if !self.pending_inbounds.can_accept(net_addr, group) {
+            return Ok(());
+        }
+        let was_full = self.pending_inbounds.is_full();
+        if was_full {
+            let evicted = self.pending_inbounds.evict_one();
+            assert!(evicted.is_some());
+        }
+        assert!(!self.pending_inbounds.is_full());
         let peer_id = self.allocate_peer_id();
         let start_height = i32::try_from(self.tip().height()).unwrap_or(i32::MAX);
         let (tx, handle) = crate::net::spawn_inbound_connection(
@@ -3618,17 +3716,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             peer_id,
             PendingInboundTask {
                 addr: crate::net::NetSocketAddr::from(addr),
+                group,
+                accepted_at: now,
                 tx,
                 handle,
                 permissions,
             },
         ) {
             PendingInboundInsert::BelowCap => {}
-            PendingInboundInsert::ReachedCap => {
+            PendingInboundInsert::ReachedCap if !was_full => {
                 on_log(&crate::logging::Event::P2pSaturated {
                     limit: PENDING_INBOUND_MAX_NON_ZERO,
                 })?;
             }
+            PendingInboundInsert::ReachedCap => {}
         }
         Ok(())
     }
@@ -18050,6 +18151,8 @@ mod tests {
                     inbound_id,
                     super::PendingInboundTask {
                         addr: crate::net::NetSocketAddr::from(inbound_addr),
+                        group: node.peer_manager.group(inbound_addr.ip()),
+                        accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
                         permissions: crate::net_permissions::NetPermissions::NONE,
@@ -21490,6 +21593,10 @@ mod tests {
                         addr: crate::net::NetSocketAddr::from(
                             "127.0.0.1:41000".parse::<std::net::SocketAddr>().unwrap(),
                         ),
+                        group: node
+                            .peer_manager
+                            .group(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                        accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending()),
                         permissions: crate::net_permissions::NetPermissions::NONE,
@@ -22755,6 +22862,8 @@ mod tests {
                         peer_id,
                         super::PendingInboundTask {
                             addr: net_sock,
+                            group: node.peer_manager.group(addr.ip()),
+                            accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -23225,6 +23334,8 @@ mod tests {
                         peer_id,
                         super::PendingInboundTask {
                             addr: net_sock,
+                            group: node.peer_manager.group(addr.ip()),
+                            accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -24486,6 +24597,8 @@ mod tests {
                             peer_id,
                             super::PendingInboundTask {
                                 addr: net_sock,
+                                group: node.peer_manager.group(addr.ip()),
+                                accepted_at: tokio::time::Instant::now(),
                                 tx,
                                 handle,
                                 permissions,
@@ -26130,15 +26243,22 @@ mod tests {
 
             for i in 1..super::PENDING_INBOUND_MAX {
                 let peer_id = crate::peer_manager::PeerId::new(u64::try_from(i).unwrap());
+                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    127,
+                    0,
+                    0,
+                    u8::try_from(i + 1).unwrap(),
+                ));
                 let (tx, _rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                 let handle = tokio::spawn(std::future::pending::<()>());
-                let addr: std::net::SocketAddr =
-                    format!("127.0.0.1:{}", 41_000 + i).parse().unwrap();
+                let addr = std::net::SocketAddr::new(ip, u16::try_from(41_000 + i).unwrap());
                 assert_eq!(
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
                             addr: crate::net::NetSocketAddr::from(addr),
+                            group: node.peer_manager.group(ip),
+                            accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -26171,7 +26291,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(node.pending_inbounds.len(), super::PENDING_INBOUND_MAX);
-            assert!(!node.should_poll_p2p_listener());
+            assert!(node.should_poll_p2p_listener());
             assert_eq!(*saturated_limits.borrow(), vec![super::PENDING_INBOUND_MAX]);
 
             node.handle_conn_event(
@@ -26203,7 +26323,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(node.pending_inbounds.len(), super::PENDING_INBOUND_MAX);
-            assert!(!node.should_poll_p2p_listener());
+            assert!(node.should_poll_p2p_listener());
             assert_eq!(
                 *saturated_limits.borrow(),
                 vec![super::PENDING_INBOUND_MAX, super::PENDING_INBOUND_MAX]
@@ -26362,14 +26482,22 @@ mod tests {
 
             for id in [1_u64, 2_u64] {
                 let peer_id = crate::peer_manager::PeerId::new(id);
+                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    127,
+                    0,
+                    0,
+                    u8::try_from(id).unwrap(),
+                ));
                 let (tx, _rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
                 let handle = tokio::spawn(std::future::pending::<()>());
-                let addr: std::net::SocketAddr = format!("127.0.0.{id}:4100{id}").parse().unwrap();
+                let addr = std::net::SocketAddr::new(ip, u16::try_from(41_000 + id).unwrap());
                 assert_eq!(
                     node.pending_inbounds.insert(
                         peer_id,
                         super::PendingInboundTask {
                             addr: crate::net::NetSocketAddr::from(addr),
+                            group: node.peer_manager.group(ip),
+                            accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
                             permissions: crate::net_permissions::NetPermissions::NONE,
@@ -28828,6 +28956,8 @@ mod tests {
                     inbound_id,
                     super::PendingInboundTask {
                         addr: inbound_addr.into(),
+                        group: node.peer_manager.group(inbound_addr.ip()),
+                        accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
                         permissions: crate::net_permissions::NetPermissions::NONE,
