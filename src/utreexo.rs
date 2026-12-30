@@ -1931,6 +1931,7 @@ const _: () = assert!(
         + UNDO_HISTORY_MAX * GRID_BLOCK_POINTER_SIZE
         + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE
         + LSM_LEVELS_MAX * 114
+        + 1
         + crate::utreexo_bridge::PROOF_MANIFEST_ENCODED_MAX
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );

@@ -407,7 +407,7 @@ const PROOF_META_SECTOR_VERSION: u32 = 1;
 const PROOF_MANIFEST_FIXED_SIZE: usize = 58;
 
 pub(crate) const PROOF_MANIFEST_ENCODED_MAX: usize =
-    1 + PROOF_MANIFEST_FIXED_SIZE + (PROOF_METAS_PER_SECTOR - 1) * PROOF_META_ROW_SIZE;
+    PROOF_MANIFEST_FIXED_SIZE + (PROOF_METAS_PER_SECTOR - 1) * PROOF_META_ROW_SIZE;
 
 pub(crate) const PROOF_CACHE_ENTRIES_MAX: usize = 4;
 
@@ -427,13 +427,15 @@ const _: () = assert!(PROOF_CACHE_ENTRIES_MAX >= 1);
 const _: () = assert!(PROOF_CACHE_BYTES_MAX >= 4_016_584);
 const _: () = assert!(PROOF_CONCURRENT_READS_MAX >= 1);
 
-pub(crate) const fn effective_first_proof_height(proofs_from: u32) -> u32 {
-    if proofs_from == 0 { 1 } else { proofs_from }
+const fn effective_first_proof_height(proofs_from: u32) -> std::num::NonZeroU32 {
+    match std::num::NonZeroU32::new(proofs_from) {
+        Some(height) => height,
+        None => std::num::NonZeroU32::MIN,
+    }
 }
 
-pub(crate) fn expected_proof_count(tip_height: Option<u32>, proofs_from: u32) -> u32 {
-    let first_height = effective_first_proof_height(proofs_from);
-    assert!(first_height >= 1);
+fn expected_proof_count(tip_height: Option<u32>, proofs_from: u32) -> u32 {
+    let first_height = effective_first_proof_height(proofs_from).get();
     match tip_height {
         Some(tip) if tip >= first_height => (tip - first_height)
             .checked_add(1)
@@ -443,16 +445,16 @@ pub(crate) fn expected_proof_count(tip_height: Option<u32>, proofs_from: u32) ->
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProofMeta {
-    pub(crate) segment: u32,
-    pub(crate) sector: u32,
-    pub(crate) byte_len: u32,
-    pub(crate) block_hash: [u8; 32],
-    pub(crate) digest: [u8; 32],
+struct ProofMeta {
+    segment: u32,
+    sector: u32,
+    byte_len: u32,
+    block_hash: [u8; 32],
+    digest: [u8; 32],
 }
 
 impl ProofMeta {
-    pub(crate) fn end_sector(&self) -> u32 {
+    fn end_sector(&self) -> u32 {
         self.sector
             .checked_add(crate::storage::sectors_for_bytes(self.byte_len))
             .expect("validated proof end sector fits in u32")
@@ -570,9 +572,19 @@ fn decode_proof_meta_sector(
         block_hash: [0u8; 32],
         digest: [0u8; 32],
     }; PROOF_METAS_PER_SECTOR];
+    let per_sector_u64 = u64::try_from(PROOF_METAS_PER_SECTOR).expect("fits in u64");
     for index in 0..PROOF_METAS_PER_SECTOR {
         let start = PROOF_META_SECTOR_HEADER_SIZE + index * PROOF_META_ROW_SIZE;
         let row = ProofMeta::decode(&bytes[start..start + PROOF_META_ROW_SIZE])?;
+        let slot = expected_sector_index
+            .checked_mul(per_sector_u64)?
+            .checked_add(u64::try_from(index).expect("fits in u64"))?;
+        if slot == 0 && (row.segment != 0 || row.sector != 0) {
+            return None;
+        }
+        if u64::from(row.segment) > slot {
+            return None;
+        }
         if index > 0 {
             let prev = rows[index - 1];
             if !crate::storage::segment_follows(
@@ -594,22 +606,22 @@ fn decode_proof_meta_sector(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NonEmptyProofCursor {
-    pub(crate) proof_count: std::num::NonZeroU32,
-    pub(crate) active_segment: u32,
-    pub(crate) active_sectors: std::num::NonZeroU32,
-    pub(crate) total_segment_bytes: std::num::NonZeroU64,
-    pub(crate) last_meta_digest: [u8; PROOF_META_DIGEST_SIZE],
-    pub(crate) meta_tail: Vec<ProofMeta>,
+struct NonEmptyProofCursor {
+    proof_count: std::num::NonZeroU32,
+    active_segment: u32,
+    active_sectors: std::num::NonZeroU32,
+    total_segment_bytes: std::num::NonZeroU64,
+    last_meta_digest: [u8; PROOF_META_DIGEST_SIZE],
+    meta_tail: Vec<ProofMeta>,
 }
 
 impl NonEmptyProofCursor {
-    pub(crate) fn full_meta_sectors(&self) -> u32 {
+    fn full_meta_sectors(&self) -> u32 {
         let per_sector = u32::try_from(PROOF_METAS_PER_SECTOR).expect("fits in u32");
         self.proof_count.get() / per_sector
     }
 
-    pub(crate) fn total_bytes_stored(&self) -> std::num::NonZeroU64 {
+    fn total_bytes_stored(&self) -> std::num::NonZeroU64 {
         let meta_bytes = u64::from(self.full_meta_sectors()) * (crate::storage::SECTOR_SIZE as u64);
         let total = self
             .total_segment_bytes
@@ -627,8 +639,19 @@ impl NonEmptyProofCursor {
         if self.meta_tail.len() != expected_tail {
             return false;
         }
-        if full_sectors == 0 && self.last_meta_digest != [0u8; PROOF_META_DIGEST_SIZE] {
+        if self.active_segment >= self.proof_count.get() {
             return false;
+        }
+        if full_sectors == 0 {
+            if self.last_meta_digest != [0u8; PROOF_META_DIGEST_SIZE] {
+                return false;
+            }
+            let Some(first) = self.meta_tail.first() else {
+                return false;
+            };
+            if first.segment != 0 || first.sector != 0 {
+                return false;
+            }
         }
         let sector_size = crate::storage::SECTOR_SIZE as u64;
         if !self.total_segment_bytes.get().is_multiple_of(sector_size) {
@@ -639,8 +662,16 @@ impl NonEmptyProofCursor {
             if self.total_segment_bytes.get() != active_bytes {
                 return false;
             }
-        } else if self.total_segment_bytes.get() <= active_bytes {
-            return false;
+        } else {
+            let Some(min_total_bytes) = u64::from(self.active_segment)
+                .checked_mul(sector_size)
+                .and_then(|prior| prior.checked_add(active_bytes))
+            else {
+                return false;
+            };
+            if self.total_segment_bytes.get() < min_total_bytes {
+                return false;
+            }
         }
         for pair in self.meta_tail.windows(2) {
             if !crate::storage::segment_follows(
@@ -664,32 +695,31 @@ impl NonEmptyProofCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProofManifestState {
-    pub(crate) proofs_from: u32,
-    pub(crate) cursor: Option<NonEmptyProofCursor>,
+    proofs_from: u32,
+    cursor: Option<NonEmptyProofCursor>,
 }
 
 impl ProofManifestState {
-    pub(crate) fn empty(proofs_from: u32) -> Self {
+    fn empty(proofs_from: u32) -> Self {
         Self {
             proofs_from,
             cursor: None,
         }
     }
 
-    pub(crate) fn first_height(&self) -> u32 {
+    fn first_height(&self) -> std::num::NonZeroU32 {
         effective_first_proof_height(self.proofs_from)
     }
 
-    pub(crate) fn proof_count(&self) -> u32 {
+    fn proof_count(&self) -> u32 {
         self.cursor.as_ref().map_or(0, |c| c.proof_count.get())
     }
 
-    pub(crate) fn stats(&self, tip_height: u32) -> Option<UtreexoProofStats> {
+    fn stats(&self, tip_height: u32) -> Option<UtreexoProofStats> {
         let cursor = self.cursor.as_ref()?;
-        let first = std::num::NonZeroU32::new(self.first_height())
-            .expect("effective first height is non-zero");
-        let computed_tip = self
-            .first_height()
+        let first = self.first_height();
+        let computed_tip = first
+            .get()
             .checked_add(cursor.proof_count.get() - 1)
             .expect("proof tip fits in u32");
         assert_eq!(computed_tip, tip_height);
@@ -759,7 +789,7 @@ impl ProofManifestState {
                 }
             }
         }
-        assert!(out.len() - start < PROOF_MANIFEST_ENCODED_MAX);
+        assert!(out.len() - start <= PROOF_MANIFEST_ENCODED_MAX);
     }
 
     pub(crate) fn decode(
@@ -991,17 +1021,30 @@ impl ProofCache {
             entry.epoch == epoch && entry.height == height && entry.block_hash == block_hash
         }) {
             let removed = self.entries.remove(pos).expect("position in bounds");
-            self.total_bytes = self.total_bytes.saturating_sub(removed.encoded_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .checked_sub(removed.encoded_bytes)
+                .expect("cached proof bytes match entries");
         }
         while self.entries.len() >= PROOF_CACHE_ENTRIES_MAX
-            || self.total_bytes.saturating_add(encoded_bytes) > PROOF_CACHE_BYTES_MAX
+            || self
+                .total_bytes
+                .checked_add(encoded_bytes)
+                .expect("cached proof bytes fit in usize")
+                > PROOF_CACHE_BYTES_MAX
         {
             let Some(evicted) = self.entries.pop_front() else {
                 break;
             };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.encoded_bytes);
+            self.total_bytes = self
+                .total_bytes
+                .checked_sub(evicted.encoded_bytes)
+                .expect("cached proof bytes match entries");
         }
-        self.total_bytes = self.total_bytes.saturating_add(encoded_bytes);
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(encoded_bytes)
+            .expect("cached proof bytes fit in usize");
         self.entries.push_back(CachedProofEntry {
             epoch,
             height,
@@ -1110,7 +1153,7 @@ impl UtreexoProofReader {
         let Some(cursor) = &view.proofs.cursor else {
             return Ok(None);
         };
-        let first_height = view.proofs.first_height();
+        let first_height = view.proofs.first_height().get();
         if height < first_height {
             return Ok(None);
         }
@@ -1185,7 +1228,7 @@ impl UtreexoProofReader {
         if height == 0 {
             return Ok(None);
         }
-        let current_epoch = {
+        {
             let view = self
                 .view
                 .read()
@@ -1195,18 +1238,15 @@ impl UtreexoProofReader {
             };
             if height > tip_height
                 || view.proofs.cursor.is_none()
-                || height < view.proofs.first_height()
+                || height < view.proofs.first_height().get()
             {
                 return Ok(None);
             }
-            view.epoch
-        };
-        {
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cache.get(current_epoch, height, expected_hash) {
+            if let Some(cached) = cache.get(view.epoch, height, expected_hash) {
                 return Ok(Some(cached));
             }
         }
@@ -2819,13 +2859,22 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         self.forest.into_grid().into_storage()
     }
 
+    fn forest_tip_manifest(&self) -> Option<crate::utreexo::ForestTip> {
+        self.forest
+            .tip()
+            .map(|(height, hash)| crate::utreexo::ForestTip {
+                height,
+                block_hash: *hash.as_byte_array(),
+            })
+    }
+
     fn record_proof_for_height(
         &mut self,
         height: u32,
         proof: &BlockProof,
     ) -> Result<(), UtreexoBridgeError> {
         assert!(height >= 1);
-        if height < self.proof_state.first_height() {
+        if height < self.proof_state.first_height().get() {
             assert!(self.proof_state.cursor.is_none());
             self.forest
                 .set_working_proof_state(self.proof_state.clone());
@@ -2860,9 +2909,6 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
             &raw,
         )?;
         drop(raw);
-        if self.touched_segments.last() != Some(&segment) {
-            self.touched_segments.push(segment);
-        }
         let meta = ProofMeta {
             segment,
             sector: start_sector,
@@ -2877,7 +2923,7 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         let mut flush_meta: Option<(u32, crate::storage::Sector)> = None;
         match &mut next_state.cursor {
             None => {
-                assert_eq!(height, next_state.first_height());
+                assert_eq!(height, next_state.first_height().get());
                 next_state.cursor = Some(NonEmptyProofCursor {
                     proof_count: std::num::NonZeroU32::MIN,
                     active_segment: segment,
@@ -2927,6 +2973,14 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
             )?;
             self.meta_dirty = true;
         }
+        assert!(
+            self.touched_segments
+                .last()
+                .is_none_or(|&prev| prev <= segment)
+        );
+        if self.touched_segments.last() != Some(&segment) {
+            self.touched_segments.push(segment);
+        }
         self.proof_state = next_state;
         self.forest
             .set_working_proof_state(self.proof_state.clone());
@@ -2942,18 +2996,20 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
     ) -> Result<BlockProof, UtreexoBridgeError> {
         let proof = self.forest.add_block(height, block, undo, block_hash_at)?;
         if let Err(error) = self.record_proof_for_height(height.get(), &proof) {
-            let _ = self.forest.rollback_block();
+            if self.forest.rollback_block().is_err() {
+                self.forest.discard_uncommitted();
+                self.proof_state = self
+                    .forest
+                    .committed_proof_state()
+                    .cloned()
+                    .unwrap_or_else(|| ProofManifestState::empty(self.proof_state.proofs_from));
+                self.touched_segments.clear();
+                self.meta_dirty = false;
+            }
+            assert!(self.proof_state.matches_tip(self.forest_tip_manifest()));
             return Err(error);
         }
-        assert!(
-            self.proof_state
-                .matches_tip(self.forest.tip().map(|(h, hash)| {
-                    crate::utreexo::ForestTip {
-                        height: h,
-                        block_hash: *hash.as_byte_array(),
-                    }
-                }))
-        );
+        assert!(self.proof_state.matches_tip(self.forest_tip_manifest()));
         Ok(proof)
     }
 
@@ -2985,9 +3041,11 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         max_segment: Option<u32>,
         sync_meta: bool,
     ) -> Result<(), UtreexoBridgeError> {
-        let mut synced = std::collections::BTreeSet::new();
+        for pair in self.touched_segments.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
         for &segment in &self.touched_segments {
-            if max_segment.is_none_or(|limit| segment <= limit) && synced.insert(segment) {
+            if max_segment.is_none_or(|limit| segment <= limit) {
                 self.forest
                     .storage_mut()
                     .sync(crate::storage::FileId::UtreexoProofSegment(segment))?;
@@ -3155,6 +3213,9 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         }
         self.forest.set_working_proof_state(new_proof_state.clone());
         self.forest.checkpoint()?;
+        self.proof_state = new_proof_state;
+        self.touched_segments.clear();
+        self.meta_dirty = false;
         {
             let mut view = self
                 .reader_view
@@ -3162,12 +3223,9 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             view.epoch = view.epoch.checked_add(1).expect("proof epoch fits in u64");
             view.forest_tip = self.forest.tip();
-            view.proofs = new_proof_state.clone();
-            truncate_proof_tails(self.forest.storage_mut(), &new_proof_state)?;
+            view.proofs = self.proof_state.clone();
+            truncate_proof_tails(self.forest.storage_mut(), &self.proof_state)?;
         }
-        self.proof_state = new_proof_state;
-        self.touched_segments.clear();
-        self.meta_dirty = false;
         Ok(())
     }
 
@@ -7094,6 +7152,94 @@ mod tests {
         bad_reserved[57] = 1;
         let mut input4 = bad_reserved.as_slice();
         assert!(super::ProofManifestState::decode(&mut input4, tip).is_none());
+
+        let mut bad_start_rows = rows.clone();
+        for (i, row) in bad_start_rows.iter_mut().enumerate() {
+            row.sector = u32::try_from(i + 1).unwrap();
+        }
+        let (bad_start_sector, _) = super::encode_proof_meta_sector(0, [0u8; 32], &bad_start_rows);
+        assert!(super::decode_proof_meta_sector(0, &bad_start_sector).is_none());
+
+        let mut bad_seg_rows = rows.clone();
+        for (i, row) in bad_seg_rows.iter_mut().enumerate() {
+            row.segment = 100;
+            row.sector = u32::try_from(i).unwrap();
+        }
+        let (bad_seg_sector, _) = super::encode_proof_meta_sector(1, [0xaa; 32], &bad_seg_rows);
+        assert!(super::decode_proof_meta_sector(1, &bad_seg_sector).is_none());
+
+        let mut bad_first_tail = super::NonEmptyProofCursor {
+            proof_count: std::num::NonZeroU32::MIN,
+            active_segment: 0,
+            active_sectors: std::num::NonZeroU32::new(2).unwrap(),
+            total_segment_bytes: std::num::NonZeroU64::new(2 * crate::storage::SECTOR_SIZE as u64)
+                .unwrap(),
+            last_meta_digest: [0u8; 32],
+            meta_tail: vec![super::ProofMeta {
+                segment: 0,
+                sector: 1,
+                byte_len: super::PROOF_RAW_SIZE_MIN,
+                block_hash: tip_hash,
+                digest: [0x11u8; 32],
+            }],
+        };
+        assert!(!bad_first_tail.validate_invariants());
+        bad_first_tail.meta_tail[0].sector = 0;
+        bad_first_tail.active_sectors = std::num::NonZeroU32::MIN;
+        bad_first_tail.total_segment_bytes =
+            std::num::NonZeroU64::new(crate::storage::SECTOR_SIZE as u64).unwrap();
+        assert!(bad_first_tail.validate_invariants());
+
+        let too_many_segments = super::NonEmptyProofCursor {
+            proof_count: std::num::NonZeroU32::new(50).unwrap(),
+            active_segment: 50,
+            active_sectors: std::num::NonZeroU32::MIN,
+            total_segment_bytes: std::num::NonZeroU64::new(51 * crate::storage::SECTOR_SIZE as u64)
+                .unwrap(),
+            last_meta_digest: [0x22u8; 32],
+            meta_tail: Vec::new(),
+        };
+        assert!(!too_many_segments.validate_invariants());
+
+        let undercounted_bytes = super::NonEmptyProofCursor {
+            proof_count: std::num::NonZeroU32::new(50).unwrap(),
+            active_segment: 5,
+            active_sectors: std::num::NonZeroU32::new(2).unwrap(),
+            total_segment_bytes: std::num::NonZeroU64::new(6 * crate::storage::SECTOR_SIZE as u64)
+                .unwrap(),
+            last_meta_digest: [0x22u8; 32],
+            meta_tail: Vec::new(),
+        };
+        assert!(!undercounted_bytes.validate_invariants());
+
+        let valid_multi_segment = super::NonEmptyProofCursor {
+            proof_count: std::num::NonZeroU32::new(50).unwrap(),
+            active_segment: 5,
+            active_sectors: std::num::NonZeroU32::new(2).unwrap(),
+            total_segment_bytes: std::num::NonZeroU64::new(7 * crate::storage::SECTOR_SIZE as u64)
+                .unwrap(),
+            last_meta_digest: [0x22u8; 32],
+            meta_tail: Vec::new(),
+        };
+        assert!(valid_multi_segment.validate_invariants());
+
+        let sync_dir = std::env::temp_dir().join(format!(
+            "elo-uproof-sync-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let mut posix = crate::storage::PosixUtreexoStorage::open(&sync_dir).unwrap();
+        let sync_err = crate::storage::Storage::sync(
+            &mut posix,
+            crate::storage::FileId::UtreexoProofSegment(0),
+        )
+        .unwrap_err();
+        assert_eq!(sync_err.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&sync_dir);
     }
 
     #[test]
@@ -7737,7 +7883,7 @@ mod tests {
                 super::expected_proof_count(recovered.forest().tip_height(), proofs_from);
             assert_eq!(recovered.proof_state().proof_count(), expected_count);
             let reader = recovered.proof_reader().unwrap();
-            let first_height = super::effective_first_proof_height(proofs_from);
+            let first_height = super::effective_first_proof_height(proofs_from).get();
             let expected_segments = match &recovered.proof_state().cursor {
                 None => Vec::new(),
                 Some(cursor) => (0..=cursor.active_segment).collect::<Vec<u32>>(),

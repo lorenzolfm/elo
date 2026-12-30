@@ -9611,6 +9611,30 @@ no-rpc-auth = true
         let cli_off =
             parse_options(&["mainnet", "--conf", conf_str, "--no-utreexobridge"]).unwrap();
         assert_eq!(cli_off.storage.as_ref().unwrap().utreexobridge, None);
+
+        std::fs::write(
+            &conf,
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\nutreexoproofsfrom = 42000\n[regtest]\nutreexobridge = false\n",
+        )
+        .unwrap();
+        let section_off =
+            parse_options(&["regtest", "--rpc", "127.0.0.1:0", "--conf", conf_str]).unwrap();
+        assert_eq!(section_off.storage.as_ref().unwrap().utreexobridge, None);
+
+        std::fs::write(
+            &conf,
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\n[regtest]\nutreexobridge = false\nutreexoproofsfrom = 10\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_result(&["regtest", "--rpc", "127.0.0.1:0", "--conf", conf_str]),
+            Err(super::ParseError::Config(error))
+                if error.kind
+                    == elo::config::ConfigErrorKind::Setting(
+                        elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom")
+                    )
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

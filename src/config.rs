@@ -1241,6 +1241,16 @@ impl Config {
         if section_enables_via_bind {
             assert!(listen.is_none_or(|entry| entry.value));
         }
+        let section_disables_utreexobridge =
+            specific.utreexobridge.is_some_and(|entry| !entry.value);
+        let utreexoproofsfrom = if section_disables_utreexobridge {
+            specific.utreexoproofsfrom
+        } else {
+            specific.utreexoproofsfrom.or(self.global.utreexoproofsfrom)
+        };
+        if section_disables_utreexobridge {
+            assert_eq!(utreexoproofsfrom, specific.utreexoproofsfrom);
+        }
         Section {
             datadir: specific
                 .datadir
@@ -1250,7 +1260,7 @@ impl Config {
             txindex: specific.txindex.or(self.global.txindex),
             electrumindex: specific.electrumindex.or(self.global.electrumindex),
             utreexobridge: specific.utreexobridge.or(self.global.utreexobridge),
-            utreexoproofsfrom: specific.utreexoproofsfrom.or(self.global.utreexoproofsfrom),
+            utreexoproofsfrom,
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
             prune: specific.prune.or(self.global.prune),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
@@ -5534,6 +5544,17 @@ rpc-whitelist = ['alice:uptime']
             regtest_merged.utreexoproofsfrom.map(|value| value.value),
             Some(10)
         );
+
+        let disabled_section = parse(
+            "utreexobridge = true\nutreexoproofsfrom = 800000\n[regtest]\nutreexobridge = false\n",
+        )
+        .unwrap();
+        let disabled_regtest = disabled_section.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(
+            disabled_regtest.utreexobridge.map(|value| value.value),
+            Some(false)
+        );
+        assert_eq!(disabled_regtest.utreexoproofsfrom, None);
 
         let max_valid = parse("utreexoproofsfrom = 4294967295\n").unwrap();
         assert_eq!(

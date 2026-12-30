@@ -4589,6 +4589,7 @@ impl PosixUtreexoFiles {
                         &error,
                     ));
                 }
+                sync_dir(&self.dir)?;
             }
             Err(error) => {
                 return Err(StorageError::from_io(
@@ -4793,13 +4794,10 @@ impl PosixUtreexoFiles {
                     return Ok(());
                 }
                 let path = self.proof_segment_path(segment);
-                match open_existing_rw_file(&path, file) {
-                    Ok(handle) => handle
-                        .sync_all()
-                        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error),
-                }
+                let handle = open_existing_rw_file(&path, file)?;
+                handle
+                    .sync_all()
+                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
             }
             other => panic!("not a utreexo bridge file: {other:?}"),
         }
@@ -4826,16 +4824,24 @@ impl PosixUtreexoFiles {
                     .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
             }
             FileId::UtreexoProofSegment(segment) => {
-                if sector_count == 0 && !self.proof_segment_path(segment).exists() {
-                    let mut guard = self
-                        .proof_segments
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if matches!(&guard.active, Some(active) if active.segment == segment) {
-                        guard.active = None;
+                if sector_count == 0 {
+                    let exists =
+                        self.proof_segment_path(segment)
+                            .try_exists()
+                            .map_err(|error| {
+                                StorageError::from_io(file, Operation::Metadata, &error)
+                            })?;
+                    if !exists {
+                        let mut guard = self
+                            .proof_segments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if matches!(&guard.active, Some(active) if active.segment == segment) {
+                            guard.active = None;
+                        }
+                        guard.read_cache.retain(|&(seg, _)| seg != segment);
+                        return Ok(());
                     }
-                    guard.read_cache.retain(|&(seg, _)| seg != segment);
-                    return Ok(());
                 }
                 let handle = self.ensure_proof_segment_for_write(segment)?;
                 handle
