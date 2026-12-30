@@ -23,6 +23,7 @@ mod compact_block;
 pub mod config;
 mod descriptor;
 pub mod electrum;
+pub mod eviction;
 mod fee_estimator;
 pub mod fee_persist;
 mod grid;

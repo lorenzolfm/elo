@@ -8,7 +8,7 @@ pub(crate) const EVENTS_QUEUE_MAX: usize = 4_096;
 const _: () = assert!(EVENTS_QUEUE_MAX >= NODES_MAX);
 const _: () = assert!(EVENTS_QUEUE_MAX >= 4);
 
-pub(crate) const ACTIONS_PER_STEP_MAX: usize = 64;
+pub(crate) const ACTIONS_PER_STEP_MAX: usize = 256;
 
 pub(crate) use crate::peer_manager::{
     BLOCK_RELAY_ONLY_MAX, MANUAL_PEERS_MAX, OUTBOUND_AUTOMATIC_MAX, OUTBOUND_FULL_MAX,
@@ -550,6 +550,7 @@ pub(crate) struct PeerBounds {
     pub(crate) max_full_outbound: usize,
     pub(crate) max_block_relay_only: usize,
     pub(crate) max_manual_peers: usize,
+    pub(crate) max_inbound_peers: usize,
     pub(crate) max_automatic_outbound: usize,
     pub(crate) max_total_peers: usize,
     pub(crate) max_in_flight_per_peer: usize,
@@ -560,6 +561,7 @@ impl PeerBounds {
         max_full_outbound: OUTBOUND_FULL_MAX,
         max_block_relay_only: BLOCK_RELAY_ONLY_MAX,
         max_manual_peers: MANUAL_PEERS_MAX,
+        max_inbound_peers: 0,
         max_automatic_outbound: OUTBOUND_AUTOMATIC_MAX,
         max_total_peers: TOTAL_PEERS_MAX,
         max_in_flight_per_peer: IN_FLIGHT_PER_PEER_MAX,
@@ -736,6 +738,10 @@ pub(crate) enum InvariantViolation {
         limit: usize,
     },
     TooManyManualPeers {
+        count: usize,
+        limit: usize,
+    },
+    TooManyInboundPeers {
         count: usize,
         limit: usize,
     },
@@ -1964,6 +1970,7 @@ impl<M: PeerManager> Simulation<M> {
         let mut full_count = 0_usize;
         let mut block_relay_count = 0_usize;
         let mut manual_count = 0_usize;
+        let mut inbound_count = 0_usize;
         let mut automatic_count = 0_usize;
         let mut seen_groups: std::collections::BTreeMap<NetGroup, PeerId> =
             std::collections::BTreeMap::new();
@@ -1979,7 +1986,8 @@ impl<M: PeerManager> Simulation<M> {
                 PeerRole::OutboundFull => full_count = full_count.saturating_add(1),
                 PeerRole::BlockRelayOnly => block_relay_count = block_relay_count.saturating_add(1),
                 PeerRole::Manual => manual_count = manual_count.saturating_add(1),
-                PeerRole::Feeler | PeerRole::Inbound => {}
+                PeerRole::Inbound => inbound_count = inbound_count.saturating_add(1),
+                PeerRole::Feeler => {}
             }
             if peer.role.is_automatic_outbound() {
                 automatic_count = automatic_count.saturating_add(1);
@@ -1994,6 +2002,14 @@ impl<M: PeerManager> Simulation<M> {
                 }
                 seen_groups.insert(peer.group, peer.peer);
             }
+        }
+        if inbound_count > self.config.bounds.max_inbound_peers {
+            return Err(SimError::Invariant(
+                InvariantViolation::TooManyInboundPeers {
+                    count: inbound_count,
+                    limit: self.config.bounds.max_inbound_peers,
+                },
+            ));
         }
         if full_count > self.config.bounds.max_full_outbound {
             return Err(SimError::Invariant(
@@ -2320,10 +2336,16 @@ fn validate_config(config: &SimConfig) -> Result<(), SimConfigError> {
     if config.bounds.max_manual_peers > MANUAL_PEERS_MAX {
         return Err(SimConfigError::InvalidBounds);
     }
+    if config.bounds.max_inbound_peers > crate::peer_manager::INBOUND_PEERS_MAX {
+        return Err(SimConfigError::InvalidBounds);
+    }
     if config.bounds.max_automatic_outbound > OUTBOUND_AUTOMATIC_MAX {
         return Err(SimConfigError::InvalidBounds);
     }
-    if config.bounds.max_total_peers > TOTAL_PEERS_MAX {
+    let total_limit = TOTAL_PEERS_MAX
+        .saturating_add(config.bounds.max_inbound_peers)
+        .min(crate::p2p_bounds::PEERS_COUNT_MAX);
+    if config.bounds.max_total_peers > total_limit {
         return Err(SimConfigError::InvalidBounds);
     }
     if config.bounds.max_automatic_outbound > config.bounds.max_total_peers {
@@ -2381,6 +2403,7 @@ struct SimPeerSync {
     next_poll: PollKind,
     best_height: Option<u64>,
     headers_requested_at: Option<SimTime>,
+    ping_sent_at: Option<(u64, SimTime)>,
     headers_sync: SimHeadersSync,
 }
 
@@ -3410,7 +3433,9 @@ impl PeerManager for SimPeerManager {
                         crate::peer_manager::PeerEvent::InboundConnected {
                             peer,
                             addr: addr.into(),
-                            addr_format: crate::addr_relay::AddrFormat::V1,
+                            addr_format: crate::addr_relay::AddrFormat::V2,
+                            relay_txs: true,
+                            relevant_services: true,
                             origin: crate::net_permissions::NetPermissions::NONE.into(),
                             now_secs: now.as_secs(),
                         },
@@ -3438,6 +3463,7 @@ impl PeerManager for SimPeerManager {
                             next_poll: PollKind::Ping,
                             best_height: None,
                             headers_requested_at: None,
+                            ping_sent_at: None,
                             headers_sync: SimHeadersSync::Waiting,
                         },
                     );
@@ -3592,9 +3618,25 @@ impl PeerManager for SimPeerManager {
                         );
                         self.translate_actions(&pm_actions, actions);
                     }
+                    SimMessage::Pong(nonce) => {
+                        if let Some((expected, sent_at)) = sync.ping_sent_at
+                            && expected == nonce
+                        {
+                            sync.ping_sent_at = None;
+                            let rtt_us = now
+                                .saturating_sub(sent_at)
+                                .as_millis()
+                                .saturating_mul(1_000);
+                            self.inner.handle(
+                                crate::peer_manager::PeerEvent::PingSample { peer, rtt_us },
+                                rng,
+                                &mut pm_actions,
+                            );
+                            assert!(pm_actions.is_empty());
+                        }
+                    }
                     SimMessage::GetHeaders { .. }
                     | SimMessage::GetData(_)
-                    | SimMessage::Pong(_)
                     | SimMessage::GetAddr => {}
                     #[cfg(test)]
                     SimMessage::BlockInv => {}
@@ -3729,6 +3771,9 @@ impl PeerManager for SimPeerManager {
                                 .next_ping_nonce
                                 .checked_add(1)
                                 .expect("ping nonce overflow");
+                            if let Some(sync) = self.sync.get_mut(&peer) {
+                                sync.ping_sent_at = Some((nonce, now));
+                            }
                             SimMessage::Ping(nonce)
                         }
                     };
@@ -7686,6 +7731,7 @@ mod tests {
             max_full_outbound: 0,
             max_block_relay_only: 0,
             max_manual_peers: connect_peers.len(),
+            max_inbound_peers: 0,
             max_automatic_outbound: 0,
             max_total_peers: connect_peers.len(),
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -9770,6 +9816,7 @@ mod tests {
             max_full_outbound: 4,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 4,
             max_total_peers: 4,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -9837,6 +9884,7 @@ mod tests {
             max_full_outbound: 2,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 2,
             max_total_peers: 2,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -10789,6 +10837,7 @@ mod tests {
             max_block_relay_only: 0,
             max_manual_peers: 0,
             max_automatic_outbound: 4,
+            max_inbound_peers: 4,
             max_total_peers: 8,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
         };
@@ -10873,6 +10922,7 @@ mod tests {
             max_full_outbound: 4,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 4,
             max_total_peers: 4,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -11389,6 +11439,7 @@ mod tests {
             max_full_outbound: 3,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 3,
             max_total_peers: 3,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -11446,6 +11497,7 @@ mod tests {
             max_full_outbound: 3,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 3,
             max_total_peers: 3,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -11508,6 +11560,7 @@ mod tests {
             max_full_outbound: 1,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 1,
             max_total_peers: 1,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -11581,6 +11634,7 @@ mod tests {
             max_full_outbound: 1,
             max_block_relay_only: 0,
             max_manual_peers: manual_addrs.len(),
+            max_inbound_peers: 0,
             max_automatic_outbound: 1,
             max_total_peers: 1 + manual_addrs.len(),
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -12356,6 +12410,7 @@ mod tests {
             max_full_outbound: 2,
             max_block_relay_only: 0,
             max_manual_peers: 1,
+            max_inbound_peers: 0,
             max_automatic_outbound: 2,
             max_total_peers: 3,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -12417,6 +12472,7 @@ mod tests {
             max_full_outbound: 1,
             max_block_relay_only: 0,
             max_manual_peers: 0,
+            max_inbound_peers: 0,
             max_automatic_outbound: 1,
             max_total_peers: 1,
             max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
@@ -14011,6 +14067,118 @@ mod tests {
     }
 
     #[test]
+    fn inbound_sybil_flood_preserves_honest_inbound_peers() {
+        let run_once = |seed: u64| {
+            let honest_count = 16_usize;
+            let sybil_count = 80_usize;
+            let inbound_slots = 40_usize;
+
+            let mut nodes = Vec::with_capacity(honest_count + sybil_count);
+            let mut honest_groups = std::collections::BTreeSet::new();
+            for index in 0..honest_count {
+                let octet = u8::try_from(index + 1).unwrap();
+                let group = super::NetGroup::Asn(u32::try_from(index + 1).unwrap());
+                honest_groups.insert(group);
+                nodes.push(super::SimNodeConfig {
+                    addr: std::net::SocketAddr::from(([11, octet, 0, 1], 40_000)),
+                    group,
+                    behavior: super::NodeBehavior::Honest,
+                    reachable: true,
+                    initial_height: 4,
+                });
+            }
+            for index in 0..sybil_count {
+                let group_idx = u32::try_from(index % 2).unwrap();
+                let host_hi = u8::try_from(index / 200).unwrap();
+                let host_lo = u8::try_from((index % 200) + 1).unwrap();
+                nodes.push(super::SimNodeConfig {
+                    addr: std::net::SocketAddr::from((
+                        [99, u8::try_from(group_idx + 1).unwrap(), host_hi, host_lo],
+                        45_000 + u16::try_from(index).unwrap(),
+                    )),
+                    group: super::NetGroup::Asn(900 + group_idx),
+                    behavior: super::NodeBehavior::Sybil,
+                    reachable: true,
+                    initial_height: 0,
+                });
+            }
+
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Standalone,
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(inbound_slots)
+            .unwrap();
+            let mut seed_rng = super::SimRng::new(seed);
+            let (manager, _) =
+                super::SimPeerManager::new(pm_config, &nodes, &[], [0x5a; 32], &mut seed_rng);
+
+            let sim_config = super::SimConfig {
+                nodes: nodes.clone(),
+                latency_min: super::SimDuration::from_millis(10),
+                latency_max: super::SimDuration::from_millis(40),
+                tick_interval: super::SimDuration::from_secs(5),
+                block_interval: Some(super::SimDuration::from_secs(30)),
+                drop_bps: 0,
+                bounds: super::PeerBounds {
+                    max_inbound_peers: inbound_slots,
+                    max_total_peers: inbound_slots,
+                    ..super::PeerBounds::DEFAULT
+                },
+                liveness_bound: super::SimDuration::from_secs(600),
+            };
+            let mut sim = super::Simulation::new(seed, sim_config, manager).unwrap();
+
+            for (index, node) in nodes.iter().take(honest_count).enumerate() {
+                sim.schedule_inbound_connect(
+                    super::SimTime::from_millis((1 + u64::try_from(index).unwrap()) * 1_000),
+                    node.addr,
+                )
+                .unwrap();
+            }
+
+            sim.run_until(super::SimTime::from_millis(120_000), 50_000)
+                .unwrap();
+
+            for (index, node) in nodes.iter().skip(honest_count).enumerate() {
+                sim.schedule_inbound_connect(
+                    super::SimTime::from_millis((125 + u64::try_from(index).unwrap()) * 1_000),
+                    node.addr,
+                )
+                .unwrap();
+            }
+
+            let outcome = sim
+                .run_until(super::SimTime::from_millis(300_000), 100_000)
+                .unwrap();
+            let snapshot = super::PeerManager::snapshot(&sim.manager);
+            let surviving_inbound: Vec<_> = snapshot
+                .peers
+                .iter()
+                .filter(|peer| peer.role == super::PeerRole::Inbound)
+                .collect();
+            assert_eq!(surviving_inbound.len(), inbound_slots);
+            let surviving_honest_groups: std::collections::BTreeSet<super::NetGroup> =
+                surviving_inbound
+                    .iter()
+                    .filter(|peer| honest_groups.contains(&peer.group))
+                    .map(|peer| peer.group)
+                    .collect();
+            assert_eq!(surviving_honest_groups.len(), honest_count);
+            assert!(
+                outcome.connections_closed
+                    >= u64::try_from(sybil_count - (inbound_slots - honest_count)).unwrap()
+            );
+            outcome.trace_hash
+        };
+
+        let trace_a = run_once(394_001);
+        let trace_b = run_once(394_001);
+        assert_eq!(trace_a, trace_b);
+    }
+
+    #[test]
     fn production_tick_schedules_feelers_and_falls_back_on_ineligible_scan() {
         let mut rng = super::SimRng::new(914_001);
         let secret = [0x61_u8; 32];
@@ -14340,6 +14508,8 @@ mod tests {
                 peer: super::PeerId::new(1),
                 addr: peer_a_addr,
                 addr_format: crate::addr_relay::AddrFormat::V2,
+                relay_txs: true,
+                relevant_services: true,
                 origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs,
             },
@@ -14381,6 +14551,8 @@ mod tests {
                 peer: super::PeerId::new(2),
                 addr: peer_a_addr,
                 addr_format: crate::addr_relay::AddrFormat::V2,
+                relay_txs: true,
+                relevant_services: true,
                 origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 1,
             },
@@ -14404,6 +14576,8 @@ mod tests {
                 peer: super::PeerId::new(3),
                 addr: peer_b_addr,
                 addr_format: crate::addr_relay::AddrFormat::V1,
+                relay_txs: true,
+                relevant_services: true,
                 origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 2,
             },
@@ -14463,6 +14637,8 @@ mod tests {
                 peer: super::PeerId::new(4),
                 addr: peer_b_addr,
                 addr_format: crate::addr_relay::AddrFormat::V1,
+                relay_txs: true,
+                relevant_services: true,
                 origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 4,
             },

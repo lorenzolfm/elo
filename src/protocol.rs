@@ -186,6 +186,7 @@ impl ServiceFlags {
     pub const WITNESS: Self = Self(1 << 3);
     pub const NETWORK_WITNESS: Self = Self(0b1001);
     pub const COMPACT_FILTERS: Self = Self(1 << 6);
+    pub const NETWORK_LIMITED: Self = Self(1 << 10);
     pub const P2P_V2: Self = Self(1 << 11);
     pub const UTREEXO: Self = Self(1 << 12);
     pub const UTREEXO_ARCHIVE: Self = Self(1 << 13);
@@ -203,6 +204,10 @@ impl ServiceFlags {
     pub const fn has(self, required: Self) -> bool {
         assert!(required.0 != 0);
         self.0 & required.0 == required.0
+    }
+
+    pub const fn has_relevant_services(self) -> bool {
+        self.has(Self::WITNESS) && (self.has(Self::NETWORK) || self.has(Self::NETWORK_LIMITED))
     }
 
     pub(crate) const fn is_all_bits(self) -> bool {

@@ -937,6 +937,10 @@ impl WaitingState {
         self.activity.ping.last_rtt()
     }
 
+    pub(crate) fn min_ping_time(&self) -> Option<std::time::Duration> {
+        self.activity.ping.min_rtt()
+    }
+
     pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
         self.activity.compact_block_v2()
     }
@@ -1345,15 +1349,18 @@ pub(crate) enum PingState {
         nonce: u64,
         sent: std::time::Instant,
         last_rtt: Option<std::time::Duration>,
+        min_rtt: Option<std::time::Duration>,
     },
     Warned {
         nonce: u64,
         sent: std::time::Instant,
         last_rtt: Option<std::time::Duration>,
+        min_rtt: Option<std::time::Duration>,
     },
     Answered {
         sent: std::time::Instant,
         last_rtt: std::time::Duration,
+        min_rtt: std::time::Duration,
     },
 }
 
@@ -2200,6 +2207,10 @@ impl SyncingState {
         self.activity.ping.last_rtt()
     }
 
+    pub(crate) fn min_ping_time(&self) -> Option<std::time::Duration> {
+        self.activity.ping.min_rtt()
+    }
+
     pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
         self.activity.compact_block_v2()
     }
@@ -2651,6 +2662,10 @@ impl SyncedState {
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
+    }
+
+    pub(crate) fn min_ping_time(&self) -> Option<std::time::Duration> {
+        self.activity.ping.min_rtt()
     }
 
     pub(crate) fn request_ping(
@@ -3516,6 +3531,14 @@ impl PingState {
         }
     }
 
+    pub(crate) fn min_rtt(&self) -> Option<std::time::Duration> {
+        match *self {
+            PingState::Unsent => None,
+            PingState::Outstanding { min_rtt, .. } | PingState::Warned { min_rtt, .. } => min_rtt,
+            PingState::Answered { min_rtt, .. } => Some(min_rtt),
+        }
+    }
+
     pub(crate) fn stall_elapsed(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match *self {
             PingState::Warned { sent, .. } => {
@@ -3537,16 +3560,26 @@ impl PingState {
         let theirs = u64::decode(&mut input).map_err(PeerError::Pong)?;
         match self {
             PingState::Outstanding {
-                nonce: ours, sent, ..
+                nonce: ours,
+                sent,
+                min_rtt: prev_min,
+                ..
             }
             | PingState::Warned {
-                nonce: ours, sent, ..
+                nonce: ours,
+                sent,
+                min_rtt: prev_min,
+                ..
             } => {
                 assert!(sent <= now);
                 if theirs == ours {
+                    let rtt = now.duration_since(sent);
+                    let min_rtt = prev_min.map_or(rtt, |prev| prev.min(rtt));
+                    assert!(min_rtt <= rtt);
                     Ok(PingState::Answered {
                         sent,
-                        last_rtt: now.duration_since(sent),
+                        last_rtt: rtt,
+                        min_rtt,
                     })
                 } else {
                     Err(PeerError::PongNonce)
@@ -3570,11 +3603,12 @@ impl PingState {
         PeerError,
     > {
         match self {
-            PingState::Unsent => Ok(PingState::send(now, nonce, None)),
+            PingState::Unsent => Ok(PingState::send(now, nonce, None, None)),
             PingState::Outstanding {
                 nonce,
                 sent,
                 last_rtt,
+                min_rtt,
             } => {
                 assert!(sent <= now);
                 let timeout = sent + PING_TIMEOUT;
@@ -3590,6 +3624,7 @@ impl PingState {
                             nonce,
                             sent,
                             last_rtt,
+                            min_rtt,
                         },
                         None,
                         timeout,
@@ -3606,13 +3641,18 @@ impl PingState {
                     Err(PeerError::PingTimeout)
                 }
             }
-            PingState::Answered { sent, last_rtt } => {
+            PingState::Answered {
+                sent,
+                last_rtt,
+                min_rtt,
+            } => {
                 assert!(sent <= now);
+                assert!(min_rtt <= last_rtt);
                 let due = sent + PING_INTERVAL;
                 if now < due {
                     Ok((self, None, due, None))
                 } else {
-                    Ok(PingState::send(now, nonce, Some(last_rtt)))
+                    Ok(PingState::send(now, nonce, Some(last_rtt), Some(min_rtt)))
                 }
             }
         }
@@ -3625,14 +3665,20 @@ impl PingState {
     ) -> (PingState, Option<(u64, std::time::Instant)>) {
         match self {
             PingState::Unsent => {
-                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, None);
+                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, None, None);
                 assert_eq!(sent_nonce, Some(nonce));
                 assert!(stall.is_none());
                 (ping, Some((nonce, wake)))
             }
-            PingState::Answered { sent, last_rtt } => {
+            PingState::Answered {
+                sent,
+                last_rtt,
+                min_rtt,
+            } => {
                 assert!(sent <= now);
-                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, Some(last_rtt));
+                assert!(min_rtt <= last_rtt);
+                let (ping, sent_nonce, wake, stall) =
+                    PingState::send(now, nonce, Some(last_rtt), Some(min_rtt));
                 assert_eq!(sent_nonce, Some(nonce));
                 assert!(stall.is_none());
                 (ping, Some((nonce, wake)))
@@ -3648,6 +3694,7 @@ impl PingState {
         now: std::time::Instant,
         nonce: u64,
         last_rtt: Option<std::time::Duration>,
+        min_rtt: Option<std::time::Duration>,
     ) -> (
         PingState,
         Option<u64>,
@@ -3658,6 +3705,7 @@ impl PingState {
             nonce,
             sent: now,
             last_rtt,
+            min_rtt,
         };
         (ping, Some(nonce), now + PING_STALL_WARN, None)
     }
@@ -12300,6 +12348,43 @@ mod tests {
             Some((91, now + super::PING_STALL_WARN))
         );
         assert_eq!(synced.request_ping(now, 92), None);
+    }
+
+    #[test]
+    fn ping_state_tracks_minimum_rtt_across_pongs() {
+        let t0 = std::time::Instant::now();
+        let state = super::PingState::Unsent;
+        assert_eq!(state.last_rtt(), None);
+        assert_eq!(state.min_rtt(), None);
+
+        let (sent1, nonce1, _, _) = state.tick(t0, 101).unwrap();
+        assert_eq!(nonce1, Some(101));
+        assert_eq!(sent1.min_rtt(), None);
+
+        let rtt1 = std::time::Duration::from_millis(50);
+        let ans1 = sent1.receive_pong(&pong(101), t0 + rtt1).unwrap();
+        assert_eq!(ans1.last_rtt(), Some(rtt1));
+        assert_eq!(ans1.min_rtt(), Some(rtt1));
+
+        let t1 = t0 + super::PING_INTERVAL;
+        let (sent2, nonce2, _, _) = ans1.tick(t1, 102).unwrap();
+        assert_eq!(nonce2, Some(102));
+        assert_eq!(sent2.min_rtt(), Some(rtt1));
+
+        let rtt2 = std::time::Duration::from_millis(15);
+        let ans2 = sent2.receive_pong(&pong(102), t1 + rtt2).unwrap();
+        assert_eq!(ans2.last_rtt(), Some(rtt2));
+        assert_eq!(ans2.min_rtt(), Some(rtt2));
+
+        let t2 = t1 + super::PING_INTERVAL;
+        let (sent3, nonce3, _, _) = ans2.tick(t2, 103).unwrap();
+        assert_eq!(nonce3, Some(103));
+        assert_eq!(sent3.min_rtt(), Some(rtt2));
+
+        let rtt3 = std::time::Duration::from_millis(40);
+        let ans3 = sent3.receive_pong(&pong(103), t2 + rtt3).unwrap();
+        assert_eq!(ans3.last_rtt(), Some(rtt3));
+        assert_eq!(ans3.min_rtt(), Some(rtt2));
     }
 
     #[test]

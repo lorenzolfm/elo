@@ -1341,7 +1341,13 @@ async fn run_opened(
         },
         None => elo::ban::BanList::default(),
     };
-    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman).with_bans(bans);
+    let eviction_secret = elo::addrman::random_secret_key()
+        .map_err(|error| RunFailure::Startup(format!("eviction keys: {error}")))?;
+    let eviction_k0 = u64::from_le_bytes(eviction_secret[0..8].try_into().expect("8 bytes"));
+    let eviction_k1 = u64::from_le_bytes(eviction_secret[8..16].try_into().expect("8 bytes"));
+    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman)
+        .with_eviction_keys((eviction_k0, eviction_k1))
+        .with_bans(bans);
     let local_services = if !p2p_listeners.is_empty() {
         let mut services = if options
             .storage

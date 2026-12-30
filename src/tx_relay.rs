@@ -204,6 +204,10 @@ pub(crate) struct Received {
 }
 
 impl Received {
+    pub(crate) const fn txid(&self) -> Hash {
+        self.txid
+    }
+
     fn new(
         from: PeerId,
         transaction: crate::transaction::Transaction,
