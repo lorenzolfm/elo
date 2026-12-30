@@ -4,6 +4,14 @@
 
   manifests = fileset.unions [../Cargo.lock ../Cargo.toml];
   rustOf = directory: fileset.fileFilter (file: file.hasExt "rs") directory;
+  topLevelShellOf = directory:
+    fileset.unions (
+      lib.mapAttrsToList
+      (name: _: lib.path.append directory name)
+      (lib.filterAttrs
+        (name: type: type != "directory" && lib.hasSuffix ".sh" name)
+        (builtins.readDir directory))
+    );
   program = fileset.unions [manifests ../build.rs ../data ../src];
   compiledTests = fileset.unions [
     program
@@ -17,7 +25,8 @@
     elo-ci-lint = fileset.unions [
       ../.githooks
       ../.github/workflows
-      (fileset.fileFilter (file: file.hasExt "sh") ../ci)
+      (topLevelShellOf ../ci)
+      (topLevelShellOf ../fuzz)
     ];
     elo-clippy = compiledTests;
     elo-fmt = fileset.unions [
@@ -65,9 +74,6 @@
     ../.gitignore
     ../AGENTS.md
     ../flake.lock
-    ../fuzz/entrypoint.sh
-    ../fuzz/garimpo-job-run.sh
-    ../fuzz/session.sh
     ../rust-toolchain.toml
     ../site
   ];

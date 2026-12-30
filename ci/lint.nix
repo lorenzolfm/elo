@@ -10,14 +10,37 @@
     elo-ci-lint = {
       tools = [pkgs.actionlint pkgs.findutils pkgs.shellcheck];
       text = ''
+        mapfile -d "" all_files < <(find . ! -type d -print0)
+        wait $!
         mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
         wait $!
         (( ''${#workflow_files[@]} > 0 ))
-        actionlint -shellcheck "${lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
         mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
         wait $!
         (( ''${#hook_files[@]} > 0 ))
-        shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
+        mapfile -d "" ci_scripts < <(find ci -mindepth 1 -maxdepth 1 ! -type d -name '*.sh' -print0)
+        wait $!
+        (( ''${#ci_scripts[@]} > 0 ))
+        mapfile -d "" fuzz_scripts < <(find fuzz -mindepth 1 -maxdepth 1 ! -type d -name '*.sh' -print0)
+        wait $!
+        (( ''${#fuzz_scripts[@]} > 0 ))
+        (( ''${#workflow_files[@]} + ''${#hook_files[@]} + ''${#ci_scripts[@]} + ''${#fuzz_scripts[@]} == ''${#all_files[@]} ))
+        garimpo_job_run_script="fuzz/garimpo-job-run.sh"
+        standard_fuzz_scripts=()
+        garimpo_job_run_found=0
+        for script in "''${fuzz_scripts[@]}"; do
+          if [[ "$script" == "$garimpo_job_run_script" ]]; then
+            garimpo_job_run_found=$((garimpo_job_run_found + 1))
+          else
+            standard_fuzz_scripts+=("$script")
+          fi
+        done
+        (( garimpo_job_run_found == 1 ))
+        (( ''${#standard_fuzz_scripts[@]} > 0 ))
+        (( ''${#standard_fuzz_scripts[@]} + garimpo_job_run_found == ''${#fuzz_scripts[@]} ))
+        actionlint -shellcheck "${lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
+        shellcheck --norc --shell=bash -- "''${hook_files[@]}" "''${ci_scripts[@]}" "''${standard_fuzz_scripts[@]}"
+        shellcheck --norc --shell=bash --exclude=SC2329 -- "$garimpo_job_run_script"
       '';
     };
 

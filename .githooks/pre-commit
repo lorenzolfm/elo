@@ -38,39 +38,43 @@ if ! git diff --cached --quiet -- "${fuzz_inputs[@]}" || ! git diff --quiet -- "
   RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings
 fi
 
-mapfile -d "" staged_nix < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.nix')
+mapfile -d "" staged_nix < <(git diff --cached --name-only --diff-filter=ACMRT -z -- '*.nix')
 wait $!
-if (( ${#staged_nix[@]} > 0 )); then
-  require_cmd alejandra
-  alejandra --check "${staged_nix[@]}"
-fi
-
 mapfile -d "" staged_workflows < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .github/workflows/)
 wait $!
-if (( ${#staged_workflows[@]} > 0 )); then
-  require_cmd actionlint
-  require_cmd shellcheck
-  shellcheck_bin="$(type -P shellcheck)"
-  test -x "$shellcheck_bin"
-  unset SHELLCHECK_OPTS
-  actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}"
-fi
-
 mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ ':(glob)ci/*.sh' ':(glob)fuzz/*.sh')
 wait $!
 mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- ci.toml garimpo.toml fuzz/Cargo.toml)
 wait $!
 
-if (( ${#staged_shell_scripts[@]} + ${#staged_garimpo[@]} == 0 )); then
+if (( ${#staged_nix[@]} + ${#staged_workflows[@]} + ${#staged_shell_scripts[@]} + ${#staged_garimpo[@]} == 0 )); then
   exit 0
 fi
 
 staged_tree="$(mktemp -d)"
 trap 'rm -r -- "$staged_tree"' EXIT
 if (( ${#staged_garimpo[@]} > 0 )); then
-  git checkout-index --prefix="$staged_tree/" --ignore-skip-worktree-bits --all
+  git checkout-index --prefix="$staged_tree/" --force --ignore-skip-worktree-bits --all
 else
-  git checkout-index --prefix="$staged_tree/" -- "${staged_shell_scripts[@]}"
+  git checkout-index --prefix="$staged_tree/" --force --ignore-skip-worktree-bits -- "${staged_nix[@]}" "${staged_workflows[@]}" "${staged_shell_scripts[@]}"
+fi
+
+if (( ${#staged_nix[@]} > 0 )); then
+  require_cmd alejandra
+  (cd "$staged_tree" && alejandra --check -- "${staged_nix[@]}")
+fi
+
+if (( ${#staged_workflows[@]} > 0 )); then
+  require_cmd actionlint
+  require_cmd shellcheck
+  shellcheck_bin="$(type -P shellcheck)"
+  if [[ "$shellcheck_bin" != /* ]]; then
+    shellcheck_bin="$PWD/$shellcheck_bin"
+  fi
+  test -f "$shellcheck_bin"
+  test -x "$shellcheck_bin"
+  unset SHELLCHECK_OPTS
+  (cd "$staged_tree" && actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}")
 fi
 
 if (( ${#staged_shell_scripts[@]} > 0 )); then
