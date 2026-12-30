@@ -2346,9 +2346,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let Some(session) = self.connected.get(&peer_id) else {
             return;
         };
-        let (ping_time, in_flight, stall) = match &session.sync {
-            PeerSync::Waiting(state) => (state.ping_time(), Vec::new(), state.active_stall(now)),
-            PeerSync::Syncing(state) => (state.ping_time(), Vec::new(), state.active_stall(now)),
+        let (ping_time, compact_block_v2, in_flight, stall) = match &session.sync {
+            PeerSync::Waiting(state) => (
+                state.ping_time(),
+                state.compact_block_v2(),
+                Vec::new(),
+                state.active_stall(now),
+            ),
+            PeerSync::Syncing(state) => (
+                state.ping_time(),
+                state.compact_block_v2(),
+                Vec::new(),
+                state.active_stall(now),
+            ),
             PeerSync::Synced(state) => {
                 let in_flight = self.downloader.peer_in_flight_heights(peer_id);
                 let stall = [
@@ -2358,7 +2368,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .into_iter()
                 .flatten()
                 .max_by_key(|stall| stall.elapsed());
-                (state.ping_time(), in_flight, stall)
+                (
+                    state.ping_time(),
+                    state.compact_block_v2(),
+                    in_flight,
+                    stall,
+                )
             }
         };
         let stats = crate::net::PeerStats {
@@ -2370,8 +2385,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             in_flight,
             stall,
         };
+        let min_fee_filter = self.relay.peer_fee_filter(peer_id);
         if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
             info.update_stats(stats);
+            info.set_compact_block_v2(compact_block_v2);
+            if let Some(sat_per_kvb) = min_fee_filter {
+                info.set_min_fee_filter(sat_per_kvb);
+            }
         }
     }
 
@@ -3644,7 +3664,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let peer = self.peer_manager.peer(peer_id).expect("accepted peer");
                 assert_eq!(peer.role(), role);
                 let asn = peer.group().asn();
-                let rpc_info = if role == crate::peer_manager::PeerRole::Inbound {
+                let mut rpc_info = if role == crate::peer_manager::PeerRole::Inbound {
                     crate::rpc::PeerInfo::inbound(
                         peer_id.get(),
                         address.clone(),
@@ -3664,6 +3684,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         asn,
                     )
                 };
+                if rpc_info.relays_transactions() {
+                    rpc_info.set_tx_relay_protocol(tx_relay);
+                }
                 let previous_rpc = self.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
                 assert!(previous_rpc.is_none());
                 assert!(self.rpc_peers.borrow().len() <= crate::peer_manager::PEERS_COUNT_MAX);
@@ -14950,6 +14973,386 @@ mod tests {
             );
             assert_eq!(find_field(&no_asmap_json[0], "mapped_as"), None);
             node_no_asmap.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn node_rpc_peers_reports_capabilities_and_live_sendcmpct_feefilter_updates() {
+        runtime().block_on(async {
+            tokio::time::pause();
+            let dir = TempDir::new("rpc-capabilities");
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let full_wtxid_addr: std::net::SocketAddr = "1.1.1.1:18444".parse().unwrap();
+            let full_pkg_addr: std::net::SocketAddr = "8.8.8.8:18444".parse().unwrap();
+            let block_relay_addr: std::net::SocketAddr = "9.9.9.9:18444".parse().unwrap();
+            let no_relay_addr: std::net::SocketAddr = "4.2.2.1:18444".parse().unwrap();
+
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = std::rc::Rc::new(super::RpcPeers::default());
+            let rpc_stale_tip = std::rc::Rc::new(super::RpcStaleTip::default());
+            let peer_view = std::rc::Rc::clone(&rpc_peers);
+            let stale_view = std::rc::Rc::clone(&rpc_stale_tip);
+            let server = crate::rpc::Server::start_with_handle(
+                chain.handle.clone(),
+                dir.path().join(".cookie-capabilities"),
+                std::time::Instant::now(),
+                move || peer_view.borrow().values().cloned().collect(),
+                move || stale_view.get(),
+            )
+            .unwrap();
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let addrman = crate::addrman::AddrMan::new(
+                [214u8; 32],
+                crate::chainparams::Network::Regtest,
+                crate::netgroup::NetGroupManager::disabled(),
+            );
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(2140),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+
+            let mut relay_version = fake_version();
+            relay_version.relay = true;
+            let no_relay_version = fake_version();
+
+            for (raw_id, addr, role, tx_relay, version) in [
+                (
+                    1_u64,
+                    full_wtxid_addr,
+                    crate::peer_manager::PeerRole::OutboundFull,
+                    crate::tx_relay::PeerProtocol::Wtxid,
+                    relay_version.clone(),
+                ),
+                (
+                    2_u64,
+                    full_pkg_addr,
+                    crate::peer_manager::PeerRole::OutboundFull,
+                    crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+                    relay_version.clone(),
+                ),
+                (
+                    3_u64,
+                    block_relay_addr,
+                    crate::peer_manager::PeerRole::BlockRelayOnly,
+                    crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+                    relay_version,
+                ),
+                (
+                    4_u64,
+                    no_relay_addr,
+                    crate::peer_manager::PeerRole::OutboundFull,
+                    crate::tx_relay::PeerProtocol::Wtxid,
+                    no_relay_version,
+                ),
+            ] {
+                let peer_id = crate::peer_manager::PeerId::new(raw_id);
+                let (tx, _rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+                let dest =
+                    crate::net::Destination::Address(crate::net::PeerAddress::new(addr).unwrap());
+                node.pending_dials.insert(
+                    peer_id,
+                    super::PendingDialTask {
+                        destination: dest.clone(),
+                        manual_index: None,
+                        tx,
+                        handle: tokio::spawn(std::future::pending::<()>()),
+                    },
+                );
+                node.handle_conn_event(
+                    crate::net::ConnToOwner::Connected {
+                        peer_id,
+                        destination: dest,
+                        address: addr.into(),
+                        role,
+                        tx_relay,
+                        version,
+                        addr_format: crate::addr_relay::AddrFormat::V1,
+                        session_id: None,
+                        handshake_sent: Vec::new(),
+                        handshake_received: Vec::new(),
+                        traffic: crate::net::ConnTraffic::default(),
+                    },
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            }
+
+            fn peer_by_id(peers: &crate::json::Value, id: i64) -> &crate::json::Value {
+                let crate::json::Value::Array(entries) = peers else {
+                    panic!("expected peer array");
+                };
+                entries
+                    .iter()
+                    .find(|entry| {
+                        let crate::json::Value::Object(fields) = entry else {
+                            panic!("expected peer object");
+                        };
+                        fields
+                            .iter()
+                            .find(|(k, _)| k == "id")
+                            .and_then(|(_, v)| v.as_i64())
+                            == Some(id)
+                    })
+                    .unwrap_or_else(|| panic!("missing peer {id}"))
+            }
+
+            fn find_field<'a>(
+                obj: &'a crate::json::Value,
+                key: &str,
+            ) -> Option<&'a crate::json::Value> {
+                let crate::json::Value::Object(entries) = obj else {
+                    panic!("expected peer object");
+                };
+                entries
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, value)| value)
+            }
+
+            let initial = server.get_peer_info();
+            let p1 = peer_by_id(&initial, 1);
+            assert_eq!(
+                find_field(p1, "bip152_hb_to").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p1, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p1, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("unsupported")
+            );
+            assert_eq!(
+                find_field(p1, "minfeefilter").map(crate::json::Value::to_json),
+                Some(String::from("0.00000000"))
+            );
+            assert_eq!(
+                find_field(p1, "tx_relay_protocol").and_then(crate::json::Value::as_str),
+                Some("wtxid")
+            );
+
+            let p2 = peer_by_id(&initial, 2);
+            assert_eq!(
+                find_field(p2, "tx_relay_protocol").and_then(crate::json::Value::as_str),
+                Some("wtxid-packages-v1")
+            );
+            assert_eq!(
+                find_field(p2, "minfeefilter").map(crate::json::Value::to_json),
+                Some(String::from("0.00000000"))
+            );
+
+            for non_relay_id in [3, 4] {
+                let p = peer_by_id(&initial, non_relay_id);
+                assert_eq!(
+                    find_field(p, "relaytxes").and_then(crate::json::Value::as_bool),
+                    Some(false)
+                );
+                assert_eq!(
+                    find_field(p, "bip152_hb_to").and_then(crate::json::Value::as_bool),
+                    Some(false)
+                );
+                assert_eq!(
+                    find_field(p, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                    Some(false)
+                );
+                assert_eq!(
+                    find_field(p, "compact_block_v2").and_then(crate::json::Value::as_str),
+                    Some("unsupported")
+                );
+                assert_eq!(find_field(p, "minfeefilter"), None);
+                assert_eq!(find_field(p, "tx_relay_protocol"), None);
+            }
+
+            assert!(matches!(
+                node.connected[&crate::peer_manager::PeerId::new(1)].sync,
+                super::PeerSync::Syncing(_)
+            ));
+
+            let mut low_bw_bytes = Vec::new();
+            crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut low_bw_bytes);
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(1),
+                test_message(crate::protocol::SENDCMPCT, &low_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let mut high_bw_bytes = Vec::new();
+            crate::protocol::SendCmpct {
+                announce: true,
+                version: crate::protocol::COMPACT_BLOCK_VERSION_2,
+            }
+            .encode(&mut high_bw_bytes);
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(2),
+                test_message(crate::protocol::SENDCMPCT, &high_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let mut v1_high_bw_bytes = Vec::new();
+            crate::protocol::SendCmpct {
+                announce: true,
+                version: 1,
+            }
+            .encode(&mut v1_high_bw_bytes);
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(3),
+                test_message(crate::protocol::SENDCMPCT, &v1_high_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let mut feefilter_bytes = Vec::new();
+            2_500_u64.encode(&mut feefilter_bytes);
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(1),
+                test_message(crate::protocol::FEEFILTER, &feefilter_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(3),
+                test_message(crate::protocol::FEEFILTER, &feefilter_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let after_updates = server.get_peer_info();
+            let p1 = peer_by_id(&after_updates, 1);
+            assert_eq!(
+                find_field(p1, "bip152_hb_to").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p1, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p1, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("low-bandwidth")
+            );
+            assert_eq!(
+                find_field(p1, "minfeefilter").map(crate::json::Value::to_json),
+                Some(String::from("0.00002500"))
+            );
+
+            let p2 = peer_by_id(&after_updates, 2);
+            assert_eq!(
+                find_field(p2, "bip152_hb_to").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p2, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                find_field(p2, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("high-bandwidth")
+            );
+
+            let p3 = peer_by_id(&after_updates, 3);
+            assert_eq!(
+                find_field(p3, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("unsupported")
+            );
+            assert_eq!(
+                find_field(p3, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(find_field(p3, "minfeefilter"), None);
+            assert_eq!(find_field(p3, "tx_relay_protocol"), None);
+
+            let peer5 = crate::peer_manager::PeerId::new(5);
+            let addr5: std::net::SocketAddr = "5.5.5.5:18444".parse().unwrap();
+            let synced5 = make_synced_on_handle(
+                &node.chain,
+                crate::pow::Work::ZERO,
+                crate::headerssync::Salt::new([5, 6], 0),
+                1_700_000_000,
+                tokio::time::Instant::now().into_std(),
+            )
+            .await;
+            let _rx5 = insert_synthetic_peer(
+                &mut node,
+                peer5,
+                addr5,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(synced5),
+            );
+            node.handle_peer_message(
+                peer5,
+                test_message(crate::protocol::SENDCMPCT, &high_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let after_synced = server.get_peer_info();
+            let p5 = peer_by_id(&after_synced, 5);
+            assert_eq!(
+                find_field(p5, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                find_field(p5, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("high-bandwidth")
+            );
+
+            let peer6 = crate::peer_manager::PeerId::new(6);
+            let addr6: std::net::SocketAddr = "6.6.6.6:18444".parse().unwrap();
+            let waiting6 = crate::net_processing::WaitingState::new(
+                crate::headerssync::Salt::new([7, 8], 0),
+                1_700_000_000,
+            );
+            let _rx6 = insert_synthetic_peer(
+                &mut node,
+                peer6,
+                addr6,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Waiting(waiting6),
+            );
+            node.handle_peer_message(
+                peer6,
+                test_message(crate::protocol::SENDCMPCT, &low_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let after_waiting = server.get_peer_info();
+            let p6 = peer_by_id(&after_waiting, 6);
+            assert_eq!(
+                find_field(p6, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p6, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("low-bandwidth")
+            );
+
+            node.drain_background().await;
         });
     }
 
