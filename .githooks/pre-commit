@@ -54,20 +54,24 @@ fi
 staged_tree="$(mktemp -d)"
 trap 'rm -r -- "$staged_tree"' EXIT
 if (( ${#staged_garimpo[@]} > 0 )); then
-  git checkout-index --prefix="$staged_tree/" --ignore-skip-worktree-bits --all
+  git checkout-index --prefix="$staged_tree/" --force --ignore-skip-worktree-bits --all
 else
-  git checkout-index --prefix="$staged_tree/" -- "${staged_nix[@]}" "${staged_workflows[@]}" "${staged_shell_scripts[@]}"
+  git checkout-index --prefix="$staged_tree/" --force --ignore-skip-worktree-bits -- "${staged_nix[@]}" "${staged_workflows[@]}" "${staged_shell_scripts[@]}"
 fi
 
 if (( ${#staged_nix[@]} > 0 )); then
   require_cmd alejandra
-  (cd "$staged_tree" && alejandra --check "${staged_nix[@]}")
+  (cd "$staged_tree" && alejandra --check -- "${staged_nix[@]}")
 fi
 
 if (( ${#staged_workflows[@]} > 0 )); then
   require_cmd actionlint
   require_cmd shellcheck
   shellcheck_bin="$(type -P shellcheck)"
+  if [[ "$shellcheck_bin" != /* ]]; then
+    shellcheck_bin="$PWD/$shellcheck_bin"
+  fi
+  test -f "$shellcheck_bin"
   test -x "$shellcheck_bin"
   unset SHELLCHECK_OPTS
   (cd "$staged_tree" && actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}")
