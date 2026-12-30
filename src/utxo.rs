@@ -460,6 +460,7 @@ pub(crate) struct UtxoScan {
     height: usize,
     best_block: bitcoin_hashes::sha256d::Hash,
     coins_count: u64,
+    next_out_num: u64,
     coins: crate::utxo_forest::CoinScan,
 }
 
@@ -473,6 +474,16 @@ pub(crate) struct DumpTxOutSetInfo {
     pub(crate) nchaintx: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DumpSwiftSyncHintsInfo {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) height: u32,
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) unspent_outputs: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
 #[derive(Debug)]
 pub(crate) enum DumpSnapshotError {
     FileExists,
@@ -481,22 +492,76 @@ pub(crate) enum DumpSnapshotError {
     Snapshot(crate::swiftsync::SnapshotIoError),
 }
 
-struct TempSnapshotFile {
+#[derive(Debug)]
+pub(crate) enum DumpHintsError {
+    FileExists,
+    Interrupted,
+    UtxoStorage(crate::storage::StorageError),
+    BlockMetaStorage(crate::storage::StorageError),
+    CorruptBlockMeta,
+    Io(std::io::Error),
+}
+
+#[derive(Debug)]
+pub(crate) enum BlockOutRangeSource {
+    InMemory(Vec<crate::swiftsync::BlockOutRange>),
+    Persistent(crate::storage::BlockOutRangeScan),
+}
+
+impl BlockOutRangeSource {
+    pub(crate) fn reorg_epoch(&self) -> Option<u64> {
+        match self {
+            BlockOutRangeSource::InMemory(_) => None,
+            BlockOutRangeSource::Persistent(scan) => Some(scan.reorg_epoch()),
+        }
+    }
+
+    pub(crate) fn stop_height(&self) -> usize {
+        match self {
+            BlockOutRangeSource::InMemory(ranges) => ranges.len(),
+            BlockOutRangeSource::Persistent(scan) => scan.stop_height(),
+        }
+    }
+
+    fn try_for_each_range<E>(
+        &self,
+        mut visit: impl FnMut(crate::swiftsync::BlockOutRange) -> Result<(), E>,
+    ) -> Result<(), crate::storage::BlockOutRangeVisitError<E>> {
+        match self {
+            BlockOutRangeSource::InMemory(ranges) => {
+                for &range in ranges {
+                    visit(range).map_err(crate::storage::BlockOutRangeVisitError::Visit)?;
+                }
+                Ok(())
+            }
+            BlockOutRangeSource::Persistent(scan) => scan.try_for_each_range(visit),
+        }
+    }
+}
+
+enum TempFileError {
+    FileExists,
+    Io(std::io::Error),
+}
+
+struct TempOutputFile {
     path: std::path::PathBuf,
     keep: bool,
 }
 
-impl TempSnapshotFile {
-    fn new(path: std::path::PathBuf) -> TempSnapshotFile {
-        TempSnapshotFile { path, keep: false }
+impl TempOutputFile {
+    fn new(path: std::path::PathBuf) -> TempOutputFile {
+        assert!(!path.as_os_str().is_empty());
+        TempOutputFile { path, keep: false }
     }
 
-    fn disarmed(&mut self) {
+    fn disarm(&mut self) {
+        assert!(!self.keep);
         self.keep = true;
     }
 }
 
-impl Drop for TempSnapshotFile {
+impl Drop for TempOutputFile {
     fn drop(&mut self) {
         if !self.keep {
             let _ = std::fs::remove_file(&self.path);
@@ -509,7 +574,7 @@ const _: () = assert!(SNAPSHOT_FILE_MODE == 0o600);
 
 static DUMP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
+fn temp_output_path(dest: &std::path::Path) -> std::path::PathBuf {
     let seq = DUMP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = dest
@@ -521,6 +586,62 @@ fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => std::path::PathBuf::from(tmp_name),
     }
+}
+
+fn check_dest_absent(dest_path: &std::path::Path) -> Result<(), TempFileError> {
+    assert!(!dest_path.as_os_str().is_empty());
+    match std::fs::symlink_metadata(dest_path) {
+        Ok(_) => Err(TempFileError::FileExists),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(TempFileError::Io(error)),
+    }
+}
+
+fn create_temp_output_file(
+    dest_path: &std::path::Path,
+) -> Result<(std::fs::File, TempOutputFile), std::io::Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    assert!(!dest_path.as_os_str().is_empty());
+    let tmp_path = temp_output_path(dest_path);
+    assert_ne!(tmp_path, dest_path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(SNAPSHOT_FILE_MODE)
+        .open(&tmp_path)?;
+    let guard = TempOutputFile::new(tmp_path);
+    file.set_permissions(std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))?;
+    Ok((file, guard))
+}
+
+fn install_temp_output_file(
+    file: std::fs::File,
+    dest_path: &std::path::Path,
+    mut guard: TempOutputFile,
+) -> Result<(), TempFileError> {
+    assert!(!dest_path.as_os_str().is_empty());
+    assert_ne!(guard.path, dest_path);
+    assert!(!guard.keep);
+    file.sync_all().map_err(TempFileError::Io)?;
+    drop(file);
+    match std::fs::hard_link(&guard.path, dest_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&guard.path);
+            guard.disarm();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(TempFileError::FileExists);
+        }
+        Err(error) => return Err(TempFileError::Io(error)),
+    }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 impl UtxoScan {
@@ -551,24 +672,11 @@ impl UtxoScan {
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<DumpTxOutSetInfo, DumpSnapshotError> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        assert!(!dest_path.as_os_str().is_empty());
-        match std::fs::symlink_metadata(dest_path) {
-            Ok(_) => return Err(DumpSnapshotError::FileExists),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(DumpSnapshotError::Snapshot(error.into())),
-        }
-        let tmp_path = temp_snapshot_path(dest_path);
-        assert_ne!(tmp_path, dest_path);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(SNAPSHOT_FILE_MODE)
-            .open(&tmp_path)
-            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
-        let mut guard = TempSnapshotFile::new(tmp_path.clone());
-        file.set_permissions(std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))
+        check_dest_absent(dest_path).map_err(|error| match error {
+            TempFileError::FileExists => DumpSnapshotError::FileExists,
+            TempFileError::Io(io) => DumpSnapshotError::Snapshot(io.into()),
+        })?;
+        let (file, guard) = create_temp_output_file(dest_path)
             .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let header =
             crate::swiftsync::SnapshotHeader::new(network, self.best_block, self.coins_count)
@@ -610,27 +718,10 @@ impl UtxoScan {
         let file = buffered
             .into_inner()
             .map_err(|error| DumpSnapshotError::Snapshot(error.into_error().into()))?;
-        file.sync_all()
-            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
-        drop(file);
-        match std::fs::hard_link(&tmp_path, dest_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                guard.disarmed();
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(DumpSnapshotError::FileExists);
-            }
-            Err(error) => {
-                return Err(DumpSnapshotError::Snapshot(error.into()));
-            }
-        }
-        if let Some(parent) = dest_path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+        install_temp_output_file(file, dest_path, guard).map_err(|error| match error {
+            TempFileError::FileExists => DumpSnapshotError::FileExists,
+            TempFileError::Io(io) => DumpSnapshotError::Snapshot(io.into()),
+        })?;
         let txoutset_hash = tally
             .finish_hash()
             .expect("Serialized3 tally produces a hash");
@@ -641,6 +732,110 @@ impl UtxoScan {
             path: dest_path.to_path_buf(),
             txoutset_hash,
             nchaintx,
+        })
+    }
+
+    pub(crate) fn dump_swiftsync_hints(
+        self,
+        block_ranges: BlockOutRangeSource,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<DumpSwiftSyncHintsInfo, DumpHintsError> {
+        check_dest_absent(dest_path).map_err(|error| match error {
+            TempFileError::FileExists => DumpHintsError::FileExists,
+            TempFileError::Io(io) => DumpHintsError::Io(io),
+        })?;
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DumpHintsError::Interrupted);
+        }
+        let height = self.height;
+        let block_hash = self.best_block;
+        let coins_count = self.coins_count;
+        let next_out_num = self.next_out_num;
+        let stop_height = u32::try_from(height).expect("validated hintsfile height fits in u32");
+        assert!(stop_height <= crate::swiftsync::HINTSFILE_HEIGHT_MAX);
+        assert!(coins_count <= next_out_num);
+        assert_eq!(block_ranges.stop_height(), height);
+
+        let mut bitset = crate::swiftsync::SpentBitset::all_spent(next_out_num);
+        let scan_result = self.coins.try_for_each_coin(|_, coin| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DumpHintsError::Interrupted);
+            }
+            bitset.mark_unspent(coin.out_num());
+            Ok(())
+        });
+        if let Err(error) = scan_result {
+            return Err(match error {
+                crate::utxo_forest::CoinVisitError::Visit(error) => error,
+                crate::utxo_forest::CoinVisitError::Forest(_)
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    DumpHintsError::Interrupted
+                }
+                crate::utxo_forest::CoinVisitError::Forest(error) => {
+                    DumpHintsError::UtxoStorage(error.to_storage_error())
+                }
+            });
+        }
+        assert_eq!(bitset.len(), next_out_num);
+        assert_eq!(bitset.unspent_count(), coins_count);
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DumpHintsError::Interrupted);
+        }
+
+        let (file, guard) = create_temp_output_file(dest_path).map_err(DumpHintsError::Io)?;
+        let mut writer = crate::swiftsync::HintsfileFileWriter::new(file, stop_height)
+            .map_err(DumpHintsError::Io)?;
+        let range_result = block_ranges.try_for_each_range(|block_range| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DumpHintsError::Interrupted);
+            }
+            writer
+                .push_block(&bitset, block_range)
+                .map_err(|error| match error {
+                    crate::swiftsync::HintsfileWriteError::Io(io) => DumpHintsError::Io(io),
+                    crate::swiftsync::HintsfileWriteError::RangeMismatch => {
+                        DumpHintsError::CorruptBlockMeta
+                    }
+                })
+        });
+        if let Err(error) = range_result {
+            return Err(match error {
+                crate::storage::BlockOutRangeVisitError::Visit(error) => error,
+                crate::storage::BlockOutRangeVisitError::Read(
+                    crate::storage::ReadBlockError::Io(io),
+                ) => DumpHintsError::BlockMetaStorage(io),
+                crate::storage::BlockOutRangeVisitError::Read(
+                    crate::storage::ReadBlockError::Corrupt,
+                ) => DumpHintsError::CorruptBlockMeta,
+            });
+        }
+        let summary = writer.finish(&bitset).map_err(|error| match error {
+            crate::swiftsync::HintsfileWriteError::Io(io) => DumpHintsError::Io(io),
+            crate::swiftsync::HintsfileWriteError::RangeMismatch => {
+                DumpHintsError::CorruptBlockMeta
+            }
+        })?;
+        assert_eq!(summary.unspent_outputs, coins_count);
+        assert!(
+            summary.bytes_written
+                >= u64::try_from(crate::swiftsync::HINTSFILE_HEADER_SIZE)
+                    .expect("usize fits in u64")
+        );
+        install_temp_output_file(summary.writer, dest_path, guard).map_err(
+            |error| match error {
+                TempFileError::FileExists => DumpHintsError::FileExists,
+                TempFileError::Io(io) => DumpHintsError::Io(io),
+            },
+        )?;
+        Ok(DumpSwiftSyncHintsInfo {
+            path: dest_path.to_path_buf(),
+            height: stop_height,
+            block_hash,
+            unspent_outputs: summary.unspent_outputs,
+            bytes_written: summary.bytes_written,
+            sha256: summary.sha256,
         })
     }
 }
@@ -1295,7 +1490,6 @@ impl UtxoSet {
         Ok(bitset)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn nursery_out_ranges(&self) -> Option<Vec<crate::swiftsync::BlockOutRange>> {
         match &self.backend {
             CoinBackend::NurseryOnly { undo, .. } => {
@@ -1733,6 +1927,7 @@ impl UtxoSet {
             height: self.height,
             best_block: self.best_block,
             coins_count: self.coins_count,
+            next_out_num: self.next_out_num,
             coins,
         })
     }

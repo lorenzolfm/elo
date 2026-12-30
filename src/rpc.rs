@@ -152,6 +152,7 @@ struct HelpEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RpcMethod {
+    DumpSwiftSyncHints,
     DumpTxOutSet,
     GetBestBlockHash,
     GetBlock,
@@ -497,6 +498,7 @@ macro_rules! block_header_help_fields {
 
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
+        RpcMethod::DumpSwiftSyncHints,
         RpcMethod::DumpTxOutSet,
         RpcMethod::GetBestBlockHash,
         RpcMethod::GetBlock,
@@ -833,6 +835,7 @@ For verbose = true:
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
+            RpcMethod::DumpSwiftSyncHints => utxo::DUMP_SWIFT_SYNC_HINTS_HELP,
             RpcMethod::DumpTxOutSet => utxo::DUMP_TX_OUT_SET_HELP,
             RpcMethod::GetChainStates => utxo::GET_CHAIN_STATES_HELP,
             RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
@@ -2396,6 +2399,11 @@ impl Server {
                     .answer_tx_out_set_info(request.params, request.reply)
                     .await);
             }
+            Some(RpcMethod::DumpSwiftSyncHints) => {
+                return Ok(self
+                    .answer_dump_swiftsync_hints(request.params, request.reply)
+                    .await);
+            }
             Some(RpcMethod::DumpTxOutSet) => {
                 return Ok(self
                     .answer_dump_tx_out_set(request.params, request.reply)
@@ -2949,6 +2957,7 @@ impl Server {
             }
             RpcMethod::Wait(_)
             | RpcMethod::GetTxOutSetInfo
+            | RpcMethod::DumpSwiftSyncHints
             | RpcMethod::DumpTxOutSet
             | RpcMethod::LoadTxOutSet => {
                 return Err(RpcError::new(
@@ -9167,6 +9176,7 @@ mod tests {
                 method,
                 super::RpcMethod::Stop
                     | super::RpcMethod::GetTxOutSetInfo
+                    | super::RpcMethod::DumpSwiftSyncHints
                     | super::RpcMethod::DumpTxOutSet
                     | super::RpcMethod::LoadTxOutSet
                     | super::RpcMethod::Wait(super::WaitMethod::NewBlock)

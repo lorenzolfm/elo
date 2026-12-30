@@ -63,7 +63,7 @@ mod signet;
 mod sim;
 mod storage;
 pub mod submission;
-mod swiftsync;
+pub mod swiftsync;
 mod transaction;
 mod transport;
 mod tx_relay;

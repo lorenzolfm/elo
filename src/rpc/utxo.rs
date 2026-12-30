@@ -50,6 +50,14 @@ const GET_TX_OUT_SET_INFO_ARGS: [super::HelpArg; 3] = [
     },
 ];
 
+const DUMP_SWIFT_SYNC_HINTS_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "path",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Required,
+    description: "Path to the output hints file inside --datadir (relative or absolute, without '..' components or symlinks; refuses to overwrite existing files)",
+}];
+
 const DUMP_TX_OUT_SET_ARGS: [super::HelpArg; 3] = [
     super::HelpArg {
         name: "path",
@@ -174,6 +182,23 @@ pub(super) const GET_TX_OUT_SET_INFO_HELP: super::HelpEntry = super::HelpEntry {
   \"hash_serialized_3\": \"hex\",    (string, optional) The hash of the set, absent when hash_type is none
   \"total_amount\": n,             (numeric) The sum of the values in BTC
   \"transactions\": n              (numeric) The number of transactions with unspent outputs
+}",
+};
+
+pub(super) const DUMP_SWIFT_SYNC_HINTS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "dumpswiftsynchints",
+    synopsis: "dumpswiftsynchints \"path\"",
+    description: "Writes SwiftSync hints for the connected tip to a new file inside --datadir; never overwrites existing files. Requires --datadir. Not available in a batch.",
+    args: &DUMP_SWIFT_SYNC_HINTS_ARGS,
+    result: "\
+{
+  \"path\": \"str\",                 (string) The path that the hints file was written to
+  \"height\": n,                   (numeric) The height of the connected tip block
+  \"blockhash\": \"hex\",            (string) The hash of the connected tip block
+  \"unspent_outputs\": n,          (numeric) The number of unspent outputs marked in the hints file
+  \"bytes_written\": n,            (numeric) The number of bytes written to the hints file
+  \"sha256\": \"hex\"                (string) The SHA-256 digest of the hints file in hex
 }",
 };
 
@@ -720,6 +745,14 @@ async fn resolve_snapshot_request(
     super::run_blocking(move || SnapshotPath::resolve(&request.root, &request.raw)).await?
 }
 
+fn dump_swiftsync_hints_params(
+    params: super::Params,
+    snapshot_dir: Option<&std::path::Path>,
+) -> Result<SnapshotPathRequest, super::RpcError> {
+    let [path] = super::take_params(params, &DUMP_SWIFT_SYNC_HINTS_ARGS)?;
+    parse_snapshot_path_request(snapshot_dir, path.as_ref())
+}
+
 fn dump_tx_out_set_params(
     params: super::Params,
     snapshot_dir: Option<&std::path::Path>,
@@ -764,6 +797,40 @@ fn load_tx_out_set_params(
 ) -> Result<SnapshotPathRequest, super::RpcError> {
     let [path] = super::take_params(params, &LOAD_TX_OUT_SET_ARGS)?;
     parse_snapshot_path_request(snapshot_dir, path.as_ref())
+}
+
+fn dump_hints_info_json(info: &crate::utxo::DumpSwiftSyncHintsInfo) -> crate::json::Value {
+    assert!(info.height <= crate::swiftsync::HINTSFILE_HEIGHT_MAX);
+    assert!(
+        info.bytes_written
+            >= u64::try_from(crate::swiftsync::HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+    );
+    super::object([
+        (
+            "path",
+            crate::json::Value::String(info.path.to_string_lossy().into_owned()),
+        ),
+        (
+            "height",
+            crate::json::Value::unsigned(u64::from(info.height)),
+        ),
+        (
+            "blockhash",
+            crate::json::Value::String(crate::chain::hash_display(info.block_hash).to_string()),
+        ),
+        (
+            "unspent_outputs",
+            crate::json::Value::unsigned(info.unspent_outputs),
+        ),
+        (
+            "bytes_written",
+            crate::json::Value::unsigned(info.bytes_written),
+        ),
+        (
+            "sha256",
+            crate::json::Value::String(super::hex_lower(&info.sha256)),
+        ),
+    ])
 }
 
 fn dump_info_json(info: &crate::utxo::DumpTxOutSetInfo) -> crate::json::Value {
@@ -878,6 +945,65 @@ fn chain_states_json(info: &crate::chain::ChainStatesInfo) -> crate::json::Value
         ),
         ("chainstates", crate::json::Value::Array(chainstates)),
     ])
+}
+
+fn dump_hints_error(error: crate::chain_owner::DumpSwiftSyncHintsCallError) -> super::RpcError {
+    match error {
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::ReadUtxo(error),
+        ) => read_error(error),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::SnapshotValidationIncomplete,
+        ) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            "Cannot write SwiftSync hints while assumeutxo background validation is incomplete",
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::SnapshotBackedUnsupported,
+        ) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            "Cannot write SwiftSync hints on a snapshot-backed chain without per-block output ranges from genesis",
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::Hintsfile(error),
+        ) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            format!("Unable to write SwiftSync hints: {error}"),
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::FileExists,
+        ) => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "File already exists; refusing to overwrite existing hints file",
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::Interrupted,
+        ) => super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down"),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::UtxoStorage(error),
+        ) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Unable to read UTXO set: {error}"),
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::BlockMetaStorage(error),
+        ) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Unable to read block metadata: {error}"),
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::CorruptBlockMeta,
+        ) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            "Unable to read block metadata: corrupt block metadata",
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(crate::utxo::DumpHintsError::Io(
+            error,
+        )) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            format!("Unable to write SwiftSync hints: {error}"),
+        ),
+    }
 }
 
 fn dump_error(error: crate::chain_owner::DumpTxOutSetCallError) -> super::RpcError {
@@ -1211,6 +1337,26 @@ impl super::Server {
             |hash| self.chain.utxo_stats(hash),
             stats_json,
             read_error,
+        )
+        .await
+    }
+
+    pub(super) async fn answer_dump_swiftsync_hints(
+        &self,
+        params: super::Params,
+        reply: super::ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        let parsed = resolve_snapshot_request(dump_swiftsync_hints_params(
+            params,
+            self.snapshot_dir.as_deref(),
+        ))
+        .await;
+        self.answer_utxo_wait(
+            parsed,
+            reply,
+            |path| self.chain.dump_swiftsync_hints(path.into_path_buf()),
+            dump_hints_info_json,
+            dump_hints_error,
         )
         .await
     }
@@ -2283,7 +2429,7 @@ mod tests {
                 }
             };
 
-            for method in ["dumptxoutset", "loadtxoutset"] {
+            for method in ["dumptxoutset", "dumpswiftsynchints", "loadtxoutset"] {
                 let req = format!(
                     r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":["snap.dat"]}}"#
                 );
@@ -2311,7 +2457,7 @@ mod tests {
                 "missing/.",
                 ".",
             ];
-            for method in ["dumptxoutset", "loadtxoutset"] {
+            for method in ["dumptxoutset", "dumpswiftsynchints", "loadtxoutset"] {
                 for bad_path in rejected_paths {
                     let req = format!(
                         r#"{{"jsonrpc":"2.0","id":2,"method":"{method}","params":["{bad_path}"]}}"#
@@ -2345,7 +2491,27 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
 
-            for method in ["dumptxoutset", "loadtxoutset"] {
+            let hints_rel = ok_json(
+                call_on(
+                    &confined_server,
+                    &confined_auth,
+                    r#"{"jsonrpc":"2.0","id":3,"method":"dumpswiftsynchints","params":["relative.hints"]}"#,
+                )
+                .await,
+            );
+            assert_eq!(
+                field(field(&hints_rel, "result"), "unspent_outputs").as_i64(),
+                Some(1)
+            );
+            let hints_path = datadir.join("relative.hints");
+            let hints_mode = std::fs::metadata(&hints_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(hints_mode, 0o600);
+
+            for method in ["dumptxoutset", "dumpswiftsynchints", "loadtxoutset"] {
                 for bad_path in ["relative.dat/child.dat", "relative.dat/."] {
                     let req = format!(
                         r#"{{"jsonrpc":"2.0","id":3,"method":"{method}","params":["{bad_path}"]}}"#
@@ -2403,6 +2569,522 @@ mod tests {
         assert!(load_help.contains("inside --datadir"), "{load_help}");
         assert!(load_help.contains("'..'"), "{load_help}");
         assert!(load_help.contains("symlinks"), "{load_help}");
+
+        let hints_help = rpc.result("help", r#"["dumpswiftsynchints"]"#);
+        assert!(hints_help.contains("--datadir"), "{hints_help}");
+        assert!(hints_help.contains("inside --datadir"), "{hints_help}");
+        assert!(hints_help.contains("'..'"), "{hints_help}");
+        assert!(hints_help.contains("symlinks"), "{hints_help}");
+        assert!(hints_help.contains("overwrite"), "{hints_help}");
+    }
+
+    #[test]
+    fn dumpswiftsynchints_rpc_spends_reorg_determinism_batch_and_snapshot_refusal() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let op_true = |value: i64| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+        let op_return = || crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+        };
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          nonce_tag: u32,
+                          coinbase_outputs: Vec<crate::transaction::TxOut>,
+                          extra_txs: Vec<crate::transaction::Transaction>|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&nonce_tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                coinbase_outputs,
+                0,
+            )
+            .unwrap();
+            let txids: Vec<_> = std::iter::once(&coinbase)
+                .chain(&extra_txs)
+                .map(|tx| tx.txid().to_byte_array())
+                .collect();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: extra_txs,
+                }),
+            }
+        };
+        let spend_tx = |inputs: Vec<(bitcoin_hashes::sha256d::Hash, u32)>,
+                        outputs: Vec<crate::transaction::TxOut>|
+         -> crate::transaction::Transaction {
+            crate::transaction::Transaction::new(
+                1,
+                inputs
+                    .into_iter()
+                    .map(|(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                outputs,
+                0,
+            )
+            .unwrap()
+        };
+
+        let mut base_blocks = Vec::with_capacity(101);
+        let mut prev = genesis;
+        for height in 1usize..=101 {
+            let outputs = if height == 2 {
+                vec![op_return(), op_true(5_000_000_000)]
+            } else {
+                vec![op_true(5_000_000_000)]
+            };
+            let block = make_block(height, prev, height as u32, outputs, Vec::new());
+            prev = block.header;
+            base_blocks.push(block);
+        }
+        let cb1_txid = base_blocks[0].transactions.as_ref().unwrap().first.txid();
+        let cb3_txid = base_blocks[2].transactions.as_ref().unwrap().first.txid();
+
+        let intra_parent = spend_tx(
+            vec![(cb1_txid, 0)],
+            vec![op_true(4_000_000_000), op_return(), op_true(900_000_000)],
+        );
+        let intra_parent_txid = intra_parent.txid();
+        let intra_child = spend_tx(
+            vec![(intra_parent_txid, 0)],
+            vec![op_return(), op_true(3_900_000_000)],
+        );
+        let block_102 = make_block(
+            102,
+            prev,
+            102,
+            vec![op_true(5_000_000_000)],
+            vec![intra_parent, intra_child],
+        );
+        let block_103 = make_block(
+            103,
+            block_102.header,
+            103,
+            vec![op_true(5_000_000_000)],
+            vec![spend_tx(vec![(cb3_txid, 0)], vec![op_true(4_900_000_000)])],
+        );
+        let main_blocks: Vec<_> = base_blocks
+            .iter()
+            .cloned()
+            .chain([block_102.clone(), block_103.clone()])
+            .collect();
+        let main_headers: Vec<_> = main_blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(block_103.header.time) + 1_000;
+
+        let fork_102 = make_block(
+            102,
+            base_blocks[100].header,
+            202,
+            vec![op_true(5_000_000_000)],
+            vec![spend_tx(
+                vec![(cb1_txid, 0)],
+                vec![op_return(), op_true(4_800_000_000)],
+            )],
+        );
+        let fork_103 = make_block(
+            103,
+            fork_102.header,
+            203,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let fork_104 = make_block(
+            104,
+            fork_103.header,
+            204,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let fork_tail = [fork_102, fork_103, fork_104];
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-swiftsync-hints-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(storage), clock).unwrap();
+        let node = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        node.extend_at(&main_headers, clock);
+        node.connect_range(1, &main_blocks[..100]);
+        node.flush();
+        node.connect_range(101, &main_blocks[100..]);
+
+        let server = start_server(&node, temp_cookie("swiftsync-hints"))
+            .unwrap()
+            .with_snapshot_dir(dir.clone());
+        let auth = basic_auth(&server);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let main_tip_hash = crate::chain::hash_display(block_103.header.hash()).to_string();
+        let fork_tip_hash = crate::chain::hash_display(fork_tail[2].header.hash()).to_string();
+
+        runtime.block_on(async {
+            let call = async |body: &str| {
+                let request = crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: body.as_bytes(),
+                };
+                match server.answer(request).await {
+                    crate::http::Answer::Reply(reply) => reply,
+                    crate::http::Answer::Wait(wait) => {
+                        let response = wait.reply.await;
+                        drop(wait.permit);
+                        response
+                    }
+                }
+            };
+
+            let hints_a = dir.join("hints-a.bin");
+            let hints_b = dir.join("hints-b.bin");
+            let reply_a = ok_json(
+                call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"dumpswiftsynchints","params":["{}"]}}"#,
+                    hints_a.to_str().unwrap()
+                ))
+                .await,
+            );
+            let reply_b = ok_json(
+                call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"dumpswiftsynchints","params":["{}"]}}"#,
+                    hints_b.to_str().unwrap()
+                ))
+                .await,
+            );
+            let res_a = field(&reply_a, "result");
+            let res_b = field(&reply_b, "result");
+            let bytes_a = std::fs::read(&hints_a).unwrap();
+            let bytes_b = std::fs::read(&hints_b).unwrap();
+            assert_eq!(bytes_a, bytes_b);
+
+            let expected_sha = super::super::hex_lower(
+                &bitcoin_hashes::sha256::Hash::hash(&bytes_a).to_byte_array(),
+            );
+            assert_eq!(field(res_a, "height").as_i64(), Some(103));
+            assert_eq!(
+                field(res_a, "blockhash").as_str(),
+                Some(main_tip_hash.as_str())
+            );
+            assert_eq!(field(res_a, "unspent_outputs").as_i64(), Some(104));
+            assert_eq!(
+                field(res_a, "bytes_written").as_i64(),
+                Some(bytes_a.len() as i64)
+            );
+            assert_eq!(field(res_a, "sha256").as_str(), Some(expected_sha.as_str()));
+            assert_eq!(field(res_b, "sha256").as_str(), Some(expected_sha.as_str()));
+
+            let decoded = crate::swiftsync::Hintsfile::decode(&bytes_a).unwrap();
+            assert_eq!(decoded.stop_height(), 103);
+            let nz = |h: u32| std::num::NonZeroU32::new(h).unwrap();
+            let offsets =
+                |h: u32| -> Vec<u64> { decoded.block_hints(nz(h)).unwrap().iter().collect() };
+            assert_eq!(offsets(1), Vec::<u64>::new());
+            assert_eq!(offsets(2), vec![1]);
+            assert_eq!(offsets(3), Vec::<u64>::new());
+            for h in 4..=101u32 {
+                assert_eq!(offsets(h), vec![0]);
+            }
+            assert_eq!(offsets(102), vec![0, 3, 5]);
+            assert_eq!(offsets(103), vec![0, 1]);
+
+            let overwrite = ok_json(
+                call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":3,"method":"dumpswiftsynchints","params":["{}"]}}"#,
+                    hints_a.to_str().unwrap()
+                ))
+                .await,
+            );
+            assert_eq!(field(field(&overwrite, "error"), "code").as_i64(), Some(-8));
+
+            let batch = ok_json(
+                call(&format!(
+                    r#"[{{"jsonrpc":"2.0","id":4,"method":"dumpswiftsynchints","params":["{}"]}}]"#,
+                    dir.join("batch.bin").to_str().unwrap()
+                ))
+                .await,
+            );
+            let crate::json::Value::Array(batch_items) = &batch else {
+                panic!("batch response must be an array");
+            };
+            assert_eq!(
+                field(field(&batch_items[0], "error"), "code").as_i64(),
+                Some(-32600)
+            );
+        });
+
+        for (index, block) in fork_tail.iter().enumerate() {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let submitted = node.block_on(node.handle.submit_block(raw, clock)).unwrap();
+            if index + 1 < fork_tail.len() {
+                assert!(matches!(
+                    submitted,
+                    Err(crate::submission::SubmitError::Reject(
+                        crate::submission::Reject::Inconclusive
+                    ))
+                ));
+            } else {
+                submitted.unwrap();
+            }
+        }
+
+        let reorg_hints = dir.join("reorg.bin");
+        let reorg_body = format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"dumpswiftsynchints","params":["{}"]}}"#,
+            reorg_hints.to_str().unwrap()
+        );
+        runtime.block_on(async {
+            let request = crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: reorg_body.as_bytes(),
+            };
+            let reply = match server.answer(request).await {
+                crate::http::Answer::Reply(reply) => reply,
+                crate::http::Answer::Wait(wait) => {
+                    let response = wait.reply.await;
+                    drop(wait.permit);
+                    response
+                }
+            };
+            let reply = ok_json(reply);
+            let res = field(&reply, "result");
+            assert_eq!(field(res, "height").as_i64(), Some(104));
+            assert_eq!(
+                field(res, "blockhash").as_str(),
+                Some(fork_tip_hash.as_str())
+            );
+            server.stop();
+            server.finish_waits().await;
+        });
+
+        let fresh_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let fresh_chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(fresh_storage), clock)
+                .unwrap();
+        let fresh_node = crate::chain_owner::test_support::TestChain::from_chain(fresh_chain);
+        let fresh_blocks: Vec<_> = base_blocks
+            .iter()
+            .cloned()
+            .chain(fork_tail.clone())
+            .collect();
+        let fresh_headers: Vec<_> = fresh_blocks.iter().map(|block| block.header).collect();
+        fresh_node.extend_at(&fresh_headers, clock);
+        fresh_node.connect_range(1, &fresh_blocks);
+        let fresh_hints = dir.join("fresh.bin");
+        let fresh_info = fresh_node
+            .block_on(fresh_node.handle.dump_swiftsync_hints(fresh_hints.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&reorg_hints).unwrap(),
+            std::fs::read(&fresh_hints).unwrap()
+        );
+        assert_eq!(fresh_info.height, 104);
+
+        let extra_block = make_block(
+            105,
+            fork_tail[2].header,
+            205,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let concurrent_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut concurrent_chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(concurrent_storage), clock)
+                .unwrap();
+        let all_concurrent_headers: Vec<_> = fresh_headers
+            .iter()
+            .copied()
+            .chain(std::iter::once(extra_block.header))
+            .collect();
+        concurrent_chain
+            .extend(
+                crate::fixtures::headers_batch(&all_concurrent_headers),
+                clock,
+            )
+            .unwrap();
+        let decode_block = |chain: &crate::chain::Chain,
+                            height: usize,
+                            block: &crate::block::Block|
+         -> crate::block::CheckedBlock {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let pos = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap()
+        };
+        let checked_fresh: Vec<_> = fresh_blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| decode_block(&concurrent_chain, index + 1, block))
+            .collect();
+        let checked_rest: Vec<_> = checked_fresh[1..].iter().collect();
+        concurrent_chain
+            .connect_blocks(&checked_fresh[0], &checked_rest)
+            .unwrap();
+        concurrent_chain.flush().unwrap();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held_scan = concurrent_chain
+            .with_inner(|inner| inner.hints_scan(&stop_flag))
+            .unwrap();
+        let checked_extra = decode_block(&concurrent_chain, 105, &extra_block);
+        concurrent_chain
+            .connect_blocks(&checked_extra, &[])
+            .unwrap();
+        assert_eq!(concurrent_chain.connected_height(), 105);
+        let concurrent_hints = dir.join("concurrent.bin");
+        let concurrent_info = held_scan
+            .dump_to_file(&concurrent_hints, &stop_flag)
+            .unwrap();
+        assert_eq!(concurrent_info.height, 104);
+        assert_eq!(
+            std::fs::read(&concurrent_hints).unwrap(),
+            std::fs::read(&fresh_hints).unwrap()
+        );
+
+        let mut snap_blocks = Vec::with_capacity(10);
+        let mut snap_prev = genesis;
+        for height in 1usize..=10 {
+            let block = make_block(
+                height,
+                snap_prev,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 50_0000_0000,
+                    script_pubkey: vec![0x51; 32],
+                }],
+                Vec::new(),
+            );
+            snap_prev = block.header;
+            snap_blocks.push(block);
+        }
+        let snap_headers: Vec<_> = snap_blocks.iter().map(|block| block.header).collect();
+        let snap_clock = u64::from(snap_blocks.last().unwrap().header.time) + 1_000;
+        let snap_source = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                )),
+                snap_clock,
+            )
+            .unwrap(),
+        );
+        snap_source.extend_at(&snap_headers, snap_clock);
+        snap_source.connect_range(1, &snap_blocks);
+        snap_source.flush();
+        let snap_file = dir.join("utxo-snap.dat");
+        snap_source
+            .block_on(snap_source.handle.dump_tx_out_set(snap_file.clone()))
+            .unwrap()
+            .unwrap();
+
+        let snap_target = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                )),
+                snap_clock,
+            )
+            .unwrap(),
+        );
+        snap_target.extend_at(&snap_headers, snap_clock);
+        snap_target
+            .block_on(snap_target.handle.load_tx_out_set(snap_file))
+            .unwrap()
+            .unwrap();
+
+        let snap_server = start_server(&snap_target, temp_cookie("swiftsync-snap"))
+            .unwrap()
+            .with_snapshot_dir(dir.clone());
+        let snap_auth = basic_auth(&snap_server);
+        let snap_hints = dir.join("snap.hints");
+        runtime.block_on(async {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"dumpswiftsynchints","params":["{}"]}}"#,
+                snap_hints.to_str().unwrap()
+            );
+            let request = crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&snap_auth),
+                body: body.as_bytes(),
+            };
+            let reply = match snap_server.answer(request).await {
+                crate::http::Answer::Reply(reply) => reply,
+                crate::http::Answer::Wait(wait) => {
+                    let response = wait.reply.await;
+                    drop(wait.permit);
+                    response
+                }
+            };
+            let reply = ok_json(reply);
+            let error = field(&reply, "error");
+            assert_eq!(field(error, "code").as_i64(), Some(-1));
+            assert!(
+                field(error, "message")
+                    .as_str()
+                    .unwrap()
+                    .contains("background validation is incomplete"),
+                "{reply:?}"
+            );
+            assert!(!snap_hints.exists());
+            snap_server.stop();
+            snap_server.finish_waits().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

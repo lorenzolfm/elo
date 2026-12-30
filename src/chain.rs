@@ -345,10 +345,59 @@ impl ActiveIndexHeights {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HintsScanVersion {
+    pub(crate) forest: Option<crate::utxo_forest::ForestVersion>,
+    pub(crate) reorg_epoch: Option<u64>,
+}
+
+impl HintsScanVersion {
+    pub(crate) fn is_stale(&self, current: &HintsScanVersion) -> bool {
+        let forest_changed = self.forest.is_some() && self.forest != current.forest;
+        let reorg_changed = self.reorg_epoch.is_some() && self.reorg_epoch != current.reorg_epoch;
+        forest_changed || reorg_changed
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct HintsScan {
+    utxo: crate::utxo::UtxoScan,
+    block_ranges: crate::utxo::BlockOutRangeSource,
+}
+
+impl HintsScan {
+    pub(crate) fn version(&self) -> HintsScanVersion {
+        HintsScanVersion {
+            forest: self.utxo.version(),
+            reorg_epoch: self.block_ranges.reorg_epoch(),
+        }
+    }
+
+    pub(crate) fn dump_to_file(
+        self,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::utxo::DumpSwiftSyncHintsInfo, crate::utxo::DumpHintsError> {
+        self.utxo
+            .dump_swiftsync_hints(self.block_ranges, dest_path, stop)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HintsScanError {
+    ReadUtxo(ReadUtxoError),
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
+    Hintsfile(crate::swiftsync::HintsfileError),
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
     Hintsfile(crate::swiftsync::HintsfileError),
     Storage(crate::storage::StorageError),
     CorruptBlockMeta,
@@ -364,6 +413,14 @@ impl std::fmt::Display for ProduceHintsError {
             } => write!(
                 f,
                 "cannot produce hints for height {requested} while connected height is {connected}"
+            ),
+            ProduceHintsError::SnapshotValidationIncomplete => write!(
+                f,
+                "cannot produce hints while assumeutxo background validation is incomplete"
+            ),
+            ProduceHintsError::SnapshotBackedUnsupported => write!(
+                f,
+                "cannot produce hints on a snapshot-backed chain without per-block output ranges"
             ),
             ProduceHintsError::Hintsfile(error) => write!(f, "hintsfile: {error}"),
             ProduceHintsError::Storage(error) => write!(f, "storage: {error}"),
@@ -5657,6 +5714,66 @@ impl ChainInner {
         )?)
     }
 
+    pub(crate) fn hints_scan(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<HintsScan, HintsScanError> {
+        let store_ref = match &self.store {
+            StoreState::CommitInFlight => {
+                return Err(HintsScanError::ReadUtxo(ReadUtxoError::CommitInFlight));
+            }
+            StoreState::Memory => None,
+            StoreState::Persistent(store) => Some(store),
+        };
+        match &self.mode {
+            ChainStateMode::Standard => {}
+            ChainStateMode::SnapshotBacked {
+                background: Some(_),
+                ..
+            } => return Err(HintsScanError::SnapshotValidationIncomplete),
+            ChainStateMode::SnapshotBacked {
+                background: None, ..
+            } => return Err(HintsScanError::SnapshotBackedUnsupported),
+        }
+        let connected = self.connected_height();
+        crate::swiftsync::check_hintsfile_height(connected).map_err(HintsScanError::Hintsfile)?;
+        let block_ranges = match store_ref {
+            None => {
+                let ranges = self
+                    .utxo
+                    .nursery_out_ranges()
+                    .expect("in-memory chain uses NurseryOnly backend");
+                assert_eq!(ranges.len(), connected);
+                crate::utxo::BlockOutRangeSource::InMemory(ranges)
+            }
+            Some(store) => {
+                let store = lock_header_store(store);
+                if store.needs_recovery() {
+                    return Err(HintsScanError::ReadUtxo(ReadUtxoError::Storage(
+                        crate::storage::StorageError::needs_recovery(),
+                    )));
+                }
+                assert_eq!(store.staged_blocks_height(), connected);
+                assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
+                crate::utxo::BlockOutRangeSource::Persistent(store.block_out_range_scan(connected))
+            }
+        };
+        let utxo = self.utxo_scan(stop).map_err(HintsScanError::ReadUtxo)?;
+        assert_eq!(block_ranges.stop_height(), connected);
+        Ok(HintsScan { utxo, block_ranges })
+    }
+
+    pub(crate) fn hints_scan_version(&self) -> HintsScanVersion {
+        let reorg_epoch = match &self.store {
+            StoreState::Persistent(store) => Some(lock_header_store(store).reorg_epoch()),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        };
+        HintsScanVersion {
+            forest: self.forest_version(),
+            reorg_epoch,
+        }
+    }
+
     pub(crate) fn chain_states(&self, clock: u64) -> ChainStatesInfo {
         let headers = self.below_tip.len();
         let network = self.network();
@@ -6222,6 +6339,16 @@ impl ChainInner {
         &self,
         height: usize,
     ) -> Result<crate::swiftsync::Hintsfile, ProduceHintsError> {
+        match &self.mode {
+            ChainStateMode::Standard => {}
+            ChainStateMode::SnapshotBacked {
+                background: Some(_),
+                ..
+            } => return Err(ProduceHintsError::SnapshotValidationIncomplete),
+            ChainStateMode::SnapshotBacked {
+                background: None, ..
+            } => return Err(ProduceHintsError::SnapshotBackedUnsupported),
+        }
         let connected = self.connected_height();
         if height != connected {
             return Err(ProduceHintsError::HeightMismatch {
@@ -18325,6 +18452,92 @@ mod tests {
         assert!(matches!(
             inner.utxo_scan(&stop),
             Err(super::ReadUtxoError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn hints_scan_handles_nursery_only_staleness_interruption_and_store_needs_recovery() {
+        let blocks = scanned_blocks();
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared.clone()),
+            clock,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        connect_scanned(&mut chain, &blocks, 1..=2);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nursery_scan = chain.inner.borrow().hints_scan(&stop).unwrap();
+        let nursery_version = nursery_scan.version();
+        let current_version = chain.inner.borrow().hints_scan_version();
+        assert!(nursery_version.forest.is_none());
+        assert!(current_version.forest.is_some());
+        assert!(!nursery_version.is_stale(&current_version));
+
+        chain.flush().unwrap();
+        let flushed_scan = chain.inner.borrow().hints_scan(&stop).unwrap();
+        let flushed_version = flushed_scan.version();
+        let after_flush_version = chain.inner.borrow().hints_scan_version();
+        assert!(flushed_version.forest.is_some());
+        assert!(!flushed_version.is_stale(&after_flush_version));
+
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let dir = std::env::temp_dir().join(format!(
+            "elo-hints-scan-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stopped_path = dir.join("stopped.hints");
+        let stopped_scan = chain.inner.borrow().hints_scan(&stopped).unwrap();
+        assert!(matches!(
+            stopped_scan.dump_to_file(&stopped_path, &stopped),
+            Err(crate::utxo::DumpHintsError::Interrupted)
+        ));
+        assert!(!stopped_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        connect_scanned(&mut chain, &blocks, 3..=4);
+        chain.flush().unwrap();
+        let newer_version = chain.inner.borrow().hints_scan_version();
+        assert!(flushed_version.is_stale(&newer_version));
+
+        let store = chain.shared_store().unwrap();
+        {
+            let mut guard = super::lock_header_store(&store);
+            let filter = crate::blockfilter::BasicFilter::from_elements(
+                network.genesis().hash(),
+                std::iter::empty::<&[u8]>(),
+            );
+            let (pending, _) = crate::storage::PendingFilter::new(
+                filter,
+                bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+            );
+            guard.append_filters(&[pending.record()]).unwrap();
+            let snapshot = guard.begin_flush_filters().unwrap().unwrap();
+            let prepared = crate::storage::HeaderStore::prepare_filter_flush(snapshot).unwrap();
+            shared.disk().set_fail_once_at(0, std::io::ErrorKind::Other);
+            assert!(guard.commit_prepared_filters(prepared).is_err());
+            assert!(guard.needs_recovery());
+        }
+        assert!(!chain.inner.borrow().utxo.forest().unwrap().needs_recovery());
+        assert!(matches!(
+            chain.inner.borrow().hints_scan(&stop),
+            Err(super::HintsScanError::ReadUtxo(super::ReadUtxoError::Storage(error)))
+                if error == crate::storage::StorageError::needs_recovery()
         ));
     }
 

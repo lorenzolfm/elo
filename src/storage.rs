@@ -10571,6 +10571,96 @@ impl StoredBlockReadPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum BlockOutRangeVisitError<E> {
+    Read(ReadBlockError),
+    Visit(E),
+}
+
+#[derive(Debug)]
+struct FullSectorRangeScan {
+    network: crate::chainparams::Network,
+    blocks_count: std::num::NonZeroUsize,
+    last_sector_digest: [u8; DIGEST_SIZE],
+    reader: BlockSectorReader,
+}
+
+#[derive(Debug)]
+pub(crate) struct BlockOutRangeScan {
+    full_sectors: Option<FullSectorRangeScan>,
+    in_memory_ranges: Vec<crate::swiftsync::BlockOutRange>,
+    reorg_epoch: u64,
+}
+
+impl BlockOutRangeScan {
+    pub(crate) fn reorg_epoch(&self) -> u64 {
+        self.reorg_epoch
+    }
+
+    pub(crate) fn stop_height(&self) -> usize {
+        self.full_sectors
+            .as_ref()
+            .map_or(0, |full| full.blocks_count.get())
+            + self.in_memory_ranges.len()
+    }
+
+    pub(crate) fn try_for_each_range<E>(
+        &self,
+        mut visit: impl FnMut(crate::swiftsync::BlockOutRange) -> Result<(), E>,
+    ) -> Result<(), BlockOutRangeVisitError<E>> {
+        let mut emitted = 0usize;
+        if let Some(full) = &self.full_sectors {
+            let from_full_sectors = full.blocks_count.get();
+            let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
+            let mut prev_digest = [0u8; DIGEST_SIZE];
+            let mut sector = Sector::ZERO;
+            let mut sector_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
+            for sector_index in 0..sectors_needed {
+                let sector_u64 = u64::try_from(sector_index).expect("sector index fits in u64");
+                match full.reader.read_meta_sector(sector_u64, &mut sector) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                    }
+                    Err(error) => {
+                        return Err(BlockOutRangeVisitError::Read(ReadBlockError::Io(error)));
+                    }
+                }
+                sector_metas.clear();
+                let Some(digest) = decode_chained_rows_versioned(
+                    FormatVersion::V6,
+                    full.network,
+                    sector_u64,
+                    prev_digest,
+                    &sector,
+                    &mut sector_metas,
+                ) else {
+                    return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                };
+                if sector_index + 1 == sectors_needed && digest != full.last_sector_digest {
+                    return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
+                }
+                prev_digest = digest;
+                let remaining = from_full_sectors - emitted;
+                let take = remaining.min(sector_metas.len());
+                for meta in &sector_metas[..take] {
+                    visit(meta.out_range()).map_err(BlockOutRangeVisitError::Visit)?;
+                    emitted += 1;
+                }
+            }
+            assert_eq!(prev_digest, full.last_sector_digest);
+            assert_eq!(emitted, from_full_sectors);
+        }
+        for &range in &self.in_memory_ranges {
+            visit(range).map_err(BlockOutRangeVisitError::Visit)?;
+            emitted += 1;
+        }
+        assert_eq!(emitted, self.stop_height());
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FilterReadEpoch {
     pub(crate) reorg_epoch: u64,
@@ -13588,39 +13678,63 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    pub(crate) fn block_out_range_scan(&self, stop_height: usize) -> BlockOutRangeScan {
+        assert!(stop_height <= self.staged_blocks_height());
+        let committed_wanted = stop_height.min(self.blocks_height());
+        let full_sectors_total = usize::try_from(self.blocks.meta_full_sectors)
+            .expect("meta full sectors fits in usize");
+        let full_count = full_sectors_total
+            .checked_mul(BLOCK_METAS_PER_SECTOR)
+            .expect("full meta count fits in usize");
+        let from_full_sectors = committed_wanted.min(full_count);
+        let full_sectors = std::num::NonZeroUsize::new(from_full_sectors).map(|blocks_count| {
+            let sectors_needed = blocks_count.get().div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
+            assert!(sectors_needed <= self.block_meta_sector_digests.len());
+            FullSectorRangeScan {
+                network: self.network,
+                blocks_count,
+                last_sector_digest: self.block_meta_sector_digests[sectors_needed - 1],
+                reader: self.storage.block_sector_reader(),
+            }
+        });
+        let from_tail = committed_wanted - from_full_sectors;
+        let from_staged = stop_height - committed_wanted;
+        let mut in_memory_ranges = Vec::with_capacity(from_tail + from_staged);
+        in_memory_ranges.extend(
+            self.block_meta_tail[..from_tail]
+                .iter()
+                .map(BlockMeta::out_range),
+        );
+        in_memory_ranges.extend(
+            self.staged.metas[..from_staged]
+                .iter()
+                .map(BlockMeta::out_range),
+        );
+        let scan = BlockOutRangeScan {
+            full_sectors,
+            in_memory_ranges,
+            reorg_epoch: self.reorg_epoch,
+        };
+        assert_eq!(scan.stop_height(), stop_height);
+        scan
+    }
+
     #[cfg(test)]
     pub(crate) fn block_out_ranges(
         &self,
         stop_height: usize,
     ) -> Result<Vec<crate::swiftsync::BlockOutRange>, ReadBlockError> {
-        assert!(stop_height <= self.staged_blocks_height());
+        let scan = self.block_out_range_scan(stop_height);
         let mut ranges = Vec::with_capacity(stop_height);
-        let committed_wanted = stop_height.min(self.blocks_height());
-        let full_sectors = usize::try_from(self.blocks.meta_full_sectors)
-            .expect("meta full sectors fits in usize");
-        let full_count = full_sectors
-            .checked_mul(BLOCK_METAS_PER_SECTOR)
-            .expect("full meta count fits in usize");
-        let from_full_sectors = committed_wanted.min(full_count);
-        let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
-        for sector_index in 0..sectors_needed {
-            let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
-            let remaining = from_full_sectors - ranges.len();
-            let take = remaining.min(metas.len());
-            for meta in &metas[..take] {
-                ranges.push(meta.out_range());
-            }
-        }
-        assert_eq!(ranges.len(), from_full_sectors);
-        let from_tail = committed_wanted - from_full_sectors;
-        for meta in &self.block_meta_tail[..from_tail] {
-            ranges.push(meta.out_range());
-        }
-        assert_eq!(ranges.len(), committed_wanted);
-        let from_staged = stop_height - committed_wanted;
-        for meta in &self.staged.metas[..from_staged] {
-            ranges.push(meta.out_range());
-        }
+        scan.try_for_each_range(|range| -> Result<(), std::convert::Infallible> {
+            ranges.push(range);
+            Ok(())
+        })
+        .map_err(|error| match error {
+            BlockOutRangeVisitError::Read(read_error) => read_error,
+            BlockOutRangeVisitError::Visit(never) => match never {},
+        })?;
         assert_eq!(ranges.len(), stop_height);
         assert!(ranges.last().map_or(0, |range| range.end_out_num()) <= self.staged_next_out_num());
         Ok(ranges)
@@ -25575,6 +25689,63 @@ mod tests {
             store.block_out_ranges(total),
             Err(super::ReadBlockError::Corrupt)
         );
+    }
+
+    #[test]
+    fn block_out_range_scan_detects_last_sector_digest_mismatch_and_tracks_reorg_epoch() {
+        let network = crate::chainparams::Network::Regtest;
+        let committed = 2 * super::BLOCK_METAS_PER_SECTOR + 2;
+        let headers = regtest_chain_headers(committed);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let raw_block = vec![0xaa_u8; 128];
+        let raw_undo = vec![0xbb_u8; 64];
+        let records: Vec<super::BlockRecord<'_>> = (0..committed)
+            .map(|index| super::BlockRecord {
+                raw_block: &raw_block,
+                raw_undo: &raw_undo,
+                tx_count: 1,
+                out_count: (index % 3 + 1) as u32,
+            })
+            .collect();
+        store.stage_blocks(&records).unwrap();
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+
+        let epoch_before = store.reorg_epoch();
+        let mut scan = store.block_out_range_scan(committed);
+        assert_eq!(scan.reorg_epoch(), epoch_before);
+        let mut count = 0usize;
+        scan.try_for_each_range(|_| -> Result<(), std::convert::Infallible> {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, committed);
+
+        scan.full_sectors.as_mut().unwrap().last_sector_digest = [0xff; super::DIGEST_SIZE];
+        let mismatch =
+            scan.try_for_each_range(|_| -> Result<(), std::convert::Infallible> { Ok(()) });
+        assert!(matches!(
+            mismatch,
+            Err(super::BlockOutRangeVisitError::Read(
+                super::ReadBlockError::Corrupt
+            ))
+        ));
     }
 
     #[test]
