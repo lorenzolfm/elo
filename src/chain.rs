@@ -392,6 +392,40 @@ pub(crate) enum HintsScanError {
     Hintsfile(crate::swiftsync::HintsfileError),
 }
 
+pub use crate::swiftsync_ingest::{
+    SwiftSyncIngestConfig, SwiftSyncIngestError, SwiftSyncIngestInfo, SwiftSyncRecoveryMode,
+};
+
+pub fn swiftsync_from_local_files(
+    network: crate::chainparams::Network,
+    dir: &std::path::Path,
+    clock: u64,
+    blocks_path: &std::path::Path,
+    spent_path: &std::path::Path,
+    hints_path: &std::path::Path,
+    config: SwiftSyncIngestConfig,
+) -> Result<SwiftSyncIngestInfo, SwiftSyncIngestError> {
+    if !config.is_valid() {
+        return Err(crate::swiftsync_ingest::SwiftSyncIngestErrorKind::InvalidConfig.into());
+    }
+    let storage = crate::storage::PosixStorage::open(dir)?;
+    let mut ignore = |_| Ok::<(), std::convert::Infallible>(());
+    let mut inner = match ChainInner::open_with_storage_work_min_and_nursery(
+        network,
+        Box::new(storage),
+        clock,
+        crate::pow::chain_work_min(network),
+        DEFAULT_NURSERY_BYTES_BUDGET,
+        crate::script_pool::ScriptPool::single_thread(),
+        &mut ignore,
+    ) {
+        Ok(inner) => inner,
+        Err(OpenProgressError::Open(error)) => return Err(error.into()),
+        Err(OpenProgressError::Progress(infallible)) => match infallible {},
+    };
+    inner.swiftsync_from_local_files(blocks_path, spent_path, hints_path, config)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
@@ -1798,6 +1832,82 @@ impl Chain {
         f(&self.inner.borrow())
     }
 
+    #[cfg(test)]
+    pub(crate) fn forest_level_table_counts(
+        &self,
+    ) -> Option<[usize; crate::utxo_forest::FOREST_LEVELS_COUNT]> {
+        self.inner
+            .borrow()
+            .utxo
+            .forest()
+            .map(crate::utxo_forest::ExternalCoinForest::level_table_counts)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_all_coins(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        >,
+        crate::storage::StorageError,
+    > {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scan = self.inner.borrow().utxo_scan(&stop).expect("utxo scan");
+        scan.collect_coins()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_swiftsync_local_files(
+        &self,
+        blocks_path: &std::path::Path,
+        spent_path: &std::path::Path,
+        hints_path: &std::path::Path,
+    ) {
+        let inner = self.inner.borrow();
+        let height = inner.connected_height();
+        let height_u32 = u32::try_from(height).expect("test height fits in u32");
+        let hints = inner.produce_hintsfile(height).unwrap();
+        let mut hints_bytes = Vec::new();
+        hints.encode(&mut hints_bytes);
+        std::fs::write(hints_path, &hints_bytes).unwrap();
+
+        let StoreState::Persistent(store_locks) = &inner.store else {
+            panic!("export_swiftsync_local_files requires persistent store");
+        };
+        let store = lock_header_store(store_locks);
+        let blocks_file = std::fs::File::create(blocks_path).unwrap();
+        let spent_file = std::fs::File::create(spent_path).unwrap();
+        let mut blocks_writer =
+            crate::swiftsync_ingest::SwiftSyncBlocksFileWriter::new(blocks_file, height_u32)
+                .unwrap();
+        let mut spent_writer =
+            crate::swiftsync_ingest::SwiftSyncSpentFileWriter::new(spent_file, height_u32).unwrap();
+        for h in 1..=height {
+            let h_nz = std::num::NonZeroUsize::new(h).unwrap();
+            let (_meta, raw_block, raw_undo) = store.read_block_and_undo(h_nz).unwrap();
+            let position = inner.block_position(h_nz).unwrap();
+            let checked = crate::block::CheckedBlock::decode_raw(position, &raw_block).unwrap();
+            let spends = crate::undo::BlockSpends::from_checked(&checked).unwrap();
+            let decoded_undo = crate::undo::decode_undo(&spends, &raw_undo).unwrap();
+            let spent_coins: Vec<crate::swiftsync::SpentCoin> = decoded_undo
+                .spent
+                .iter()
+                .map(|(_, coin)| {
+                    crate::swiftsync::SpentCoin::from_forest_coin(coin)
+                        .expect("stored undo coin converts to SpentCoin")
+                })
+                .collect();
+            blocks_writer.write_block(&raw_block).unwrap();
+            spent_writer
+                .write_block_spent(position.hash(), &spent_coins)
+                .unwrap();
+        }
+        blocks_writer.finish().unwrap();
+        spent_writer.finish().unwrap();
+    }
+
     pub(crate) fn into_inner(self) -> ChainInner {
         std::rc::Rc::try_unwrap(self.inner)
             .expect("test Chain has unique ownership")
@@ -2367,6 +2477,21 @@ impl Chain {
                 connected_height: inner.connected_height(),
             },
         }
+    }
+
+    pub fn swiftsync_from_local_files(
+        &mut self,
+        blocks_path: &std::path::Path,
+        spent_path: &std::path::Path,
+        hints_path: &std::path::Path,
+        config: SwiftSyncIngestConfig,
+    ) -> Result<SwiftSyncIngestInfo, SwiftSyncIngestError> {
+        self.inner.borrow_mut().swiftsync_from_local_files(
+            blocks_path,
+            spent_path,
+            hints_path,
+            config,
+        )
     }
 
     pub fn tip(&self) -> Tip {
@@ -6183,6 +6308,219 @@ impl ChainInner {
             tip_hash: base_hash,
             base_height: snapshot_height,
             path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn swiftsync_from_local_files(
+        &mut self,
+        blocks_path: &std::path::Path,
+        spent_path: &std::path::Path,
+        hints_path: &std::path::Path,
+        config: crate::swiftsync_ingest::SwiftSyncIngestConfig,
+    ) -> Result<
+        crate::swiftsync_ingest::SwiftSyncIngestInfo,
+        crate::swiftsync_ingest::SwiftSyncIngestError,
+    > {
+        if !config.is_valid() {
+            return Err(crate::swiftsync_ingest::SwiftSyncIngestErrorKind::InvalidConfig.into());
+        }
+        let source = crate::swiftsync_ingest::LocalSwiftSyncFiles::open_paths(
+            blocks_path,
+            spent_path,
+            hints_path,
+        )?;
+        self.swiftsync_ingest(source, config)
+    }
+
+    pub(crate) fn swiftsync_ingest(
+        &mut self,
+        mut source: impl crate::swiftsync_ingest::SwiftSyncInputSource,
+        config: crate::swiftsync_ingest::SwiftSyncIngestConfig,
+    ) -> Result<
+        crate::swiftsync_ingest::SwiftSyncIngestInfo,
+        crate::swiftsync_ingest::SwiftSyncIngestError,
+    > {
+        use crate::swiftsync_ingest::{
+            SwiftSyncIngestErrorKind, SwiftSyncIngestInfo, SwiftSyncRunSession,
+        };
+
+        if !config.is_valid() {
+            return Err(SwiftSyncIngestErrorKind::InvalidConfig.into());
+        }
+        if self.is_commit_in_flight() || !matches!(self.utxo_io, UtxoIo::Idle) {
+            return Err(SwiftSyncIngestErrorKind::CommitInFlight.into());
+        }
+        if self.mode.is_snapshot_backed() {
+            return Err(SwiftSyncIngestErrorKind::SnapshotAlreadyActive.into());
+        }
+        self.ensure_healthy()?;
+        let StoreState::Persistent(store_locks) = &self.store else {
+            return Err(SwiftSyncIngestErrorKind::RequiresPersistentStore.into());
+        };
+        if self.work < self.work_min {
+            return Err(SwiftSyncIngestErrorKind::InsufficientHeaderWork.into());
+        }
+        let target_height = usize::try_from(source.stop_height()).expect("u32 fits in usize");
+        if target_height == 0 {
+            return Err(SwiftSyncIngestErrorKind::ZeroTargetHeight.into());
+        }
+        let header_height = self.below_tip.len();
+        if target_height > header_height {
+            return Err(SwiftSyncIngestErrorKind::MissingHeaders {
+                target_height,
+                header_height,
+            }
+            .into());
+        }
+
+        let forest_config = self
+            .utxo
+            .forest()
+            .map(crate::utxo_forest::ExternalCoinForest::config)
+            .unwrap_or_else(|| {
+                crate::utxo_forest::ForestConfig::for_chain(DEFAULT_NURSERY_BYTES_BUDGET)
+            });
+        #[cfg(any(test, fuzzing))]
+        let track_spent_bitset = self.utxo.spent_bitset().is_some();
+
+        let mut connected_work = self.connected_work;
+        for height in 1..=target_height {
+            connected_work =
+                connected_work.saturating_add(self.stored_work(self.header_at(height)));
+        }
+
+        let outcome = {
+            let mut store = lock_header_store(store_locks);
+            if self.utxo.height() != 0
+                || store.blocks_height() != 0
+                || store.staged_blocks_height() != 0
+                || self.utxo.coins_count() != 0
+                || self.utxo.next_out_num() != 0
+                || !self.utxo.nursery().is_empty()
+                || store.utxo_checkpoint().coins_count != 0
+                || store.utxo_checkpoint().grid.is_some()
+            {
+                return Err(SwiftSyncIngestErrorKind::ChainNotEmpty {
+                    height: self
+                        .utxo
+                        .height()
+                        .max(store.blocks_height())
+                        .max(store.staged_blocks_height()),
+                }
+                .into());
+            }
+
+            store.remove_swiftsync_runs()?;
+            let mut session = SwiftSyncRunSession::start(target_height, config)?;
+
+            for height in 1..=target_height {
+                let height_nz = std::num::NonZeroUsize::new(height).expect("height >= 1");
+                let height_u32 =
+                    std::num::NonZeroU32::try_from(height_nz).expect("height fits in NonZeroU32");
+                let expected_hash = self.header_at(height).hash();
+                let (raw_block, spent_coins, hints) =
+                    match source.next_block(height_u32, expected_hash) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            store.cleanup_aborted_swiftsync();
+                            return Err(error.into());
+                        }
+                    };
+                let position = self
+                    .block_position(height_nz)
+                    .expect("validated height is in header chain");
+                let Some(checked_block) =
+                    crate::block::CheckedBlock::decode_raw(position, &raw_block)
+                else {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(SwiftSyncIngestErrorKind::InvalidBlock { height }.into());
+                };
+                if let Err(error) = session.absorb_block(
+                    &mut store,
+                    &checked_block,
+                    raw_block,
+                    spent_coins,
+                    &hints,
+                    |h| median_time_past_at(&self.below_tip, &self.tip, h),
+                    &mut self.script_pool,
+                ) {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(error);
+                }
+            }
+
+            if let Err(error) = source.finish_eof() {
+                store.cleanup_aborted_swiftsync();
+                return Err(error.into());
+            }
+
+            let outcome = match session.finish_and_ingest(
+                &mut store,
+                UTXO_GRID_BLOCKS_MAX,
+                forest_config,
+                #[cfg(any(test, fuzzing))]
+                track_spent_bitset,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(error);
+                }
+            };
+
+            let prepared_blocks = match store.prepare_staged_blocks_for_commit() {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(SwiftSyncIngestErrorKind::Storage(error).into());
+                }
+            };
+
+            let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+                coins_count: outcome.coins_count,
+                grid: Some(outcome.grid_checkpoint.clone()),
+            };
+            store.commit_swiftsync_blocks_and_utxo(prepared_blocks, utxo_checkpoint)?;
+            assert_eq!(store.blocks_height(), target_height);
+            assert_eq!(store.staged_blocks_height(), target_height);
+            assert_eq!(store.next_out_num(), outcome.next_out_num);
+            outcome
+        };
+
+        let tip_hash = self.header_at(target_height).hash();
+        let prior_counters = self.utxo.forest_metrics().counters;
+        let mut new_utxo = crate::utxo::UtxoSet::from_forest(
+            self.network(),
+            target_height,
+            tip_hash,
+            outcome.coins_count,
+            outcome.next_out_num,
+            #[cfg(any(test, fuzzing))]
+            outcome.spent_bitset,
+            outcome.forest,
+        );
+        new_utxo.carry_over_counters(prior_counters);
+        self.utxo = new_utxo;
+        self.connected_work = connected_work;
+        for tx_count in outcome.block_tx_counts {
+            self.push_connected_tx_count(tx_count);
+        }
+        self.blocks_connected = self
+            .blocks_connected
+            .saturating_add(u64::try_from(target_height).expect("target height fits in u64"));
+        assert_eq!(self.connected_tx_counts.len(), target_height + 1);
+        assert_eq!(self.utxo.height(), target_height);
+        assert_eq!(self.utxo.best_block(), tip_hash);
+        assert!(self.utxo.nursery().is_empty());
+        self.publish_snapshot();
+
+        Ok(SwiftSyncIngestInfo {
+            height: target_height,
+            tip_hash,
+            coins_loaded: outcome.coins_count,
+            next_out_num: outcome.next_out_num,
+            runs_written: outcome.runs_written,
+            recovery_mode: outcome.recovery_mode,
         })
     }
 

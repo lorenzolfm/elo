@@ -1307,6 +1307,232 @@ impl<W: std::io::Write> HintsfileFileWriter<W> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum HintsfileIoError {
+    Io(std::io::Error),
+    Hintsfile(HintsfileError),
+}
+
+impl std::fmt::Display for HintsfileIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HintsfileIoError::Io(error) => write!(f, "hintsfile I/O error: {error}"),
+            HintsfileIoError::Hintsfile(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HintsfileIoError {}
+
+impl From<std::io::Error> for HintsfileIoError {
+    fn from(error: std::io::Error) -> HintsfileIoError {
+        HintsfileIoError::Io(error)
+    }
+}
+
+impl From<HintsfileError> for HintsfileIoError {
+    fn from(error: HintsfileError) -> HintsfileIoError {
+        HintsfileIoError::Hintsfile(error)
+    }
+}
+
+fn read_exact_hints<R: std::io::Read>(
+    reader: &mut R,
+    out: &mut [u8],
+) -> Result<(), HintsfileIoError> {
+    match reader.read_exact(out) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(HintsfileError::UnexpectedEnd.into())
+        }
+        Err(error) => Err(HintsfileIoError::Io(error)),
+    }
+}
+
+fn read_compact_u64_hints<R: std::io::Read>(
+    reader: &mut R,
+    height: u32,
+) -> Result<u64, HintsfileIoError> {
+    let mut prefix = [0u8; 1];
+    match reader.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::UnexpectedEnd,
+            }
+            .into());
+        }
+        Err(error) => return Err(HintsfileIoError::Io(error)),
+    }
+    let first = prefix[0];
+    let mut buf = [0u8; 9];
+    buf[0] = first;
+    let total = match first {
+        0..=0xfc => 1,
+        0xfd => 3,
+        0xfe => 5,
+        0xff => 9,
+    };
+    if total > 1 {
+        match reader.read_exact(&mut buf[1..total]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(HintsfileError::BlockRecord {
+                    height,
+                    error: EliasFanoError::UnexpectedEnd,
+                }
+                .into());
+            }
+            Err(error) => return Err(HintsfileIoError::Io(error)),
+        }
+    }
+    let mut slice = &buf[..total];
+    let value = read_compact_u64(&mut slice).map_err(|error| HintsfileError::BlockRecord {
+        height,
+        error: EliasFanoError::from(error),
+    })?;
+    assert!(slice.is_empty());
+    Ok(value)
+}
+
+pub(crate) struct HintsfileFileReader<R: std::io::BufRead> {
+    reader: R,
+    stop_height: u32,
+    blocks_read: u32,
+    failed: bool,
+}
+
+impl<R: std::io::BufRead> HintsfileFileReader<R> {
+    pub(crate) fn open(mut reader: R) -> Result<HintsfileFileReader<R>, HintsfileIoError> {
+        let mut header = [0u8; HINTSFILE_HEADER_SIZE];
+        read_exact_hints(&mut reader, &mut header)?;
+        let mut slice = header.as_slice();
+        let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
+        if magic != HINTSFILE_MAGIC {
+            return Err(HintsfileError::InvalidMagic(magic).into());
+        }
+        let version = u8::decode(&mut slice).expect("fixed header has version");
+        if version != HINTSFILE_VERSION {
+            return Err(HintsfileError::UnsupportedVersion(version).into());
+        }
+        let stop_height = u32::decode(&mut slice).expect("fixed header has stop_height");
+        assert!(slice.is_empty());
+        if stop_height > HINTSFILE_HEIGHT_MAX {
+            return Err(HintsfileError::HeightTooLarge(u64::from(stop_height)).into());
+        }
+        Ok(HintsfileFileReader {
+            reader,
+            stop_height,
+            blocks_read: 0,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn stop_height(&self) -> u32 {
+        self.stop_height
+    }
+
+    pub(crate) fn next_block_hints(&mut self) -> Result<Option<EliasFano>, HintsfileIoError> {
+        assert!(!self.failed);
+        if self.blocks_read == self.stop_height {
+            let remaining = self.reader.fill_buf().map_err(|error| {
+                self.failed = true;
+                HintsfileIoError::Io(error)
+            })?;
+            if !remaining.is_empty() {
+                self.failed = true;
+                return Err(HintsfileError::TrailingData.into());
+            }
+            return Ok(None);
+        }
+        let height = self.blocks_read + 1;
+        let result = self.read_record(height);
+        match result {
+            Ok(record) => {
+                self.blocks_read = height;
+                assert!(self.blocks_read <= self.stop_height);
+                Ok(Some(record))
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn read_record(&mut self, height: u32) -> Result<EliasFano, HintsfileIoError> {
+        let count_u64 = read_compact_u64_hints(&mut self.reader, height)?;
+        if count_u64 == 0 {
+            return Ok(EliasFano::empty());
+        }
+        if count_u64 > u64::try_from(ELIAS_FANO_COUNT_MAX).expect("usize fits in u64") {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::CountTooLarge(count_u64),
+            }
+            .into());
+        }
+        let count = usize::try_from(count_u64).expect("bounded count fits in usize");
+        let count_nz = std::num::NonZeroUsize::new(count).expect("count is nonzero");
+        let max_value = read_compact_u64_hints(&mut self.reader, height)?;
+        let layout = elias_fano_bit_layouts(count, max_value);
+        let low_byte_len = layout.low_bit_count.div_ceil(8);
+        let high_byte_len = layout.high_bit_count.div_ceil(8);
+        let mut low_bits = vec![0u8; low_byte_len];
+        let mut high_bits = vec![0u8; high_byte_len];
+        for buf in [&mut low_bits, &mut high_bits] {
+            if buf.is_empty() {
+                continue;
+            }
+            match self.reader.read_exact(buf) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(HintsfileError::BlockRecord {
+                        height,
+                        error: EliasFanoError::UnexpectedEnd,
+                    }
+                    .into());
+                }
+                Err(error) => return Err(HintsfileIoError::Io(error)),
+            }
+        }
+        if !trailing_padding_is_zero(&low_bits, layout.low_bit_count)
+            || !trailing_padding_is_zero(&high_bits, layout.high_bit_count)
+        {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::NonZeroPadding,
+            }
+            .into());
+        }
+        let ones: usize = high_bits
+            .iter()
+            .map(|byte| usize::try_from(byte.count_ones()).expect("u32 fits in usize"))
+            .sum();
+        if ones != count {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::HighBitsCountMismatch {
+                    expected: count,
+                    actual: ones,
+                },
+            }
+            .into());
+        }
+        validate_elias_fano_values(count, max_value, layout.low_width, &low_bits, &high_bits)
+            .map_err(|error| HintsfileError::BlockRecord { height, error })?;
+        assert!(!high_bits.is_empty());
+        Ok(EliasFano(Some(NonEmptyEliasFano {
+            count: count_nz,
+            max_value,
+            low_width: layout.low_width,
+            low_bits,
+            high_bits,
+        })))
+    }
+}
+
 fn limbs_from_le_bytes(bytes: [u8; 32]) -> [u64; 4] {
     [
         u64::from_le_bytes([
@@ -1418,13 +1644,6 @@ impl std::fmt::Display for SwiftSyncFinishError {
 
 impl std::error::Error for SwiftSyncFinishError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpentCoinError {
     ZeroHeight,
@@ -1467,13 +1686,6 @@ pub(crate) struct SpentCoin {
     is_coinbase: bool,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl SpentCoin {
     pub(crate) fn new(
         output: crate::transaction::SpendableOutput,
@@ -1511,20 +1723,35 @@ impl SpentCoin {
         )
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_forest_coin(
         coin: &crate::utxo_forest::ForestCoin,
     ) -> Result<SpentCoin, SpentCoinError> {
         SpentCoin::new(coin.output().clone(), coin.height(), coin.is_coinbase())
     }
 
+    pub(crate) fn into_forest_coin(
+        self,
+        out_num: crate::utxo_forest::OutNum,
+    ) -> crate::utxo_forest::ForestCoin {
+        crate::utxo_forest::ForestCoin::from_output(
+            self.output,
+            self.height,
+            self.is_coinbase,
+            out_num,
+        )
+    }
+
     pub(crate) fn output(&self) -> &crate::transaction::SpendableOutput {
         &self.output
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn value(&self) -> crate::transaction::Amount {
         self.output.value()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
         self.output.script_pubkey()
     }
@@ -1557,44 +1784,69 @@ impl crate::utxo::CoinView for SpentCoin {
 pub(crate) struct HintedCoin {
     outpoint: crate::transaction::NonNullOutPoint,
     coin: SpentCoin,
+    output_index: u32,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl HintedCoin {
+    #[cfg(test)]
     pub(crate) fn outpoint(&self) -> crate::transaction::NonNullOutPoint {
         self.outpoint
     }
 
+    #[cfg(test)]
     pub(crate) fn coin(&self) -> &SpentCoin {
         &self.coin
     }
 
+    #[cfg(test)]
     pub(crate) fn output(&self) -> &crate::transaction::SpendableOutput {
         self.coin.output()
     }
 
+    #[cfg(test)]
     pub(crate) fn value(&self) -> crate::transaction::Amount {
         self.coin.value()
     }
 
+    #[cfg(test)]
     pub(crate) fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
         self.coin.script_pubkey()
     }
 
+    #[cfg(test)]
     pub(crate) fn height(&self) -> std::num::NonZeroU32 {
         self.coin.height()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_coinbase(&self) -> bool {
         self.coin.is_coinbase()
     }
 
+    #[cfg(test)]
+    pub(crate) fn output_index(&self) -> u32 {
+        self.output_index
+    }
+
+    pub(crate) fn into_forest_entry(
+        self,
+        first_out_num: u64,
+    ) -> Result<
+        (
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        ),
+        crate::utxo::ConnectError,
+    > {
+        let raw_out_num = first_out_num
+            .checked_add(u64::from(self.output_index))
+            .ok_or(crate::utxo::ConnectError::OutNumOverflow)?;
+        let out_num = crate::utxo_forest::OutNum::new(raw_out_num)
+            .ok_or(crate::utxo::ConnectError::OutNumOverflow)?;
+        Ok((self.outpoint, self.coin.into_forest_coin(out_num)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_snapshot_coin(self) -> SnapshotCoin {
         let raw = self.outpoint.outpoint();
         let amount = u64::try_from(self.coin.value().satoshis()).expect("Amount is non-negative");
@@ -1610,42 +1862,40 @@ impl HintedCoin {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedSwiftSyncBlock {
     position: crate::chain::BlockPosition,
     fees: crate::transaction::Amount,
     hinted_coins: Vec<HintedCoin>,
+    external_spend_outpoints: Vec<crate::transaction::NonNullOutPoint>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl CheckedSwiftSyncBlock {
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn position(&self) -> crate::chain::BlockPosition {
         self.position
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn fees(&self) -> crate::transaction::Amount {
         self.fees
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn hinted_coins(&self) -> &[HintedCoin] {
         &self.hinted_coins
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn into_hinted_coins(self) -> Vec<HintedCoin> {
         self.hinted_coins
+    }
+
+    pub(crate) fn into_ingest_parts(
+        self,
+    ) -> (Vec<HintedCoin>, Vec<crate::transaction::NonNullOutPoint>) {
+        let _ = (self.position, self.fees);
+        (self.hinted_coins, self.external_spend_outpoints)
     }
 }
 
@@ -1739,26 +1989,12 @@ impl std::fmt::Display for SwiftSyncBlockError {
 
 impl std::error::Error for SwiftSyncBlockError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 enum BlockCoinSlot {
     Unspent(SpentCoin),
     Hinted { index: u64 },
     Spent,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 enum ResolvedBlockSpend<'a> {
     IntraBlock(crate::transaction::NonNullOutPoint),
     External {
@@ -1767,13 +2003,6 @@ enum ResolvedBlockSpend<'a> {
     },
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 struct BlockOutputsBuilder<'a> {
     height: std::num::NonZeroU32,
     output_index: u64,
@@ -1783,13 +2012,6 @@ struct BlockOutputsBuilder<'a> {
     unhinted_created: Vec<crate::transaction::NonNullOutPoint>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl<'a> BlockOutputsBuilder<'a> {
     fn new(
         height: std::num::NonZeroU32,
@@ -1845,7 +2067,13 @@ impl<'a> BlockOutputsBuilder<'a> {
                 .expect("block height fits in COIN_HEIGHT_MAX");
             let slot = match hinted_index {
                 Some(index) => {
-                    self.hinted_coins.push(HintedCoin { outpoint, coin });
+                    let output_index =
+                        u32::try_from(index).expect("validated block output index fits in u32");
+                    self.hinted_coins.push(HintedCoin {
+                        outpoint,
+                        coin,
+                        output_index,
+                    });
                     BlockCoinSlot::Hinted { index }
                 }
                 None => {
@@ -1922,13 +2150,6 @@ impl SwiftSyncAccumulator {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn hash_raw_parts(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1956,39 +2177,18 @@ impl SwiftSyncAccumulator {
         limbs_from_le_bytes(digest)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn add_digest(&mut self, digest: [u64; 4]) {
         let before = self.limbs;
         self.limbs = add_limbs(before, digest);
         assert_eq!(sub_limbs(self.limbs, digest), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn sub_digest(&mut self, digest: [u64; 4]) {
         let before = self.limbs;
         self.limbs = sub_limbs(before, digest);
         assert_eq!(add_limbs(self.limbs, digest), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn add_coin_parts(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -2009,13 +2209,6 @@ impl SwiftSyncAccumulator {
         self.add_digest(digest);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn sub_coin_parts(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -2067,13 +2260,6 @@ impl SwiftSyncAccumulator {
         assert_eq!(sub_limbs(self.limbs, other.limbs), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     pub(crate) fn check_block(
         &mut self,
         block: &crate::block::CheckedBlock,
@@ -2250,7 +2436,9 @@ impl SwiftSyncAccumulator {
                 }
             }
         }
+        let mut external_spend_outpoints = Vec::with_capacity(external_spends.len());
         for (outpoint, coin) in external_spends {
+            external_spend_outpoints.push(outpoint);
             block_acc.sub_coin_parts(outpoint, coin.height(), coin.is_coinbase(), coin.output());
         }
         if let Some(prior_height) = crate::chainparams::bip30_repeat_prior_height(position) {
@@ -2263,22 +2451,18 @@ impl SwiftSyncAccumulator {
             }
         }
         self.merge(&block_acc);
+        assert_eq!(external_spend_outpoints.len(), spent_coins.len());
 
         Ok(CheckedSwiftSyncBlock {
             position,
             fees,
             hinted_coins: builder.hinted_coins,
+            external_spend_outpoints,
         })
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn finalize_hinted_coins(
     accumulator: SwiftSyncAccumulator,
     hinted_coins: impl IntoIterator<Item = HintedCoin>,
@@ -6500,6 +6684,7 @@ mod tests {
         let hinted = super::HintedCoin {
             outpoint,
             coin: coin.clone(),
+            output_index: 7,
         };
         assert_eq!(hinted.outpoint(), outpoint);
         assert_eq!(hinted.coin(), &coin);
@@ -6508,6 +6693,7 @@ mod tests {
         assert_eq!(hinted.script_pubkey(), coin.script_pubkey());
         assert_eq!(hinted.height(), coin.height());
         assert_eq!(hinted.is_coinbase(), coin.is_coinbase());
+        assert_eq!(hinted.output_index(), 7);
         let snapshot_coin = hinted.into_snapshot_coin();
         assert_eq!(snapshot_coin.txid(), test_hash(9));
         assert_eq!(snapshot_coin.vout(), 2);
@@ -7616,10 +7802,12 @@ mod tests {
             super::HintedCoin {
                 outpoint: cb1_outpoint,
                 coin: spend_coins[0].clone(),
+                output_index: 0,
             },
             super::HintedCoin {
                 outpoint: cb1_outpoint,
                 coin: spend_coins[0].clone(),
+                output_index: 0,
             },
         ];
         assert_eq!(

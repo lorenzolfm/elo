@@ -649,6 +649,26 @@ impl UtxoScan {
         self.coins.version()
     }
 
+    #[cfg(test)]
+    pub(crate) fn collect_coins(
+        self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        >,
+        crate::storage::StorageError,
+    > {
+        let mut out = std::collections::BTreeMap::new();
+        self.coins
+            .for_each_coin(|outpoint, coin| {
+                let prev = out.insert(outpoint, coin.clone());
+                assert!(prev.is_none());
+            })
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(out)
+    }
+
     pub(crate) fn run(
         self,
         hash: UtxoSetHash,
