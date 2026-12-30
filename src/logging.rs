@@ -1682,12 +1682,6 @@ mod tests {
             ),
             (
                 super::Event::P2pFailure {
-                    kind: crate::node::P2pInboundFailure::Busy,
-                },
-                "level=warn event=p2p_failure kind=busy",
-            ),
-            (
-                super::Event::P2pFailure {
                     kind: crate::node::P2pInboundFailure::Banned,
                 },
                 "level=warn event=p2p_failure kind=banned",

@@ -438,7 +438,7 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
 
 const P2P_INBOUND_FAILURES: Definition = Definition::counter(
     "elo_p2p_inbound_failures_total",
-    "The inbound P2P connections that failed before handshake completion: an accept error, too many pending handshakes, a banned or discouraged peer, or a failed handshake.",
+    "The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.",
 );
 
 fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
@@ -2055,10 +2055,9 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 ";
 
     const EXPECTED_P2P_INBOUND_ZERO: &str = "\
-# HELP elo_p2p_inbound_failures_total The inbound P2P connections that failed before handshake completion: an accept error, too many pending handshakes, a banned or discouraged peer, or a failed handshake.
+# HELP elo_p2p_inbound_failures_total The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.
 # TYPE elo_p2p_inbound_failures_total counter
 elo_p2p_inbound_failures_total{kind=\"accept\"} 0
-elo_p2p_inbound_failures_total{kind=\"busy\"} 0
 elo_p2p_inbound_failures_total{kind=\"banned\"} 0
 elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
 ";
@@ -2406,12 +2405,8 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
     fn text_has_the_p2p_inbound_failures_of_each_kind() {
         let metrics = metrics();
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Accept);
-        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Busy);
-        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Busy);
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
-        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
-        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
         metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
@@ -2419,9 +2414,8 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
         assert!(text.len() <= super::BODY_LENGTH_MAX);
         for line in [
             "elo_p2p_inbound_failures_total{kind=\"accept\"} 1\n",
-            "elo_p2p_inbound_failures_total{kind=\"busy\"} 2\n",
-            "elo_p2p_inbound_failures_total{kind=\"banned\"} 3\n",
-            "elo_p2p_inbound_failures_total{kind=\"handshake\"} 4\n",
+            "elo_p2p_inbound_failures_total{kind=\"banned\"} 2\n",
+            "elo_p2p_inbound_failures_total{kind=\"handshake\"} 3\n",
         ] {
             assert!(text.contains(line), "{line}");
         }
