@@ -14,9 +14,10 @@ const TREE_SPREAD: usize = 2;
 
 const TX_BYTES: usize = crate::cluster_linearize::ENTRY_BYTES
     + std::mem::size_of::<Member>()
+    + std::mem::size_of::<Chunk>()
     + TREE_SPREAD * (std::mem::size_of::<(TxId, Location)>() + std::mem::size_of::<Chunk>());
 
-const CLUSTER_BYTES: usize = 2 * ALLOCATION_BYTES
+const CLUSTER_BYTES: usize = 3 * ALLOCATION_BYTES
     + TREE_SPREAD
         * (std::mem::size_of::<(ClusterId, Cluster)>()
             + std::mem::size_of::<(Quality, ClusterId)>());
@@ -171,6 +172,7 @@ struct Cluster {
     depgraph: crate::cluster_linearize::DepGraph,
     members: Vec<Member>,
     quality: Quality,
+    chunks: Vec<Chunk>,
 }
 
 impl Cluster {
@@ -184,6 +186,7 @@ impl Cluster {
             depgraph,
             members: vec![member],
             quality: Quality::Optimal,
+            chunks: Vec::new(),
         })
     }
 
@@ -202,6 +205,7 @@ impl Cluster {
                 .filter_map(|&position| self.members.get(position).copied())
                 .collect(),
             quality,
+            chunks: Vec::new(),
         }
     }
 
@@ -234,6 +238,7 @@ impl Cluster {
             depgraph: crate::cluster_linearize::DepGraph::new(),
             members: Vec::new(),
             quality: Quality::Stale,
+            chunks: Vec::new(),
         };
         for part in parts {
             merged.depgraph.append(&part.depgraph)?;
@@ -275,11 +280,16 @@ impl Cluster {
         Ok((self.select(&result.linearization, quality), result.cost))
     }
 
-    fn chunks(&self, cluster: ClusterId) -> Vec<Chunk> {
-        let order: Vec<usize> = (0..self.members.len()).collect();
+    fn compute_chunks(&self, cluster: ClusterId) -> Vec<Chunk> {
+        let order = std::array::from_fn::<usize, { crate::cluster_linearize::CLUSTER_COUNT_MAX }, _>(
+            |index| index,
+        );
         let mut chunks: Vec<Chunk> = Vec::new();
         let mut start = 0;
-        for info in crate::cluster_linearize::chunk_linearization_info(&self.depgraph, &order) {
+        for info in crate::cluster_linearize::chunk_linearization_info(
+            &self.depgraph,
+            &order[..self.members.len()],
+        ) {
             let tx_count = info.transactions.count();
             let equal_before = chunks
                 .last()
@@ -305,10 +315,16 @@ impl Cluster {
         chunks
     }
 
-    fn chunk_at(&self, location: Location) -> Option<Chunk> {
-        self.chunks(location.cluster)
-            .into_iter()
-            .rfind(|chunk| chunk.start <= location.position)
+    fn cached_chunks(&self) -> &[Chunk] {
+        &self.chunks
+    }
+
+    fn chunk_at(&self, position: usize) -> Option<Chunk> {
+        let index = self
+            .chunks
+            .partition_point(|chunk| chunk.start <= position)
+            .checked_sub(1)?;
+        self.chunks.get(index).copied()
     }
 
     fn chunk_txs(&self, chunk: &Chunk) -> ChunkTxs {
@@ -341,15 +357,13 @@ impl Graph {
     fn take(&mut self, id: ClusterId) -> Option<Cluster> {
         let cluster = self.clusters.remove(&id)?;
         self.improvable.remove(&(cluster.quality, id));
-        if cluster.quality != Quality::Stale {
-            for chunk in cluster.chunks(id) {
-                self.chunks.remove(&chunk);
-            }
+        for chunk in &cluster.chunks {
+            self.chunks.remove(chunk);
         }
         Some(cluster)
     }
 
-    fn put(&mut self, id: ClusterId, cluster: Cluster) {
+    fn put(&mut self, id: ClusterId, mut cluster: Cluster) {
         self.take(id);
         for (position, member) in cluster.members.iter().enumerate() {
             self.txs.insert(
@@ -361,7 +375,14 @@ impl Graph {
             );
         }
         if cluster.quality != Quality::Stale {
-            self.chunks.extend(cluster.chunks(id));
+            if cluster.chunks.is_empty() {
+                cluster.chunks = cluster.compute_chunks(id);
+            } else {
+                assert!(cluster.chunks.iter().all(|chunk| chunk.cluster == id));
+            }
+            self.chunks.extend(cluster.chunks.iter().copied());
+        } else {
+            assert!(cluster.chunks.is_empty());
         }
         if cluster.quality != Quality::Optimal {
             self.improvable.insert((cluster.quality, id));
@@ -387,6 +408,7 @@ impl Graph {
         if cluster == *old {
             return Ok(());
         }
+        cluster.chunks.clear();
         if cluster.members.len() > 1 {
             cluster.quality = Quality::Stale;
         }
@@ -628,7 +650,7 @@ impl Scope<'_> {
         for id in touched {
             let cluster = self.acceptable(id)?;
             let first = txs.len();
-            for chunk in cluster.chunks(id) {
+            for &chunk in cluster.cached_chunks() {
                 for tx in cluster.chunk_txs(&chunk).txs {
                     slots.insert(tx, txs.len());
                     txs.push(TrimTx {
@@ -968,12 +990,12 @@ impl TxGraph {
         };
         let cluster = scope.acceptable(location.cluster)?;
         assert!(cluster.members.len() <= tx_count_max);
-        let chunks = cluster.chunks(location.cluster);
+        let chunks = cluster.cached_chunks();
         assert!(!chunks.is_empty());
         assert!(chunks.len() <= tx_count_max);
         let mut result = Vec::with_capacity(chunks.len());
         let mut tx_count = 0usize;
-        for chunk in &chunks {
+        for chunk in chunks {
             let chunk_txs = cluster.chunk_txs(chunk);
             assert!(!chunk_txs.txs.is_empty());
             assert!(chunk_txs.feerate.size > 0);
@@ -1050,10 +1072,7 @@ impl TxGraph {
         let cluster = scope.acceptable(location.cluster)?;
         let position = cluster.position(id).ok_or(Error::UnknownTransaction)?;
         let chunk = cluster
-            .chunk_at(Location {
-                position,
-                ..location
-            })
+            .chunk_at(position)
             .ok_or(Error::UnknownTransaction)?;
         Ok((chunk, position))
     }
@@ -1094,7 +1113,7 @@ impl TxGraph {
         scope.settled()?;
         let mut chunks = std::collections::BTreeSet::new();
         for id in replaced {
-            chunks.extend(scope.acceptable(id)?.chunks(id));
+            chunks.extend(scope.acceptable(id)?.cached_chunks().iter().copied());
         }
         Ok(Diagrams {
             main: chunks.into_iter().map(|chunk| chunk.feerate).collect(),
@@ -1417,7 +1436,11 @@ mod support {
             if cluster.quality != Quality::Stale {
                 let order: Vec<usize> = (0..tx_count).collect();
                 assert!(cluster.depgraph.is_topological(&order));
-                chunks.extend(cluster.chunks(id));
+                let computed = cluster.compute_chunks(id);
+                assert_eq!(cluster.chunks, computed);
+                chunks.extend(computed);
+            } else {
+                assert!(cluster.chunks.is_empty());
             }
             if cluster.quality != Quality::Optimal {
                 improvable.insert((cluster.quality, id));
@@ -2732,7 +2755,7 @@ mod tests {
             graph.remove_transaction(id);
         }
         assert_eq!(graph.main_memory_bytes(), 0);
-        assert_eq!([super::CLUSTER_BYTES, super::TX_BYTES], [208, 280]);
+        assert_eq!([super::CLUSTER_BYTES, super::TX_BYTES], [272, 360]);
     }
 
     #[test]
