@@ -4281,6 +4281,7 @@ impl ChainInner {
         target_script_hash: bitcoin_hashes::sha256::Hash,
         candidates_max: usize,
     ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let candidates_max = ElectrumCandidatesMax::new(candidates_max);
         let StoreState::Persistent(store) = &self.store else {
             return Ok(Vec::new());
         };
@@ -4293,19 +4294,12 @@ impl ChainInner {
         }
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
         let candidates = store
-            .find_electrum_candidates(prefix, candidates_max)
+            .find_electrum_candidates(prefix, candidates_max.get())
             .map_err(|error| {
-                crate::index::IndexError::new(match error {
-                    crate::storage::CandidateLookupError::Io(error) => {
-                        crate::index::IndexErrorKind::Storage(error)
-                    }
-                    crate::storage::CandidateLookupError::Corrupt => {
-                        crate::index::IndexErrorKind::CorruptElectrum
-                    }
-                    crate::storage::CandidateLookupError::TooMany => {
-                        crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max }
-                    }
-                })
+                map_candidate_lookup_error(
+                    error,
+                    CandidateLookupErrorMode::Electrum { candidates_max },
+                )
             })?;
         let mut results = Vec::new();
         let mut block_prevouts: Option<BlockPrevoutScriptHashes> = None;
@@ -8376,10 +8370,32 @@ impl FilterCheckpointsReadPlan {
     }
 }
 
-#[derive(Clone, Copy)]
+mod electrum_candidates_max {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ElectrumCandidatesMax(std::num::NonZeroUsize);
+
+    impl ElectrumCandidatesMax {
+        pub(super) fn new(value: usize) -> ElectrumCandidatesMax {
+            let value = std::num::NonZeroUsize::new(value)
+                .expect("electrum candidates_max must be at least 1");
+            assert!(value.get() <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
+            ElectrumCandidatesMax(value)
+        }
+
+        pub(super) const fn get(self) -> usize {
+            self.0.get()
+        }
+    }
+}
+
+use electrum_candidates_max::ElectrumCandidatesMax;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CandidateLookupErrorMode {
     Txid,
-    Electrum { candidates_max: usize },
+    Electrum {
+        candidates_max: ElectrumCandidatesMax,
+    },
 }
 
 fn map_candidate_lookup_error(
@@ -8403,7 +8419,7 @@ fn map_candidate_lookup_error(
             crate::storage::CandidateLookupError::TooMany,
             CandidateLookupErrorMode::Electrum { candidates_max },
         ) => crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
-            candidates_max,
+            candidates_max: candidates_max.get(),
         }),
     }
 }
@@ -8431,8 +8447,15 @@ fn find_lookup_candidates(
     plan: &crate::storage::StoredTxIndexLookupPlan,
     mode: CandidateLookupErrorMode,
 ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
-    plan.find_candidate_positions()
-        .map_err(|error| map_tx_candidate_lookup_error(error, mode))
+    let candidates = plan
+        .find_candidate_positions()
+        .map_err(|error| map_tx_candidate_lookup_error(error, mode))?;
+    let candidates_max = match mode {
+        CandidateLookupErrorMode::Txid => crate::txindex::TXID_PREFIX_CANDIDATES_MAX,
+        CandidateLookupErrorMode::Electrum { candidates_max } => candidates_max.get(),
+    };
+    assert!(candidates.len() <= candidates_max);
+    Ok(candidates)
 }
 
 #[derive(Debug)]
@@ -8474,7 +8497,7 @@ impl TxIndexLookupPlan {
 #[derive(Debug)]
 pub(crate) struct ElectrumLookupPlan {
     plan: Box<crate::storage::StoredTxIndexLookupPlan>,
-    candidates_max: usize,
+    candidates_max: ElectrumCandidatesMax,
 }
 
 impl ElectrumLookupPlan {
@@ -8484,9 +8507,9 @@ impl ElectrumLookupPlan {
         target_script_hash: bitcoin_hashes::sha256::Hash,
         candidates_max: usize,
     ) -> Result<ElectrumLookupPlan, ReadIndexError> {
-        assert!(candidates_max >= 1);
+        let candidates_max = ElectrumCandidatesMax::new(candidates_max);
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
-        match store.electrum_lookup_plan_at(prefix, candidates_max, expected_tip) {
+        match store.electrum_lookup_plan_at(prefix, candidates_max.get(), expected_tip) {
             Ok(crate::storage::StoredElectrumLookup::Ready(plan)) => Ok(ElectrumLookupPlan {
                 plan,
                 candidates_max,
@@ -21563,7 +21586,17 @@ mod tests {
     fn candidate_lookup_error_mapping_covers_txid_and_electrum_modes() {
         let storage_error = crate::storage::StorageError::needs_recovery();
         let txid_mode = super::CandidateLookupErrorMode::Txid;
-        let electrum_mode = super::CandidateLookupErrorMode::Electrum { candidates_max: 42 };
+        let electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(42),
+        };
+        let min_electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(1),
+        };
+        let max_electrum_mode = super::CandidateLookupErrorMode::Electrum {
+            candidates_max: super::ElectrumCandidatesMax::new(
+                crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
+            ),
+        };
 
         assert_eq!(
             super::map_candidate_lookup_error(
@@ -21608,6 +21641,24 @@ mod tests {
             ),
             crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
                 candidates_max: 42,
+            }),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                min_electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: 1,
+            }),
+        );
+        assert_eq!(
+            super::map_candidate_lookup_error(
+                crate::storage::CandidateLookupError::TooMany,
+                max_electrum_mode,
+            ),
+            crate::index::IndexError::new(crate::index::IndexErrorKind::ScriptHistoryTooLong {
+                candidates_max: crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
             }),
         );
 
@@ -21675,5 +21726,18 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "electrum candidates_max must be at least 1")]
+    fn electrum_candidates_max_rejects_zero() {
+        let _ = super::ElectrumCandidatesMax::new(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn electrum_candidates_max_rejects_above_prefix_limit() {
+        let _ =
+            super::ElectrumCandidatesMax::new(crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX + 1);
     }
 }
