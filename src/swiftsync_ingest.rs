@@ -1,0 +1,3207 @@
+#[cfg(test)]
+use crate::serialize::write_compact_u64;
+use crate::serialize::{Decode, Encode, read_compact_u64};
+use bitcoin_hashes::HashEngine;
+
+const _: () = assert!(usize::BITS >= u32::BITS);
+const _: () = assert!(usize::BITS <= u64::BITS);
+
+const RUN_MAGIC: [u8; 4] = *b"ELOR";
+const RUN_VERSION: u32 = 1;
+const RUN_HEADER_SIZE: usize = 60;
+const RUN_WRITE_CHUNK_SECTORS: usize = 16;
+const RUN_WRITE_CHUNK_BYTES: usize = RUN_WRITE_CHUNK_SECTORS * crate::storage::SECTOR_SIZE;
+const RUN_READ_CHUNK_SECTORS_MAX: usize = 16;
+const MERGE_FAN_IN_MAX: usize = 64;
+
+pub(crate) const SWIFTSYNC_RUN_MEMORY_BUDGET_MIN: usize = 16 * 1024;
+pub(crate) const SWIFTSYNC_RUN_MEMORY_BUDGET_DEFAULT: usize = 64 * 1024 * 1024;
+pub(crate) const OUT_NUM_CACHE_TXS_DEFAULT: usize = 250_000;
+const STAGE_BATCH_BYTES_MAX: usize = 4 * 1024 * 1024;
+const OUTPOINT_MEM_BYTES: usize = 36;
+const COIN_ENCODED_MAX_BYTES: usize = 32
+    + size_of::<u32>()
+    + crate::coin_compression::VARINT_BYTES_MAX
+    + crate::utxo_forest::OUT_NUM_BYTES
+    + crate::coin_compression::VARINT_BYTES_MAX
+    + crate::coin_compression::VARINT_BYTES_MAX
+    + crate::script::SCRIPT_SIZE_MAX;
+
+const LOCAL_BLOCKS_MAGIC: [u8; 4] = *b"ELSB";
+const LOCAL_SPENT_MAGIC: [u8; 4] = *b"ELSS";
+const LOCAL_FILE_VERSION: u8 = 1;
+const LOCAL_FILE_HEADER_SIZE: usize = 9;
+const LOCAL_FILE_IO_BUFFER_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(
+    RUN_HEADER_SIZE
+        == RUN_MAGIC.len()
+            + size_of::<u32>()
+            + size_of::<u32>()
+            + size_of::<u64>()
+            + size_of::<u64>()
+            + 32
+);
+const _: () = assert!(RUN_HEADER_SIZE <= crate::storage::SECTOR_SIZE);
+const _: () = assert!(SWIFTSYNC_RUN_MEMORY_BUDGET_MIN >= 4 * crate::storage::SECTOR_SIZE);
+const _: () = assert!(SWIFTSYNC_RUN_MEMORY_BUDGET_DEFAULT >= SWIFTSYNC_RUN_MEMORY_BUDGET_MIN);
+const _: () = assert!(MERGE_FAN_IN_MAX >= 2);
+const _: () = assert!(LOCAL_FILE_HEADER_SIZE == LOCAL_BLOCKS_MAGIC.len() + 1 + size_of::<u32>());
+const _: () = assert!(LOCAL_FILE_HEADER_SIZE == LOCAL_SPENT_MAGIC.len() + 1 + size_of::<u32>());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwiftSyncRecoveryMode {
+    RestartFromScratch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwiftSyncIngestConfig {
+    pub run_memory_budget: usize,
+    pub out_num_cache_txs_max: usize,
+    pub recovery_mode: SwiftSyncRecoveryMode,
+    #[cfg(any(test, fuzzing))]
+    pub(crate) salt_override: Option<crate::swiftsync::SwiftSyncSalt>,
+}
+
+impl Default for SwiftSyncIngestConfig {
+    fn default() -> SwiftSyncIngestConfig {
+        SwiftSyncIngestConfig {
+            run_memory_budget: SWIFTSYNC_RUN_MEMORY_BUDGET_DEFAULT,
+            out_num_cache_txs_max: OUT_NUM_CACHE_TXS_DEFAULT,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            #[cfg(any(test, fuzzing))]
+            salt_override: None,
+        }
+    }
+}
+
+impl SwiftSyncIngestConfig {
+    pub fn is_valid(&self) -> bool {
+        self.run_memory_budget >= SWIFTSYNC_RUN_MEMORY_BUDGET_MIN && self.out_num_cache_txs_max >= 1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwiftSyncIngestInfo {
+    pub height: usize,
+    pub tip_hash: bitcoin_hashes::sha256d::Hash,
+    pub coins_loaded: u64,
+    pub next_out_num: u64,
+    pub runs_written: u32,
+    pub recovery_mode: SwiftSyncRecoveryMode,
+}
+
+#[derive(Debug)]
+pub(crate) enum SwiftSyncInputError {
+    Io(std::io::Error),
+    Hintsfile(crate::swiftsync::HintsfileIoError),
+    InvalidMagic([u8; 4]),
+    UnsupportedVersion(u8),
+    BlockCountMismatch {
+        blocks: u32,
+        spent: u32,
+        hints: u32,
+    },
+    UnexpectedEnd,
+    TrailingData,
+    BlockLengthOutOfRange(u32),
+    BlockHashMismatch {
+        height: u32,
+        expected: bitcoin_hashes::sha256d::Hash,
+        actual: bitcoin_hashes::sha256d::Hash,
+    },
+    SpentCountTooLarge(u64),
+    NonCanonicalCompactSize,
+    Compression(crate::coin_compression::CompressionError),
+    CoinCodeOverflow(u64),
+    SpentCoin(crate::swiftsync::SpentCoinError),
+}
+
+impl std::fmt::Display for SwiftSyncInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SwiftSyncInputError::Io(error) => write!(f, "swiftsync input I/O error: {error}"),
+            SwiftSyncInputError::Hintsfile(error) => {
+                write!(f, "swiftsync hintsfile error: {error}")
+            }
+            SwiftSyncInputError::InvalidMagic(magic) => {
+                write!(f, "swiftsync input invalid magic {magic:?}")
+            }
+            SwiftSyncInputError::UnsupportedVersion(version) => {
+                write!(f, "swiftsync input unsupported version {version}")
+            }
+            SwiftSyncInputError::BlockCountMismatch {
+                blocks,
+                spent,
+                hints,
+            } => write!(
+                f,
+                "swiftsync input block counts disagree: blocks={blocks}, spent={spent}, hints={hints}"
+            ),
+            SwiftSyncInputError::UnexpectedEnd => write!(f, "swiftsync input ended unexpectedly"),
+            SwiftSyncInputError::TrailingData => write!(f, "swiftsync input has trailing data"),
+            SwiftSyncInputError::BlockLengthOutOfRange(len) => {
+                write!(f, "swiftsync input block length {len} is out of range")
+            }
+            SwiftSyncInputError::BlockHashMismatch {
+                height,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "swiftsync spent coins block hash mismatch at height {height}: expected {expected:?}, got {actual:?}"
+            ),
+            SwiftSyncInputError::SpentCountTooLarge(count) => {
+                write!(f, "swiftsync spent coin count {count} exceeds block limit")
+            }
+            SwiftSyncInputError::NonCanonicalCompactSize => {
+                write!(f, "swiftsync input non-canonical compact size")
+            }
+            SwiftSyncInputError::Compression(error) => {
+                write!(f, "swiftsync spent coin compression error: {error}")
+            }
+            SwiftSyncInputError::CoinCodeOverflow(code) => {
+                write!(f, "swiftsync spent coin code {code} exceeds u32::MAX")
+            }
+            SwiftSyncInputError::SpentCoin(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SwiftSyncInputError {}
+
+impl From<std::io::Error> for SwiftSyncInputError {
+    fn from(error: std::io::Error) -> SwiftSyncInputError {
+        SwiftSyncInputError::Io(error)
+    }
+}
+
+impl From<crate::swiftsync::HintsfileIoError> for SwiftSyncInputError {
+    fn from(error: crate::swiftsync::HintsfileIoError) -> SwiftSyncInputError {
+        SwiftSyncInputError::Hintsfile(error)
+    }
+}
+
+impl From<crate::coin_compression::CompressionError> for SwiftSyncInputError {
+    fn from(error: crate::coin_compression::CompressionError) -> SwiftSyncInputError {
+        SwiftSyncInputError::Compression(error)
+    }
+}
+
+impl From<crate::swiftsync::SpentCoinError> for SwiftSyncInputError {
+    fn from(error: crate::swiftsync::SpentCoinError) -> SwiftSyncInputError {
+        SwiftSyncInputError::SpentCoin(error)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RunSortError {
+    Storage(crate::storage::StorageError),
+    TooManyRuns,
+    DuplicateOutPoint,
+    CorruptRun(u32),
+}
+
+impl std::fmt::Display for RunSortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunSortError::Storage(error) => write!(f, "swiftsync run storage error: {error}"),
+            RunSortError::TooManyRuns => write!(f, "swiftsync run count exceeded u32::MAX"),
+            RunSortError::DuplicateOutPoint => {
+                write!(f, "swiftsync hinted coins contain a duplicate outpoint")
+            }
+            RunSortError::CorruptRun(run_id) => {
+                write!(f, "swiftsync sorted run {run_id} failed integrity check")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RunSortError {}
+
+impl From<crate::storage::StorageError> for RunSortError {
+    fn from(error: crate::storage::StorageError) -> RunSortError {
+        RunSortError::Storage(error)
+    }
+}
+
+#[derive(Debug)]
+pub struct SwiftSyncIngestError {
+    pub(crate) kind: SwiftSyncIngestErrorKind,
+}
+
+impl SwiftSyncIngestError {
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> &SwiftSyncIngestErrorKind {
+        &self.kind
+    }
+}
+
+impl std::fmt::Display for SwiftSyncIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)
+    }
+}
+
+impl std::error::Error for SwiftSyncIngestError {}
+
+impl From<SwiftSyncIngestErrorKind> for SwiftSyncIngestError {
+    fn from(kind: SwiftSyncIngestErrorKind) -> SwiftSyncIngestError {
+        SwiftSyncIngestError { kind }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SwiftSyncIngestErrorKind {
+    InvalidConfig,
+    CommitInFlight,
+    SnapshotAlreadyActive,
+    RequiresPersistentStore,
+    ChainNotEmpty {
+        height: usize,
+    },
+    InsufficientHeaderWork,
+    ZeroTargetHeight,
+    MissingHeaders {
+        target_height: usize,
+        header_height: usize,
+    },
+    SaltIo(std::io::Error),
+    Input(SwiftSyncInputError),
+    InvalidBlock {
+        height: usize,
+    },
+    BlockCheck {
+        height: usize,
+        error: crate::swiftsync::SwiftSyncBlockError,
+    },
+    OutNumOverflow,
+    SpentCoinNotInBlock {
+        height: usize,
+        coin_height: std::num::NonZeroU32,
+        outpoint: crate::transaction::NonNullOutPoint,
+    },
+    NonZeroAccumulator,
+    RunSort(RunSortError),
+    Storage(crate::storage::StorageError),
+    Open(crate::storage::OpenError),
+    CorruptStoredBlock {
+        height: usize,
+    },
+}
+
+impl std::fmt::Display for SwiftSyncIngestErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SwiftSyncIngestErrorKind::InvalidConfig => write!(f, "invalid swiftsync ingest config"),
+            SwiftSyncIngestErrorKind::CommitInFlight => {
+                write!(
+                    f,
+                    "cannot run swiftsync while a storage commit is in flight"
+                )
+            }
+            SwiftSyncIngestErrorKind::SnapshotAlreadyActive => {
+                write!(f, "cannot run swiftsync on a snapshot-backed chain")
+            }
+            SwiftSyncIngestErrorKind::RequiresPersistentStore => {
+                write!(f, "swiftsync ingest requires a persistent storage backend")
+            }
+            SwiftSyncIngestErrorKind::ChainNotEmpty { height } => {
+                write!(
+                    f,
+                    "swiftsync requires an empty coin store at height 0, found height {height}"
+                )
+            }
+            SwiftSyncIngestErrorKind::InsufficientHeaderWork => {
+                write!(f, "header chain work is below minimum chain work")
+            }
+            SwiftSyncIngestErrorKind::ZeroTargetHeight => {
+                write!(f, "swiftsync hintsfile target height must be at least 1")
+            }
+            SwiftSyncIngestErrorKind::MissingHeaders {
+                target_height,
+                header_height,
+            } => write!(
+                f,
+                "swiftsync target height {target_height} exceeds stored header height {header_height}"
+            ),
+            SwiftSyncIngestErrorKind::SaltIo(error) => {
+                write!(f, "failed to generate swiftsync salt: {error}")
+            }
+            SwiftSyncIngestErrorKind::Input(error) => write!(f, "{error}"),
+            SwiftSyncIngestErrorKind::InvalidBlock { height } => {
+                write!(f, "swiftsync block at height {height} failed decoding")
+            }
+            SwiftSyncIngestErrorKind::BlockCheck { height, error } => {
+                write!(f, "swiftsync block {height} failed validation: {error}")
+            }
+            SwiftSyncIngestErrorKind::OutNumOverflow => write!(f, "global output number overflow"),
+            SwiftSyncIngestErrorKind::SpentCoinNotInBlock {
+                height,
+                coin_height,
+                outpoint,
+            } => write!(
+                f,
+                "swiftsync spent coin {:?} at block {height} does not exist in claimed creating block {}",
+                outpoint.outpoint(),
+                coin_height.get()
+            ),
+            SwiftSyncIngestErrorKind::NonZeroAccumulator => {
+                write!(
+                    f,
+                    "swiftsync accumulator is nonzero after all blocks; hints or spent coins are invalid and no coins were accepted"
+                )
+            }
+            SwiftSyncIngestErrorKind::RunSort(error) => write!(f, "{error}"),
+            SwiftSyncIngestErrorKind::Storage(error) => {
+                write!(f, "swiftsync storage error: {error}")
+            }
+            SwiftSyncIngestErrorKind::Open(error) => {
+                write!(f, "swiftsync failed to open chain store: {error}")
+            }
+            SwiftSyncIngestErrorKind::CorruptStoredBlock { height } => {
+                write!(
+                    f,
+                    "swiftsync failed to read staged block at height {height}"
+                )
+            }
+        }
+    }
+}
+
+impl From<SwiftSyncInputError> for SwiftSyncIngestError {
+    fn from(error: SwiftSyncInputError) -> SwiftSyncIngestError {
+        SwiftSyncIngestErrorKind::Input(error).into()
+    }
+}
+
+impl From<RunSortError> for SwiftSyncIngestError {
+    fn from(error: RunSortError) -> SwiftSyncIngestError {
+        SwiftSyncIngestErrorKind::RunSort(error).into()
+    }
+}
+
+impl From<crate::storage::StorageError> for SwiftSyncIngestError {
+    fn from(error: crate::storage::StorageError) -> SwiftSyncIngestError {
+        SwiftSyncIngestErrorKind::Storage(error).into()
+    }
+}
+
+impl From<crate::storage::OpenError> for SwiftSyncIngestError {
+    fn from(error: crate::storage::OpenError) -> SwiftSyncIngestError {
+        SwiftSyncIngestErrorKind::Open(error).into()
+    }
+}
+
+fn read_exact_input<R: std::io::Read>(
+    reader: &mut R,
+    out: &mut [u8],
+) -> Result<(), SwiftSyncInputError> {
+    match reader.read_exact(out) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(SwiftSyncInputError::UnexpectedEnd)
+        }
+        Err(error) => Err(SwiftSyncInputError::Io(error)),
+    }
+}
+
+fn read_compact_u64_input<R: std::io::Read>(reader: &mut R) -> Result<u64, SwiftSyncInputError> {
+    let mut prefix = [0u8; 1];
+    read_exact_input(reader, &mut prefix)?;
+    let first = prefix[0];
+    let mut buf = [0u8; 9];
+    buf[0] = first;
+    let total = match first {
+        0..=0xfc => 1,
+        0xfd => 3,
+        0xfe => 5,
+        0xff => 9,
+    };
+    if total > 1 {
+        read_exact_input(reader, &mut buf[1..total])?;
+    }
+    let mut slice = &buf[..total];
+    let value = read_compact_u64(&mut slice).map_err(|error| match error {
+        crate::serialize::CompactSizeReadError::UnexpectedEnd => SwiftSyncInputError::UnexpectedEnd,
+        crate::serialize::CompactSizeReadError::NonCanonical => {
+            SwiftSyncInputError::NonCanonicalCompactSize
+        }
+    })?;
+    assert!(slice.is_empty());
+    Ok(value)
+}
+
+fn read_varint_input<R: std::io::Read>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+) -> Result<u64, SwiftSyncInputError> {
+    let start = out.len();
+    for _ in 0..crate::coin_compression::VARINT_BYTES_MAX {
+        let mut byte = [0u8; 1];
+        read_exact_input(reader, &mut byte)?;
+        out.push(byte[0]);
+        if (byte[0] & 0x80) == 0 {
+            let mut slice = &out[start..];
+            let value = crate::coin_compression::decode_varint(&mut slice)?;
+            assert!(slice.is_empty());
+            return Ok(value);
+        }
+    }
+    Err(crate::coin_compression::CompressionError::VarIntOverflow.into())
+}
+
+fn read_compressed_script_input<R: std::io::Read>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> Result<Vec<u8>, SwiftSyncInputError> {
+    scratch.clear();
+    let tag = read_varint_input(reader, scratch)?;
+    let payload_len = match tag {
+        0 | 1 => 20usize,
+        2..=5 => 32usize,
+        _ => {
+            let raw_len = tag - 6;
+            if raw_len > crate::script::SCRIPT_SIZE_MAX as u64 {
+                return Err(
+                    crate::coin_compression::CompressionError::ScriptTooLarge(raw_len).into(),
+                );
+            }
+            usize::try_from(raw_len).expect("bounded script length fits in usize")
+        }
+    };
+    let old_len = scratch.len();
+    scratch.resize(old_len + payload_len, 0);
+    read_exact_input(reader, &mut scratch[old_len..])?;
+    let mut slice = scratch.as_slice();
+    let script = crate::coin_compression::decompress_script(&mut slice)?;
+    assert!(slice.is_empty());
+    Ok(script)
+}
+
+#[cfg(test)]
+pub(crate) struct SwiftSyncBlocksFileWriter<W: std::io::Write> {
+    writer: std::io::BufWriter<W>,
+    expected_blocks: u32,
+    written_blocks: u32,
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> SwiftSyncBlocksFileWriter<W> {
+    pub(crate) fn new(writer: W, block_count: u32) -> Result<Self, std::io::Error> {
+        use std::io::Write;
+        let mut buf = std::io::BufWriter::with_capacity(LOCAL_FILE_IO_BUFFER_BYTES, writer);
+        let mut header = Vec::with_capacity(LOCAL_FILE_HEADER_SIZE);
+        LOCAL_BLOCKS_MAGIC.encode(&mut header);
+        LOCAL_FILE_VERSION.encode(&mut header);
+        block_count.encode(&mut header);
+        assert_eq!(header.len(), LOCAL_FILE_HEADER_SIZE);
+        buf.write_all(&header)?;
+        Ok(SwiftSyncBlocksFileWriter {
+            writer: buf,
+            expected_blocks: block_count,
+            written_blocks: 0,
+        })
+    }
+
+    pub(crate) fn write_block(&mut self, raw_block: &[u8]) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        assert!(self.written_blocks < self.expected_blocks);
+        assert!(raw_block.len() >= crate::storage::BLOCK_RAW_SIZE_MIN as usize);
+        assert!(raw_block.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        let len = u32::try_from(raw_block.len()).expect("block length fits in u32");
+        self.writer.write_all(&len.to_le_bytes())?;
+        self.writer.write_all(raw_block)?;
+        self.written_blocks += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<W, std::io::Error> {
+        use std::io::Write;
+        assert_eq!(self.written_blocks, self.expected_blocks);
+        self.writer.flush()?;
+        self.writer.into_inner().map_err(|error| error.into_error())
+    }
+}
+
+pub(crate) struct SwiftSyncBlocksFileReader<R: std::io::BufRead> {
+    reader: R,
+    block_count: u32,
+    blocks_read: u32,
+}
+
+impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
+    pub(crate) fn open(mut reader: R) -> Result<Self, SwiftSyncInputError> {
+        let mut header = [0u8; LOCAL_FILE_HEADER_SIZE];
+        read_exact_input(&mut reader, &mut header)?;
+        let mut slice = header.as_slice();
+        let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
+        if magic != LOCAL_BLOCKS_MAGIC {
+            return Err(SwiftSyncInputError::InvalidMagic(magic));
+        }
+        let version = u8::decode(&mut slice).expect("fixed header has version");
+        if version != LOCAL_FILE_VERSION {
+            return Err(SwiftSyncInputError::UnsupportedVersion(version));
+        }
+        let block_count = u32::decode(&mut slice).expect("fixed header has block_count");
+        assert!(slice.is_empty());
+        Ok(SwiftSyncBlocksFileReader {
+            reader,
+            block_count,
+            blocks_read: 0,
+        })
+    }
+
+    pub(crate) fn block_count(&self) -> u32 {
+        self.block_count
+    }
+
+    pub(crate) fn next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
+        if self.blocks_read == self.block_count {
+            if !self.reader.fill_buf()?.is_empty() {
+                return Err(SwiftSyncInputError::TrailingData);
+            }
+            return Ok(None);
+        }
+        let mut len_bytes = [0u8; 4];
+        read_exact_input(&mut self.reader, &mut len_bytes)?;
+        let raw_len = u32::from_le_bytes(len_bytes);
+        if raw_len < crate::storage::BLOCK_RAW_SIZE_MIN
+            || (raw_len as usize) > crate::transaction::BLOCK_WEIGHT_MAX
+        {
+            return Err(SwiftSyncInputError::BlockLengthOutOfRange(raw_len));
+        }
+        let mut raw = vec![0u8; usize::try_from(raw_len).expect("u32 fits in usize")];
+        read_exact_input(&mut self.reader, &mut raw)?;
+        self.blocks_read += 1;
+        Ok(Some(raw))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SwiftSyncSpentFileWriter<W: std::io::Write> {
+    writer: std::io::BufWriter<W>,
+    expected_blocks: u32,
+    written_blocks: u32,
+    scratch: Vec<u8>,
+}
+
+#[cfg(test)]
+impl<W: std::io::Write> SwiftSyncSpentFileWriter<W> {
+    pub(crate) fn new(writer: W, block_count: u32) -> Result<Self, std::io::Error> {
+        use std::io::Write;
+        let mut buf = std::io::BufWriter::with_capacity(LOCAL_FILE_IO_BUFFER_BYTES, writer);
+        let mut header = Vec::with_capacity(LOCAL_FILE_HEADER_SIZE);
+        LOCAL_SPENT_MAGIC.encode(&mut header);
+        LOCAL_FILE_VERSION.encode(&mut header);
+        block_count.encode(&mut header);
+        assert_eq!(header.len(), LOCAL_FILE_HEADER_SIZE);
+        buf.write_all(&header)?;
+        Ok(SwiftSyncSpentFileWriter {
+            writer: buf,
+            expected_blocks: block_count,
+            written_blocks: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub(crate) fn write_block_spent(
+        &mut self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        spent_coins: &[crate::swiftsync::SpentCoin],
+    ) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        assert!(self.written_blocks < self.expected_blocks);
+        assert!(spent_coins.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        self.scratch.clear();
+        block_hash.encode(&mut self.scratch);
+        write_compact_u64(
+            &mut self.scratch,
+            u64::try_from(spent_coins.len()).expect("usize fits in u64"),
+        );
+        for coin in spent_coins {
+            let height = coin.height().get();
+            assert!(height <= crate::undo::COIN_HEIGHT_MAX);
+            let code = (height << 1) + u32::from(coin.is_coinbase());
+            crate::coin_compression::encode_varint(&mut self.scratch, u64::from(code));
+            let amount = u64::try_from(coin.output().value().satoshis())
+                .expect("spendable coin amount is non-negative");
+            crate::coin_compression::encode_varint(
+                &mut self.scratch,
+                crate::coin_compression::compress_amount(amount)
+                    .expect("spendable coin amount is in money range"),
+            );
+            crate::coin_compression::compress_script(
+                coin.output().script_pubkey().as_slice(),
+                &mut self.scratch,
+            )
+            .expect("spendable script fits size limit");
+        }
+        self.writer.write_all(&self.scratch)?;
+        self.written_blocks += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<W, std::io::Error> {
+        use std::io::Write;
+        assert_eq!(self.written_blocks, self.expected_blocks);
+        self.writer.flush()?;
+        self.writer.into_inner().map_err(|error| error.into_error())
+    }
+}
+
+pub(crate) struct SwiftSyncSpentFileReader<R: std::io::BufRead> {
+    reader: R,
+    block_count: u32,
+    blocks_read: u32,
+    scratch: Vec<u8>,
+}
+
+impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
+    pub(crate) fn open(mut reader: R) -> Result<Self, SwiftSyncInputError> {
+        let mut header = [0u8; LOCAL_FILE_HEADER_SIZE];
+        read_exact_input(&mut reader, &mut header)?;
+        let mut slice = header.as_slice();
+        let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
+        if magic != LOCAL_SPENT_MAGIC {
+            return Err(SwiftSyncInputError::InvalidMagic(magic));
+        }
+        let version = u8::decode(&mut slice).expect("fixed header has version");
+        if version != LOCAL_FILE_VERSION {
+            return Err(SwiftSyncInputError::UnsupportedVersion(version));
+        }
+        let block_count = u32::decode(&mut slice).expect("fixed header has block_count");
+        assert!(slice.is_empty());
+        Ok(SwiftSyncSpentFileReader {
+            reader,
+            block_count,
+            blocks_read: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub(crate) fn block_count(&self) -> u32 {
+        self.block_count
+    }
+
+    pub(crate) fn next_block_spent(
+        &mut self,
+    ) -> Result<
+        Option<(
+            bitcoin_hashes::sha256d::Hash,
+            Vec<crate::swiftsync::SpentCoin>,
+        )>,
+        SwiftSyncInputError,
+    > {
+        if self.blocks_read == self.block_count {
+            if !self.reader.fill_buf()?.is_empty() {
+                return Err(SwiftSyncInputError::TrailingData);
+            }
+            return Ok(None);
+        }
+        let mut hash_bytes = [0u8; 32];
+        read_exact_input(&mut self.reader, &mut hash_bytes)?;
+        let block_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(hash_bytes);
+        let count_u64 = read_compact_u64_input(&mut self.reader)?;
+        let max_count =
+            u64::try_from(crate::transaction::TX_INPUTS_COUNT_MAX).expect("usize fits in u64");
+        if count_u64 > max_count {
+            return Err(SwiftSyncInputError::SpentCountTooLarge(count_u64));
+        }
+        let count = usize::try_from(count_u64).expect("bounded count fits in usize");
+        let mut coins = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            self.scratch.clear();
+            let code_u64 = read_varint_input(&mut self.reader, &mut self.scratch)?;
+            let code = u32::try_from(code_u64)
+                .map_err(|_| SwiftSyncInputError::CoinCodeOverflow(code_u64))?;
+            let height = code >> 1;
+            let is_coinbase = (code & 1) == 1;
+            self.scratch.clear();
+            let compressed_amount = read_varint_input(&mut self.reader, &mut self.scratch)?;
+            let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)?;
+            let amount_i64 = i64::try_from(amount_u64).map_err(|_| {
+                SwiftSyncInputError::SpentCoin(crate::swiftsync::SpentCoinError::InvalidAmount(
+                    crate::transaction::TransactionError::OutputTooLarge,
+                ))
+            })?;
+            let script = read_compressed_script_input(&mut self.reader, &mut self.scratch)?;
+            let coin =
+                crate::swiftsync::SpentCoin::from_raw(amount_i64, script, height, is_coinbase)?;
+            coins.push(coin);
+        }
+        self.blocks_read += 1;
+        Ok(Some((block_hash, coins)))
+    }
+}
+
+pub(crate) trait SwiftSyncInputSource {
+    fn stop_height(&self) -> u32;
+
+    fn next_block(
+        &mut self,
+        height: std::num::NonZeroU32,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        (
+            Vec<u8>,
+            Vec<crate::swiftsync::SpentCoin>,
+            crate::swiftsync::EliasFano,
+        ),
+        SwiftSyncInputError,
+    >;
+
+    fn finish_eof(self) -> Result<(), SwiftSyncInputError>;
+}
+
+pub(crate) struct LocalSwiftSyncFiles<RB, RS, RH>
+where
+    RB: std::io::BufRead,
+    RS: std::io::BufRead,
+    RH: std::io::BufRead,
+{
+    blocks: SwiftSyncBlocksFileReader<RB>,
+    spent: SwiftSyncSpentFileReader<RS>,
+    hints: crate::swiftsync::HintsfileFileReader<RH>,
+    stop_height: u32,
+}
+
+impl
+    LocalSwiftSyncFiles<
+        std::io::BufReader<std::fs::File>,
+        std::io::BufReader<std::fs::File>,
+        std::io::BufReader<std::fs::File>,
+    >
+{
+    pub(crate) fn open_paths(
+        blocks_path: &std::path::Path,
+        spent_path: &std::path::Path,
+        hints_path: &std::path::Path,
+    ) -> Result<Self, SwiftSyncInputError> {
+        let blocks_file = std::fs::File::open(blocks_path)?;
+        let spent_file = std::fs::File::open(spent_path)?;
+        let hints_file = std::fs::File::open(hints_path)?;
+        Self::open_readers(
+            std::io::BufReader::with_capacity(LOCAL_FILE_IO_BUFFER_BYTES, blocks_file),
+            std::io::BufReader::with_capacity(LOCAL_FILE_IO_BUFFER_BYTES, spent_file),
+            std::io::BufReader::with_capacity(LOCAL_FILE_IO_BUFFER_BYTES, hints_file),
+        )
+    }
+}
+
+impl<RB, RS, RH> LocalSwiftSyncFiles<RB, RS, RH>
+where
+    RB: std::io::BufRead,
+    RS: std::io::BufRead,
+    RH: std::io::BufRead,
+{
+    pub(crate) fn open_readers(
+        blocks_reader: RB,
+        spent_reader: RS,
+        hints_reader: RH,
+    ) -> Result<Self, SwiftSyncInputError> {
+        let blocks = SwiftSyncBlocksFileReader::open(blocks_reader)?;
+        let spent = SwiftSyncSpentFileReader::open(spent_reader)?;
+        let hints = crate::swiftsync::HintsfileFileReader::open(hints_reader)?;
+        if blocks.block_count() != spent.block_count()
+            || blocks.block_count() != hints.stop_height()
+        {
+            return Err(SwiftSyncInputError::BlockCountMismatch {
+                blocks: blocks.block_count(),
+                spent: spent.block_count(),
+                hints: hints.stop_height(),
+            });
+        }
+        let stop_height = hints.stop_height();
+        Ok(LocalSwiftSyncFiles {
+            blocks,
+            spent,
+            hints,
+            stop_height,
+        })
+    }
+}
+
+impl<RB, RS, RH> SwiftSyncInputSource for LocalSwiftSyncFiles<RB, RS, RH>
+where
+    RB: std::io::BufRead,
+    RS: std::io::BufRead,
+    RH: std::io::BufRead,
+{
+    fn stop_height(&self) -> u32 {
+        self.stop_height
+    }
+
+    fn next_block(
+        &mut self,
+        height: std::num::NonZeroU32,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        (
+            Vec<u8>,
+            Vec<crate::swiftsync::SpentCoin>,
+            crate::swiftsync::EliasFano,
+        ),
+        SwiftSyncInputError,
+    > {
+        let raw_block = self
+            .blocks
+            .next_block()?
+            .ok_or(SwiftSyncInputError::UnexpectedEnd)?;
+        let (spent_hash, spent_coins) = self
+            .spent
+            .next_block_spent()?
+            .ok_or(SwiftSyncInputError::UnexpectedEnd)?;
+        if spent_hash != expected_hash {
+            return Err(SwiftSyncInputError::BlockHashMismatch {
+                height: height.get(),
+                expected: expected_hash,
+                actual: spent_hash,
+            });
+        }
+        let hints = self
+            .hints
+            .next_block_hints()?
+            .ok_or(SwiftSyncInputError::UnexpectedEnd)?;
+        Ok((raw_block, spent_coins, hints))
+    }
+
+    fn finish_eof(mut self) -> Result<(), SwiftSyncInputError> {
+        if self.blocks.next_block()?.is_some() {
+            return Err(SwiftSyncInputError::TrailingData);
+        }
+        if self.spent.next_block_spent()?.is_some() {
+            return Err(SwiftSyncInputError::TrailingData);
+        }
+        if self.hints.next_block_hints()?.is_some() {
+            return Err(SwiftSyncInputError::TrailingData);
+        }
+        Ok(())
+    }
+}
+
+fn encode_run_coin(
+    out: &mut Vec<u8>,
+    outpoint: crate::transaction::NonNullOutPoint,
+    coin: &crate::utxo_forest::ForestCoin,
+) {
+    let start = out.len();
+    outpoint.encode(out);
+    let height = coin.height().get();
+    assert!(height <= crate::undo::COIN_HEIGHT_MAX);
+    let code = (height << 1) + u32::from(coin.is_coinbase());
+    crate::coin_compression::encode_varint(out, u64::from(code));
+    coin.out_num().to_le_bytes().encode(out);
+    let amount = u64::try_from(coin.value().satoshis()).expect("coin amount is non-negative");
+    crate::coin_compression::encode_varint(
+        out,
+        crate::coin_compression::compress_amount(amount).expect("coin amount is in money range"),
+    );
+    crate::coin_compression::compress_script(coin.script_pubkey().as_slice(), out)
+        .expect("spendable script fits size limit");
+    assert!(out.len() - start <= COIN_ENCODED_MAX_BYTES);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RunMeta {
+    run_id: std::num::NonZeroU32,
+    coin_count: u64,
+    payload_len: u64,
+    payload_digest: [u8; 32],
+}
+
+fn encode_run_header_sector(meta: RunMeta) -> crate::storage::Sector {
+    let mut sector = crate::storage::Sector::ZERO;
+    let mut header = Vec::with_capacity(RUN_HEADER_SIZE);
+    RUN_MAGIC.encode(&mut header);
+    RUN_VERSION.encode(&mut header);
+    meta.run_id.get().encode(&mut header);
+    meta.coin_count.encode(&mut header);
+    meta.payload_len.encode(&mut header);
+    meta.payload_digest.encode(&mut header);
+    assert_eq!(header.len(), RUN_HEADER_SIZE);
+    sector.as_bytes_mut()[..RUN_HEADER_SIZE].copy_from_slice(&header);
+    sector
+}
+
+fn decode_run_header_sector(
+    sector: &crate::storage::Sector,
+    expected_run_id: std::num::NonZeroU32,
+) -> Option<RunMeta> {
+    let bytes = sector.as_bytes();
+    let mut input = &bytes[..RUN_HEADER_SIZE];
+    let magic = <[u8; 4]>::decode(&mut input).ok()?;
+    if magic != RUN_MAGIC {
+        return None;
+    }
+    let version = u32::decode(&mut input).ok()?;
+    if version != RUN_VERSION {
+        return None;
+    }
+    let run_id = u32::decode(&mut input).ok()?;
+    if run_id != expected_run_id.get() {
+        return None;
+    }
+    let coin_count = u64::decode(&mut input).ok()?;
+    let payload_len = u64::decode(&mut input).ok()?;
+    let payload_digest = <[u8; 32]>::decode(&mut input).ok()?;
+    assert!(input.is_empty());
+    if !bytes[RUN_HEADER_SIZE..].iter().all(|&byte| byte == 0) {
+        return None;
+    }
+    Some(RunMeta {
+        run_id: expected_run_id,
+        coin_count,
+        payload_len,
+        payload_digest,
+    })
+}
+
+struct StreamingRunWriter<'a> {
+    storage: &'a mut dyn crate::storage::Storage,
+    run_id: std::num::NonZeroU32,
+    sector_cursor: u64,
+    pending_bytes: Vec<u8>,
+    record_scratch: Vec<u8>,
+    sha256: bitcoin_hashes::sha256::HashEngine,
+    payload_len: u64,
+    coin_count: u64,
+    last_outpoint: Option<crate::transaction::NonNullOutPoint>,
+}
+
+impl<'a> StreamingRunWriter<'a> {
+    fn new(
+        storage: &'a mut dyn crate::storage::Storage,
+        run_id: std::num::NonZeroU32,
+    ) -> StreamingRunWriter<'a> {
+        StreamingRunWriter {
+            storage,
+            run_id,
+            sector_cursor: 1,
+            pending_bytes: Vec::with_capacity(RUN_WRITE_CHUNK_BYTES + COIN_ENCODED_MAX_BYTES),
+            record_scratch: Vec::with_capacity(256),
+            sha256: bitcoin_hashes::sha256::Hash::engine(),
+            payload_len: 0,
+            coin_count: 0,
+            last_outpoint: None,
+        }
+    }
+
+    fn push(
+        &mut self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        coin: &crate::utxo_forest::ForestCoin,
+    ) -> Result<(), RunSortError> {
+        if let Some(prev) = self.last_outpoint
+            && outpoint <= prev
+        {
+            return Err(RunSortError::DuplicateOutPoint);
+        }
+        self.last_outpoint = Some(outpoint);
+        self.record_scratch.clear();
+        encode_run_coin(&mut self.record_scratch, outpoint, coin);
+        self.sha256.input(&self.record_scratch);
+        self.payload_len = self
+            .payload_len
+            .checked_add(u64::try_from(self.record_scratch.len()).expect("usize fits in u64"))
+            .expect("run payload length fits in u64");
+        self.coin_count = self
+            .coin_count
+            .checked_add(1)
+            .expect("run coin count fits in u64");
+        self.pending_bytes.extend_from_slice(&self.record_scratch);
+        if self.pending_bytes.len() >= RUN_WRITE_CHUNK_BYTES {
+            self.flush_full_sectors()?;
+        }
+        Ok(())
+    }
+
+    fn flush_full_sectors(&mut self) -> Result<(), RunSortError> {
+        let full_sectors = self.pending_bytes.len() / crate::storage::SECTOR_SIZE;
+        if full_sectors == 0 {
+            return Ok(());
+        }
+        let flush_bytes = full_sectors * crate::storage::SECTOR_SIZE;
+        let file = crate::storage::FileId::SwiftSyncRun(self.run_id.get());
+        self.storage.write_padded_bytes(
+            file,
+            self.sector_cursor,
+            &self.pending_bytes[..flush_bytes],
+        )?;
+        self.sector_cursor = self
+            .sector_cursor
+            .checked_add(u64::try_from(full_sectors).expect("usize fits in u64"))
+            .expect("sector cursor fits in u64");
+        self.pending_bytes.drain(..flush_bytes);
+        assert!(self.pending_bytes.len() < crate::storage::SECTOR_SIZE);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<RunMeta, RunSortError> {
+        assert!(self.coin_count >= 1);
+        let file = crate::storage::FileId::SwiftSyncRun(self.run_id.get());
+        if !self.pending_bytes.is_empty() {
+            let sectors = self
+                .pending_bytes
+                .len()
+                .div_ceil(crate::storage::SECTOR_SIZE);
+            self.storage
+                .write_padded_bytes(file, self.sector_cursor, &self.pending_bytes)?;
+            self.sector_cursor = self
+                .sector_cursor
+                .checked_add(u64::try_from(sectors).expect("usize fits in u64"))
+                .expect("sector cursor fits in u64");
+            self.pending_bytes.clear();
+        }
+        let expected_end_sector = 1u64
+            .checked_add(
+                self.payload_len
+                    .div_ceil(crate::storage::SECTOR_SIZE as u64),
+            )
+            .expect("sector count fits in u64");
+        assert_eq!(self.sector_cursor, expected_end_sector);
+        let payload_digest = bitcoin_hashes::sha256::Hash::from_engine(self.sha256).to_byte_array();
+        let meta = RunMeta {
+            run_id: self.run_id,
+            coin_count: self.coin_count,
+            payload_len: self.payload_len,
+            payload_digest,
+        };
+        let header_sector = encode_run_header_sector(meta);
+        self.storage
+            .write_sectors(file, 0, std::slice::from_ref(&header_sector))?;
+        Ok(meta)
+    }
+}
+
+struct RunReader {
+    meta: RunMeta,
+    next_sector: u64,
+    total_payload_sectors: u64,
+    read_chunk_sectors: usize,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    bytes_remaining: u64,
+    coins_read: u64,
+    sha256: bitcoin_hashes::sha256::HashEngine,
+    last_outpoint: Option<crate::transaction::NonNullOutPoint>,
+}
+
+impl RunReader {
+    fn open(
+        storage: &dyn crate::storage::Storage,
+        expected: RunMeta,
+        read_chunk_sectors: usize,
+    ) -> Result<RunReader, RunSortError> {
+        assert!(read_chunk_sectors >= 1);
+        assert!(read_chunk_sectors <= RUN_READ_CHUNK_SECTORS_MAX);
+        let file = crate::storage::FileId::SwiftSyncRun(expected.run_id.get());
+        let mut header_sector = crate::storage::Sector::ZERO;
+        storage.read_sectors(file, 0, std::slice::from_mut(&mut header_sector))?;
+        let Some(decoded) = decode_run_header_sector(&header_sector, expected.run_id) else {
+            return Err(RunSortError::CorruptRun(expected.run_id.get()));
+        };
+        if decoded.coin_count != expected.coin_count
+            || decoded.payload_len != expected.payload_len
+            || decoded.payload_digest != expected.payload_digest
+        {
+            return Err(RunSortError::CorruptRun(expected.run_id.get()));
+        }
+        let total_payload_sectors = decoded
+            .payload_len
+            .div_ceil(crate::storage::SECTOR_SIZE as u64);
+        Ok(RunReader {
+            meta: decoded,
+            next_sector: 1,
+            total_payload_sectors,
+            read_chunk_sectors,
+            buf: Vec::with_capacity(read_chunk_sectors * crate::storage::SECTOR_SIZE),
+            buf_pos: 0,
+            bytes_remaining: decoded.payload_len,
+            coins_read: 0,
+            sha256: bitcoin_hashes::sha256::Hash::engine(),
+            last_outpoint: None,
+        })
+    }
+
+    fn refill(&mut self, storage: &dyn crate::storage::Storage) -> Result<bool, RunSortError> {
+        if self.bytes_remaining == 0 {
+            return Ok(false);
+        }
+        let payload_sectors_read = self.next_sector - 1;
+        if payload_sectors_read >= self.total_payload_sectors {
+            return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
+        }
+        let sectors_left = self.total_payload_sectors - payload_sectors_read;
+        let to_read = usize::try_from(sectors_left.min(self.read_chunk_sectors as u64))
+            .expect("bounded chunk sectors fit in usize");
+        assert!(to_read >= 1);
+        let mut sectors = vec![crate::storage::Sector::ZERO; to_read];
+        let file = crate::storage::FileId::SwiftSyncRun(self.meta.run_id.get());
+        storage.read_sectors(file, self.next_sector, &mut sectors)?;
+        self.next_sector += u64::try_from(to_read).expect("usize fits in u64");
+        self.buf.clear();
+        self.buf_pos = 0;
+        let raw_bytes = to_read * crate::storage::SECTOR_SIZE;
+        let take_bytes = usize::try_from(self.bytes_remaining.min(raw_bytes as u64))
+            .expect("bounded chunk bytes fit in usize");
+        let mut remaining = take_bytes;
+        for sector in &sectors {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(crate::storage::SECTOR_SIZE);
+            let slice = &sector.as_bytes()[..take];
+            self.sha256.input(slice);
+            self.buf.extend_from_slice(slice);
+            remaining -= take;
+        }
+        assert_eq!(remaining, 0);
+        self.bytes_remaining -= u64::try_from(take_bytes).expect("usize fits in u64");
+        Ok(true)
+    }
+
+    fn read_exact(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        mut out: &mut [u8],
+    ) -> Result<(), RunSortError> {
+        while !out.is_empty() {
+            if self.buf_pos == self.buf.len() && !self.refill(storage)? {
+                return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
+            }
+            let avail = self.buf.len() - self.buf_pos;
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            out = &mut out[take..];
+        }
+        Ok(())
+    }
+
+    fn read_varint(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        scratch: &mut Vec<u8>,
+    ) -> Result<u64, RunSortError> {
+        let start = scratch.len();
+        for _ in 0..crate::coin_compression::VARINT_BYTES_MAX {
+            let mut byte = [0u8; 1];
+            self.read_exact(storage, &mut byte)?;
+            scratch.push(byte[0]);
+            if (byte[0] & 0x80) == 0 {
+                let mut slice = &scratch[start..];
+                let value = crate::coin_compression::decode_varint(&mut slice)
+                    .map_err(|_| RunSortError::CorruptRun(self.meta.run_id.get()))?;
+                assert!(slice.is_empty());
+                return Ok(value);
+            }
+        }
+        Err(RunSortError::CorruptRun(self.meta.run_id.get()))
+    }
+
+    fn next_coin(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+    ) -> Result<
+        Option<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        RunSortError,
+    > {
+        if self.coins_read == self.meta.coin_count {
+            if self.buf_pos != self.buf.len() || self.bytes_remaining != 0 {
+                return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
+            }
+            let digest =
+                bitcoin_hashes::sha256::Hash::from_engine(self.sha256.clone()).to_byte_array();
+            if digest != self.meta.payload_digest {
+                return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
+            }
+            return Ok(None);
+        }
+        let run_id = self.meta.run_id.get();
+        let mut op_bytes = [0u8; 36];
+        self.read_exact(storage, &mut op_bytes)?;
+        let mut op_slice = op_bytes.as_slice();
+        let raw_op = crate::transaction::OutPoint::decode(&mut op_slice)
+            .map_err(|_| RunSortError::CorruptRun(run_id))?;
+        let outpoint = crate::transaction::NonNullOutPoint::new(raw_op)
+            .ok_or(RunSortError::CorruptRun(run_id))?;
+        if let Some(prev) = self.last_outpoint
+            && outpoint <= prev
+        {
+            return Err(RunSortError::CorruptRun(run_id));
+        }
+        self.last_outpoint = Some(outpoint);
+
+        let mut scratch = Vec::with_capacity(64);
+        let code_u64 = self.read_varint(storage, &mut scratch)?;
+        let code = u32::try_from(code_u64).map_err(|_| RunSortError::CorruptRun(run_id))?;
+        let height_raw = code >> 1;
+        let is_coinbase = (code & 1) == 1;
+        let height = std::num::NonZeroU32::new(height_raw)
+            .filter(|h| h.get() <= crate::undo::COIN_HEIGHT_MAX)
+            .ok_or(RunSortError::CorruptRun(run_id))?;
+
+        let mut raw_out_num = [0u8; crate::utxo_forest::OUT_NUM_BYTES];
+        self.read_exact(storage, &mut raw_out_num)?;
+        let out_num = crate::utxo_forest::OutNum::from_le_bytes(raw_out_num);
+
+        scratch.clear();
+        let compressed_amount = self.read_varint(storage, &mut scratch)?;
+        let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)
+            .map_err(|_| RunSortError::CorruptRun(run_id))?;
+        let amount_i64 = i64::try_from(amount_u64).map_err(|_| RunSortError::CorruptRun(run_id))?;
+        let value = crate::transaction::Amount::from_satoshis(amount_i64)
+            .map_err(|_| RunSortError::CorruptRun(run_id))?;
+
+        scratch.clear();
+        let tag = self.read_varint(storage, &mut scratch)?;
+        let payload_len = match tag {
+            0 | 1 => 20usize,
+            2..=5 => 32usize,
+            _ => {
+                let raw_len = tag - 6;
+                if raw_len > crate::script::SCRIPT_SIZE_MAX as u64 {
+                    return Err(RunSortError::CorruptRun(run_id));
+                }
+                usize::try_from(raw_len).expect("bounded script length fits in usize")
+            }
+        };
+        let old_len = scratch.len();
+        scratch.resize(old_len + payload_len, 0);
+        self.read_exact(storage, &mut scratch[old_len..])?;
+        let mut script_slice = scratch.as_slice();
+        let script_bytes = crate::coin_compression::decompress_script(&mut script_slice)
+            .map_err(|_| RunSortError::CorruptRun(run_id))?;
+        assert!(script_slice.is_empty());
+        let script_pubkey = crate::transaction::SpendableScript::new(script_bytes)
+            .map_err(|_| RunSortError::CorruptRun(run_id))?;
+
+        self.coins_read += 1;
+        Ok(Some((
+            outpoint,
+            crate::utxo_forest::ForestCoin::new(value, script_pubkey, height, is_coinbase, out_num),
+        )))
+    }
+}
+
+enum MergeSource {
+    Disk(Box<RunReader>),
+    Memory(
+        std::vec::IntoIter<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+    ),
+}
+
+impl MergeSource {
+    fn next_coin(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+    ) -> Result<
+        Option<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        RunSortError,
+    > {
+        match self {
+            MergeSource::Disk(reader) => reader.next_coin(storage),
+            MergeSource::Memory(iter) => Ok(iter.next()),
+        }
+    }
+}
+
+struct HeapItem {
+    outpoint: crate::transaction::NonNullOutPoint,
+    coin: crate::utxo_forest::ForestCoin,
+    source_index: usize,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.outpoint == other.outpoint && self.source_index == other.source_index
+    }
+}
+
+impl Eq for HeapItem {}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .outpoint
+            .cmp(&self.outpoint)
+            .then_with(|| other.source_index.cmp(&self.source_index))
+    }
+}
+
+pub(crate) enum MergeEmitError<E> {
+    Sort(RunSortError),
+    Emit(E),
+}
+
+struct HintedCoinRunSorter {
+    memory_budget: usize,
+    buffer: Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
+    buffer_bytes: usize,
+    runs: std::collections::VecDeque<RunMeta>,
+    next_run_id: u32,
+    runs_written: u32,
+    total_coins: u64,
+}
+
+impl HintedCoinRunSorter {
+    fn new(memory_budget: usize) -> HintedCoinRunSorter {
+        assert!(memory_budget >= SWIFTSYNC_RUN_MEMORY_BUDGET_MIN);
+        HintedCoinRunSorter {
+            memory_budget,
+            buffer: Vec::new(),
+            buffer_bytes: 0,
+            runs: std::collections::VecDeque::new(),
+            next_run_id: 1,
+            runs_written: 0,
+            total_coins: 0,
+        }
+    }
+
+    fn alloc_run_id(&mut self) -> Result<std::num::NonZeroU32, RunSortError> {
+        let id = std::num::NonZeroU32::new(self.next_run_id).ok_or(RunSortError::TooManyRuns)?;
+        self.next_run_id = self.next_run_id.checked_add(1).unwrap_or(0);
+        self.runs_written = self.runs_written.saturating_add(1);
+        Ok(id)
+    }
+
+    fn push(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        outpoint: crate::transaction::NonNullOutPoint,
+        coin: crate::utxo_forest::ForestCoin,
+    ) -> Result<(), RunSortError> {
+        let entry_bytes = OUTPOINT_MEM_BYTES + coin.memory_bytes();
+        if !self.buffer.is_empty()
+            && self.buffer_bytes.saturating_add(entry_bytes) > self.memory_budget
+        {
+            self.spill_buffer(storage)?;
+        }
+        self.buffer.push((outpoint, coin));
+        self.buffer_bytes = self.buffer_bytes.saturating_add(entry_bytes);
+        self.total_coins = self
+            .total_coins
+            .checked_add(1)
+            .expect("total hinted coins fit in u64");
+        Ok(())
+    }
+
+    fn spill_buffer(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+    ) -> Result<(), RunSortError> {
+        assert!(!self.buffer.is_empty());
+        self.buffer.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+        let run_id = self.alloc_run_id()?;
+        let mut writer = StreamingRunWriter::new(storage, run_id);
+        for (outpoint, coin) in self.buffer.drain(..) {
+            writer.push(outpoint, &coin)?;
+        }
+        let meta = writer.finish()?;
+        self.runs.push_back(meta);
+        self.buffer_bytes = 0;
+        assert!(self.buffer.is_empty());
+        Ok(())
+    }
+
+    fn merge_parameters(&self) -> (usize, usize) {
+        let max_readers =
+            (self.memory_budget / crate::storage::SECTOR_SIZE).clamp(2, MERGE_FAN_IN_MAX);
+        let read_chunk_sectors = (self.memory_budget / (max_readers * crate::storage::SECTOR_SIZE))
+            .clamp(1, RUN_READ_CHUNK_SECTORS_MAX);
+        assert!(max_readers >= 2);
+        assert!(read_chunk_sectors >= 1);
+        (max_readers, read_chunk_sectors)
+    }
+
+    fn reduce_runs_to_fan_in(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+    ) -> Result<usize, RunSortError> {
+        let (fan_in, read_chunk_sectors) = self.merge_parameters();
+        if !self.runs.is_empty() && !self.buffer.is_empty() && self.runs.len() >= fan_in {
+            self.spill_buffer(storage)?;
+        }
+        while self.runs.len() > fan_in {
+            let batch_len = self.runs.len().min(fan_in);
+            let mut batch = Vec::with_capacity(batch_len);
+            for _ in 0..batch_len {
+                batch.push(
+                    self.runs
+                        .pop_front()
+                        .expect("runs length checked above fan_in"),
+                );
+            }
+            let out_run_id = self.alloc_run_id()?;
+            let mut readers = Vec::with_capacity(batch.len());
+            for meta in batch {
+                readers.push(RunReader::open(storage, meta, read_chunk_sectors)?);
+            }
+            let mut heap = std::collections::BinaryHeap::with_capacity(readers.len());
+            for (index, reader) in readers.iter_mut().enumerate() {
+                if let Some((outpoint, coin)) = reader.next_coin(storage)? {
+                    heap.push(HeapItem {
+                        outpoint,
+                        coin,
+                        source_index: index,
+                    });
+                }
+            }
+            let mut writer = StreamingRunWriter::new(storage, out_run_id);
+            while let Some(item) = heap.pop() {
+                writer.push(item.outpoint, &item.coin)?;
+                if let Some((outpoint, coin)) =
+                    readers[item.source_index].next_coin(writer.storage)?
+                {
+                    heap.push(HeapItem {
+                        outpoint,
+                        coin,
+                        source_index: item.source_index,
+                    });
+                }
+            }
+            let merged_meta = writer.finish()?;
+            self.runs.push_back(merged_meta);
+        }
+        assert!(self.runs.len() <= fan_in);
+        Ok(read_chunk_sectors)
+    }
+
+    fn merge_into<E>(
+        mut self,
+        storage: &dyn crate::storage::Storage,
+        read_chunk_sectors: usize,
+        mut emit: impl FnMut(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        ) -> Result<(), E>,
+    ) -> Result<u64, MergeEmitError<E>> {
+        if self.runs.is_empty() {
+            self.buffer.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+            let mut prev: Option<crate::transaction::NonNullOutPoint> = None;
+            let mut emitted: u64 = 0;
+            for (outpoint, coin) in self.buffer {
+                if let Some(last) = prev
+                    && outpoint <= last
+                {
+                    return Err(MergeEmitError::Sort(RunSortError::DuplicateOutPoint));
+                }
+                prev = Some(outpoint);
+                emit(outpoint, coin).map_err(MergeEmitError::Emit)?;
+                emitted += 1;
+            }
+            assert_eq!(emitted, self.total_coins);
+            return Ok(emitted);
+        }
+
+        let mut sources =
+            Vec::with_capacity(self.runs.len() + usize::from(!self.buffer.is_empty()));
+        for meta in self.runs {
+            let reader =
+                RunReader::open(storage, meta, read_chunk_sectors).map_err(MergeEmitError::Sort)?;
+            sources.push(MergeSource::Disk(Box::new(reader)));
+        }
+        if !self.buffer.is_empty() {
+            self.buffer.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+            for pair in self.buffer.windows(2) {
+                if pair[1].0 <= pair[0].0 {
+                    return Err(MergeEmitError::Sort(RunSortError::DuplicateOutPoint));
+                }
+            }
+            sources.push(MergeSource::Memory(self.buffer.into_iter()));
+        }
+
+        let mut heap = std::collections::BinaryHeap::with_capacity(sources.len());
+        for (index, source) in sources.iter_mut().enumerate() {
+            if let Some((outpoint, coin)) =
+                source.next_coin(storage).map_err(MergeEmitError::Sort)?
+            {
+                heap.push(HeapItem {
+                    outpoint,
+                    coin,
+                    source_index: index,
+                });
+            }
+        }
+
+        let mut prev: Option<crate::transaction::NonNullOutPoint> = None;
+        let mut emitted: u64 = 0;
+        while let Some(item) = heap.pop() {
+            if let Some(last) = prev
+                && item.outpoint <= last
+            {
+                return Err(MergeEmitError::Sort(RunSortError::DuplicateOutPoint));
+            }
+            prev = Some(item.outpoint);
+            emit(item.outpoint, item.coin).map_err(MergeEmitError::Emit)?;
+            emitted += 1;
+            if let Some((outpoint, coin)) = sources[item.source_index]
+                .next_coin(storage)
+                .map_err(MergeEmitError::Sort)?
+            {
+                heap.push(HeapItem {
+                    outpoint,
+                    coin,
+                    source_index: item.source_index,
+                });
+            }
+        }
+        assert_eq!(emitted, self.total_coins);
+        Ok(emitted)
+    }
+}
+
+struct CachedBlockTxOffsets {
+    first_out_num: u64,
+    txs: std::collections::HashMap<bitcoin_hashes::sha256d::Hash, (u32, u32)>,
+}
+
+struct BlockOutNumCache {
+    max_txs: usize,
+    total_txs: usize,
+    order: std::collections::VecDeque<std::num::NonZeroU32>,
+    entries: std::collections::HashMap<std::num::NonZeroU32, CachedBlockTxOffsets>,
+}
+
+impl BlockOutNumCache {
+    fn new(max_txs: usize) -> BlockOutNumCache {
+        assert!(max_txs >= 1);
+        BlockOutNumCache {
+            max_txs,
+            total_txs: 0,
+            order: std::collections::VecDeque::new(),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn insert_entry(&mut self, height: std::num::NonZeroU32, entry: CachedBlockTxOffsets) {
+        let entry_txs = entry.txs.len();
+        if entry_txs > self.max_txs && !self.entries.is_empty() {
+            self.entries.clear();
+            self.order.clear();
+            self.total_txs = 0;
+        }
+        if let Some(previous) = self.entries.insert(height, entry) {
+            self.total_txs -= previous.txs.len();
+        } else {
+            self.order.push_back(height);
+        }
+        self.total_txs += entry_txs;
+        while self.total_txs > self.max_txs && self.entries.len() > 1 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_txs -= evicted.txs.len();
+            }
+        }
+    }
+
+    fn insert_checked_block(
+        &mut self,
+        height: std::num::NonZeroU32,
+        first_out_num: u64,
+        block: &crate::block::CheckedBlock,
+    ) {
+        let tx_count = block.transactions_count().get();
+        let mut txs = std::collections::HashMap::with_capacity(tx_count);
+        let mut offset: u32 = 0;
+        let cb_outs = u32::try_from(block.coinbase().outputs().len().get())
+            .expect("coinbase outputs fit in u32");
+        txs.insert(block.coinbase().txid(), (offset, cb_outs));
+        offset = offset
+            .checked_add(cb_outs)
+            .expect("block output count fits in u32");
+        for tx in block.rest() {
+            let out_count = u32::try_from(tx.outputs().len().get()).expect("tx outputs fit in u32");
+            txs.entry(tx.txid()).or_insert((offset, out_count));
+            offset = offset
+                .checked_add(out_count)
+                .expect("block output count fits in u32");
+        }
+        assert_eq!(offset, block.outputs_count());
+        self.insert_entry(height, CachedBlockTxOffsets { first_out_num, txs });
+    }
+
+    fn load_from_store(
+        &mut self,
+        store: &crate::storage::HeaderStore,
+        coin_height: std::num::NonZeroU32,
+        first_out_num: u64,
+    ) -> Result<(), SwiftSyncIngestError> {
+        let height_usize = std::num::NonZeroUsize::try_from(coin_height)
+            .expect("nonzero u32 height fits in nonzero usize");
+        let raw = store
+            .read_block(height_usize)
+            .map_err(|error| match error {
+                crate::storage::ReadBlockError::Io(io) => SwiftSyncIngestErrorKind::Storage(io),
+                crate::storage::ReadBlockError::Corrupt => {
+                    SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                        height: height_usize.get(),
+                    }
+                }
+            })?;
+        let mut input = raw.as_slice();
+        let block = <crate::block::Block as Decode>::decode(&mut input).map_err(|_| {
+            SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                height: height_usize.get(),
+            }
+        })?;
+        if !input.is_empty() {
+            return Err(SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                height: height_usize.get(),
+            }
+            .into());
+        }
+        let Some(transactions) = block.transactions else {
+            return Err(SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                height: height_usize.get(),
+            }
+            .into());
+        };
+        let mut txs = std::collections::HashMap::with_capacity(transactions.len());
+        let mut offset: u32 = 0;
+        for tx in transactions.iter() {
+            let out_count = u32::try_from(tx.outputs().len()).map_err(|_| {
+                SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                    height: height_usize.get(),
+                }
+            })?;
+            txs.entry(tx.txid()).or_insert((offset, out_count));
+            offset = offset.checked_add(out_count).ok_or(
+                SwiftSyncIngestErrorKind::CorruptStoredBlock {
+                    height: height_usize.get(),
+                },
+            )?;
+        }
+        self.insert_entry(coin_height, CachedBlockTxOffsets { first_out_num, txs });
+        Ok(())
+    }
+
+    fn resolve_spent_out_num(
+        &mut self,
+        store: &crate::storage::HeaderStore,
+        block_first_out_nums: &[u64],
+        spending_height: usize,
+        coin_height: std::num::NonZeroU32,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Result<crate::utxo_forest::OutNum, SwiftSyncIngestError> {
+        let coin_height_usize = usize::try_from(coin_height.get()).expect("u32 fits in usize");
+        assert!(coin_height_usize >= 1);
+        assert!(coin_height_usize < spending_height);
+        assert!(coin_height_usize <= block_first_out_nums.len());
+        let first_out_num = block_first_out_nums[coin_height_usize - 1];
+        if !self.entries.contains_key(&coin_height) {
+            self.load_from_store(store, coin_height, first_out_num)?;
+        }
+        let entry = self
+            .entries
+            .get(&coin_height)
+            .expect("entry inserted or already cached");
+        assert_eq!(entry.first_out_num, first_out_num);
+        let raw = outpoint.outpoint();
+        let Some(&(tx_offset, tx_out_count)) = entry.txs.get(&raw.txid) else {
+            return Err(SwiftSyncIngestErrorKind::SpentCoinNotInBlock {
+                height: spending_height,
+                coin_height,
+                outpoint,
+            }
+            .into());
+        };
+        if raw.vout >= tx_out_count {
+            return Err(SwiftSyncIngestErrorKind::SpentCoinNotInBlock {
+                height: spending_height,
+                coin_height,
+                outpoint,
+            }
+            .into());
+        }
+        let raw_out_num = first_out_num
+            .checked_add(u64::from(tx_offset))
+            .and_then(|v| v.checked_add(u64::from(raw.vout)))
+            .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
+        Ok(crate::utxo_forest::OutNum::new(raw_out_num)
+            .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?)
+    }
+}
+
+struct OwnedStagedRecord {
+    raw_block: Vec<u8>,
+    raw_undo: Vec<u8>,
+    tx_count: u32,
+    out_count: u32,
+}
+
+pub(crate) struct SwiftSyncIngestOutcome {
+    pub(crate) forest: crate::utxo_forest::ExternalCoinForest,
+    pub(crate) grid_checkpoint: crate::grid::GridCheckpoint,
+    pub(crate) coins_count: u64,
+    pub(crate) next_out_num: u64,
+    pub(crate) runs_written: u32,
+    pub(crate) block_tx_counts: Vec<std::num::NonZeroU32>,
+    pub(crate) recovery_mode: SwiftSyncRecoveryMode,
+    #[cfg(any(test, fuzzing))]
+    pub(crate) spent_bitset: Option<crate::swiftsync::SpentBitset>,
+}
+
+pub(crate) struct SwiftSyncRunSession {
+    recovery_mode: SwiftSyncRecoveryMode,
+    accumulator: crate::swiftsync::SwiftSyncAccumulator,
+    run_sorter: HintedCoinRunSorter,
+    out_num_cache: BlockOutNumCache,
+    target_height: usize,
+    next_height: usize,
+    next_out_num: u64,
+    block_first_out_nums: Vec<u64>,
+    block_tx_counts: Vec<std::num::NonZeroU32>,
+    pending_stage: Vec<OwnedStagedRecord>,
+    pending_stage_bytes: usize,
+}
+
+impl SwiftSyncRunSession {
+    pub(crate) fn start(
+        target_height: usize,
+        config: SwiftSyncIngestConfig,
+    ) -> Result<SwiftSyncRunSession, SwiftSyncIngestError> {
+        if !config.is_valid() {
+            return Err(SwiftSyncIngestErrorKind::InvalidConfig.into());
+        }
+        assert!(target_height >= 1);
+        #[cfg(any(test, fuzzing))]
+        let salt = match config.salt_override {
+            Some(salt) => salt,
+            None => crate::swiftsync::SwiftSyncSalt::random()
+                .map_err(SwiftSyncIngestErrorKind::SaltIo)?,
+        };
+        #[cfg(not(any(test, fuzzing)))]
+        let salt =
+            crate::swiftsync::SwiftSyncSalt::random().map_err(SwiftSyncIngestErrorKind::SaltIo)?;
+        Ok(SwiftSyncRunSession {
+            recovery_mode: config.recovery_mode,
+            accumulator: crate::swiftsync::SwiftSyncAccumulator::new(salt),
+            run_sorter: HintedCoinRunSorter::new(config.run_memory_budget),
+            out_num_cache: BlockOutNumCache::new(config.out_num_cache_txs_max),
+            target_height,
+            next_height: 1,
+            next_out_num: 0,
+            block_first_out_nums: Vec::with_capacity(target_height),
+            block_tx_counts: Vec::with_capacity(target_height),
+            pending_stage: Vec::new(),
+            pending_stage_bytes: 0,
+        })
+    }
+
+    fn flush_staged_batch(
+        &mut self,
+        store: &mut crate::storage::HeaderStore,
+    ) -> Result<(), SwiftSyncIngestError> {
+        if self.pending_stage.is_empty() {
+            return Ok(());
+        }
+        let records: Vec<crate::storage::BlockRecord<'_>> = self
+            .pending_stage
+            .iter()
+            .map(|entry| crate::storage::BlockRecord {
+                raw_block: entry.raw_block.as_slice(),
+                raw_undo: entry.raw_undo.as_slice(),
+                tx_count: entry.tx_count,
+                out_count: entry.out_count,
+            })
+            .collect();
+        store.stage_blocks(&records)?;
+        self.pending_stage.clear();
+        self.pending_stage_bytes = 0;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn absorb_block(
+        &mut self,
+        store: &mut crate::storage::HeaderStore,
+        block: &crate::block::CheckedBlock,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: &crate::swiftsync::EliasFano,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<(), SwiftSyncIngestError> {
+        let height = block.position().height().get();
+        assert_eq!(height, self.next_height);
+        assert!(height <= self.target_height);
+
+        let checked = self
+            .accumulator
+            .check_block(
+                block,
+                &spent_coins,
+                hints,
+                ancestor_median_time_past,
+                script_pool,
+            )
+            .map_err(|error| SwiftSyncIngestErrorKind::BlockCheck { height, error })?;
+
+        let first_out_num = self.next_out_num;
+        let out_count = block.outputs_count();
+        let next_out_num = first_out_num
+            .checked_add(u64::from(out_count))
+            .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
+        if next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX {
+            return Err(SwiftSyncIngestErrorKind::OutNumOverflow.into());
+        }
+
+        let (hinted_coins, external_spend_outpoints) = checked.into_ingest_parts();
+        assert_eq!(external_spend_outpoints.len(), spent_coins.len());
+
+        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
+        for (outpoint, spent_coin) in external_spend_outpoints.into_iter().zip(spent_coins) {
+            let coin_height = spent_coin.height();
+            if !self.out_num_cache.entries.contains_key(&coin_height)
+                && !self.pending_stage.is_empty()
+            {
+                self.flush_staged_batch(store)?;
+            }
+            let out_num = self.out_num_cache.resolve_spent_out_num(
+                store,
+                &self.block_first_out_nums,
+                height,
+                coin_height,
+                outpoint,
+            )?;
+            assert!(out_num.get() < first_out_num);
+            spent_undo.push((outpoint, spent_coin.into_forest_coin(out_num)));
+        }
+
+        let mut overwritten_undo: crate::undo::UndoCoins = Vec::new();
+        if let Some(prior_height) = crate::chainparams::bip30_repeat_prior_height(block.position())
+        {
+            let prior_height_usize =
+                usize::try_from(prior_height.get()).expect("u32 fits in usize");
+            assert!(prior_height_usize >= 1);
+            assert!(prior_height_usize <= self.block_first_out_nums.len());
+            let prior_first_out_num = self.block_first_out_nums[prior_height_usize - 1];
+            let coinbase_txid = block.coinbase().txid();
+            for (vout, output) in (0u32..).zip(block.coinbase().outputs().iter()) {
+                if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
+                    let outpoint =
+                        crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
+                    let raw_out_num = prior_first_out_num
+                        .checked_add(u64::from(vout))
+                        .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
+                    let out_num = crate::utxo_forest::OutNum::new(raw_out_num)
+                        .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
+                    assert!(out_num.get() < first_out_num);
+                    overwritten_undo.push((
+                        outpoint,
+                        crate::utxo_forest::ForestCoin::from_output(
+                            spendable.clone(),
+                            prior_height,
+                            true,
+                            out_num,
+                        ),
+                    ));
+                }
+            }
+        }
+        overwritten_undo.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+        let raw_undo =
+            crate::undo::encode_undo(block.position().hash(), &spent_undo, &overwritten_undo);
+
+        for hinted in hinted_coins {
+            let (outpoint, coin) = hinted
+                .into_forest_entry(first_out_num)
+                .map_err(|_| SwiftSyncIngestErrorKind::OutNumOverflow)?;
+            assert!(coin.out_num().get() >= first_out_num);
+            assert!(coin.out_num().get() < next_out_num);
+            self.run_sorter.push(store.storage_mut(), outpoint, coin)?;
+        }
+
+        let height_u32 = std::num::NonZeroU32::try_from(block.position().height())
+            .expect("validated block height fits in NonZeroU32");
+        self.out_num_cache
+            .insert_checked_block(height_u32, first_out_num, block);
+        self.block_first_out_nums.push(first_out_num);
+        let tx_count_u32 = u32::try_from(block.transactions_count().get())
+            .expect("checked block transaction count fits in u32");
+        let tx_count_nz =
+            std::num::NonZeroU32::new(tx_count_u32).expect("checked block has coinbase");
+        self.block_tx_counts.push(tx_count_nz);
+        self.next_out_num = next_out_num;
+        self.next_height += 1;
+
+        let record_bytes = raw_block.len().saturating_add(raw_undo.len());
+        self.pending_stage.push(OwnedStagedRecord {
+            raw_block,
+            raw_undo,
+            tx_count: tx_count_u32,
+            out_count,
+        });
+        self.pending_stage_bytes = self.pending_stage_bytes.saturating_add(record_bytes);
+        if self.pending_stage_bytes >= STAGE_BATCH_BYTES_MAX {
+            self.flush_staged_batch(store)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_and_ingest(
+        mut self,
+        store: &mut crate::storage::HeaderStore,
+        grid_blocks_max: u64,
+        forest_config: crate::utxo_forest::ForestConfig,
+        #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
+    ) -> Result<SwiftSyncIngestOutcome, SwiftSyncIngestError> {
+        assert_eq!(self.next_height, self.target_height + 1);
+        assert_eq!(self.block_tx_counts.len(), self.target_height);
+
+        self.accumulator
+            .finish()
+            .map_err(|_| SwiftSyncIngestErrorKind::NonZeroAccumulator)?;
+
+        self.flush_staged_batch(store)?;
+        assert_eq!(store.staged_blocks_height(), self.target_height);
+        assert_eq!(store.staged_next_out_num(), self.next_out_num);
+
+        let read_chunk_sectors = self.run_sorter.reduce_runs_to_fan_in(store.storage_mut())?;
+        let runs_written = self.run_sorter.runs_written;
+        let expected_coins = self.run_sorter.total_coins;
+
+        if store
+            .storage()
+            .file_bytes(crate::storage::FileId::UtxoGrid)?
+            != 0
+        {
+            store
+                .storage_mut()
+                .truncate_sectors(crate::storage::FileId::UtxoGrid, 0)?;
+            store.storage_mut().sync(crate::storage::FileId::UtxoGrid)?;
+        }
+
+        let mut grid_storage = store
+            .storage()
+            .utxo_grid_storage()
+            .ok_or(SwiftSyncIngestErrorKind::RequiresPersistentStore)?;
+
+        #[cfg(any(test, fuzzing))]
+        let mut spent_bitset =
+            track_spent_bitset.then(|| crate::swiftsync::SpentBitset::all_spent(self.next_out_num));
+
+        let mut emitted_coins: u64 = 0;
+        let mut run_sorter = Some(self.run_sorter);
+        let run_storage = store.storage();
+        let ingest_result = crate::utxo_forest::ExternalCoinForest::ingest_snapshot_bottom_level(
+            grid_storage.as_mut(),
+            crate::storage::FileId::UtxoGrid,
+            grid_blocks_max,
+            forest_config,
+            |push| -> Result<(), SwiftSyncIngestError> {
+                let sorter = run_sorter
+                    .take()
+                    .expect("ingest_snapshot_bottom_level invokes feed once");
+                let count = sorter
+                    .merge_into(run_storage, read_chunk_sectors, |outpoint, coin| {
+                        #[cfg(any(test, fuzzing))]
+                        if let Some(bitset) = &mut spent_bitset {
+                            bitset.mark_unspent(coin.out_num());
+                        }
+                        emitted_coins += 1;
+                        push(crate::utxo_forest::TableEntry::new(
+                            outpoint,
+                            crate::utxo_forest::TableValue::Coin(coin),
+                        ))
+                        .map_err(|error| {
+                            SwiftSyncIngestError::from(SwiftSyncIngestErrorKind::Storage(
+                                error.to_storage_error(),
+                            ))
+                        })
+                    })
+                    .map_err(|error| match error {
+                        MergeEmitError::Sort(sort_err) => {
+                            SwiftSyncIngestError::from(SwiftSyncIngestErrorKind::RunSort(sort_err))
+                        }
+                        MergeEmitError::Emit(emit_err) => emit_err,
+                    })?;
+                assert_eq!(count, expected_coins);
+                assert_eq!(emitted_coins, expected_coins);
+                Ok(())
+            },
+        );
+        let (forest, grid_checkpoint) = match ingest_result {
+            Ok(ok) => ok,
+            Err(crate::utxo_forest::SnapshotIngestError::Feed(feed)) => return Err(feed),
+            Err(crate::utxo_forest::SnapshotIngestError::Forest(forest)) => {
+                return Err(SwiftSyncIngestErrorKind::Storage(forest.to_storage_error()).into());
+            }
+        };
+        assert_eq!(emitted_coins, expected_coins);
+        assert!(emitted_coins <= self.next_out_num);
+        #[cfg(any(test, fuzzing))]
+        if let Some(bitset) = &spent_bitset {
+            assert_eq!(bitset.len(), self.next_out_num);
+            assert_eq!(bitset.unspent_count(), emitted_coins);
+        }
+
+        Ok(SwiftSyncIngestOutcome {
+            forest,
+            grid_checkpoint,
+            coins_count: emitted_coins,
+            next_out_num: self.next_out_num,
+            runs_written,
+            block_tx_counts: self.block_tx_counts,
+            recovery_mode: self.recovery_mode,
+            #[cfg(any(test, fuzzing))]
+            spent_bitset,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_regtest_block(
+        height: usize,
+        prev: crate::block::BlockHeader,
+        nonce_tag: u32,
+        coinbase_outputs: Vec<crate::transaction::TxOut>,
+        rest: Vec<crate::transaction::Transaction>,
+    ) -> crate::block::Block {
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&nonce_tag.to_le_bytes());
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            coinbase_outputs,
+            0,
+        )
+        .unwrap();
+        let mut txids = Vec::with_capacity(1 + rest.len());
+        txids.push(coinbase.txid().to_byte_array());
+        for tx in &rest {
+            txids.push(tx.txid().to_byte_array());
+        }
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root: crate::merkle::root(txids).hash,
+            time: prev.time + 1,
+            bits: crate::chainparams::Network::Regtest.genesis().bits,
+            nonce: 0,
+        });
+        crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest,
+            }),
+        }
+    }
+
+    fn spend_tx(
+        inputs: Vec<(bitcoin_hashes::sha256d::Hash, u32)>,
+        outputs: Vec<crate::transaction::TxOut>,
+    ) -> crate::transaction::Transaction {
+        crate::transaction::Transaction::new(
+            1,
+            inputs
+                .into_iter()
+                .map(|(txid, vout)| crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint { txid, vout },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                })
+                .collect(),
+            outputs,
+            0,
+        )
+        .unwrap()
+    }
+
+    fn op_true(value: i64) -> crate::transaction::TxOut {
+        crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        }
+    }
+
+    fn op_true_padded(value: i64, tag: u32) -> crate::transaction::TxOut {
+        let mut script = Vec::with_capacity(22);
+        script.push(0x00);
+        script.push(0x14);
+        let bytes = tag.to_le_bytes();
+        for i in 0..20 {
+            script.push(bytes[i % 4].wrapping_add(i as u8));
+        }
+        crate::transaction::TxOut {
+            value,
+            script_pubkey: script,
+        }
+    }
+
+    fn op_return(tag: u8) -> crate::transaction::TxOut {
+        crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: vec![crate::script::OP_RETURN, 0x01, tag],
+        }
+    }
+
+    fn decode_checked(
+        chain: &crate::chain::Chain,
+        height: usize,
+        block: &crate::block::Block,
+    ) -> crate::block::CheckedBlock {
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let position = chain
+            .block_position(std::num::NonZeroUsize::new(height).unwrap())
+            .unwrap();
+        crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+    }
+
+    fn build_regtest_chain_with_spends(
+        extra_spend_blocks: usize,
+    ) -> (Vec<crate::block::Block>, Vec<crate::block::Block>) {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mut blocks = Vec::with_capacity(101 + extra_spend_blocks);
+        let mut prev = genesis;
+        for height in 1..=101usize {
+            let outputs = match height {
+                1 => vec![op_true(5_000_000_000), op_return(0x01)],
+                2 => vec![op_true(3_000_000_000), op_true(2_000_000_000)],
+                3 => vec![
+                    op_true(1_500_000_000),
+                    op_return(0x02),
+                    op_true(3_500_000_000),
+                ],
+                _ => vec![op_true(5_000_000_000)],
+            };
+            let block = make_regtest_block(height, prev, height as u32, outputs, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+
+        let mut spendable_pool: Vec<(bitcoin_hashes::sha256d::Hash, u32, i64)> = Vec::new();
+        for idx in 0..extra_spend_blocks {
+            let height = 102 + idx;
+            let mature_idx = idx;
+            let cb_tx = &blocks[mature_idx].transactions.as_ref().unwrap().first;
+            let cb_txid = cb_tx.txid();
+            let mut rest = Vec::new();
+            let mut inputs = vec![(cb_txid, 0u32)];
+            let mut total_in = cb_tx.outputs()[0].value;
+            if let Some((prev_txid, prev_vout, prev_val)) = spendable_pool.pop() {
+                inputs.push((prev_txid, prev_vout));
+                total_in += prev_val;
+            }
+            let out_a = total_in / 3;
+            let out_b = total_in / 3;
+            let fan_out = 40usize;
+            let fan_each = 10_000i64;
+            let out_c = total_in - out_a - out_b - (fan_out as i64) * fan_each - 10_000;
+            let mut tx1_outputs = vec![
+                op_true(out_a),
+                op_return((height & 0xff) as u8),
+                op_true(out_b),
+                op_true(out_c),
+            ];
+            for k in 0..fan_out {
+                tx1_outputs.push(op_true_padded(
+                    fan_each,
+                    (height as u32) * 100 + (k as u32) + 1,
+                ));
+            }
+            let tx1 = spend_tx(inputs, tx1_outputs);
+            let tx2 = spend_tx(
+                vec![(tx1.txid(), 0)],
+                vec![op_true(out_a / 2), op_true(out_a - out_a / 2 - 1_000)],
+            );
+            spendable_pool.push((tx1.txid(), 2, out_b));
+            spendable_pool.push((tx2.txid(), 0, out_a / 2));
+            rest.push(tx1);
+            rest.push(tx2);
+
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                rest,
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+
+        let fork_base = blocks[103].header;
+        let cb4_txid = blocks[3].transactions.as_ref().unwrap().first.txid();
+        let cb5_txid = blocks[4].transactions.as_ref().unwrap().first.txid();
+        let mut fork = Vec::new();
+        let mut fork_prev = fork_base;
+        for step in 0..(extra_spend_blocks + 3) {
+            let height = 105 + step;
+            let rest = match step {
+                0 => vec![spend_tx(
+                    vec![(cb4_txid, 0)],
+                    vec![op_true(2_400_000_000), op_true(2_500_000_000)],
+                )],
+                1 => vec![spend_tx(
+                    vec![(cb5_txid, 0)],
+                    vec![op_true(4_900_000_000), op_return(0xfe)],
+                )],
+                _ => Vec::new(),
+            };
+            let block = make_regtest_block(
+                height,
+                fork_prev,
+                10_000 + height as u32,
+                vec![op_true(5_000_000_000)],
+                rest,
+            );
+            fork_prev = block.header;
+            fork.push(block);
+        }
+        (blocks, fork)
+    }
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "elo-swiftsync-ingest-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn connect_all_blocks(chain: &mut crate::chain::Chain, blocks: &[crate::block::Block]) {
+        let start_height = chain.connected_height() + 1;
+        let checked: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| decode_checked(chain, start_height + offset, block))
+            .collect();
+        let rest: Vec<_> = checked[1..].iter().collect();
+        chain.connect_blocks(&checked[0], &rest).unwrap();
+    }
+
+    fn encoded_coin_set_bytes(
+        coins: &std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        >,
+    ) -> u64 {
+        coins
+            .values()
+            .map(|coin| {
+                let script_len = coin.script_pubkey().as_slice().len();
+                let entry_bytes = 36
+                    + 1
+                    + 8
+                    + 4
+                    + 1
+                    + crate::utxo_forest::OUT_NUM_BYTES
+                    + crate::serialize::compact_size_length(script_len)
+                    + script_len;
+                u64::try_from(entry_bytes).expect("usize fits in u64")
+            })
+            .sum()
+    }
+
+    #[test]
+    fn swiftsync_regtest_matches_normal_sync_and_connects_disconnects_and_restarts() {
+        let network = crate::chainparams::Network::Regtest;
+        let (all_blocks, fork_blocks) = build_regtest_chain_with_spends(9);
+        assert_eq!(all_blocks.len(), 110);
+        let sync_height = 108usize;
+        let sync_blocks = &all_blocks[..sync_height];
+        let post_blocks = &all_blocks[sync_height..];
+
+        let root = unique_temp_dir("parity");
+        let normal_dir = root.join("normal");
+        let swift_dir = root.join("swift");
+        let files_dir = root.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let blocks_path = files_dir.join("blocks.dat");
+        let spent_path = files_dir.join("spent.dat");
+        let hints_path = files_dir.join("hints.dat");
+
+        let sync_headers: Vec<_> = sync_blocks.iter().map(|b| b.header).collect();
+        let mut normal_chain = crate::chain::Chain::open(
+            network,
+            &normal_dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&sync_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, sync_blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+
+        let normal_stats = normal_chain.utxo_stats().unwrap();
+        let normal_coins = normal_chain.collect_all_coins().unwrap();
+        let normal_hints = normal_chain.produce_hintsfile(sync_height).unwrap();
+
+        let posix = crate::storage::PosixStorage::open(&swift_dir).unwrap();
+        let mut swift_chain = crate::chain::Chain::open_with_storage_and_spent_bitset_tracking(
+            network,
+            Box::new(posix),
+            crate::fixtures::CLOCK,
+            true,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&sync_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert_eq!(swift_chain.connected_height(), 0);
+        assert_eq!(swift_chain.utxo_summary().coins_count(), 0);
+
+        let config = SwiftSyncIngestConfig {
+            run_memory_budget: SWIFTSYNC_RUN_MEMORY_BUDGET_MIN,
+            out_num_cache_txs_max: 4,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            salt_override: Some(crate::swiftsync::SwiftSyncSalt::from_bytes([0x42; 32])),
+        };
+        let info = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert_eq!(info.height, sync_height);
+        assert_eq!(info.tip_hash, sync_blocks[sync_height - 1].header.hash());
+        assert_eq!(info.coins_loaded, normal_stats.txouts());
+        assert_eq!(
+            info.recovery_mode,
+            SwiftSyncRecoveryMode::RestartFromScratch
+        );
+        assert!(info.runs_written >= 2);
+
+        let swift_stats = swift_chain.utxo_stats().unwrap();
+        assert_eq!(swift_stats, normal_stats);
+
+        let swift_coins = swift_chain.collect_all_coins().unwrap();
+        assert_eq!(swift_coins, normal_coins);
+        assert_eq!(
+            swift_chain.produce_hintsfile(sync_height).unwrap(),
+            normal_hints
+        );
+
+        let counts = swift_chain.forest_level_table_counts().unwrap();
+        for &upper in &counts[..crate::utxo_forest::FOREST_LEVELS_COUNT - 1] {
+            assert_eq!(upper, 0);
+        }
+        assert!(counts[crate::utxo_forest::FOREST_LEVELS_COUNT - 1] >= 1);
+
+        let runs_dir = swift_dir.join(crate::storage::SegmentKind::SwiftSyncRun.dir_name());
+        if runs_dir.exists() {
+            assert_eq!(std::fs::read_dir(&runs_dir).unwrap().count(), 0);
+        }
+
+        let post_headers: Vec<_> = post_blocks.iter().map(|b| b.header).collect();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&post_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, post_blocks);
+        normal_chain.flush().unwrap();
+
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&post_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut swift_chain, post_blocks);
+        swift_chain.flush().unwrap();
+
+        assert_eq!(
+            swift_chain.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+        assert_eq!(
+            swift_chain.collect_all_coins().unwrap(),
+            normal_chain.collect_all_coins().unwrap()
+        );
+
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|b| b.header).collect();
+        let normal_reorg = normal_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            normal_reorg,
+            Some(crate::chain::Extended::Reorged {
+                full: false,
+                fork_height: 104,
+            })
+        );
+        connect_all_blocks(&mut normal_chain, &fork_blocks);
+        normal_chain.flush().unwrap();
+
+        let swift_reorg = swift_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            swift_reorg,
+            Some(crate::chain::Extended::Reorged {
+                full: false,
+                fork_height: 104,
+            })
+        );
+        connect_all_blocks(&mut swift_chain, &fork_blocks);
+        swift_chain.flush().unwrap();
+
+        let reorg_height = 104 + fork_blocks.len();
+        assert_eq!(swift_chain.connected_height(), reorg_height);
+        assert_eq!(normal_chain.connected_height(), reorg_height);
+        assert_eq!(
+            swift_chain.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+        assert_eq!(
+            swift_chain.collect_all_coins().unwrap(),
+            normal_chain.collect_all_coins().unwrap()
+        );
+        assert_eq!(
+            swift_chain.produce_hintsfile(reorg_height).unwrap(),
+            normal_chain.produce_hintsfile(reorg_height).unwrap()
+        );
+
+        drop(swift_chain);
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::write(runs_dir.join("run00001.dat"), vec![0u8; 4096]).unwrap();
+        std::fs::write(runs_dir.join("run00002.dat"), vec![0u8; 4096]).unwrap();
+
+        let reopened = crate::chain::Chain::open(
+            network,
+            &swift_dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&runs_dir).unwrap().count(), 0);
+        assert_eq!(reopened.connected_height(), reorg_height);
+        assert_eq!(
+            reopened.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+        assert_eq!(
+            reopened.collect_all_coins().unwrap(),
+            normal_chain.collect_all_coins().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_crash_at_every_write_step_yields_old_or_finished_state_and_cleans_runs() {
+        let network = crate::chainparams::Network::Regtest;
+        let (all_blocks, _) = build_regtest_chain_with_spends(6);
+        let sync_height = all_blocks.len();
+        assert_eq!(sync_height, 107);
+        let headers: Vec<_> = all_blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("crash");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &all_blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+        let expected_stats = normal_chain.utxo_stats().unwrap();
+        let expected_coins = normal_chain.collect_all_coins().unwrap();
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let base_disk = sim.disk().reboot();
+        sim.disk().clear_trace();
+
+        let config = SwiftSyncIngestConfig {
+            run_memory_budget: SWIFTSYNC_RUN_MEMORY_BUDGET_MIN,
+            out_num_cache_txs_max: 8,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            salt_override: Some(crate::swiftsync::SwiftSyncSalt::from_bytes([0x7a; 32])),
+        };
+        let info = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert!(info.runs_written >= 2);
+        assert!(
+            sim.disk()
+                .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                .is_empty()
+        );
+        let ops = sim.disk().ops().to_vec();
+        assert!(!ops.is_empty());
+
+        let mut saw_old = false;
+        let mut saw_finished = false;
+        let mut first_finished_op: Option<usize> = None;
+        let mut pre_commit_disk_with_runs: Option<crate::storage::test_support::SimDisk> = None;
+
+        for (stop_op, op) in ops.iter().enumerate() {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &base_disk, &ops, stop_op, None,
+            );
+            let had_runs_before_open = !crashed
+                .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                .is_empty();
+            let crashed_sim = crate::storage::test_support::SharedSimStorage::new(crashed.clone());
+            let reopened = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(crashed_sim.clone()),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            assert!(
+                crashed_sim
+                    .disk()
+                    .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                    .is_empty(),
+                "leftover swiftsync runs must be removed on reopen at op {stop_op}"
+            );
+            match reopened.connected_height() {
+                0 => {
+                    assert!(
+                        first_finished_op.is_none(),
+                        "crash at op {stop_op} reverted after commit"
+                    );
+                    saw_old = true;
+                    assert_eq!(reopened.utxo_summary().coins_count(), 0);
+                    assert_eq!(reopened.best_block_hash(), network.genesis().hash());
+                    assert!(
+                        crashed_sim
+                            .disk()
+                            .durable_bytes(crate::storage::FileId::UtxoGrid)
+                            .is_empty()
+                    );
+                    if had_runs_before_open && pre_commit_disk_with_runs.is_none() {
+                        pre_commit_disk_with_runs = Some(crashed);
+                    }
+                }
+                h if h == sync_height => {
+                    saw_finished = true;
+                    first_finished_op.get_or_insert(stop_op);
+                    let stats = reopened.utxo_stats().unwrap();
+                    assert_eq!(stats, expected_stats);
+                    assert_eq!(reopened.collect_all_coins().unwrap(), expected_coins);
+                }
+                other => {
+                    panic!("unexpected intermediate height {other} after crash at op {stop_op}")
+                }
+            }
+
+            if matches!(
+                op,
+                crate::storage::test_support::RecordedOp::Write {
+                    file: crate::storage::FileId::Superblock,
+                    ..
+                }
+            ) {
+                for torn_bytes in [1usize, 16, 64, 512, 2048, 4095] {
+                    let torn = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                        &base_disk,
+                        &ops,
+                        stop_op,
+                        Some(torn_bytes),
+                    );
+                    let torn_sim = crate::storage::test_support::SharedSimStorage::new(torn);
+                    let torn_chain = crate::chain::Chain::open_with_storage(
+                        network,
+                        Box::new(torn_sim.clone()),
+                        crate::fixtures::CLOCK,
+                    )
+                    .unwrap();
+                    assert!(
+                        torn_sim
+                            .disk()
+                            .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                            .is_empty()
+                    );
+                    match torn_chain.connected_height() {
+                        0 => {
+                            assert_eq!(torn_chain.utxo_summary().coins_count(), 0);
+                            assert_eq!(torn_chain.best_block_hash(), network.genesis().hash());
+                        }
+                        h if h == sync_height => {
+                            assert_eq!(torn_chain.utxo_stats().unwrap(), expected_stats);
+                            assert_eq!(torn_chain.collect_all_coins().unwrap(), expected_coins);
+                        }
+                        other => panic!(
+                            "unexpected intermediate height {other} after torn superblock write at op {stop_op} ({torn_bytes} bytes)"
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(saw_old);
+        assert!(saw_finished);
+
+        let retry_disk =
+            pre_commit_disk_with_runs.expect("recorded at least one run write before commit");
+        let retry_sim = crate::storage::test_support::SharedSimStorage::new(retry_disk);
+        let mut retry_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(retry_sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(retry_chain.connected_height(), 0);
+        assert!(
+            retry_sim
+                .disk()
+                .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                .is_empty()
+        );
+        retry_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert_eq!(retry_chain.utxo_stats().unwrap(), expected_stats);
+        assert_eq!(retry_chain.collect_all_coins().unwrap(), expected_coins);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_nonzero_accumulator_leaves_no_coins_and_errors_clearly() {
+        let network = crate::chainparams::Network::Regtest;
+        let (all_blocks, _) = build_regtest_chain_with_spends(5);
+        let sync_height = all_blocks.len();
+        let headers: Vec<_> = all_blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("nonzero");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+        let bad_hints_path = root.join("bad_hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &all_blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+
+        let orig_hints =
+            crate::swiftsync::Hintsfile::decode(&std::fs::read(&hints_path).unwrap()).unwrap();
+        let mut mutated_records = Vec::with_capacity(sync_height);
+        for h in 1..=sync_height {
+            let h_nz = std::num::NonZeroU32::new(h as u32).unwrap();
+            if h == 10 {
+                mutated_records.push(crate::swiftsync::EliasFano::empty());
+            } else {
+                mutated_records.push(orig_hints.block_hints(h_nz).unwrap().clone());
+            }
+        }
+        let mut bad_bytes = Vec::new();
+        crate::swiftsync::Hintsfile::new(mutated_records)
+            .unwrap()
+            .encode(&mut bad_bytes);
+        std::fs::write(&bad_hints_path, &bad_bytes).unwrap();
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        sim.disk().clear_trace();
+
+        let config = SwiftSyncIngestConfig {
+            run_memory_budget: SWIFTSYNC_RUN_MEMORY_BUDGET_MIN,
+            out_num_cache_txs_max: 8,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            salt_override: Some(crate::swiftsync::SwiftSyncSalt::from_bytes([0x99; 32])),
+        };
+        let err = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &bad_hints_path, config)
+            .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            SwiftSyncIngestErrorKind::NonZeroAccumulator
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("nonzero"));
+        assert!(msg.contains("no coins"));
+
+        let utxo_grid_writes = sim
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Write {
+                        file: crate::storage::FileId::UtxoGrid,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(utxo_grid_writes, 0);
+        assert!(
+            sim.disk()
+                .durable_bytes(crate::storage::FileId::UtxoGrid)
+                .is_empty()
+        );
+        assert!(
+            sim.disk()
+                .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                .is_empty()
+        );
+        assert_eq!(swift_chain.connected_height(), 0);
+        assert_eq!(swift_chain.utxo_summary().coins_count(), 0);
+        assert_eq!(swift_chain.best_block_hash(), network.genesis().hash());
+
+        let rebooted_sim = crate::storage::test_support::SharedSimStorage::new(sim.disk().reboot());
+        let mut reopened = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(rebooted_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 0);
+        assert_eq!(reopened.utxo_summary().coins_count(), 0);
+
+        reopened
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert_eq!(reopened.connected_height(), sync_height);
+        assert_eq!(
+            reopened.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+
+        let not_empty = reopened
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap_err();
+        assert!(matches!(
+            not_empty.kind(),
+            SwiftSyncIngestErrorKind::ChainNotEmpty { height } if *height == sync_height
+        ));
+
+        let bad_config = SwiftSyncIngestConfig {
+            run_memory_budget: 1024,
+            ..config
+        };
+        assert!(matches!(
+            reopened
+                .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, bad_config)
+                .unwrap_err()
+                .kind(),
+            SwiftSyncIngestErrorKind::InvalidConfig
+        ));
+
+        let mut mem_chain = crate::chain::Chain::new(network);
+        mem_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert!(matches!(
+            mem_chain
+                .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+                .unwrap_err()
+                .kind(),
+            SwiftSyncIngestErrorKind::RequiresPersistentStore
+        ));
+
+        let short_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut short_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(short_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        short_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[..10]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert!(matches!(
+            short_chain
+                .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+                .unwrap_err()
+                .kind(),
+            SwiftSyncIngestErrorKind::MissingHeaders {
+                target_height,
+                header_height: 10,
+            } if *target_height == sync_height
+        ));
+
+        let pub_dir = root.join("public-api");
+        {
+            let mut prep = crate::chain::Chain::open(
+                network,
+                &pub_dir,
+                crate::fixtures::CLOCK,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            prep.extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        }
+        let pub_info = crate::chain::swiftsync_from_local_files(
+            network,
+            &pub_dir,
+            crate::fixtures::CLOCK,
+            &blocks_path,
+            &spent_path,
+            &hints_path,
+            config,
+        )
+        .unwrap();
+        assert_eq!(pub_info.height, sync_height);
+        let pub_reopened = crate::chain::Chain::open(
+            network,
+            &pub_dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(
+            pub_reopened.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_coin_store_write_amplification_within_stated_bound() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mut blocks = Vec::with_capacity(145);
+        let mut prev = genesis;
+        for height in 1..=101usize {
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let mut tag_counter: u32 = 1;
+        for idx in 0..44usize {
+            let height = 102 + idx;
+            let cb_txid = blocks[idx].transactions.as_ref().unwrap().first.txid();
+            let fan_out = 250usize;
+            let per_out = 5_000_000_000i64 / (fan_out as i64 + 1);
+            let mut outputs = Vec::with_capacity(fan_out);
+            for _ in 0..fan_out {
+                outputs.push(op_true_padded(per_out, tag_counter));
+                tag_counter += 1;
+            }
+            let tx = spend_tx(vec![(cb_txid, 0)], outputs);
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                vec![tx],
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("write-amp");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+        let expected_stats = normal_chain.utxo_stats().unwrap();
+        let expected_coins = normal_chain.collect_all_coins().unwrap();
+        let final_set_bytes = encoded_coin_set_bytes(&expected_coins);
+        assert!(final_set_bytes >= 800_000);
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        sim.disk().clear_trace();
+
+        let config = SwiftSyncIngestConfig {
+            run_memory_budget: 128 * 1024,
+            out_num_cache_txs_max: OUT_NUM_CACHE_TXS_DEFAULT,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            salt_override: Some(crate::swiftsync::SwiftSyncSalt::from_bytes([0x55; 32])),
+        };
+        let info = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert!(info.runs_written >= 6);
+        assert_eq!(swift_chain.utxo_stats().unwrap(), expected_stats);
+        assert_eq!(swift_chain.collect_all_coins().unwrap(), expected_coins);
+
+        let mut utxo_grid_bytes_written: u64 = 0;
+        let mut run_bytes_written: u64 = 0;
+        for op in sim.disk().ops() {
+            if let crate::storage::test_support::RecordedOp::Write { file, data, .. } = op {
+                let bytes = u64::try_from(data.len() * crate::storage::SECTOR_SIZE)
+                    .expect("usize fits in u64");
+                match file {
+                    crate::storage::FileId::UtxoGrid => utxo_grid_bytes_written += bytes,
+                    crate::storage::FileId::SwiftSyncRun(_) => run_bytes_written += bytes,
+                    _ => {}
+                }
+            }
+        }
+        assert!(utxo_grid_bytes_written >= final_set_bytes);
+        assert!(
+            utxo_grid_bytes_written * 100 <= final_set_bytes * 150,
+            "coin store write amplification too high: grid_bytes={utxo_grid_bytes_written}, final_set_bytes={final_set_bytes}"
+        );
+        assert!(
+            (utxo_grid_bytes_written + run_bytes_written) * 100 <= final_set_bytes * 260,
+            "total write amplification too high: grid_bytes={utxo_grid_bytes_written}, run_bytes={run_bytes_written}, final_set_bytes={final_set_bytes}"
+        );
+
+        let counts = swift_chain.forest_level_table_counts().unwrap();
+        for &upper in &counts[..crate::utxo_forest::FOREST_LEVELS_COUNT - 1] {
+            assert_eq!(upper, 0);
+        }
+        assert!(counts[crate::utxo_forest::FOREST_LEVELS_COUNT - 1] >= 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_multi_pass_merge_with_tiny_budget_matches_normal_sync() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mut blocks = Vec::with_capacity(112);
+        let mut prev = genesis;
+        for height in 1..=101usize {
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let mut tag_counter: u32 = 1;
+        for idx in 0..10usize {
+            let height = 102 + idx;
+            let cb_txid = blocks[idx].transactions.as_ref().unwrap().first.txid();
+            let fan_out = 180usize;
+            let per_out = 5_000_000_000i64 / (fan_out as i64 + 1);
+            let mut outputs = Vec::with_capacity(fan_out);
+            for _ in 0..fan_out {
+                outputs.push(op_true_padded(per_out, tag_counter));
+                tag_counter += 1;
+            }
+            let tx = spend_tx(vec![(cb_txid, 0)], outputs);
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                vec![tx],
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("multipass");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+        let expected_stats = normal_chain.utxo_stats().unwrap();
+        let expected_coins = normal_chain.collect_all_coins().unwrap();
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let config = SwiftSyncIngestConfig {
+            run_memory_budget: SWIFTSYNC_RUN_MEMORY_BUDGET_MIN,
+            out_num_cache_txs_max: 4,
+            recovery_mode: SwiftSyncRecoveryMode::RestartFromScratch,
+            salt_override: Some(crate::swiftsync::SwiftSyncSalt::from_bytes([0x33; 32])),
+        };
+        let info = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap();
+        assert!(info.runs_written > 10);
+        assert!(
+            sim.disk()
+                .segment_ids(crate::storage::SegmentKind::SwiftSyncRun)
+                .is_empty()
+        );
+        assert_eq!(swift_chain.utxo_stats().unwrap(), expected_stats);
+        assert_eq!(swift_chain.collect_all_coins().unwrap(), expected_coins);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

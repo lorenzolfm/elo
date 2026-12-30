@@ -3524,6 +3524,9 @@ pub(crate) mod sim {
                     ) | (
                         crate::storage::SegmentKind::Filter,
                         crate::storage::FileId::FilterSegment(segment)
+                    ) | (
+                        crate::storage::SegmentKind::SwiftSyncRun,
+                        crate::storage::FileId::SwiftSyncRun(segment)
                     ) if segment > max_segment
                 )
             });
