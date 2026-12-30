@@ -3540,7 +3540,9 @@ pub(crate) mod sim {
         ) -> Result<(), crate::storage::StorageError> {
             assert!(matches!(
                 kind,
-                crate::storage::SegmentKind::Block | crate::storage::SegmentKind::Undo
+                crate::storage::SegmentKind::Block
+                    | crate::storage::SegmentKind::Undo
+                    | crate::storage::SegmentKind::SwiftSyncRun
             ));
             let mut state = self.lock_state();
             state.maybe_fail(
@@ -3556,6 +3558,9 @@ pub(crate) mod sim {
                     ) | (
                         crate::storage::SegmentKind::Undo,
                         crate::storage::FileId::UndoSegment(segment)
+                    ) | (
+                        crate::storage::SegmentKind::SwiftSyncRun,
+                        crate::storage::FileId::SwiftSyncRun(segment)
                     ) if segment < min_segment
                 )
             });

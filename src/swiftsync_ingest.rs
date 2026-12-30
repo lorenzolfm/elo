@@ -13,6 +13,8 @@ const RUN_WRITE_CHUNK_SECTORS: usize = 16;
 const RUN_WRITE_CHUNK_BYTES: usize = RUN_WRITE_CHUNK_SECTORS * crate::storage::SECTOR_SIZE;
 const RUN_READ_CHUNK_SECTORS_MAX: usize = 16;
 const MERGE_FAN_IN_MAX: usize = 64;
+const SECTOR_SIZE_U64: u64 = crate::storage::SECTOR_SIZE as u64;
+const SCRIPT_SIZE_MAX_U64: u64 = crate::script::SCRIPT_SIZE_MAX as u64;
 
 pub(crate) const SWIFTSYNC_RUN_MEMORY_BUDGET_MIN: usize = 16 * 1024;
 pub(crate) const SWIFTSYNC_RUN_MEMORY_BUDGET_DEFAULT: usize = 64 * 1024 * 1024;
@@ -397,6 +399,7 @@ fn read_exact_input<R: std::io::Read>(
     reader: &mut R,
     out: &mut [u8],
 ) -> Result<(), SwiftSyncInputError> {
+    assert!(!out.is_empty());
     match reader.read_exact(out) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -462,7 +465,7 @@ fn read_compressed_script_input<R: std::io::Read>(
         2..=5 => 32usize,
         _ => {
             let raw_len = tag - 6;
-            if raw_len > crate::script::SCRIPT_SIZE_MAX as u64 {
+            if raw_len > SCRIPT_SIZE_MAX_U64 {
                 return Err(
                     crate::coin_compression::CompressionError::ScriptTooLarge(raw_len).into(),
                 );
@@ -528,6 +531,7 @@ pub(crate) struct SwiftSyncBlocksFileReader<R: std::io::BufRead> {
     reader: R,
     block_count: u32,
     blocks_read: u32,
+    failed: bool,
 }
 
 impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
@@ -549,6 +553,7 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
             reader,
             block_count,
             blocks_read: 0,
+            failed: false,
         })
     }
 
@@ -557,6 +562,15 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
     }
 
     pub(crate) fn next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
+        assert!(!self.failed);
+        let result = self.read_next_block();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn read_next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
         if self.blocks_read == self.block_count {
             if !self.reader.fill_buf()?.is_empty() {
                 return Err(SwiftSyncInputError::TrailingData);
@@ -566,14 +580,16 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
         let mut len_bytes = [0u8; 4];
         read_exact_input(&mut self.reader, &mut len_bytes)?;
         let raw_len = u32::from_le_bytes(len_bytes);
+        let raw_len_usize = usize::try_from(raw_len).expect("u32 fits in usize");
         if raw_len < crate::storage::BLOCK_RAW_SIZE_MIN
-            || (raw_len as usize) > crate::transaction::BLOCK_WEIGHT_MAX
+            || raw_len_usize > crate::transaction::BLOCK_WEIGHT_MAX
         {
             return Err(SwiftSyncInputError::BlockLengthOutOfRange(raw_len));
         }
-        let mut raw = vec![0u8; usize::try_from(raw_len).expect("u32 fits in usize")];
+        let mut raw = vec![0u8; raw_len_usize];
         read_exact_input(&mut self.reader, &mut raw)?;
         self.blocks_read += 1;
+        assert!(self.blocks_read <= self.block_count);
         Ok(Some(raw))
     }
 }
@@ -654,6 +670,7 @@ pub(crate) struct SwiftSyncSpentFileReader<R: std::io::BufRead> {
     reader: R,
     block_count: u32,
     blocks_read: u32,
+    failed: bool,
     scratch: Vec<u8>,
 }
 
@@ -676,6 +693,7 @@ impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
             reader,
             block_count,
             blocks_read: 0,
+            failed: false,
             scratch: Vec::new(),
         })
     }
@@ -685,6 +703,23 @@ impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
     }
 
     pub(crate) fn next_block_spent(
+        &mut self,
+    ) -> Result<
+        Option<(
+            bitcoin_hashes::sha256d::Hash,
+            Vec<crate::swiftsync::SpentCoin>,
+        )>,
+        SwiftSyncInputError,
+    > {
+        assert!(!self.failed);
+        let result = self.read_next_block_spent();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn read_next_block_spent(
         &mut self,
     ) -> Result<
         Option<(
@@ -720,17 +755,15 @@ impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
             self.scratch.clear();
             let compressed_amount = read_varint_input(&mut self.reader, &mut self.scratch)?;
             let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)?;
-            let amount_i64 = i64::try_from(amount_u64).map_err(|_| {
-                SwiftSyncInputError::SpentCoin(crate::swiftsync::SpentCoinError::InvalidAmount(
-                    crate::transaction::TransactionError::OutputTooLarge,
-                ))
-            })?;
+            let amount_i64 = i64::try_from(amount_u64).expect("decompressed amount fits in i64");
             let script = read_compressed_script_input(&mut self.reader, &mut self.scratch)?;
             let coin =
                 crate::swiftsync::SpentCoin::from_raw(amount_i64, script, height, is_coinbase)?;
             coins.push(coin);
         }
+        assert_eq!(coins.len(), count);
         self.blocks_read += 1;
+        assert!(self.blocks_read <= self.block_count);
         Ok(Some((block_hash, coins)))
     }
 }
@@ -905,8 +938,8 @@ fn encode_run_coin(
 #[derive(Clone, Copy, Debug)]
 struct RunMeta {
     run_id: std::num::NonZeroU32,
-    coin_count: u64,
-    payload_len: u64,
+    coin_count: std::num::NonZeroU64,
+    payload_len: std::num::NonZeroU64,
     payload_digest: [u8; 32],
 }
 
@@ -916,11 +949,16 @@ fn encode_run_header_sector(meta: RunMeta) -> crate::storage::Sector {
     RUN_MAGIC.encode(&mut header);
     RUN_VERSION.encode(&mut header);
     meta.run_id.get().encode(&mut header);
-    meta.coin_count.encode(&mut header);
-    meta.payload_len.encode(&mut header);
+    meta.coin_count.get().encode(&mut header);
+    meta.payload_len.get().encode(&mut header);
     meta.payload_digest.encode(&mut header);
     assert_eq!(header.len(), RUN_HEADER_SIZE);
     sector.as_bytes_mut()[..RUN_HEADER_SIZE].copy_from_slice(&header);
+    assert!(
+        sector.as_bytes()[RUN_HEADER_SIZE..]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
     sector
 }
 
@@ -942,8 +980,8 @@ fn decode_run_header_sector(
     if run_id != expected_run_id.get() {
         return None;
     }
-    let coin_count = u64::decode(&mut input).ok()?;
-    let payload_len = u64::decode(&mut input).ok()?;
+    let coin_count = std::num::NonZeroU64::new(u64::decode(&mut input).ok()?)?;
+    let payload_len = std::num::NonZeroU64::new(u64::decode(&mut input).ok()?)?;
     let payload_digest = <[u8; 32]>::decode(&mut input).ok()?;
     assert!(input.is_empty());
     if !bytes[RUN_HEADER_SIZE..].iter().all(|&byte| byte == 0) {
@@ -1000,6 +1038,7 @@ impl<'a> StreamingRunWriter<'a> {
         self.last_outpoint = Some(outpoint);
         self.record_scratch.clear();
         encode_run_coin(&mut self.record_scratch, outpoint, coin);
+        assert!(!self.record_scratch.is_empty());
         self.sha256.input(&self.record_scratch);
         self.payload_len = self
             .payload_len
@@ -1009,6 +1048,7 @@ impl<'a> StreamingRunWriter<'a> {
             .coin_count
             .checked_add(1)
             .expect("run coin count fits in u64");
+        assert!(self.payload_len >= self.coin_count);
         self.pending_bytes.extend_from_slice(&self.record_scratch);
         if self.pending_bytes.len() >= RUN_WRITE_CHUNK_BYTES {
             self.flush_full_sectors()?;
@@ -1022,6 +1062,7 @@ impl<'a> StreamingRunWriter<'a> {
             return Ok(());
         }
         let flush_bytes = full_sectors * crate::storage::SECTOR_SIZE;
+        assert!(flush_bytes.is_multiple_of(crate::storage::SECTOR_SIZE));
         let file = crate::storage::FileId::SwiftSyncRun(self.run_id.get());
         self.storage.write_padded_bytes(
             file,
@@ -1038,7 +1079,10 @@ impl<'a> StreamingRunWriter<'a> {
     }
 
     fn finish(mut self) -> Result<RunMeta, RunSortError> {
-        assert!(self.coin_count >= 1);
+        let coin_count =
+            std::num::NonZeroU64::new(self.coin_count).expect("run has at least one coin");
+        let payload_len =
+            std::num::NonZeroU64::new(self.payload_len).expect("nonempty run has payload bytes");
         let file = crate::storage::FileId::SwiftSyncRun(self.run_id.get());
         if !self.pending_bytes.is_empty() {
             let sectors = self
@@ -1054,17 +1098,14 @@ impl<'a> StreamingRunWriter<'a> {
             self.pending_bytes.clear();
         }
         let expected_end_sector = 1u64
-            .checked_add(
-                self.payload_len
-                    .div_ceil(crate::storage::SECTOR_SIZE as u64),
-            )
+            .checked_add(payload_len.get().div_ceil(SECTOR_SIZE_U64))
             .expect("sector count fits in u64");
         assert_eq!(self.sector_cursor, expected_end_sector);
         let payload_digest = bitcoin_hashes::sha256::Hash::from_engine(self.sha256).to_byte_array();
         let meta = RunMeta {
             run_id: self.run_id,
-            coin_count: self.coin_count,
-            payload_len: self.payload_len,
+            coin_count,
+            payload_len,
             payload_digest,
         };
         let header_sector = encode_run_header_sector(meta);
@@ -1081,6 +1122,7 @@ struct RunReader {
     read_chunk_sectors: usize,
     buf: Vec<u8>,
     buf_pos: usize,
+    record_scratch: Vec<u8>,
     bytes_remaining: u64,
     coins_read: u64,
     sha256: bitcoin_hashes::sha256::HashEngine,
@@ -1107,9 +1149,8 @@ impl RunReader {
         {
             return Err(RunSortError::CorruptRun(expected.run_id.get()));
         }
-        let total_payload_sectors = decoded
-            .payload_len
-            .div_ceil(crate::storage::SECTOR_SIZE as u64);
+        let total_payload_sectors = decoded.payload_len.get().div_ceil(SECTOR_SIZE_U64);
+        assert!(total_payload_sectors >= 1);
         Ok(RunReader {
             meta: decoded,
             next_sector: 1,
@@ -1117,14 +1158,19 @@ impl RunReader {
             read_chunk_sectors,
             buf: Vec::with_capacity(read_chunk_sectors * crate::storage::SECTOR_SIZE),
             buf_pos: 0,
-            bytes_remaining: decoded.payload_len,
+            record_scratch: Vec::with_capacity(64),
+            bytes_remaining: decoded.payload_len.get(),
             coins_read: 0,
             sha256: bitcoin_hashes::sha256::Hash::engine(),
             last_outpoint: None,
         })
     }
 
-    fn refill(&mut self, storage: &dyn crate::storage::Storage) -> Result<bool, RunSortError> {
+    fn refill(
+        &mut self,
+        storage: &dyn crate::storage::Storage,
+        sector_scratch: &mut Vec<crate::storage::Sector>,
+    ) -> Result<bool, RunSortError> {
         if self.bytes_remaining == 0 {
             return Ok(false);
         }
@@ -1133,20 +1179,23 @@ impl RunReader {
             return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
         }
         let sectors_left = self.total_payload_sectors - payload_sectors_read;
-        let to_read = usize::try_from(sectors_left.min(self.read_chunk_sectors as u64))
+        let read_chunk_u64 = u64::try_from(self.read_chunk_sectors).expect("usize fits in u64");
+        let to_read = usize::try_from(sectors_left.min(read_chunk_u64))
             .expect("bounded chunk sectors fit in usize");
         assert!(to_read >= 1);
-        let mut sectors = vec![crate::storage::Sector::ZERO; to_read];
+        sector_scratch.resize(to_read, crate::storage::Sector::ZERO);
         let file = crate::storage::FileId::SwiftSyncRun(self.meta.run_id.get());
-        storage.read_sectors(file, self.next_sector, &mut sectors)?;
+        storage.read_sectors(file, self.next_sector, &mut sector_scratch[..to_read])?;
         self.next_sector += u64::try_from(to_read).expect("usize fits in u64");
         self.buf.clear();
         self.buf_pos = 0;
         let raw_bytes = to_read * crate::storage::SECTOR_SIZE;
-        let take_bytes = usize::try_from(self.bytes_remaining.min(raw_bytes as u64))
+        let raw_bytes_u64 = u64::try_from(raw_bytes).expect("usize fits in u64");
+        let take_bytes = usize::try_from(self.bytes_remaining.min(raw_bytes_u64))
             .expect("bounded chunk bytes fit in usize");
+        assert!(take_bytes >= 1);
         let mut remaining = take_bytes;
-        for sector in &sectors {
+        for sector in &sector_scratch[..to_read] {
             if remaining == 0 {
                 break;
             }
@@ -1164,14 +1213,16 @@ impl RunReader {
     fn read_exact(
         &mut self,
         storage: &dyn crate::storage::Storage,
+        sector_scratch: &mut Vec<crate::storage::Sector>,
         mut out: &mut [u8],
     ) -> Result<(), RunSortError> {
         while !out.is_empty() {
-            if self.buf_pos == self.buf.len() && !self.refill(storage)? {
+            if self.buf_pos == self.buf.len() && !self.refill(storage, sector_scratch)? {
                 return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
             }
             let avail = self.buf.len() - self.buf_pos;
             let take = avail.min(out.len());
+            assert!(take >= 1);
             out[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
             self.buf_pos += take;
             out = &mut out[take..];
@@ -1179,18 +1230,18 @@ impl RunReader {
         Ok(())
     }
 
-    fn read_varint(
+    fn read_varint_into_scratch(
         &mut self,
         storage: &dyn crate::storage::Storage,
-        scratch: &mut Vec<u8>,
+        sector_scratch: &mut Vec<crate::storage::Sector>,
     ) -> Result<u64, RunSortError> {
-        let start = scratch.len();
+        let start = self.record_scratch.len();
         for _ in 0..crate::coin_compression::VARINT_BYTES_MAX {
             let mut byte = [0u8; 1];
-            self.read_exact(storage, &mut byte)?;
-            scratch.push(byte[0]);
+            self.read_exact(storage, sector_scratch, &mut byte)?;
+            self.record_scratch.push(byte[0]);
             if (byte[0] & 0x80) == 0 {
-                let mut slice = &scratch[start..];
+                let mut slice = &self.record_scratch[start..];
                 let value = crate::coin_compression::decode_varint(&mut slice)
                     .map_err(|_| RunSortError::CorruptRun(self.meta.run_id.get()))?;
                 assert!(slice.is_empty());
@@ -1203,6 +1254,7 @@ impl RunReader {
     fn next_coin(
         &mut self,
         storage: &dyn crate::storage::Storage,
+        sector_scratch: &mut Vec<crate::storage::Sector>,
     ) -> Result<
         Option<(
             crate::transaction::NonNullOutPoint,
@@ -1210,7 +1262,7 @@ impl RunReader {
         )>,
         RunSortError,
     > {
-        if self.coins_read == self.meta.coin_count {
+        if self.coins_read == self.meta.coin_count.get() {
             if self.buf_pos != self.buf.len() || self.bytes_remaining != 0 {
                 return Err(RunSortError::CorruptRun(self.meta.run_id.get()));
             }
@@ -1223,7 +1275,7 @@ impl RunReader {
         }
         let run_id = self.meta.run_id.get();
         let mut op_bytes = [0u8; 36];
-        self.read_exact(storage, &mut op_bytes)?;
+        self.read_exact(storage, sector_scratch, &mut op_bytes)?;
         let mut op_slice = op_bytes.as_slice();
         let raw_op = crate::transaction::OutPoint::decode(&mut op_slice)
             .map_err(|_| RunSortError::CorruptRun(run_id))?;
@@ -1236,8 +1288,8 @@ impl RunReader {
         }
         self.last_outpoint = Some(outpoint);
 
-        let mut scratch = Vec::with_capacity(64);
-        let code_u64 = self.read_varint(storage, &mut scratch)?;
+        self.record_scratch.clear();
+        let code_u64 = self.read_varint_into_scratch(storage, sector_scratch)?;
         let code = u32::try_from(code_u64).map_err(|_| RunSortError::CorruptRun(run_id))?;
         let height_raw = code >> 1;
         let is_coinbase = (code & 1) == 1;
@@ -1246,34 +1298,37 @@ impl RunReader {
             .ok_or(RunSortError::CorruptRun(run_id))?;
 
         let mut raw_out_num = [0u8; crate::utxo_forest::OUT_NUM_BYTES];
-        self.read_exact(storage, &mut raw_out_num)?;
+        self.read_exact(storage, sector_scratch, &mut raw_out_num)?;
         let out_num = crate::utxo_forest::OutNum::from_le_bytes(raw_out_num);
 
-        scratch.clear();
-        let compressed_amount = self.read_varint(storage, &mut scratch)?;
+        self.record_scratch.clear();
+        let compressed_amount = self.read_varint_into_scratch(storage, sector_scratch)?;
         let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)
             .map_err(|_| RunSortError::CorruptRun(run_id))?;
-        let amount_i64 = i64::try_from(amount_u64).map_err(|_| RunSortError::CorruptRun(run_id))?;
+        let amount_i64 = i64::try_from(amount_u64).expect("decompressed amount fits in i64");
         let value = crate::transaction::Amount::from_satoshis(amount_i64)
             .map_err(|_| RunSortError::CorruptRun(run_id))?;
 
-        scratch.clear();
-        let tag = self.read_varint(storage, &mut scratch)?;
+        self.record_scratch.clear();
+        let tag = self.read_varint_into_scratch(storage, sector_scratch)?;
         let payload_len = match tag {
             0 | 1 => 20usize,
             2..=5 => 32usize,
             _ => {
                 let raw_len = tag - 6;
-                if raw_len > crate::script::SCRIPT_SIZE_MAX as u64 {
+                if raw_len > SCRIPT_SIZE_MAX_U64 {
                     return Err(RunSortError::CorruptRun(run_id));
                 }
                 usize::try_from(raw_len).expect("bounded script length fits in usize")
             }
         };
-        let old_len = scratch.len();
-        scratch.resize(old_len + payload_len, 0);
-        self.read_exact(storage, &mut scratch[old_len..])?;
-        let mut script_slice = scratch.as_slice();
+        let old_len = self.record_scratch.len();
+        self.record_scratch.resize(old_len + payload_len, 0);
+        let mut payload = std::mem::take(&mut self.record_scratch);
+        let read_result = self.read_exact(storage, sector_scratch, &mut payload[old_len..]);
+        self.record_scratch = payload;
+        read_result?;
+        let mut script_slice = self.record_scratch.as_slice();
         let script_bytes = crate::coin_compression::decompress_script(&mut script_slice)
             .map_err(|_| RunSortError::CorruptRun(run_id))?;
         assert!(script_slice.is_empty());
@@ -1281,6 +1336,7 @@ impl RunReader {
             .map_err(|_| RunSortError::CorruptRun(run_id))?;
 
         self.coins_read += 1;
+        assert!(self.coins_read <= self.meta.coin_count.get());
         Ok(Some((
             outpoint,
             crate::utxo_forest::ForestCoin::new(value, script_pubkey, height, is_coinbase, out_num),
@@ -1302,6 +1358,7 @@ impl MergeSource {
     fn next_coin(
         &mut self,
         storage: &dyn crate::storage::Storage,
+        sector_scratch: &mut Vec<crate::storage::Sector>,
     ) -> Result<
         Option<(
             crate::transaction::NonNullOutPoint,
@@ -1310,7 +1367,7 @@ impl MergeSource {
         RunSortError,
     > {
         match self {
-            MergeSource::Disk(reader) => reader.next_coin(storage),
+            MergeSource::Disk(reader) => reader.next_coin(storage, sector_scratch),
             MergeSource::Memory(iter) => Ok(iter.next()),
         }
     }
@@ -1358,7 +1415,7 @@ struct HintedCoinRunSorter {
     )>,
     buffer_bytes: usize,
     runs: std::collections::VecDeque<RunMeta>,
-    next_run_id: u32,
+    next_run_id: Option<std::num::NonZeroU32>,
     runs_written: u32,
     total_coins: u64,
 }
@@ -1371,15 +1428,15 @@ impl HintedCoinRunSorter {
             buffer: Vec::new(),
             buffer_bytes: 0,
             runs: std::collections::VecDeque::new(),
-            next_run_id: 1,
+            next_run_id: Some(std::num::NonZeroU32::MIN),
             runs_written: 0,
             total_coins: 0,
         }
     }
 
     fn alloc_run_id(&mut self) -> Result<std::num::NonZeroU32, RunSortError> {
-        let id = std::num::NonZeroU32::new(self.next_run_id).ok_or(RunSortError::TooManyRuns)?;
-        self.next_run_id = self.next_run_id.checked_add(1).unwrap_or(0);
+        let id = self.next_run_id.ok_or(RunSortError::TooManyRuns)?;
+        self.next_run_id = id.checked_add(1);
         self.runs_written = self.runs_written.saturating_add(1);
         Ok(id)
     }
@@ -1410,6 +1467,7 @@ impl HintedCoinRunSorter {
         storage: &mut dyn crate::storage::Storage,
     ) -> Result<(), RunSortError> {
         assert!(!self.buffer.is_empty());
+        let spilled_count = u64::try_from(self.buffer.len()).expect("usize fits in u64");
         self.buffer.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         let run_id = self.alloc_run_id()?;
         let mut writer = StreamingRunWriter::new(storage, run_id);
@@ -1417,6 +1475,7 @@ impl HintedCoinRunSorter {
             writer.push(outpoint, &coin)?;
         }
         let meta = writer.finish()?;
+        assert_eq!(meta.coin_count.get(), spilled_count);
         self.runs.push_back(meta);
         self.buffer_bytes = 0;
         assert!(self.buffer.is_empty());
@@ -1441,24 +1500,34 @@ impl HintedCoinRunSorter {
         if !self.runs.is_empty() && !self.buffer.is_empty() && self.runs.len() >= fan_in {
             self.spill_buffer(storage)?;
         }
+        let mut sector_scratch = Vec::with_capacity(read_chunk_sectors);
         while self.runs.len() > fan_in {
+            let runs_before = self.runs.len();
             let batch_len = self.runs.len().min(fan_in);
             let mut batch = Vec::with_capacity(batch_len);
+            let mut batch_expected_coins: u64 = 0;
+            let mut batch_max_id: u32 = 0;
             for _ in 0..batch_len {
-                batch.push(
-                    self.runs
-                        .pop_front()
-                        .expect("runs length checked above fan_in"),
-                );
+                let meta = self
+                    .runs
+                    .pop_front()
+                    .expect("runs length checked above fan_in");
+                assert!(meta.run_id.get() > batch_max_id);
+                batch_max_id = meta.run_id.get();
+                batch_expected_coins = batch_expected_coins
+                    .checked_add(meta.coin_count.get())
+                    .expect("merged coin count fits in u64");
+                batch.push(meta);
             }
             let out_run_id = self.alloc_run_id()?;
+            assert!(out_run_id.get() > batch_max_id);
             let mut readers = Vec::with_capacity(batch.len());
             for meta in batch {
                 readers.push(RunReader::open(storage, meta, read_chunk_sectors)?);
             }
             let mut heap = std::collections::BinaryHeap::with_capacity(readers.len());
             for (index, reader) in readers.iter_mut().enumerate() {
-                if let Some((outpoint, coin)) = reader.next_coin(storage)? {
+                if let Some((outpoint, coin)) = reader.next_coin(storage, &mut sector_scratch)? {
                     heap.push(HeapItem {
                         outpoint,
                         coin,
@@ -1470,7 +1539,7 @@ impl HintedCoinRunSorter {
             while let Some(item) = heap.pop() {
                 writer.push(item.outpoint, &item.coin)?;
                 if let Some((outpoint, coin)) =
-                    readers[item.source_index].next_coin(writer.storage)?
+                    readers[item.source_index].next_coin(writer.storage, &mut sector_scratch)?
                 {
                     heap.push(HeapItem {
                         outpoint,
@@ -1480,7 +1549,19 @@ impl HintedCoinRunSorter {
                 }
             }
             let merged_meta = writer.finish()?;
+            assert_eq!(merged_meta.coin_count.get(), batch_expected_coins);
+            drop(readers);
             self.runs.push_back(merged_meta);
+            assert!(self.runs.len() < runs_before);
+            let min_live_id = self
+                .runs
+                .front()
+                .expect("runs nonempty after pushing merged run")
+                .run_id
+                .get();
+            assert!(batch_max_id < min_live_id);
+            storage
+                .remove_segments_below(crate::storage::SegmentKind::SwiftSyncRun, min_live_id)?;
         }
         assert!(self.runs.len() <= fan_in);
         Ok(read_chunk_sectors)
@@ -1530,10 +1611,12 @@ impl HintedCoinRunSorter {
             sources.push(MergeSource::Memory(self.buffer.into_iter()));
         }
 
+        let mut sector_scratch = Vec::with_capacity(read_chunk_sectors);
         let mut heap = std::collections::BinaryHeap::with_capacity(sources.len());
         for (index, source) in sources.iter_mut().enumerate() {
-            if let Some((outpoint, coin)) =
-                source.next_coin(storage).map_err(MergeEmitError::Sort)?
+            if let Some((outpoint, coin)) = source
+                .next_coin(storage, &mut sector_scratch)
+                .map_err(MergeEmitError::Sort)?
             {
                 heap.push(HeapItem {
                     outpoint,
@@ -1555,7 +1638,7 @@ impl HintedCoinRunSorter {
             emit(item.outpoint, item.coin).map_err(MergeEmitError::Emit)?;
             emitted += 1;
             if let Some((outpoint, coin)) = sources[item.source_index]
-                .next_coin(storage)
+                .next_coin(storage, &mut sector_scratch)
                 .map_err(MergeEmitError::Sort)?
             {
                 heap.push(HeapItem {
@@ -1595,6 +1678,8 @@ impl BlockOutNumCache {
 
     fn insert_entry(&mut self, height: std::num::NonZeroU32, entry: CachedBlockTxOffsets) {
         let entry_txs = entry.txs.len();
+        assert!(entry_txs >= 1);
+        assert_eq!(self.order.len(), self.entries.len());
         if entry_txs > self.max_txs && !self.entries.is_empty() {
             self.entries.clear();
             self.order.clear();
@@ -1607,13 +1692,18 @@ impl BlockOutNumCache {
         }
         self.total_txs += entry_txs;
         while self.total_txs > self.max_txs && self.entries.len() > 1 {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total_txs -= evicted.txs.len();
-            }
+            let oldest = self
+                .order
+                .pop_front()
+                .expect("order tracks every cached height");
+            let evicted = self
+                .entries
+                .remove(&oldest)
+                .expect("entries contains every queued height");
+            self.total_txs -= evicted.txs.len();
         }
+        assert_eq!(self.order.len(), self.entries.len());
+        assert!(self.total_txs <= self.max_txs || self.entries.len() == 1);
     }
 
     fn insert_checked_block(
@@ -1648,6 +1738,7 @@ impl BlockOutNumCache {
         coin_height: std::num::NonZeroU32,
         first_out_num: u64,
     ) -> Result<(), SwiftSyncIngestError> {
+        assert!(!self.entries.contains_key(&coin_height));
         let height_usize = std::num::NonZeroUsize::try_from(coin_height)
             .expect("nonzero u32 height fits in nonzero usize");
         let raw = store
@@ -1693,6 +1784,7 @@ impl BlockOutNumCache {
                 },
             )?;
         }
+        assert!(offset >= 1);
         self.insert_entry(coin_height, CachedBlockTxOffsets { first_out_num, txs });
         Ok(())
     }
@@ -1830,6 +1922,8 @@ impl SwiftSyncRunSession {
         store.stage_blocks(&records)?;
         self.pending_stage.clear();
         self.pending_stage_bytes = 0;
+        assert!(self.pending_stage.is_empty());
+        assert_eq!(self.pending_stage_bytes, 0);
         Ok(())
     }
 
@@ -2190,6 +2284,7 @@ mod tests {
     fn build_regtest_chain_with_spends(
         extra_spend_blocks: usize,
     ) -> (Vec<crate::block::Block>, Vec<crate::block::Block>) {
+        assert!(extra_spend_blocks >= 3);
         let network = crate::chainparams::Network::Regtest;
         let genesis = network.genesis();
         let mut blocks = Vec::with_capacity(101 + extra_spend_blocks);
@@ -3202,6 +3297,330 @@ mod tests {
         assert_eq!(swift_chain.utxo_stats().unwrap(), expected_stats);
         assert_eq!(swift_chain.collect_all_coins().unwrap(), expected_coins);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_rejects_pending_utxo_io_and_invalid_config_without_creating_dir() {
+        let network = crate::chainparams::Network::Regtest;
+        let (all_blocks, _) = build_regtest_chain_with_spends(3);
+        let headers: Vec<_> = all_blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("guards");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &all_blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+
+        let untouched_dir = root.join("never-created");
+        let invalid_config = SwiftSyncIngestConfig {
+            run_memory_budget: 1024,
+            ..SwiftSyncIngestConfig::default()
+        };
+        let err = crate::chain::swiftsync_from_local_files(
+            network,
+            &untouched_dir,
+            crate::fixtures::CLOCK,
+            &blocks_path,
+            &spent_path,
+            &hints_path,
+            invalid_config,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            SwiftSyncIngestErrorKind::InvalidConfig
+        ));
+        assert!(!untouched_dir.exists());
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(sim), crate::fixtures::CLOCK)
+                .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mut swift_inner = swift_chain.into_inner();
+        swift_inner.request_checkpoint();
+        let in_flight = swift_inner
+            .swiftsync_from_local_files(
+                &blocks_path,
+                &spent_path,
+                &hints_path,
+                SwiftSyncIngestConfig::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            in_flight.kind(),
+            SwiftSyncIngestErrorKind::CommitInFlight
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_cleanup_failure_marks_store_needs_recovery() {
+        let network = crate::chainparams::Network::Regtest;
+        let (all_blocks, _) = build_regtest_chain_with_spends(3);
+        let sync_height = all_blocks.len();
+        let headers: Vec<_> = all_blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("cleanup-fail");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+        let bad_hints_path = root.join("bad_hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &all_blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+
+        let orig_hints =
+            crate::swiftsync::Hintsfile::decode(&std::fs::read(&hints_path).unwrap()).unwrap();
+        let mut mutated_records = Vec::with_capacity(sync_height);
+        for h in 1..=sync_height {
+            let h_nz = std::num::NonZeroU32::new(h as u32).unwrap();
+            if h == 10 {
+                mutated_records.push(crate::swiftsync::EliasFano::empty());
+            } else {
+                mutated_records.push(orig_hints.block_hints(h_nz).unwrap().clone());
+            }
+        }
+        let mut bad_bytes = Vec::new();
+        crate::swiftsync::Hintsfile::new(mutated_records)
+            .unwrap()
+            .encode(&mut bad_bytes);
+        std::fs::write(&bad_hints_path, &bad_bytes).unwrap();
+
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut swift_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(sim.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        sim.fail_next(
+            crate::storage::FileId::BlockSegment(0),
+            crate::storage::Operation::Sync,
+        );
+        let config = SwiftSyncIngestConfig {
+            out_num_cache_txs_max: 4,
+            ..SwiftSyncIngestConfig::default()
+        };
+        let err = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &bad_hints_path, config)
+            .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            SwiftSyncIngestErrorKind::NonZeroAccumulator
+        ));
+
+        let retry = swift_chain
+            .swiftsync_from_local_files(&blocks_path, &spent_path, &hints_path, config)
+            .unwrap_err();
+        assert!(matches!(
+            retry.kind(),
+            SwiftSyncIngestErrorKind::Storage(crate::storage::StorageError::NeedsRecovery)
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swiftsync_empty_utxo_set_matches_normal_sync() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mut blocks = Vec::with_capacity(3);
+        let mut prev = genesis;
+        for height in 1..=3usize {
+            let block = make_regtest_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_return(height as u8)],
+                Vec::new(),
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+
+        let root = unique_temp_dir("empty-utxo");
+        let blocks_path = root.join("blocks.dat");
+        let spent_path = root.join("spent.dat");
+        let hints_path = root.join("hints.dat");
+
+        let normal_sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut normal_chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(normal_sim),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        normal_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_all_blocks(&mut normal_chain, &blocks);
+        normal_chain.flush().unwrap();
+        normal_chain.export_swiftsync_local_files(&blocks_path, &spent_path, &hints_path);
+
+        let swift_dir = root.join("swift");
+        let mut swift_chain = crate::chain::Chain::open(
+            network,
+            &swift_dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        swift_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let info = swift_chain
+            .swiftsync_from_local_files(
+                &blocks_path,
+                &spent_path,
+                &hints_path,
+                SwiftSyncIngestConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(info.height, 3);
+        assert_eq!(info.coins_loaded, 0);
+        assert_eq!(info.runs_written, 0);
+        assert_eq!(
+            swift_chain.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+        assert!(swift_chain.collect_all_coins().unwrap().is_empty());
+
+        drop(swift_chain);
+        let reopened = crate::chain::Chain::open(
+            network,
+            &swift_dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 3);
+        assert_eq!(
+            reopened.utxo_stats().unwrap(),
+            normal_chain.utxo_stats().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_header_rejects_zero_counts_and_posix_reclaims_consumed_runs() {
+        let run_id = std::num::NonZeroU32::new(1).unwrap();
+        let mut zero_coins_sector = crate::storage::Sector::ZERO;
+        let mut header = Vec::with_capacity(RUN_HEADER_SIZE);
+        RUN_MAGIC.encode(&mut header);
+        RUN_VERSION.encode(&mut header);
+        run_id.get().encode(&mut header);
+        0u64.encode(&mut header);
+        64u64.encode(&mut header);
+        [0xab; 32].encode(&mut header);
+        zero_coins_sector.as_bytes_mut()[..RUN_HEADER_SIZE].copy_from_slice(&header);
+        assert!(decode_run_header_sector(&zero_coins_sector, run_id).is_none());
+
+        let mut zero_len_sector = crate::storage::Sector::ZERO;
+        header.clear();
+        RUN_MAGIC.encode(&mut header);
+        RUN_VERSION.encode(&mut header);
+        run_id.get().encode(&mut header);
+        1u64.encode(&mut header);
+        0u64.encode(&mut header);
+        [0xab; 32].encode(&mut header);
+        zero_len_sector.as_bytes_mut()[..RUN_HEADER_SIZE].copy_from_slice(&header);
+        assert!(decode_run_header_sector(&zero_len_sector, run_id).is_none());
+
+        let root = unique_temp_dir("posix-reclaim");
+        let mut posix = crate::storage::PosixStorage::open(&root).unwrap();
+        let sector = crate::storage::Sector::ZERO;
+        for id in 1..=3u32 {
+            crate::storage::Storage::write_sectors(
+                &mut posix,
+                crate::storage::FileId::SwiftSyncRun(id),
+                0,
+                std::slice::from_ref(&sector),
+            )
+            .unwrap();
+        }
+        crate::storage::Storage::remove_segments_below(
+            &mut posix,
+            crate::storage::SegmentKind::SwiftSyncRun,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::storage::Storage::file_bytes(&posix, crate::storage::FileId::SwiftSyncRun(1))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::storage::Storage::file_bytes(&posix, crate::storage::FileId::SwiftSyncRun(2))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::storage::Storage::file_bytes(&posix, crate::storage::FileId::SwiftSyncRun(3))
+                .unwrap(),
+            crate::storage::SECTOR_SIZE as u64
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

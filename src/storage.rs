@@ -3981,6 +3981,16 @@ impl PosixStorage {
         }
     }
 
+    fn invalidate_swiftsync_runs_below(&self, min_segment: u32) {
+        let mut guard = self
+            .active_swiftsync_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(guard.as_ref(), Some((segment, _)) if *segment < min_segment) {
+            *guard = None;
+        }
+    }
+
     fn fixed_file(&self, file: FileId) -> &std::fs::File {
         match file {
             FileId::Superblock => &self.superblock,
@@ -5503,6 +5513,21 @@ impl Storage for PosixStorage {
         kind: SegmentKind,
         min_segment: u32,
     ) -> Result<(), StorageError> {
+        if kind == SegmentKind::SwiftSyncRun {
+            if min_segment == 0 {
+                return Ok(());
+            }
+            self.invalidate_swiftsync_runs_below(min_segment);
+            let segment_dir = self.dir.join(kind.dir_name());
+            let removed_any =
+                self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
+                    segment < min_segment
+                })?;
+            if removed_any {
+                sync_dir(&segment_dir)?;
+            }
+            return Ok(());
+        }
         assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
         if min_segment == 0 {
             return Ok(());
@@ -13673,21 +13698,39 @@ impl HeaderStore {
         assert_eq!(self.blocks_height(), 0);
         assert!(self.utxo.grid.is_none());
         self.discard_staged_blocks_to(0);
-        let _ = self
-            .storage
-            .remove_segments_above(SegmentKind::SwiftSyncRun, 0);
-        let _ = self.storage.remove_segments_above(SegmentKind::Block, 0);
-        let _ = self.storage.remove_segments_above(SegmentKind::Undo, 0);
+        let mut cleanup_failed = false;
+        for kind in [
+            SegmentKind::SwiftSyncRun,
+            SegmentKind::Block,
+            SegmentKind::Undo,
+        ] {
+            if self.storage.remove_segments_above(kind, 0).is_err() {
+                cleanup_failed = true;
+            }
+        }
         for file in [
             FileId::BlockSegment(0),
             FileId::UndoSegment(0),
             FileId::BlockMeta,
             FileId::UtxoGrid,
         ] {
-            if matches!(self.storage.file_bytes(file), Ok(bytes) if bytes != 0) {
-                let _ = self.storage.truncate_sectors(file, 0);
-                let _ = self.storage.sync(file);
+            match self.storage.file_bytes(file) {
+                Ok(0) => {}
+                Ok(_) => {
+                    if self.storage.truncate_sectors(file, 0).is_err() {
+                        cleanup_failed = true;
+                    }
+                    if self.storage.sync(file).is_err() {
+                        cleanup_failed = true;
+                    }
+                }
+                Err(_) => {
+                    cleanup_failed = true;
+                }
             }
+        }
+        if cleanup_failed {
+            self.needs_recovery = true;
         }
         self.refresh_cached_size_on_disk();
     }
@@ -18023,6 +18066,7 @@ pub(crate) mod test_support {
                     (kind, *key),
                     (super::SegmentKind::Block, FileKey::BlockSegment(id))
                     | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
+                    | (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id))
                         if id < min_segment
                 )
             });
@@ -18573,7 +18617,9 @@ pub(crate) mod test_support {
         ) -> Result<(), super::StorageError> {
             assert!(matches!(
                 kind,
-                super::SegmentKind::Block | super::SegmentKind::Undo
+                super::SegmentKind::Block
+                    | super::SegmentKind::Undo
+                    | super::SegmentKind::SwiftSyncRun
             ));
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(super::FileId::Directory, super::Operation::Remove)?;

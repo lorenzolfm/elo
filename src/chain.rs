@@ -405,6 +405,9 @@ pub fn swiftsync_from_local_files(
     hints_path: &std::path::Path,
     config: SwiftSyncIngestConfig,
 ) -> Result<SwiftSyncIngestInfo, SwiftSyncIngestError> {
+    if !config.is_valid() {
+        return Err(crate::swiftsync_ingest::SwiftSyncIngestErrorKind::InvalidConfig.into());
+    }
     let storage = crate::storage::PosixStorage::open(dir)?;
     let mut ignore = |_| Ok::<(), std::convert::Infallible>(());
     let mut inner = match ChainInner::open_with_storage_work_min_and_nursery(
@@ -6318,6 +6321,9 @@ impl ChainInner {
         crate::swiftsync_ingest::SwiftSyncIngestInfo,
         crate::swiftsync_ingest::SwiftSyncIngestError,
     > {
+        if !config.is_valid() {
+            return Err(crate::swiftsync_ingest::SwiftSyncIngestErrorKind::InvalidConfig.into());
+        }
         let source = crate::swiftsync_ingest::LocalSwiftSyncFiles::open_paths(
             blocks_path,
             spent_path,
@@ -6341,12 +6347,13 @@ impl ChainInner {
         if !config.is_valid() {
             return Err(SwiftSyncIngestErrorKind::InvalidConfig.into());
         }
-        if self.is_commit_in_flight() {
+        if self.is_commit_in_flight() || !matches!(self.utxo_io, UtxoIo::Idle) {
             return Err(SwiftSyncIngestErrorKind::CommitInFlight.into());
         }
         if self.mode.is_snapshot_backed() {
             return Err(SwiftSyncIngestErrorKind::SnapshotAlreadyActive.into());
         }
+        self.ensure_healthy()?;
         let StoreState::Persistent(store_locks) = &self.store else {
             return Err(SwiftSyncIngestErrorKind::RequiresPersistentStore.into());
         };
@@ -6394,7 +6401,11 @@ impl ChainInner {
                 || store.utxo_checkpoint().grid.is_some()
             {
                 return Err(SwiftSyncIngestErrorKind::ChainNotEmpty {
-                    height: self.utxo.height().max(store.blocks_height()),
+                    height: self
+                        .utxo
+                        .height()
+                        .max(store.blocks_height())
+                        .max(store.staged_blocks_height()),
                 }
                 .into());
             }
@@ -6494,7 +6505,9 @@ impl ChainInner {
         for tx_count in outcome.block_tx_counts {
             self.push_connected_tx_count(tx_count);
         }
-        self.blocks_connected = u64::try_from(target_height).expect("target height fits in u64");
+        self.blocks_connected = self
+            .blocks_connected
+            .saturating_add(u64::try_from(target_height).expect("target height fits in u64"));
         assert_eq!(self.connected_tx_counts.len(), target_height + 1);
         assert_eq!(self.utxo.height(), target_height);
         assert_eq!(self.utxo.best_block(), tip_hash);
