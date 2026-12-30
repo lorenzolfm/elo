@@ -22,6 +22,7 @@ pub(crate) enum CoinView {
 pub(crate) struct UnspentOutput {
     pub(crate) best_block: Hash,
     pub(crate) confirmations: usize,
+    pub(crate) coin_height: Option<usize>,
     pub(crate) value: crate::transaction::Amount,
     pub(crate) script_pubkey: Vec<u8>,
     pub(crate) is_coinbase: bool,
@@ -581,6 +582,7 @@ impl MempoolDesk {
                 return Ok(output.map(|output| UnspentOutput {
                     best_block,
                     confirmations: 0,
+                    coin_height: None,
                     value: output.value(),
                     script_pubkey: output.script_pubkey().to_vec(),
                     is_coinbase: false,
@@ -596,6 +598,7 @@ impl MempoolDesk {
         Ok(Some(UnspentOutput {
             best_block,
             confirmations: best_height - coin_height + 1,
+            coin_height: Some(coin_height),
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
             is_coinbase: coin.is_coinbase(),
