@@ -385,22 +385,37 @@ struct ListenOptions {
     inbound_slots: std::num::NonZeroUsize,
 }
 
-struct BoundP2pListener {
+#[derive(Clone, Copy)]
+struct StartupTimes {
+    started: std::time::Instant,
+    open_started: std::time::Instant,
+}
+
+struct BoundTcpListener {
     listener: tokio::net::TcpListener,
     address: std::net::SocketAddr,
+}
+
+struct BoundP2pListener {
+    tcp: BoundTcpListener,
     inbound_slots: std::num::NonZeroUsize,
     max_connections: std::num::NonZeroUsize,
 }
 
-struct BoundListeners {
-    p2p: Option<BoundP2pListener>,
-    metrics: Option<(tokio::net::TcpListener, std::net::SocketAddr)>,
-    electrum: Option<(tokio::net::TcpListener, std::net::SocketAddr)>,
-    zmq: Option<(elo::zmq::MessageSender, elo::zmq::Publisher)>,
-    rpc: Option<(tokio::net::TcpListener, std::net::SocketAddr)>,
+struct BoundRpcListener<'a> {
+    tcp: BoundTcpListener,
+    options: &'a RpcOptions,
 }
 
-fn bind_listeners(options: &Options) -> Result<BoundListeners, String> {
+struct BoundListeners<'a> {
+    p2p: Option<BoundP2pListener>,
+    metrics: Option<BoundTcpListener>,
+    electrum: Option<BoundTcpListener>,
+    zmq: Option<(elo::zmq::MessageSender, elo::zmq::Publisher)>,
+    rpc: Option<BoundRpcListener<'a>>,
+}
+
+fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
     let p2p = options
         .listen
         .map(|listen| {
@@ -411,8 +426,7 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners, String> {
                 .map_err(|error| format!("p2p: {}: {error}", listen.bind))?;
             assert_ne!(address.port(), 0);
             Ok::<_, String>(BoundP2pListener {
-                listener,
-                address,
+                tcp: BoundTcpListener { listener, address },
                 inbound_slots: listen.inbound_slots,
                 max_connections: listen.max_connections,
             })
@@ -420,12 +434,20 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners, String> {
         .transpose()?;
     let metrics = options
         .metrics
-        .map(|address| listen(address).map_err(|error| format!("metrics: {address}: {error}")))
+        .map(|address| {
+            let (listener, address) =
+                listen(address).map_err(|error| format!("metrics: {address}: {error}"))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundTcpListener { listener, address })
+        })
         .transpose()?;
     let electrum = options
         .electrum
         .map(|address| {
-            elo::electrum::listen(address).map_err(|error| format!("electrum: {address}: {error}"))
+            let (listener, address) = elo::electrum::listen(address)
+                .map_err(|error| format!("electrum: {address}: {error}"))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundTcpListener { listener, address })
         })
         .transpose()?;
     let zmq_addresses = elo::zmq::Addresses {
@@ -435,15 +457,30 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners, String> {
         hashtx: options.zmqpubhashtx,
         sequence: options.zmqpubsequence,
     };
+    let zmq_configured = options.zmqpubrawblock.is_some()
+        || options.zmqpubhashblock.is_some()
+        || options.zmqpubrawtx.is_some()
+        || options.zmqpubhashtx.is_some()
+        || options.zmqpubsequence.is_some();
     let zmq = elo::zmq::bind(zmq_addresses, clock).map_err(|error| format!("zmq: {error}"))?;
     let rpc = options
         .rpc
         .as_ref()
         .map(|rpc_options| {
-            listen_rpc(rpc_options.address)
-                .map_err(|error| format!("rpc: {}: {error}", rpc_options.address))
+            let (listener, address) = listen_rpc(rpc_options.address)
+                .map_err(|error| format!("rpc: {}: {error}", rpc_options.address))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundRpcListener {
+                tcp: BoundTcpListener { listener, address },
+                options: rpc_options,
+            })
         })
         .transpose()?;
+    assert_eq!(p2p.is_some(), options.listen.is_some());
+    assert_eq!(metrics.is_some(), options.metrics.is_some());
+    assert_eq!(electrum.is_some(), options.electrum.is_some());
+    assert_eq!(zmq.is_some(), zmq_configured);
+    assert_eq!(rpc.is_some(), options.rpc.is_some());
     Ok(BoundListeners {
         p2p,
         metrics,
@@ -545,31 +582,24 @@ async fn run(options: Options) -> std::process::ExitCode {
             let opened = match signals.unless(opening.as_mut()).await {
                 Ok(opened) => opened,
                 Err(signal) => {
+                    drop(bound_listeners);
                     cancelled.set(signal).expect("first signal while opening");
                     stopping.begin(Stopped::Signal(signal), elo::logging::StopPhase::Startup);
-                    match signals.during(&stopping, opening).await {
+                    return match signals.during(&stopping, opening).await {
                         Ok((owner, _)) => {
                             let shutdown = owner.shutdown_without_flush();
-                            return match signals.during(&stopping, shutdown).await {
+                            match signals.during(&stopping, shutdown).await {
                                 Ok(()) => stop(signal),
                                 Err(error) => exit(&format_args!("storage: {error}")),
-                            };
+                            }
                         }
-                        Err(error) => Err(error),
-                    }
+                        Err(error) => open_chain_error_exit(&network_dir, error),
+                    };
                 }
             };
             match opened {
                 Ok(opened) => opened,
-                Err(elo::chain::OpenChainProgressError::Open(error)) => {
-                    return exit(&format_args!("storage: {}: {error}", network_dir.display()));
-                }
-                Err(elo::chain::OpenChainProgressError::Progress(Either::Second(error))) => {
-                    return exit_stdout(error);
-                }
-                Err(elo::chain::OpenChainProgressError::Progress(Either::First(signal))) => {
-                    return stop(signal);
-                }
+                Err(error) => return open_chain_error_exit(&network_dir, error),
             }
         }
         None => match elo::chain::ChainOwner::spawn_with_config(
@@ -588,16 +618,18 @@ async fn run(options: Options) -> std::process::ExitCode {
         bound_listeners,
         &mut signals,
         &stopping,
-        started,
-        open_started,
+        StartupTimes {
+            started,
+            open_started,
+        },
     )
     .await;
     let shutdown = match &outcome {
-        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => {
+        Err(failure) if failure.needs_utxo_flush() => {
             stopping.enter(elo::logging::StopPhase::UtxoFlush);
             signals.during(&stopping, chain_owner.shutdown()).await
         }
-        Ok(_) | Err(RunFailure::Startup(_) | RunFailure::Storage(_) | RunFailure::Shutdown(_)) => {
+        Ok(_) | Err(_) => {
             signals
                 .during(&stopping, chain_owner.shutdown_without_flush())
                 .await
@@ -610,9 +642,24 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         (Ok(Stopped::Signal(signal)), Ok(())) => stop(signal),
         (Ok(_), Err(error)) => exit(&format_args!("storage: {error}")),
-        (Err(RunFailure::Stdout(error)), Ok(())) => exit_stdout(error),
+        (Err(RunFailure::Stdout(error) | RunFailure::StartupStdout(error)), Ok(())) => {
+            exit_stdout(error)
+        }
         (Err(reason), Ok(())) => exit(&reason),
         (Err(reason), Err(error)) => exit(&format_args!("{reason}, shutdown: {error}")),
+    }
+}
+
+fn open_chain_error_exit(
+    network_dir: &std::path::Path,
+    error: elo::chain::OpenChainProgressError<Either<Signal, std::io::Error>>,
+) -> std::process::ExitCode {
+    match error {
+        elo::chain::OpenChainProgressError::Open(error) => {
+            exit(&format_args!("storage: {}: {error}", network_dir.display()))
+        }
+        elo::chain::OpenChainProgressError::Progress(Either::Second(error)) => exit_stdout(error),
+        elo::chain::OpenChainProgressError::Progress(Either::First(signal)) => stop(signal),
     }
 }
 
@@ -688,6 +735,7 @@ impl<L: Fn(&elo::logging::Event<'_>)> Stopping<L> {
 
 enum RunFailure {
     Startup(String),
+    StartupStdout(std::io::Error),
     Fatal(String),
     Storage(String),
     Stdout(std::io::Error),
@@ -695,6 +743,15 @@ enum RunFailure {
 }
 
 impl RunFailure {
+    fn needs_utxo_flush(&self) -> bool {
+        match self {
+            Self::Fatal(_) | Self::Stdout(_) => true,
+            Self::Startup(_) | Self::StartupStdout(_) | Self::Storage(_) | Self::Shutdown(_) => {
+                false
+            }
+        }
+    }
+
     fn index(error: elo::index::IndexError) -> Self {
         if error.is_storage() {
             Self::Storage(format!("index: {error}"))
@@ -718,25 +775,24 @@ impl std::fmt::Display for RunFailure {
             Self::Startup(reason) | Self::Fatal(reason) | Self::Storage(reason) => {
                 f.write_str(reason)
             }
-            Self::Stdout(error) => write!(f, "stdout: {error}"),
+            Self::StartupStdout(error) | Self::Stdout(error) => write!(f, "stdout: {error}"),
             Self::Shutdown(error) => error.fmt(f),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_opened(
     options: &Options,
     asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
     chain: elo::chain::ChainHandle,
-    bound_listeners: BoundListeners,
+    bound_listeners: BoundListeners<'_>,
     signals: &mut Signals,
     stopping: &Stopping<impl Fn(&elo::logging::Event<'_>)>,
-    started: std::time::Instant,
-    open_started: std::time::Instant,
+    times: StartupTimes,
 ) -> Result<Stopped, RunFailure> {
+    assert!(times.open_started >= times.started);
     if options.peers.is_standalone() {
-        assert!(options.rpc.is_some() || options.listen.is_some());
+        assert!(bound_listeners.rpc.is_some() || bound_listeners.p2p.is_some());
         chain
             .drop_unconnected_headers()
             .await
@@ -760,6 +816,7 @@ async fn run_opened(
             let opened = match signals.unless(opening.as_mut()).await {
                 Ok(opened) => opened,
                 Err(signal) => {
+                    drop(bound_listeners);
                     let stopped = Stopped::Signal(signal);
                     stopping.begin(stopped, elo::logging::StopPhase::Startup);
                     let opened = signals.during(stopping, opening).await;
@@ -788,6 +845,7 @@ async fn run_opened(
         let opened = match signals.unless(opening.as_mut()).await {
             Ok(opened) => opened,
             Err(signal) => {
+                drop(bound_listeners);
                 let stopped = Stopped::Signal(signal);
                 stopping.begin(stopped, elo::logging::StopPhase::Startup);
                 let opened = signals.during(stopping, opening).await;
@@ -812,30 +870,31 @@ async fn run_opened(
             source: *source,
             asmap: map,
         })
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
     match chain.mempool_load_outcome() {
         elo::mempool_persist::LoadOutcome::Loaded(report) => {
-            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::StartupStdout)?;
         }
         elo::mempool_persist::LoadOutcome::Missing => {}
         elo::mempool_persist::LoadOutcome::Corrupt(error) => {
             log(&elo::logging::Event::PeerCache(
                 elo::logging::PeerCacheWarning::MempoolReset(error),
             ))
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
         }
     }
     match chain.fee_estimates_load_outcome() {
         elo::fee_persist::LoadOutcome::Loaded(report) => {
-            log(&elo::logging::Event::FeeEstimatesReload(report)).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::FeeEstimatesReload(report))
+                .map_err(RunFailure::StartupStdout)?;
         }
         elo::fee_persist::LoadOutcome::Empty | elo::fee_persist::LoadOutcome::Missing => {}
         elo::fee_persist::LoadOutcome::Reset(reason) => {
             log(&elo::logging::Event::PeerCache(
                 elo::logging::PeerCacheWarning::FeeEstimatesReset(reason),
             ))
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
         }
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
@@ -853,7 +912,7 @@ async fn run_opened(
                 log(&elo::logging::Event::PeerCache(
                     elo::logging::PeerCacheWarning::AddrManReset,
                 ))
-                .map_err(RunFailure::Stdout)?;
+                .map_err(RunFailure::StartupStdout)?;
             }
             addrman
         }
@@ -878,11 +937,12 @@ async fn run_opened(
         .build_policy(anchors)
         .map_err(|error| RunFailure::Startup(format!("peer manager: {error}")))?
         .with_proxy(options.proxy);
-    if let Some(listen) = options.listen {
-        peer_config = peer_config.with_max_connections(listen.max_connections.get());
+    let p2p_listener = bound_listeners.p2p;
+    if let Some(bound) = &p2p_listener {
+        peer_config = peer_config.with_max_connections(bound.max_connections.get());
     }
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
-    let local_services = if options.listen.is_some() {
+    let local_services = if p2p_listener.is_some() {
         let mut services = if options
             .storage
             .as_ref()
@@ -906,7 +966,6 @@ async fn run_opened(
     } else {
         elo::net::ServiceFlags::NONE
     };
-    let p2p_listener = bound_listeners.p2p;
     if let Some(bound) = &p2p_listener {
         assert_eq!(
             peer_manager.inbound_slots_limit(),
@@ -915,7 +974,7 @@ async fn run_opened(
     }
     let local_addresses: Vec<std::net::SocketAddr> = p2p_listener
         .as_ref()
-        .map(|bound| vec![bound.address])
+        .map(|bound| vec![bound.tcp.address])
         .unwrap_or_default();
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
@@ -942,10 +1001,10 @@ async fn run_opened(
         log(&elo::logging::Event::PeerCache(
             elo::logging::PeerCacheWarning::AnchorsReset,
         ))
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
     if let Some(warning) = bootstrap_warning {
-        log(&elo::logging::Event::Bootstrap(warning)).map_err(RunFailure::Stdout)?;
+        log(&elo::logging::Event::Bootstrap(warning)).map_err(RunFailure::StartupStdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
@@ -953,15 +1012,22 @@ async fn run_opened(
         std::rc::Rc::new(std::cell::Cell::new(false));
     let (submitter, submissions) = elo::submission::channel();
     let (peer_controller, peer_commands) = elo::peer_control::channel();
-    let rpc = match (&options.rpc, bound_listeners.rpc) {
-        (None, None) => None,
-        (Some(rpc_options), Some((rpc_listener, address))) => {
+    let rpc = match bound_listeners.rpc {
+        None => None,
+        Some(BoundRpcListener {
+            tcp:
+                BoundTcpListener {
+                    listener: rpc_listener,
+                    address,
+                },
+            options: rpc_options,
+        }) => {
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
             let server = elo::rpc::Server::start_with_handle_and_proxy(
                 chain.clone(),
                 rpc_options.auth.clone(),
-                started,
+                times.started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
@@ -995,12 +1061,11 @@ async fn run_opened(
             }
             Some((server, rpc_listener, address, rpc_options))
         }
-        (Some(_), None) | (None, Some(_)) => unreachable!(),
     };
     let listener = match metrics_listener {
         None => None,
-        Some((listener, address)) => {
-            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::Stdout)?;
+        Some(BoundTcpListener { listener, address }) => {
+            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::StartupStdout)?;
             Some(listener)
         }
     };
@@ -1014,11 +1079,11 @@ async fn run_opened(
                 whitelist: &rpc_options.whitelist,
                 rest: rpc_options.rest,
             })
-            .map_err(RunFailure::Stdout)?;
+            .map_err(RunFailure::StartupStdout)?;
             if let Some(event) =
                 rpc_exposed_event(address, &rpc_options.allow_list, rpc_options.rest)
             {
-                log(&event).map_err(RunFailure::Stdout)?;
+                log(&event).map_err(RunFailure::StartupStdout)?;
             }
             Some((server, rpc_listener))
         }
@@ -1026,19 +1091,19 @@ async fn run_opened(
     if let Some(publisher) = &zmq_publisher {
         let mut bound_addresses = Vec::new();
         for (topic, address) in publisher.addresses() {
-            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
+            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::StartupStdout)?;
             bound_addresses.push(address);
         }
         for event in zmq_exposed_events(bound_addresses) {
-            log(&event).map_err(RunFailure::Stdout)?;
+            log(&event).map_err(RunFailure::StartupStdout)?;
         }
     }
     let mut electrum_runner = match electrum_listener {
         None => None,
-        Some((listener, address)) => {
-            log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::Stdout)?;
+        Some(BoundTcpListener { listener, address }) => {
+            log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::StartupStdout)?;
             if let Some(event) = electrum_exposed_event(address) {
-                log(&event).map_err(RunFailure::Stdout)?;
+                log(&event).map_err(RunFailure::StartupStdout)?;
             }
             let server = elo::electrum::Server::new(chain.clone(), clock);
             Some(server.into_runner(listener))
@@ -1046,11 +1111,11 @@ async fn run_opened(
     };
     if let Some(bound) = &p2p_listener {
         log(&elo::logging::Event::P2pListen {
-            address: bound.address,
+            address: bound.tcp.address,
             inbound_slots: bound.inbound_slots,
             max_connections: bound.max_connections,
         })
-        .map_err(RunFailure::Stdout)?;
+        .map_err(RunFailure::StartupStdout)?;
     }
     let mut metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     if let Some(handle) = &utreexo_bridge_handle {
@@ -1173,7 +1238,7 @@ async fn run_opened(
     .with_local_services(local_services)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     if let Some(bound) = p2p_listener {
-        node = node.with_p2p_listener(bound.listener);
+        node = node.with_p2p_listener(bound.tcp.listener);
     }
     if let Some(handle) = utreexo_bridge_handle {
         node = node.with_utreexo_bridge(handle);
@@ -1182,10 +1247,10 @@ async fn run_opened(
         headers: snapshot.tip().height(),
         blocks: snapshot.block_count(),
         hash: snapshot.best_block_hash(),
-        elapsed: open_started.elapsed(),
+        elapsed: times.open_started.elapsed(),
         indexes,
     })
-    .map_err(RunFailure::Stdout)?;
+    .map_err(RunFailure::StartupStdout)?;
     let done = {
         let prune_serve = async {
             loop {
@@ -1416,6 +1481,7 @@ fn listen(
 ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
     let listener = elo::metrics::Metrics::listen(address)?;
     let address = listener.local_addr()?;
+    assert_ne!(address.port(), 0);
     Ok((listener, address))
 }
 
@@ -1424,6 +1490,7 @@ fn listen_rpc(
 ) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
     let listener = elo::rpc::Server::listen(address)?;
     let address = listener.local_addr()?;
+    assert_ne!(address.port(), 0);
     Ok((listener, address))
 }
 
@@ -9824,5 +9891,23 @@ no-rpc-auth = true
                 Err(super::ParseError::Setting(too_many))
             );
         }
+    }
+
+    #[test]
+    fn run_failure_utxo_flush_classification_skips_startup_errors() {
+        let broken_pipe = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(!super::RunFailure::Startup(String::from("rpc: denied")).needs_utxo_flush());
+        assert!(!super::RunFailure::StartupStdout(broken_pipe()).needs_utxo_flush());
+        assert!(!super::RunFailure::Storage(String::from("storage: io")).needs_utxo_flush());
+        assert!(
+            !super::RunFailure::Shutdown(elo::node::ShutdownError::Stdout(broken_pipe()))
+                .needs_utxo_flush()
+        );
+        assert!(super::RunFailure::Fatal(String::from("node: fatal")).needs_utxo_flush());
+        assert!(super::RunFailure::Stdout(broken_pipe()).needs_utxo_flush());
+        assert_eq!(
+            super::RunFailure::StartupStdout(broken_pipe()).to_string(),
+            super::RunFailure::Stdout(broken_pipe()).to_string()
+        );
     }
 }

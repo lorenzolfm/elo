@@ -1055,8 +1055,9 @@ fn locked_datadir_with_different_ports_preserves_running_cookie() {
         .unwrap();
 
     let mut reader = std::io::BufReader::new(first.stdout.take().unwrap());
+    const STARTUP_LINES_MAX: usize = 16;
     let mut saw_ready = false;
-    for _ in 0..16 {
+    for _ in 0..STARTUP_LINES_MAX {
         let mut line = String::new();
         let read = reader.read_line(&mut line).unwrap();
         assert!(read > 0, "first elo exited before event=ready");
