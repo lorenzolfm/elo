@@ -28,6 +28,7 @@ pub enum Violation {
     InvalidBlockSpentRequest,
     InvalidBlockSpentReply,
     InvalidSpentCoins,
+    BlockStall,
     HeadersTimeout,
     HeadersSyncTimeout,
 }
@@ -53,6 +54,7 @@ impl std::fmt::Display for Violation {
             Violation::InvalidBlockSpentRequest => "invalid block spent request",
             Violation::InvalidBlockSpentReply => "invalid block spent reply",
             Violation::InvalidSpentCoins => "invalid spent coins",
+            Violation::BlockStall => "block stall",
             Violation::HeadersTimeout => "headers timeout",
             Violation::HeadersSyncTimeout => "headers sync timeout",
         };
@@ -80,6 +82,7 @@ impl Violation {
             | Violation::InvalidBlockSpentRequest
             | Violation::InvalidBlockSpentReply
             | Violation::InvalidSpentCoins
+            | Violation::BlockStall
             | Violation::HeadersTimeout
             | Violation::HeadersSyncTimeout => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
@@ -234,6 +237,8 @@ impl Violation {
             crate::net_processing::PeerError::InvalidSpentCoins => {
                 Some(Violation::InvalidSpentCoins)
             }
+            crate::net_processing::PeerError::BlockTimeout
+            | crate::net_processing::PeerError::BlockStallTimeout(_) => Some(Violation::BlockStall),
             crate::net_processing::PeerError::HeadersTimeout => Some(Violation::HeadersTimeout),
             crate::net_processing::PeerError::HeadersSyncTimeout => {
                 Some(Violation::HeadersSyncTimeout)
@@ -266,8 +271,6 @@ impl Violation {
             | crate::net_processing::PeerError::ChainWorkTooLow
             | crate::net_processing::PeerError::SecondLowWorkSync
             | crate::net_processing::PeerError::TooManyPendingBlockReplies
-            | crate::net_processing::PeerError::BlockTimeout
-            | crate::net_processing::PeerError::BlockStallTimeout(_)
             | crate::net_processing::PeerError::LateWtxidRelay
             | crate::net_processing::PeerError::LateSendAddrV2
             | crate::net_processing::PeerError::LateSendPackages => None,
@@ -481,8 +484,6 @@ mod tests {
                 crate::headerssync::HeadersSyncError::WorkTooLow,
             ),
             crate::net_processing::PeerError::TooManyPendingBlockReplies,
-            crate::net_processing::PeerError::BlockTimeout,
-            crate::net_processing::PeerError::BlockStallTimeout(std::time::Duration::from_secs(2)),
             crate::net_processing::PeerError::ChainSyncTimeout,
             crate::net_processing::PeerError::PingTimeout,
         ] {
@@ -632,6 +633,16 @@ mod tests {
                 super::Violation::InvalidBlockFilterRequest,
             ),
             (
+                crate::net_processing::PeerError::BlockTimeout,
+                super::Violation::BlockStall,
+            ),
+            (
+                crate::net_processing::PeerError::BlockStallTimeout(
+                    std::time::Duration::from_secs(2),
+                ),
+                super::Violation::BlockStall,
+            ),
+            (
                 crate::net_processing::PeerError::HeadersTimeout,
                 super::Violation::HeadersTimeout,
             ),
@@ -694,6 +705,7 @@ mod tests {
             super::Violation::OversizedInvMessage,
             super::Violation::InvalidPackageRelay,
             super::Violation::InvalidBlockFilterRequest,
+            super::Violation::BlockStall,
             super::Violation::HeadersTimeout,
             super::Violation::HeadersSyncTimeout,
         ];

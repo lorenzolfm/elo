@@ -7145,6 +7145,81 @@ mod tests {
     }
 
     #[test]
+    fn inbound_peer_misbehavior_discourages_ip_and_rejects_reconnect() {
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::default_automatic(),
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap()
+        .with_inbound_slots(4)
+        .unwrap();
+        let addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let mut mgr = super::PeerManager::new(config, addrman);
+        let mut rng = TestRng::new(99);
+        let mut actions = Vec::new();
+        let inbound_addr = v4(198, 51, 100, 42, 34_567);
+        let peer_first = super::PeerId::new(1);
+        let peer_second = super::PeerId::new(2);
+
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: peer_first,
+                addr: inbound_addr,
+                addr_format: crate::addr_relay::AddrFormat::V1,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
+                now_secs: 1_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert!(mgr.peer(peer_first).is_some());
+
+        mgr.handle(
+            super::PeerEvent::Misbehavior {
+                peer: peer_first,
+                violation: crate::misbehavior::Violation::BlockStall,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: peer_first,
+                reason: super::DisconnectReason::Misbehavior(
+                    crate::misbehavior::Violation::BlockStall,
+                ),
+            }]
+        );
+        assert!(mgr.discouraged().contains(inbound_addr.addr()));
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: peer_second,
+                addr: inbound_addr,
+                addr_format: crate::addr_relay::AddrFormat::V1,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
+                now_secs: 1_001,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: peer_second,
+                reason: super::DisconnectReason::Discouraged,
+            }]
+        );
+        assert!(mgr.peer(peer_second).is_none());
+    }
+
+    #[test]
     fn on_tick_schedules_feeler_after_interval_and_prioritizes_collision() {
         let mut rng = TestRng::new(9_101);
         let secret = [0x91_u8; 32];
