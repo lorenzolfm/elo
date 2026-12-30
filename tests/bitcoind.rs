@@ -9076,3 +9076,185 @@ fn bip157_p2p_filters_match_bitcoind() {
     elo.process.signal("TERM");
     assert_eq!(elo.process.exit_code(), Some(0));
 }
+
+#[test]
+fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_and_inv() {
+    use std::io::{Read, Write};
+
+    const REGTEST_MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda];
+
+    fn frame_v1(command: &str, payload: &[u8]) -> Vec<u8> {
+        let mut cmd = [0u8; 12];
+        cmd[..command.len()].copy_from_slice(command.as_bytes());
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(payload);
+        let mut out = Vec::with_capacity(24 + payload.len());
+        out.extend_from_slice(&REGTEST_MAGIC);
+        out.extend_from_slice(&cmd);
+        out.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_le_bytes());
+        out.extend_from_slice(&checksum.as_byte_array()[..4]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_v1(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut header = [0u8; 24];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..4], &REGTEST_MAGIC);
+        let cmd_end = header[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+        let command = std::str::from_utf8(&header[4..4 + cmd_end])
+            .unwrap()
+            .to_owned();
+        let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&payload);
+        assert_eq!(&header[20..24], &checksum.as_byte_array()[..4]);
+        (command, payload)
+    }
+
+    fn handshake_v1(addr: std::net::SocketAddr, nonce: u64) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(READY_TIMEOUT)).unwrap();
+        let mut ver = Vec::new();
+        ver.extend_from_slice(&70016_i32.to_le_bytes());
+        ver.extend_from_slice(&9_u64.to_le_bytes());
+        ver.extend_from_slice(&1_700_000_000_i64.to_le_bytes());
+        ver.extend_from_slice(&0_u64.to_le_bytes());
+        ver.extend_from_slice(&[0u8; 10]);
+        ver.extend_from_slice(&[0xff, 0xff, 127, 0, 0, 1]);
+        ver.extend_from_slice(&addr.port().to_be_bytes());
+        ver.extend_from_slice(&9_u64.to_le_bytes());
+        ver.extend_from_slice(&[0u8; 10]);
+        ver.extend_from_slice(&[0xff, 0xff, 127, 0, 0, 1]);
+        ver.extend_from_slice(&0_u16.to_be_bytes());
+        ver.extend_from_slice(&nonce.to_le_bytes());
+        ver.push(0);
+        ver.extend_from_slice(&0_i32.to_le_bytes());
+        ver.push(1);
+        stream.write_all(&frame_v1("version", &ver)).unwrap();
+        let mut got_version = false;
+        let mut got_verack = false;
+        while !got_version || !got_verack {
+            let (cmd, _) = read_v1(&mut stream);
+            if cmd == "version" {
+                got_version = true;
+            } else if cmd == "verack" {
+                got_verack = true;
+            }
+        }
+        stream.write_all(&frame_v1("verack", &[])).unwrap();
+        stream
+    }
+
+    fn read_until_command(stream: &mut std::net::TcpStream, expected: &str) -> Vec<u8> {
+        loop {
+            let (cmd, payload) = read_v1(stream);
+            if cmd == "ping" {
+                stream.write_all(&frame_v1("pong", &payload)).unwrap();
+                continue;
+            }
+            if cmd == expected {
+                return payload;
+            }
+        }
+    }
+
+    let source = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1"]);
+    source.mine(10, WITNESS_OP_TRUE);
+    let initial_tip = source.cli(&["getbestblockhash"]);
+    let initial_tip = initial_tip.trim_end();
+
+    let elo_datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-tip-relay-{}-{}",
+            std::process::id(),
+            source.peer.port()
+        )),
+    );
+    std::fs::create_dir(&elo_datadir.0).unwrap();
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        elo_datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--bind",
+        "127.0.0.1:0",
+        "--peer",
+        &source.peer.to_string(),
+        "regtest",
+    ]);
+    let elo_rpc_port = rpc_address(&elo).port();
+    let elo_cli = |args: &[&str]| {
+        let output = cli_command(
+            &[
+                "-noconf",
+                "-regtest",
+                &format!("-datadir={}", elo_datadir.0.display()),
+                &format!("-rpcport={elo_rpc_port}"),
+            ],
+            args,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let sync_start = std::time::Instant::now();
+    while elo_cli(&["getbestblockhash"]).trim_end() != initial_tip {
+        assert!(sync_start.elapsed() < SYNC_TIMEOUT);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let net_info = elo_cli(&["getnetworkinfo"]);
+    let local_section = net_info
+        .split_once("\"localaddresses\"")
+        .expect("localaddresses field in getnetworkinfo")
+        .1;
+    let listen_ip = string_field(local_section, "address");
+    let listen_port = u64_field(local_section, "port");
+    let elo_p2p: std::net::SocketAddr = format!("{listen_ip}:{listen_port}").parse().unwrap();
+
+    let mut inv_peer = handshake_v1(elo_p2p, 0x2001);
+    let mut headers_peer = handshake_v1(elo_p2p, 0x2002);
+    headers_peer
+        .write_all(&frame_v1("sendheaders", &[]))
+        .unwrap();
+    let mut cmpct_peer = handshake_v1(elo_p2p, 0x2003);
+    let mut hb_payload = Vec::with_capacity(9);
+    hb_payload.push(1);
+    hb_payload.extend_from_slice(&2_u64.to_le_bytes());
+    cmpct_peer
+        .write_all(&frame_v1("sendcmpct", &hb_payload))
+        .unwrap();
+
+    let follower = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1"]);
+    follower.cli(&["addnode", &elo_p2p.to_string(), "onetry"]);
+    let follower_start = std::time::Instant::now();
+    while follower.cli(&["getbestblockhash"]).trim_end() != initial_tip {
+        assert!(follower_start.elapsed() < SYNC_TIMEOUT);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    source.mine(1, WITNESS_OP_TRUE);
+    let new_tip = source.cli(&["getbestblockhash"]);
+    let new_tip = new_tip.trim_end();
+
+    let inv_payload = read_until_command(&mut inv_peer, "inv");
+    assert!(!inv_payload.is_empty());
+    let headers_payload = read_until_command(&mut headers_peer, "headers");
+    assert!(!headers_payload.is_empty());
+    let cmpct_payload = read_until_command(&mut cmpct_peer, "cmpctblock");
+    assert!(!cmpct_payload.is_empty());
+
+    let follow_start = std::time::Instant::now();
+    while follower.cli(&["getbestblockhash"]).trim_end() != new_tip {
+        assert!(follow_start.elapsed() < SYNC_TIMEOUT);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    drop(inv_peer);
+    drop(headers_peer);
+    drop(cmpct_peer);
+    elo.process.signal("TERM");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}

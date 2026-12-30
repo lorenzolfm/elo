@@ -254,6 +254,16 @@ impl PartialEq for Message {
 }
 
 impl Message {
+    pub(crate) fn from_parts(msg_type: crate::protocol::MessageType, payload: Vec<u8>) -> Self {
+        let wire_length = payload.len();
+        Self {
+            msg_type,
+            payload,
+            payload_offset: 0,
+            wire_length,
+        }
+    }
+
     pub(crate) fn msg_type(&self) -> crate::protocol::MessageType {
         self.msg_type
     }

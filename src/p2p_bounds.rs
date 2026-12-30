@@ -75,6 +75,10 @@ pub(crate) const COMPACT_BLOCK_RECENT_TXS_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub(crate) const COMPACT_BLOCK_TXN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
+pub(crate) const HIGH_BANDWIDTH_COMPACT_PEERS_MAX: usize = 3;
+
+pub(crate) const TIP_ANNOUNCE_HEADERS_MAX: usize = 8;
+
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
 
 pub(crate) const CFILTERS_COUNT_MAX: usize = 1_000;
@@ -210,6 +214,12 @@ const _: () = assert!(COMPACT_BLOCK_TXN_TIMEOUT.as_secs() == 10);
 const _: () = assert!(
     COMPACT_BLOCK_TXN_TIMEOUT.as_secs() < crate::net_processing::BLOCK_STALL_WARN.as_secs()
 );
+const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX == 3);
+const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX >= 1);
+const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX <= PEERS_COUNT_MAX);
+const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX == 8);
+const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX >= 1);
+const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX <= HEADERS_COUNT_MAX);
 
 const _: () = assert!(HEADERS_COUNT_MAX == 2_000);
 const _: () = assert!(HEADERS_COUNT_MAX >= 1);

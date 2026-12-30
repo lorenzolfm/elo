@@ -10,7 +10,7 @@ pub(crate) const INV_COUNT_MAX: usize = crate::p2p_bounds::INV_COUNT_MAX;
 
 const INV_TYPE_TX: u32 = 1;
 
-const INV_TYPE_BLOCK: u32 = 2;
+pub(crate) const INV_TYPE_BLOCK: u32 = 2;
 
 pub(crate) const INV_TYPE_CMPCT_BLOCK: u32 = 4;
 
@@ -898,6 +898,45 @@ pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, In
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockInv {
+    items: Vec<InvItem>,
+}
+
+impl BlockInv {
+    pub(crate) fn single(hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            items: vec![InvItem {
+                inv_type: INV_TYPE_BLOCK,
+                hash,
+            }],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn items(&self) -> &[InvItem] {
+        assert!(!self.items.is_empty());
+        assert!(self.items.len() <= INV_COUNT_MAX);
+        &self.items
+    }
+}
+
+impl Encode for BlockInv {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(!self.items.is_empty());
+        assert!(self.items.len() <= INV_COUNT_MAX);
+        let entries_size = self.items.len() * INV_ENTRY_SIZE;
+        crate::serialize::write_compact_size(out, self.items.len());
+        let entries_start = out.len();
+        out.reserve(entries_size);
+        for item in &self.items {
+            item.inv_type.encode(out);
+            item.hash.encode(out);
+        }
+        assert_eq!(out.len() - entries_start, entries_size);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
@@ -1004,6 +1043,11 @@ pub(crate) struct SendCmpct {
 impl SendCmpct {
     pub(crate) const LOW_BANDWIDTH_V2: Self = Self {
         announce: false,
+        version: COMPACT_BLOCK_VERSION_2,
+    };
+
+    pub(crate) const HIGH_BANDWIDTH_V2: Self = Self {
+        announce: true,
         version: COMPACT_BLOCK_VERSION_2,
     };
 
@@ -1118,7 +1162,7 @@ impl Encode for AncPkgInfo {
 pub(crate) struct ShortTxId([u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES]);
 
 impl ShortTxId {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) const fn from_bytes(
         bytes: [u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES],
     ) -> Self {
@@ -4684,5 +4728,26 @@ mod tests {
         assert!(!super::ServiceFlags::NETWORK_WITNESS.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::BSPENT.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::ALL_BITS.is_plausible_swiftsync());
+    }
+
+    #[test]
+    fn block_inv_and_high_bandwidth_sendcmpct_encode_and_decode() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+        let inv = super::BlockInv::single(hash);
+        assert_eq!(inv.items().len(), 1);
+        assert_eq!(inv.items()[0].inv_type, super::INV_TYPE_BLOCK);
+        assert_eq!(inv.items()[0].hash, hash);
+        let mut encoded_inv = Vec::new();
+        inv.encode(&mut encoded_inv);
+        let mut input = encoded_inv.as_slice();
+        let decoded = super::Inv::decode(&mut input).unwrap();
+        assert!(decoded.has_block());
+        assert!(input.is_empty());
+
+        let mut encoded_cmpct = Vec::new();
+        super::SendCmpct::HIGH_BANDWIDTH_V2.encode(&mut encoded_cmpct);
+        let decoded_cmpct = super::SendCmpct::from_bytes(&encoded_cmpct).unwrap();
+        assert!(decoded_cmpct.announce);
+        assert_eq!(decoded_cmpct.version, super::COMPACT_BLOCK_VERSION_2);
     }
 }
