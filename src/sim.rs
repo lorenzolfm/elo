@@ -12912,4 +12912,606 @@ mod tests {
         assert!(leaving.not_found_handled >= 1);
         assert!(leaving.max_waiting_bytes <= 4_096);
     }
+
+    struct SimTempDir(std::path::PathBuf);
+
+    impl SimTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("elo-sim-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for SimTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct SimNoopGroup;
+
+    impl crate::netgroup::GroupMapper for SimNoopGroup {
+        fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    crate::netgroup::NetGroup::Ipv4Prefix16([o[0], o[1]])
+                }
+                std::net::IpAddr::V6(_) => crate::netgroup::NetGroup::Ipv4Prefix16([0, 0]),
+            }
+        }
+    }
+
+    fn sim_transport_message(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> crate::transport::Message {
+        let frame =
+            crate::transport::encode(crate::chainparams::Network::Regtest, msg_type, payload);
+        let (header, rest) = frame.split_first_chunk().unwrap();
+        let header =
+            crate::transport::decode_header(crate::chainparams::Network::Regtest, header).unwrap();
+        crate::transport::check_payload(header, rest.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn swiftsync_outbound_only_and_ibd_fallback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let clock = crate::fixtures::CLOCK;
+
+            let op_true = |value: i64| crate::transaction::TxOut {
+                value,
+                script_pubkey: vec![0x51],
+            };
+            let make_block = |height: usize,
+                              prev: crate::block::BlockHeader,
+                              rest: Vec<crate::transaction::Transaction>|
+             -> crate::block::Block {
+                let mut script_sig = crate::block::encode_bip34_height(
+                    std::num::NonZeroUsize::new(height).unwrap(),
+                )
+                .as_slice()
+                .to_vec();
+                script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+                let coinbase = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                            vout: u32::MAX,
+                        },
+                        script_sig,
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![op_true(5_000_000_000)],
+                    0,
+                )
+                .unwrap();
+                let mut txids = Vec::with_capacity(1 + rest.len());
+                txids.push(coinbase.txid().to_byte_array());
+                for tx in &rest {
+                    txids.push(tx.txid().to_byte_array());
+                }
+                let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: crate::merkle::root(txids).hash,
+                    time: prev.time + 1,
+                    bits: genesis.bits,
+                    nonce: 0,
+                });
+                crate::block::Block {
+                    header,
+                    transactions: Some(crate::block::Transactions {
+                        first: coinbase,
+                        rest,
+                    }),
+                }
+            };
+
+            let mut blocks = Vec::with_capacity(103);
+            let mut prev = genesis;
+            for height in 1..=101usize {
+                let block = make_block(height, prev, Vec::new());
+                prev = block.header;
+                blocks.push(block);
+            }
+            let cb1_txid = blocks[0].transactions.as_ref().unwrap().first.txid();
+            let tx_102 = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: cb1_txid,
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![op_true(4_999_990_000)],
+                0,
+            )
+            .unwrap();
+            let b102 = make_block(102, prev, vec![tx_102.clone()]);
+            prev = b102.header;
+            blocks.push(b102);
+
+            let tx_103 = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: tx_102.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![op_true(4_999_980_000)],
+                0,
+            )
+            .unwrap();
+            let b103 = make_block(103, prev, vec![tx_103]);
+            blocks.push(b103);
+
+            let headers: Vec<crate::block::BlockHeader> =
+                blocks.iter().map(|b| b.header).collect();
+            let mut headers_payload = Vec::new();
+            crate::serialize::Encode::encode(
+                &crate::fixtures::headers_batch(&headers),
+                &mut headers_payload,
+            );
+
+            let mut ref_chain = crate::chain::Chain::new(network);
+            ref_chain
+                .extend(crate::fixtures::headers_batch(&headers), clock)
+                .unwrap();
+            let mut raw_blocks_by_hash = std::collections::BTreeMap::new();
+            let mut checked = Vec::with_capacity(blocks.len());
+            for (index, block) in blocks.iter().enumerate() {
+                let mut raw = Vec::new();
+                crate::serialize::Encode::encode(block, &mut raw);
+                let position = ref_chain
+                    .block_position(std::num::NonZeroUsize::new(index + 1).unwrap())
+                    .unwrap();
+                checked.push(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
+                raw_blocks_by_hash.insert(block.header.hash(), raw);
+            }
+            let rest: Vec<_> = checked[1..].iter().collect();
+            ref_chain.connect_blocks(&checked[0], &rest).unwrap();
+
+            let produced_hints = ref_chain.produce_hintsfile(103).unwrap();
+            let mut records = Vec::with_capacity(103);
+            for h in 1..=103u32 {
+                records.push(
+                    produced_hints
+                        .block_hints(std::num::NonZeroU32::new(h).unwrap())
+                        .unwrap()
+                        .clone(),
+                );
+            }
+            let network_hints =
+                crate::swiftsync::Hintsfile::new_for_network(network.magic(), records).unwrap();
+            let mut hints_bytes = Vec::new();
+            network_hints.encode(&mut hints_bytes);
+            let shared_dir = SimTempDir::new("swiftsync-hints");
+            let hints_path = shared_dir.0.join("hints-103.bin");
+            std::fs::write(&hints_path, &hints_bytes).unwrap();
+
+            let mut honest_spent = std::collections::BTreeMap::new();
+            for block in &blocks[..101] {
+                honest_spent.insert(block.header.hash(), Vec::new());
+            }
+            honest_spent.insert(
+                blocks[101].header.hash(),
+                vec![
+                    crate::swiftsync::SpentCoin::from_raw(5_000_000_000, vec![0x51], 1, true)
+                        .unwrap(),
+                ],
+            );
+            honest_spent.insert(
+                blocks[102].header.hash(),
+                vec![
+                    crate::swiftsync::SpentCoin::from_raw(4_999_990_000, vec![0x51], 102, false)
+                        .unwrap(),
+                ],
+            );
+            let mut perturbed_spent = honest_spent.clone();
+            perturbed_spent.insert(
+                blocks[102].header.hash(),
+                vec![
+                    crate::swiftsync::SpentCoin::from_raw(4_999_990_000, vec![0x51], 101, false)
+                        .unwrap(),
+                ],
+            );
+            let mut mismatch_spent = honest_spent.clone();
+            mismatch_spent.insert(
+                blocks[102].header.hash(),
+                vec![
+                    crate::swiftsync::SpentCoin::from_raw(4_999_990_001, vec![0x51], 102, false)
+                        .unwrap(),
+                ],
+            );
+
+            let swiftsync_services =
+                crate::protocol::ServiceFlags::NETWORK_WITNESS.with(crate::protocol::ServiceFlags::BSPENT);
+
+            {
+                let node_dir = SimTempDir::new("swiftsync-outbound-only");
+                let chain = crate::chain::Chain::open(
+                    network,
+                    &node_dir.0,
+                    clock,
+                    crate::script_pool::ScriptPool::single_thread(),
+                )
+                .unwrap();
+                let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+                let metrics = crate::metrics::Metrics::from_handle(&handle);
+                let rpc_peers = crate::node::RpcPeers::default();
+                let rpc_stale_tip = crate::node::RpcStaleTip::default();
+                let peer_manager = crate::peer_manager::PeerManager::new(
+                    crate::peer_manager::PeerManagerConfig::default_automatic()
+                        .with_inbound_slots(8)
+                        .unwrap(),
+                    crate::addrman::AddrMan::new([0x11; 32], network, SimNoopGroup),
+                );
+                let mut node = crate::node::Node::new_with_handle(
+                    handle,
+                    peer_manager,
+                    super::SimRng::new(0x2222),
+                    &crate::node::PeerMode::Automatic {
+                        manual_peers: Vec::new(),
+                    },
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+                .unwrap()
+                .with_swiftsync(crate::node::SwiftSyncRunConfig::new(
+                    hints_path.clone(),
+                    103,
+                    network.magic(),
+                ));
+
+                let p_out_1 = super::PeerId::new(1);
+                let p_out_2 = super::PeerId::new(2);
+                let p_in_3 = super::PeerId::new(3);
+                let rx1 = node
+                    .attach_test_swiftsync_peer(
+                        p_out_1,
+                        "1.1.1.1:18444".parse().unwrap(),
+                        crate::peer_manager::PeerRole::OutboundFull,
+                        swiftsync_services,
+                        clock,
+                        &headers_payload,
+                    )
+                    .await;
+                let rx2 = node
+                    .attach_test_swiftsync_peer(
+                        p_out_2,
+                        "2.2.2.2:18444".parse().unwrap(),
+                        crate::peer_manager::PeerRole::OutboundFull,
+                        swiftsync_services,
+                        clock,
+                        &headers_payload,
+                    )
+                    .await;
+                let rx3 = node
+                    .attach_test_swiftsync_peer(
+                        p_in_3,
+                        "3.3.3.3:41003".parse().unwrap(),
+                        crate::peer_manager::PeerRole::Inbound,
+                        swiftsync_services,
+                        clock,
+                        &headers_payload,
+                    )
+                    .await;
+                let mut peer_rxs = [
+                    (p_out_1, false, rx1),
+                    (p_out_2, false, rx2),
+                    (p_in_3, true, rx3),
+                ];
+
+                let mut inbound_bspent_requests = 0usize;
+                let mut ignore_log = |_: &crate::logging::Event<'_>| Ok(());
+                node.test_drive_swiftsync(&mut ignore_log).await.unwrap();
+                for _ in 0..2_000 {
+                    let mut progressed = false;
+                    for (peer_id, is_inbound, rx) in &mut peer_rxs {
+                        while let Ok(cmd) = rx.try_recv() {
+                            progressed = true;
+                            if let crate::net::OwnerToConn::Send(outbound) = cmd {
+                                match outbound {
+                                    crate::net_processing::PeerOutbound::GetData(get_data) => {
+                                        for hash in get_data.hashes() {
+                                            let raw = &raw_blocks_by_hash[hash];
+                                            node.test_handle_peer_message(
+                                                *peer_id,
+                                                sim_transport_message(crate::protocol::BLOCK, raw),
+                                                &mut ignore_log,
+                                            )
+                                            .await
+                                            .unwrap();
+                                        }
+                                    }
+                                    crate::net_processing::PeerOutbound::GetBlockSpent(req) => {
+                                        if *is_inbound {
+                                            inbound_bspent_requests += 1;
+                                        }
+                                        let table = if *is_inbound {
+                                            &perturbed_spent
+                                        } else {
+                                            &honest_spent
+                                        };
+                                        let coins = table[&req.block_hash()].clone();
+                                        let payload =
+                                            crate::protocol::BlockSpent::new(req.block_hash(), coins)
+                                                .try_to_bytes()
+                                                .unwrap();
+                                        node.test_handle_peer_message(
+                                            *peer_id,
+                                            sim_transport_message(
+                                                crate::protocol::BSPENT,
+                                                &payload,
+                                            ),
+                                            &mut ignore_log,
+                                        )
+                                        .await
+                                        .unwrap();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if node.test_step_swiftsync_job(&mut ignore_log).await.unwrap() {
+                        progressed = true;
+                    }
+                    if !node.has_swiftsync() {
+                        break;
+                    }
+                    assert!(progressed, "swiftsync simulation stalled");
+                }
+                assert_eq!(inbound_bspent_requests, 0);
+                assert!(!node.has_swiftsync());
+                assert_eq!(node.test_connected_height(), 103);
+                drop(node);
+                owner.shutdown_without_flush_blocking().unwrap();
+            }
+
+            {
+                let node_dir = SimTempDir::new("swiftsync-ibd-fallback");
+                let chain = crate::chain::Chain::open(
+                    network,
+                    &node_dir.0,
+                    clock,
+                    crate::script_pool::ScriptPool::single_thread(),
+                )
+                .unwrap();
+                let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+                let metrics = crate::metrics::Metrics::from_handle(&handle);
+                let rpc_peers = crate::node::RpcPeers::default();
+                let rpc_stale_tip = crate::node::RpcStaleTip::default();
+                let peer_manager = crate::peer_manager::PeerManager::new(
+                    crate::peer_manager::PeerManagerConfig::default_automatic(),
+                    crate::addrman::AddrMan::new([0x33; 32], network, SimNoopGroup),
+                );
+                let mut node = crate::node::Node::new_with_handle(
+                    handle,
+                    peer_manager,
+                    super::SimRng::new(0x4444),
+                    &crate::node::PeerMode::Automatic {
+                        manual_peers: Vec::new(),
+                    },
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+                .unwrap()
+                .with_swiftsync(crate::node::SwiftSyncRunConfig::new(
+                    hints_path.clone(),
+                    103,
+                    network.magic(),
+                ));
+
+                let p_out = super::PeerId::new(1);
+                let mut rx = node
+                    .attach_test_swiftsync_peer(
+                        p_out,
+                        "4.4.4.4:18444".parse().unwrap(),
+                        crate::peer_manager::PeerRole::OutboundFull,
+                        swiftsync_services,
+                        clock,
+                        &headers_payload,
+                    )
+                    .await;
+
+                let mut end_reasons = Vec::new();
+                let mut record_log = |event: &crate::logging::Event<'_>| {
+                    if let crate::logging::Event::End { reason, .. } = event {
+                        end_reasons.push(format!("{reason}"));
+                    }
+                    Ok(())
+                };
+                node.test_drive_swiftsync(&mut record_log).await.unwrap();
+                let mut outbound_queue = std::collections::VecDeque::new();
+                for _ in 0..2_000 {
+                    let mut progressed = false;
+                    while let Ok(cmd) = rx.try_recv() {
+                        outbound_queue.push_back(cmd);
+                    }
+                    if let Some(cmd) = outbound_queue.pop_front() {
+                        progressed = true;
+                        if let crate::net::OwnerToConn::Send(outbound) = cmd {
+                            match outbound {
+                                crate::net_processing::PeerOutbound::GetData(get_data) => {
+                                    for hash in get_data.hashes() {
+                                        let raw = &raw_blocks_by_hash[hash];
+                                        node.test_handle_peer_message(
+                                            p_out,
+                                            sim_transport_message(crate::protocol::BLOCK, raw),
+                                            &mut record_log,
+                                        )
+                                        .await
+                                        .unwrap();
+                                        while let Ok(next_cmd) = rx.try_recv() {
+                                            outbound_queue.push_back(next_cmd);
+                                        }
+                                    }
+                                }
+                                crate::net_processing::PeerOutbound::GetBlockSpent(req) => {
+                                    let coins = mismatch_spent[&req.block_hash()].clone();
+                                    let payload =
+                                        crate::protocol::BlockSpent::new(req.block_hash(), coins)
+                                            .try_to_bytes()
+                                            .unwrap();
+                                    node.test_handle_peer_message(
+                                        p_out,
+                                        sim_transport_message(crate::protocol::BSPENT, &payload),
+                                        &mut record_log,
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if node.test_step_swiftsync_job(&mut record_log).await.unwrap() {
+                        progressed = true;
+                    }
+                    if !node.has_swiftsync() {
+                        break;
+                    }
+                    assert!(
+                        progressed,
+                        "swiftsync fallback phase stalled: rx={:?} ends={end_reasons:?} has_swiftsync={} connected_height={}",
+                        rx.try_recv(),
+                        node.has_swiftsync(),
+                        node.test_connected_height()
+                    );
+                }
+
+                assert!(!node.has_swiftsync());
+                assert_eq!(node.test_connected_height(), 0);
+
+                let mut fallback_block_requests = 0usize;
+                for _ in 0..2_000 {
+                    let mut progressed = false;
+                    while let Ok(cmd) = rx.try_recv() {
+                        outbound_queue.push_back(cmd);
+                    }
+                    if let Some(cmd) = outbound_queue.pop_front() {
+                        progressed = true;
+                        if let crate::net::OwnerToConn::Send(
+                            crate::net_processing::PeerOutbound::GetData(get_data),
+                        ) = cmd
+                        {
+                            for hash in get_data.hashes() {
+                                fallback_block_requests += 1;
+                                let raw = &raw_blocks_by_hash[hash];
+                                node.test_handle_peer_message(
+                                    p_out,
+                                    sim_transport_message(crate::protocol::BLOCK, raw),
+                                    &mut record_log,
+                                )
+                                .await
+                                .unwrap();
+                                while let Ok(next_cmd) = rx.try_recv() {
+                                    outbound_queue.push_back(next_cmd);
+                                }
+                            }
+                        }
+                    }
+                    if node.test_finish_in_flight_connect().await.unwrap() {
+                        progressed = true;
+                    }
+                    if node.test_connected_height() == 103 {
+                        break;
+                    }
+                    assert!(progressed, "standard ibd fallback stalled");
+                }
+                assert!(fallback_block_requests >= 103);
+                assert_eq!(node.test_connected_height(), 103);
+                drop(node);
+                owner.shutdown_without_flush_blocking().unwrap();
+            }
+
+            {
+                let node_dir = SimTempDir::new("swiftsync-storage-fatal");
+                let chain = crate::chain::Chain::open(
+                    network,
+                    &node_dir.0,
+                    clock,
+                    crate::script_pool::ScriptPool::single_thread(),
+                )
+                .unwrap();
+                let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+                let metrics = crate::metrics::Metrics::from_handle(&handle);
+                let rpc_peers = crate::node::RpcPeers::default();
+                let rpc_stale_tip = crate::node::RpcStaleTip::default();
+                let peer_manager = crate::peer_manager::PeerManager::new(
+                    crate::peer_manager::PeerManagerConfig::default_automatic(),
+                    crate::addrman::AddrMan::new([0x55; 32], network, SimNoopGroup),
+                );
+                let mut node = crate::node::Node::new_with_handle(
+                    handle,
+                    peer_manager,
+                    super::SimRng::new(0x6666),
+                    &crate::node::PeerMode::Automatic {
+                        manual_peers: Vec::new(),
+                    },
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+                .unwrap()
+                .with_swiftsync(crate::node::SwiftSyncRunConfig::new(
+                    hints_path,
+                    103,
+                    network.magic(),
+                ));
+
+                let storage_err = crate::swiftsync_ingest::SwiftSyncIngestError::from(
+                    crate::swiftsync_ingest::SwiftSyncIngestErrorKind::Storage(
+                        crate::storage::StorageError::Io {
+                            file: crate::storage::FileId::BlockMeta,
+                            operation: crate::storage::Operation::Write,
+                            kind: std::io::ErrorKind::StorageFull,
+                            os_code: None,
+                        },
+                    ),
+                );
+                let stop = node
+                    .test_inject_swiftsync_finish_error(storage_err)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(stop, crate::node::RunStop::Fatal(_)));
+                assert!(!node.has_swiftsync());
+                drop(node);
+                owner.shutdown_without_flush_blocking().unwrap();
+            }
+        });
+    }
 }
