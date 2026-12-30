@@ -225,7 +225,9 @@ and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--no-rpc-cookie` clears `rpc-cookie` set in configuration (mutually exclusive with `--rpc-cookie`),
-restoring the default cookie file when `--rpc` and `--datadir` are set without `--rpc-auth`;
+restoring the default cookie file when `--rpc` and `--datadir` are set without `--rpc-auth`,
+and dropping inherited `rpc-whitelist` rules for `__cookie__` when `rpc-auth` is set unless
+`rpc-whitelist` is overridden in the active section or on the CLI;
 like `--no-rpc-auth`, it is also accepted when `--rpc` is not set.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
@@ -331,8 +333,8 @@ the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses.
 
-Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
-no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
+Regtest has no seeds. Without `--peer` or `--connect` (and with no or an empty
+`peer` or `connect` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
 warning. A standalone elo receives blocks or peers via JSON-RPC or inbound P2P, so it requires
 `--rpc` (with a datadir, an RPC cookie path, or an RPC user) or `--listen`/`--bind` (or `rpc`,
@@ -440,7 +442,9 @@ counterpart in the same section. Setting `no-rpc = true` in a network section (o
 `--no-rpc`) disables JSON-RPC and suppresses inherited global `rpc-cookie`, `rpc-auth`,
 `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, and `rest` keys (explicit RPC-dependent
 keys in the same section or on the CLI still fail validation). `no-rpc-cookie = true` restores
-the default cookie file when `rpc` and `datadir` are set without `rpc-auth`, and is also allowed
+the default cookie file when `rpc` and `datadir` are set without `rpc-auth`, drops inherited
+`rpc-whitelist` rules for `__cookie__` when `rpc-auth` is set unless `rpc-whitelist` is
+overridden in the active section or on the CLI, and is also allowed
 when `rpc` is unset. Set `no-electrum = true` in a section
 to clear the global Electrum address (the TOML equivalent of `--no-electrum`); `false` is an error,
 as is pairing `electrum` with `no-electrum` in the same section. Set `no-zmqpubrawblock = true`,

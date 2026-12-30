@@ -96,6 +96,12 @@ pub enum RpcCookieSetting {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcCookieOverride {
+    Path,
+    Disabled,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcAuthSetting {
     Users(Vec<crate::rpc::RpcAuth>),
@@ -260,6 +266,7 @@ impl PeerConfig {
                 }
             }
         } else {
+            assert!(!peers.is_empty());
             match self.kind {
                 PeerKind::Peer => crate::node::PeerMode::Automatic {
                     manual_peers: peers,
@@ -1206,6 +1213,7 @@ impl Config {
         &self,
         network: crate::chainparams::Network,
         cli_rpc_auth: Option<&RpcAuthSetting>,
+        cli_rpc_cookie: Option<RpcCookieOverride>,
     ) -> Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>> {
         let specific = self.network_section(network);
         if let Some(entries) = &specific.rpc_whitelist {
@@ -1229,7 +1237,28 @@ impl Config {
                 Some(RpcAuthSetting::Disabled)
             ),
         };
+        let has_rpc_auth = match cli_rpc_auth {
+            Some(RpcAuthSetting::Users(_)) => true,
+            Some(RpcAuthSetting::Disabled) => false,
+            None => matches!(
+                specific
+                    .rpc_auth
+                    .as_ref()
+                    .or(self.global.rpc_auth.as_ref())
+                    .map(|entry| &entry.value),
+                Some(RpcAuthSetting::Users(_))
+            ),
+        };
+        let cookie_cleared = match cli_rpc_cookie {
+            Some(RpcCookieOverride::Disabled) => true,
+            Some(RpcCookieOverride::Path) => false,
+            None => matches!(
+                specific.rpc_cookie.as_ref().map(|entry| &entry.value),
+                Some(RpcCookieSetting::Disabled)
+            ),
+        };
         if auth_cleared {
+            assert!(!has_rpc_auth);
             inherited
                 .value
                 .retain(|entry| entry.user() == crate::rpc::COOKIE_USER);
@@ -1239,6 +1268,17 @@ impl Config {
                     .value
                     .iter()
                     .all(|entry| entry.user() == crate::rpc::COOKIE_USER)
+            );
+        } else if cookie_cleared && has_rpc_auth {
+            inherited
+                .value
+                .retain(|entry| entry.user() != crate::rpc::COOKIE_USER);
+            assert!(inherited.value.len() <= before_len);
+            assert!(
+                inherited
+                    .value
+                    .iter()
+                    .all(|entry| entry.user() != crate::rpc::COOKIE_USER)
             );
         }
         Some(inherited)
@@ -1254,7 +1294,7 @@ impl Config {
             self.global
                 .seed_nodes_for(signet.as_ref().map(|entry| &entry.value))
         });
-        let rpc_whitelist = self.rpc_whitelist_for(network, None);
+        let rpc_whitelist = self.rpc_whitelist_for(network, None, None);
         let section_disables_rpc = matches!(
             specific.rpc.as_ref().map(|entry| entry.value),
             Some(RpcSetting::Disabled)
@@ -3246,13 +3286,30 @@ pub(crate) mod fuzz {
                     } else {
                         specific.rpc_whitelist.clone().or_else(|| {
                             config.global.rpc_whitelist.clone().map(|mut inherited| {
-                                if matches!(
+                                let auth_cleared = matches!(
                                     specific.rpc_auth.as_ref().map(|entry| &entry.value),
                                     Some(super::RpcAuthSetting::Disabled)
-                                ) {
+                                );
+                                let has_rpc_auth = matches!(
+                                    specific
+                                        .rpc_auth
+                                        .as_ref()
+                                        .or(config.global.rpc_auth.as_ref())
+                                        .map(|entry| &entry.value),
+                                    Some(super::RpcAuthSetting::Users(_))
+                                );
+                                let cookie_cleared = matches!(
+                                    specific.rpc_cookie.as_ref().map(|entry| &entry.value),
+                                    Some(super::RpcCookieSetting::Disabled)
+                                );
+                                if auth_cleared {
                                     inherited
                                         .value
                                         .retain(|entry| entry.user() == crate::rpc::COOKIE_USER);
+                                } else if cookie_cleared && has_rpc_auth {
+                                    inherited
+                                        .value
+                                        .retain(|entry| entry.user() != crate::rpc::COOKIE_USER);
                                 }
                                 inherited
                             })
@@ -5516,7 +5573,8 @@ rpc-whitelist = ['alice:uptime']
                         "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e"
                     )
                     .unwrap()
-                ]))
+                ])),
+                None,
             ),
             Some(Spanned::new(
                 vec![
@@ -5849,7 +5907,7 @@ rpc-whitelist = ['alice:uptime']
         assert_eq!(regtest.rpc_auth, None);
         assert_eq!(regtest.rpc_allowip, None);
         assert_eq!(regtest.rpc_whitelist, None);
-        assert_eq!(parsed.rpc_whitelist_for(Network::Regtest, None), None);
+        assert_eq!(parsed.rpc_whitelist_for(Network::Regtest, None, None), None);
         assert_eq!(regtest.rpc_whitelist_default, None);
         assert_eq!(regtest.rest, None);
 
@@ -5865,6 +5923,49 @@ rpc-whitelist = ['alice:uptime']
                 8332
             ))))
         );
+        assert_eq!(
+            testnet4.rpc_whitelist,
+            Some(Spanned::new(
+                vec![crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                6
+            ))
+        );
+        assert_eq!(
+            parsed.rpc_whitelist_for(
+                Network::Testnet4,
+                None,
+                Some(super::RpcCookieOverride::Path),
+            ),
+            Some(Spanned::new(
+                vec![
+                    crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap(),
+                    crate::rpc::RpcWhitelistEntry::parse("__cookie__:getblockchaininfo").unwrap(),
+                ],
+                6
+            ))
+        );
+        assert_eq!(
+            parsed.rpc_whitelist_for(
+                Network::Testnet4,
+                Some(&RpcAuthSetting::Disabled),
+                Some(super::RpcCookieOverride::Disabled),
+            ),
+            Some(Spanned::new(
+                vec![crate::rpc::RpcWhitelistEntry::parse("__cookie__:getblockchaininfo").unwrap()],
+                6
+            ))
+        );
+        assert_eq!(
+            parsed.rpc_whitelist_for(
+                Network::Mainnet,
+                None,
+                Some(super::RpcCookieOverride::Disabled),
+            ),
+            Some(Spanned::new(
+                vec![crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                6
+            ))
+        );
 
         let signet = parsed.for_network(Network::Signet);
         assert_eq!(
@@ -5878,7 +5979,11 @@ rpc-whitelist = ['alice:uptime']
         assert!(signet.rpc_auth.is_some());
         assert!(signet.rpc_allowip.is_some());
         assert!(signet.rpc_whitelist.is_some());
-        assert!(parsed.rpc_whitelist_for(Network::Signet, None).is_some());
+        assert!(
+            parsed
+                .rpc_whitelist_for(Network::Signet, None, None)
+                .is_some()
+        );
         assert_eq!(signet.rpc_whitelist_default.map(|s| s.value), Some(false));
         assert_eq!(signet.rest.map(|s| s.value), Some(true));
 

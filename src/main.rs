@@ -99,8 +99,9 @@ Options:
       Mutually exclusive with --no-rpc-cookie.
   --no-rpc-cookie
       Clear the configured RPC cookie path (overrides config). Restores the default
-      cookie file when --rpc and --datadir are set without --rpc-auth.
-      Mutually exclusive with --rpc-cookie.
+      cookie file when --rpc and --datadir are set without --rpc-auth, and drops
+      inherited rpc-whitelist rules for __cookie__ when rpc-auth is set unless
+      rpc-whitelist is overridden. Mutually exclusive with --rpc-cookie.
   --rpc-auth <user>:<salt>$<hash>
       Accept an RPC user with a password, without a file on disk. <hash> is the
       HMAC-SHA256 of the password with <salt> as the key, in hex, as in the
@@ -311,10 +312,9 @@ ipv6, or onion values; an empty array clears inherited restrictions), for
 rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (up to 64 entries;
 an empty array clears inherited entries), and for peer or connect (up to 8
 targets per section). An empty peer or connect array clears inherited targets;
-on regtest, elo then runs standalone and requires rpc,
-listen, or bind. signetchallenge and signetseednode (a string array) go under
-[signet], or at top level when the
-network is signet. An empty signetseednode array clears inherited seed nodes,
+on regtest, elo then runs standalone and requires rpc, listen, or bind.
+signetchallenge and signetseednode (a string array) go under [signet], or at
+top level when the network is signet. An empty signetseednode array clears inherited seed nodes,
 and changing signetchallenge in [signet] or on the CLI clears inherited seed
 nodes. CLI flags override the active network section, then global settings,
 then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet,
@@ -2129,128 +2129,89 @@ enum FlagPolarity {
     Negative,
 }
 
-fn parse_metrics_setting(
-    polarity: FlagPolarity,
-    inline: Option<&std::ffi::OsStr>,
-    previous: Option<elo::config::MetricsSetting>,
-    args: &[std::ffi::OsString],
-    index: &mut usize,
-) -> Result<elo::config::MetricsSetting, ParseError> {
-    use elo::config::MetricsSetting;
-
-    let start_index = *index;
-    assert!(start_index <= args.len());
-    let result = match polarity {
-        FlagPolarity::Negative => {
-            if inline.is_some() {
-                Err(ParseError::UnexpectedValue("--no-metrics"))
-            } else {
-                match previous {
-                    None => Ok(MetricsSetting::Disabled),
-                    Some(MetricsSetting::Disabled) => {
-                        Err(ParseError::DuplicateFlag("--no-metrics"))
-                    }
-                    Some(MetricsSetting::Address(_)) => {
-                        Err(ParseError::ConflictingFlags("--metrics", "--no-metrics"))
-                    }
-                }
-            }
-        }
-        FlagPolarity::Positive => match previous {
-            None => {
-                let value = take_value("--metrics", inline, args, index)?;
-                parse_bind_address("metrics", value).map(MetricsSetting::Address)
-            }
-            Some(MetricsSetting::Address(_)) => Err(ParseError::DuplicateFlag("--metrics")),
-            Some(MetricsSetting::Disabled) => {
-                Err(ParseError::ConflictingFlags("--metrics", "--no-metrics"))
-            }
-        },
-    };
-    assert!(*index >= start_index);
-    assert!(*index <= args.len());
-    result
+trait NegatableOption {
+    fn is_disabled(&self) -> bool;
+    fn disabled() -> Self;
 }
 
-fn parse_rpc_setting(
-    polarity: FlagPolarity,
-    inline: Option<&std::ffi::OsStr>,
-    previous: Option<elo::config::RpcSetting>,
-    args: &[std::ffi::OsString],
-    index: &mut usize,
-) -> Result<elo::config::RpcSetting, ParseError> {
-    use elo::config::RpcSetting;
+impl NegatableOption for elo::config::MetricsSetting {
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
 
-    let start_index = *index;
-    assert!(start_index <= args.len());
-    let result = match polarity {
-        FlagPolarity::Negative => {
-            if inline.is_some() {
-                Err(ParseError::UnexpectedValue("--no-rpc"))
-            } else {
-                match previous {
-                    None => Ok(RpcSetting::Disabled),
-                    Some(RpcSetting::Disabled) => Err(ParseError::DuplicateFlag("--no-rpc")),
-                    Some(RpcSetting::Address(_)) => {
-                        Err(ParseError::ConflictingFlags("--rpc", "--no-rpc"))
-                    }
-                }
-            }
-        }
-        FlagPolarity::Positive => match previous {
-            None => {
-                let value = take_value("--rpc", inline, args, index)?;
-                parse_bind_address("rpc", value).map(RpcSetting::Address)
-            }
-            Some(RpcSetting::Address(_)) => Err(ParseError::DuplicateFlag("--rpc")),
-            Some(RpcSetting::Disabled) => Err(ParseError::ConflictingFlags("--rpc", "--no-rpc")),
-        },
-    };
-    assert!(*index >= start_index);
-    assert!(*index <= args.len());
-    result
+    fn disabled() -> Self {
+        Self::Disabled
+    }
 }
 
-fn parse_rpc_cookie_setting(
+impl NegatableOption for elo::config::RpcSetting {
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn disabled() -> Self {
+        Self::Disabled
+    }
+}
+
+impl NegatableOption for RpcCookieOption {
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn disabled() -> Self {
+        Self::Disabled
+    }
+}
+
+fn parse_negatable_setting<T: NegatableOption>(
     polarity: FlagPolarity,
     inline: Option<&std::ffi::OsStr>,
-    previous: Option<RpcCookieOption>,
+    previous: Option<T>,
+    [positive, negative]: [&'static str; 2],
     args: &[std::ffi::OsString],
     index: &mut usize,
-) -> Result<RpcCookieOption, ParseError> {
+    parse_value: impl FnOnce(&std::ffi::OsStr) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
     let start_index = *index;
     assert!(start_index <= args.len());
+    let setting = positive
+        .strip_prefix("--")
+        .expect("positive negatable flag starts with --");
+    assert!(!setting.is_empty());
+    assert_eq!(negative.strip_prefix("--no-"), Some(setting));
     let result = match polarity {
         FlagPolarity::Negative => {
             if inline.is_some() {
-                Err(ParseError::UnexpectedValue("--no-rpc-cookie"))
+                Err(ParseError::UnexpectedValue(negative))
             } else {
                 match previous {
-                    None => Ok(RpcCookieOption::Disabled),
-                    Some(RpcCookieOption::Disabled) => {
-                        Err(ParseError::DuplicateFlag("--no-rpc-cookie"))
+                    None => Ok(T::disabled()),
+                    Some(existing) if existing.is_disabled() => {
+                        Err(ParseError::DuplicateFlag(negative))
                     }
-                    Some(RpcCookieOption::Path(_)) => Err(ParseError::ConflictingFlags(
-                        "--rpc-cookie",
-                        "--no-rpc-cookie",
-                    )),
+                    Some(_) => Err(ParseError::ConflictingFlags(positive, negative)),
                 }
             }
         }
         FlagPolarity::Positive => match previous {
             None => {
-                let value = take_value("--rpc-cookie", inline, args, index)?;
-                parse_path("rpc-cookie", value).map(RpcCookieOption::Path)
+                let value = take_value(positive, inline, args, index)?;
+                parse_value(value)
             }
-            Some(RpcCookieOption::Path(_)) => Err(ParseError::DuplicateFlag("--rpc-cookie")),
-            Some(RpcCookieOption::Disabled) => Err(ParseError::ConflictingFlags(
-                "--rpc-cookie",
-                "--no-rpc-cookie",
-            )),
+            Some(existing) if existing.is_disabled() => {
+                Err(ParseError::ConflictingFlags(positive, negative))
+            }
+            Some(_) => Err(ParseError::DuplicateFlag(positive)),
         },
     };
     assert!(*index >= start_index);
     assert!(*index <= args.len());
+    if polarity == FlagPolarity::Negative || inline.is_some() {
+        assert_eq!(*index, start_index);
+    } else if result.is_ok() {
+        assert_eq!(*index, start_index + 1);
+    }
     result
 }
 
@@ -2400,7 +2361,194 @@ fn parse_onlynet(
             ))
         })?;
     *enabled = true;
+    assert!(networks.ipv4 || networks.ipv6 || networks.onion);
     Ok(networks)
+}
+
+fn parse_onlynet_option(
+    polarity: FlagPolarity,
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<OnlyNetOption>,
+    args: &[std::ffi::OsString],
+    index: &mut usize,
+) -> Result<OnlyNetOption, ParseError> {
+    let start_index = *index;
+    assert!(start_index <= args.len());
+    let result = match polarity {
+        FlagPolarity::Positive => {
+            let networks = match previous {
+                None => Ok(elo::net::AllowedNetworks::NONE),
+                Some(OnlyNetOption::Allowed(networks)) => Ok(networks.get()),
+                Some(OnlyNetOption::Cleared) => {
+                    Err(ParseError::ConflictingFlags("--onlynet", "--no-onlynet"))
+                }
+            };
+            networks.and_then(|networks| {
+                let value = take_value("--onlynet", inline, args, index)?;
+                let networks = parse_onlynet(value, networks)?;
+                Ok(OnlyNetOption::Allowed(
+                    allowed_networks::NonEmptyAllowedNetworks::new(networks),
+                ))
+            })
+        }
+        FlagPolarity::Negative => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue("--no-onlynet"))
+            } else {
+                match previous {
+                    None => Ok(OnlyNetOption::Cleared),
+                    Some(OnlyNetOption::Cleared) => Err(ParseError::DuplicateFlag("--no-onlynet")),
+                    Some(OnlyNetOption::Allowed(_)) => {
+                        Err(ParseError::ConflictingFlags("--onlynet", "--no-onlynet"))
+                    }
+                }
+            }
+        }
+    };
+    assert!(*index >= start_index);
+    assert!(*index <= args.len());
+    if polarity == FlagPolarity::Negative || inline.is_some() {
+        assert_eq!(*index, start_index);
+    } else if result.is_ok() {
+        assert_eq!(*index, start_index + 1);
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerFlag {
+    Peer,
+    NoPeer,
+    Connect,
+    NoConnect,
+}
+
+fn parse_peer_flag_option<'a>(
+    flag: PeerFlag,
+    inline: Option<&'a std::ffi::OsStr>,
+    previous: Option<PeerFlagOption<'a>>,
+    args: &'a [std::ffi::OsString],
+    index: &mut usize,
+) -> Result<PeerFlagOption<'a>, ParseError> {
+    let start_index = *index;
+    assert!(start_index <= args.len());
+    if let Some(PeerFlagOption::Peer(list) | PeerFlagOption::Connect(list)) = &previous {
+        assert!(list.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
+    }
+    let result = match flag {
+        PeerFlag::Peer => match previous {
+            Some(PeerFlagOption::Connect(_)) => {
+                Err(ParseError::ConflictingFlags("--peer", "--connect"))
+            }
+            Some(PeerFlagOption::NoPeer) => {
+                Err(ParseError::ConflictingFlags("--peer", "--no-peer"))
+            }
+            Some(PeerFlagOption::NoConnect) => {
+                Err(ParseError::ConflictingFlags("--peer", "--no-connect"))
+            }
+            Some(PeerFlagOption::Peer(mut list)) => {
+                let value = take_value("--peer", inline, args, index)?;
+                if list.len() == elo::peer_manager::MANUAL_PEERS_MAX {
+                    Err(ParseError::Setting(
+                        elo::config::SettingError::TooManyPeers("peer"),
+                    ))
+                } else {
+                    assert!(list.len() < elo::peer_manager::MANUAL_PEERS_MAX);
+                    let previous_count = list.len();
+                    list.push(value);
+                    assert_eq!(list.len(), previous_count + 1);
+                    assert!(list.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
+                    Ok(PeerFlagOption::Peer(list))
+                }
+            }
+            None => {
+                let value = take_value("--peer", inline, args, index)?;
+                Ok(PeerFlagOption::Peer(non_empty_vec::NonEmptyVec::single(
+                    value,
+                )))
+            }
+        },
+        PeerFlag::NoPeer => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue("--no-peer"))
+            } else {
+                match previous {
+                    Some(PeerFlagOption::NoPeer) => Err(ParseError::DuplicateFlag("--no-peer")),
+                    Some(PeerFlagOption::Peer(_)) => {
+                        Err(ParseError::ConflictingFlags("--peer", "--no-peer"))
+                    }
+                    Some(PeerFlagOption::Connect(_)) => {
+                        Err(ParseError::ConflictingFlags("--connect", "--no-peer"))
+                    }
+                    Some(PeerFlagOption::NoConnect) => {
+                        Err(ParseError::ConflictingFlags("--no-peer", "--no-connect"))
+                    }
+                    None => Ok(PeerFlagOption::NoPeer),
+                }
+            }
+        }
+        PeerFlag::Connect => match previous {
+            Some(PeerFlagOption::Peer(_)) => {
+                Err(ParseError::ConflictingFlags("--peer", "--connect"))
+            }
+            Some(PeerFlagOption::NoPeer) => {
+                Err(ParseError::ConflictingFlags("--connect", "--no-peer"))
+            }
+            Some(PeerFlagOption::NoConnect) => {
+                Err(ParseError::ConflictingFlags("--connect", "--no-connect"))
+            }
+            Some(PeerFlagOption::Connect(mut list)) => {
+                let value = take_value("--connect", inline, args, index)?;
+                if list.len() == elo::peer_manager::MANUAL_PEERS_MAX {
+                    Err(ParseError::Setting(
+                        elo::config::SettingError::TooManyPeers("connect"),
+                    ))
+                } else {
+                    assert!(list.len() < elo::peer_manager::MANUAL_PEERS_MAX);
+                    let previous_count = list.len();
+                    list.push(value);
+                    assert_eq!(list.len(), previous_count + 1);
+                    assert!(list.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
+                    Ok(PeerFlagOption::Connect(list))
+                }
+            }
+            None => {
+                let value = take_value("--connect", inline, args, index)?;
+                Ok(PeerFlagOption::Connect(non_empty_vec::NonEmptyVec::single(
+                    value,
+                )))
+            }
+        },
+        PeerFlag::NoConnect => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue("--no-connect"))
+            } else {
+                match previous {
+                    Some(PeerFlagOption::NoConnect) => {
+                        Err(ParseError::DuplicateFlag("--no-connect"))
+                    }
+                    Some(PeerFlagOption::Peer(_)) => {
+                        Err(ParseError::ConflictingFlags("--peer", "--no-connect"))
+                    }
+                    Some(PeerFlagOption::Connect(_)) => {
+                        Err(ParseError::ConflictingFlags("--connect", "--no-connect"))
+                    }
+                    Some(PeerFlagOption::NoPeer) => {
+                        Err(ParseError::ConflictingFlags("--no-peer", "--no-connect"))
+                    }
+                    None => Ok(PeerFlagOption::NoConnect),
+                }
+            }
+        }
+    };
+    assert!(*index >= start_index);
+    assert!(*index <= args.len());
+    if matches!(flag, PeerFlag::NoPeer | PeerFlag::NoConnect) || inline.is_some() {
+        assert_eq!(*index, start_index);
+    } else if result.is_ok() {
+        assert_eq!(*index, start_index + 1);
+    }
+    result
 }
 
 fn parse_bytes(
@@ -2570,14 +2718,31 @@ enum RpcCookieOption {
     Disabled,
 }
 
+mod allowed_networks {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct NonEmptyAllowedNetworks(elo::net::AllowedNetworks);
+
+    impl NonEmptyAllowedNetworks {
+        pub(super) fn new(networks: elo::net::AllowedNetworks) -> Self {
+            assert!(networks.ipv4 || networks.ipv6 || networks.onion);
+            Self(networks)
+        }
+
+        pub(super) fn get(self) -> elo::net::AllowedNetworks {
+            assert!(self.0.ipv4 || self.0.ipv6 || self.0.onion);
+            self.0
+        }
+    }
+}
+
 enum OnlyNetOption {
-    Allowed(elo::net::AllowedNetworks),
+    Allowed(allowed_networks::NonEmptyAllowedNetworks),
     Cleared,
 }
 
 enum PeerFlagOption<'a> {
-    Peer(Vec<&'a std::ffi::OsStr>),
-    Connect(Vec<&'a std::ffi::OsStr>),
+    Peer(non_empty_vec::NonEmptyVec<&'a std::ffi::OsStr>),
+    Connect(non_empty_vec::NonEmptyVec<&'a std::ffi::OsStr>),
     NoPeer,
     NoConnect,
 }
@@ -2646,6 +2811,8 @@ fn parse_peer_targets(
 ) -> Result<Vec<elo::node::PeerTarget>, ParseError> {
     assert!(!setting.is_empty());
     assert!(!setting.starts_with('-'));
+    assert!(!raw.is_empty());
+    assert!(raw.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
     let mut targets = Vec::with_capacity(raw.len());
     for &entry in raw {
         let target = entry
@@ -2667,6 +2834,7 @@ fn parse_peer_targets(
         }
         targets.push(target);
     }
+    assert_eq!(targets.len(), raw.len());
     assert!(targets.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
     Ok(targets)
 }
@@ -2698,7 +2866,7 @@ fn cookie_overwrites_config(
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     use elo::config::{
         AsmapConfig, ConfigErrorKind, ElectrumSetting, MetricsSetting, ProxySetting,
-        RpcAuthSetting, RpcCookieSetting, RpcSetting, ZmqEndpointSetting,
+        RpcAuthSetting, RpcCookieOverride, RpcCookieSetting, RpcSetting, ZmqEndpointSetting,
     };
     use std::os::unix::ffi::OsStrExt;
 
@@ -2892,57 +3060,73 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         mempool_bytes = Some(parse_bytes("mempool-bytes", value)?);
                     }
                     b"--metrics" => {
-                        metrics = Some(parse_metrics_setting(
+                        metrics = Some(parse_negatable_setting(
                             FlagPolarity::Positive,
                             inline,
                             metrics,
+                            ["--metrics", "--no-metrics"],
                             args,
                             &mut index,
+                            |value| {
+                                parse_bind_address("metrics", value).map(MetricsSetting::Address)
+                            },
                         )?);
                     }
                     b"--no-metrics" => {
-                        metrics = Some(parse_metrics_setting(
+                        metrics = Some(parse_negatable_setting(
                             FlagPolarity::Negative,
                             inline,
                             metrics,
+                            ["--metrics", "--no-metrics"],
                             args,
                             &mut index,
+                            |value| {
+                                parse_bind_address("metrics", value).map(MetricsSetting::Address)
+                            },
                         )?);
                     }
                     b"--rpc" => {
-                        rpc_address = Some(parse_rpc_setting(
+                        rpc_address = Some(parse_negatable_setting(
                             FlagPolarity::Positive,
                             inline,
                             rpc_address,
+                            ["--rpc", "--no-rpc"],
                             args,
                             &mut index,
+                            |value| parse_bind_address("rpc", value).map(RpcSetting::Address),
                         )?);
                     }
                     b"--no-rpc" => {
-                        rpc_address = Some(parse_rpc_setting(
+                        rpc_address = Some(parse_negatable_setting(
                             FlagPolarity::Negative,
                             inline,
                             rpc_address,
+                            ["--rpc", "--no-rpc"],
                             args,
                             &mut index,
+                            |value| parse_bind_address("rpc", value).map(RpcSetting::Address),
                         )?);
                     }
                     b"--rpc-cookie" => {
-                        rpc_cookie = Some(parse_rpc_cookie_setting(
+                        rpc_cookie = Some(parse_negatable_setting(
                             FlagPolarity::Positive,
                             inline,
                             rpc_cookie,
+                            ["--rpc-cookie", "--no-rpc-cookie"],
                             args,
                             &mut index,
+                            |value| parse_path("rpc-cookie", value).map(RpcCookieOption::Path),
                         )?);
                     }
                     b"--no-rpc-cookie" => {
-                        rpc_cookie = Some(parse_rpc_cookie_setting(
+                        rpc_cookie = Some(parse_negatable_setting(
                             FlagPolarity::Negative,
                             inline,
                             rpc_cookie,
+                            ["--rpc-cookie", "--no-rpc-cookie"],
                             args,
                             &mut index,
+                            |value| parse_path("rpc-cookie", value).map(RpcCookieOption::Path),
                         )?);
                     }
                     b"--rpc-auth" | b"--no-rpc-auth" => {
@@ -3228,139 +3412,58 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         )?);
                     }
                     b"--onlynet" => {
-                        let networks = match onlynet.take() {
-                            None => elo::net::AllowedNetworks::NONE,
-                            Some(OnlyNetOption::Allowed(networks)) => networks,
-                            Some(OnlyNetOption::Cleared) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--onlynet",
-                                    "--no-onlynet",
-                                ));
-                            }
-                        };
-                        let value = take_value("--onlynet", inline, args, &mut index)?;
-                        let networks = parse_onlynet(value, networks)?;
-                        onlynet = Some(OnlyNetOption::Allowed(networks));
+                        onlynet = Some(parse_onlynet_option(
+                            FlagPolarity::Positive,
+                            inline,
+                            onlynet.take(),
+                            args,
+                            &mut index,
+                        )?);
                     }
                     b"--no-onlynet" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-onlynet"));
-                        }
-                        match onlynet {
-                            Some(OnlyNetOption::Cleared) => {
-                                return Err(ParseError::DuplicateFlag("--no-onlynet"));
-                            }
-                            Some(OnlyNetOption::Allowed(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--onlynet",
-                                    "--no-onlynet",
-                                ));
-                            }
-                            None => {
-                                onlynet = Some(OnlyNetOption::Cleared);
-                            }
-                        }
+                        onlynet = Some(parse_onlynet_option(
+                            FlagPolarity::Negative,
+                            inline,
+                            onlynet.take(),
+                            args,
+                            &mut index,
+                        )?);
                     }
-                    b"--peer" => match &mut peer_flag {
-                        Some(PeerFlagOption::Connect(_)) => {
-                            return Err(ParseError::ConflictingFlags("--peer", "--connect"));
-                        }
-                        Some(PeerFlagOption::NoPeer) => {
-                            return Err(ParseError::ConflictingFlags("--peer", "--no-peer"));
-                        }
-                        Some(PeerFlagOption::NoConnect) => {
-                            return Err(ParseError::ConflictingFlags("--peer", "--no-connect"));
-                        }
-                        Some(PeerFlagOption::Peer(list)) => {
-                            let value = take_value("--peer", inline, args, &mut index)?;
-                            if list.len() >= elo::peer_manager::MANUAL_PEERS_MAX {
-                                return Err(ParseError::Setting(
-                                    elo::config::SettingError::TooManyPeers("peer"),
-                                ));
-                            }
-                            list.push(value);
-                        }
-                        None => {
-                            let value = take_value("--peer", inline, args, &mut index)?;
-                            peer_flag = Some(PeerFlagOption::Peer(vec![value]));
-                        }
-                    },
+                    b"--peer" => {
+                        peer_flag = Some(parse_peer_flag_option(
+                            PeerFlag::Peer,
+                            inline,
+                            peer_flag.take(),
+                            args,
+                            &mut index,
+                        )?);
+                    }
                     b"--no-peer" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-peer"));
-                        }
-                        match peer_flag {
-                            Some(PeerFlagOption::NoPeer) => {
-                                return Err(ParseError::DuplicateFlag("--no-peer"));
-                            }
-                            Some(PeerFlagOption::Peer(_)) => {
-                                return Err(ParseError::ConflictingFlags("--peer", "--no-peer"));
-                            }
-                            Some(PeerFlagOption::Connect(_)) => {
-                                return Err(ParseError::ConflictingFlags("--connect", "--no-peer"));
-                            }
-                            Some(PeerFlagOption::NoConnect) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--no-peer",
-                                    "--no-connect",
-                                ));
-                            }
-                            None => {
-                                peer_flag = Some(PeerFlagOption::NoPeer);
-                            }
-                        }
+                        peer_flag = Some(parse_peer_flag_option(
+                            PeerFlag::NoPeer,
+                            inline,
+                            peer_flag.take(),
+                            args,
+                            &mut index,
+                        )?);
                     }
-                    b"--connect" => match &mut peer_flag {
-                        Some(PeerFlagOption::Peer(_)) => {
-                            return Err(ParseError::ConflictingFlags("--peer", "--connect"));
-                        }
-                        Some(PeerFlagOption::NoPeer) => {
-                            return Err(ParseError::ConflictingFlags("--connect", "--no-peer"));
-                        }
-                        Some(PeerFlagOption::NoConnect) => {
-                            return Err(ParseError::ConflictingFlags("--connect", "--no-connect"));
-                        }
-                        Some(PeerFlagOption::Connect(list)) => {
-                            let value = take_value("--connect", inline, args, &mut index)?;
-                            if list.len() >= elo::peer_manager::MANUAL_PEERS_MAX {
-                                return Err(ParseError::Setting(
-                                    elo::config::SettingError::TooManyPeers("connect"),
-                                ));
-                            }
-                            list.push(value);
-                        }
-                        None => {
-                            let value = take_value("--connect", inline, args, &mut index)?;
-                            peer_flag = Some(PeerFlagOption::Connect(vec![value]));
-                        }
-                    },
+                    b"--connect" => {
+                        peer_flag = Some(parse_peer_flag_option(
+                            PeerFlag::Connect,
+                            inline,
+                            peer_flag.take(),
+                            args,
+                            &mut index,
+                        )?);
+                    }
                     b"--no-connect" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-connect"));
-                        }
-                        match peer_flag {
-                            Some(PeerFlagOption::NoConnect) => {
-                                return Err(ParseError::DuplicateFlag("--no-connect"));
-                            }
-                            Some(PeerFlagOption::Peer(_)) => {
-                                return Err(ParseError::ConflictingFlags("--peer", "--no-connect"));
-                            }
-                            Some(PeerFlagOption::Connect(_)) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--connect",
-                                    "--no-connect",
-                                ));
-                            }
-                            Some(PeerFlagOption::NoPeer) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--no-peer",
-                                    "--no-connect",
-                                ));
-                            }
-                            None => {
-                                peer_flag = Some(PeerFlagOption::NoConnect);
-                            }
-                        }
+                        peer_flag = Some(parse_peer_flag_option(
+                            PeerFlag::NoConnect,
+                            inline,
+                            peer_flag.take(),
+                            args,
+                            &mut index,
+                        )?);
                     }
                     b"--signetchallenge" => match signet_challenge {
                         Some(SignetChallengeOption::Challenge(_)) => {
@@ -3495,7 +3598,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut maxconnections = maxconnections.map(|count| (count, OptionSource::Cli));
     let mut onlynet = onlynet.map(|option| {
         let networks = match option {
-            OnlyNetOption::Allowed(networks) => networks,
+            OnlyNetOption::Allowed(networks) => networks.get(),
             OnlyNetOption::Cleared => elo::net::AllowedNetworks::ALL,
         };
         (networks, OptionSource::Cli)
@@ -3569,6 +3672,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         metrics = metrics.or_else(|| section.metrics.map(|entry| entry.value));
         rpc_address =
             rpc_address.or_else(|| section.rpc.map(|entry| (entry.value, source(entry.line))));
+        let cli_rpc_cookie = rpc_cookie.as_ref().map(|(setting, _)| match setting {
+            RpcCookieOption::Path(_) => RpcCookieOverride::Path,
+            RpcCookieOption::Disabled => RpcCookieOverride::Disabled,
+        });
         rpc_cookie = rpc_cookie.or_else(|| {
             section.rpc_cookie.map(|entry| {
                 let setting = match entry.value {
@@ -3580,7 +3687,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         });
         rpc_whitelist = rpc_whitelist.or_else(|| {
             config
-                .rpc_whitelist_for(network, rpc_auth.as_ref().map(|(setting, _)| setting))
+                .rpc_whitelist_for(
+                    network,
+                    rpc_auth.as_ref().map(|(setting, _)| setting),
+                    cli_rpc_cookie,
+                )
                 .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
         });
         rpc_auth = rpc_auth.or_else(|| {
@@ -3774,10 +3885,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         RpcAuthSetting::Disabled => None,
     });
     let cli_disabled_rpc = matches!(rpc_address, Some((RpcSetting::Disabled, OptionSource::Cli)));
-    let rpc_address = rpc_address.and_then(|(setting, source)| match setting {
-        RpcSetting::Address(address) => Some((address, source)),
-        RpcSetting::Disabled => None,
-    });
+    let rpc_address = rpc_address
+        .and_then(|(setting, source)| setting.address().map(|address| (address, source)));
     let rpc = match (rpc_address, rpc_cookie, rpc_auth) {
         (Some((address, rpc_source)), cookie, users) => {
             let cookie = match (cookie, &users, &storage) {
@@ -3895,14 +4004,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     let (peers, peers_source) = match peer_flag {
         Some(PeerFlagOption::Peer(raw)) => {
-            let manual_peers = parse_peer_targets("peer", &raw, network)?;
+            let manual_peers = parse_peer_targets("peer", raw.as_slice(), network)?;
             (
                 elo::node::PeerMode::Automatic { manual_peers },
                 OptionSource::Cli,
             )
         }
         Some(PeerFlagOption::Connect(raw)) => {
-            let peers = parse_peer_targets("connect", &raw, network)?;
+            let peers = parse_peer_targets("connect", raw.as_slice(), network)?;
             (
                 elo::node::PeerMode::ConnectOnly { peers },
                 OptionSource::Cli,
@@ -10627,6 +10736,162 @@ no-rpc-auth = true
                 ),
                 ..
             }))
+        ));
+
+        let alt_cookie = dir.join("alt.cookie");
+        let alt_cookie_str = alt_cookie.to_str().unwrap();
+        std::fs::write(
+            &conf_path,
+            format!(
+                "datadir = \"{datadir_str}\"\nrpc = 8332\nrpc-cookie = \"{custom_cookie_str}\"\nrpc-auth = [\"{alice}\"]\nrpc-whitelist = [\"alice:getblockcount\", \"__cookie__:uptime\"]\n\n[testnet4]\nno-rpc-cookie = true\n\n[signet]\nno-rpc-cookie = true\nrpc-whitelist = [\"__cookie__:uptime\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let t4_pruned = parse_options(&["--conf", conf_str, "testnet4"])
+            .unwrap()
+            .rpc
+            .unwrap();
+        assert_eq!(t4_pruned.auth.cookie(), None);
+        assert_eq!(
+            t4_pruned.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                true
+            )
+        );
+
+        let cli_pruned = parse_options(&["--conf", conf_str, "--no-rpc-cookie", "mainnet"])
+            .unwrap()
+            .rpc
+            .unwrap();
+        assert_eq!(cli_pruned.auth.cookie(), None);
+        assert_eq!(
+            cli_pruned.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                true
+            )
+        );
+
+        let cli_both_cleared = parse_options(&[
+            "--conf",
+            conf_str,
+            "--no-rpc-cookie",
+            "--no-rpc-auth",
+            "mainnet",
+        ])
+        .unwrap()
+        .rpc
+        .unwrap();
+        assert_eq!(
+            cli_both_cleared.auth.cookie(),
+            Some(
+                elo::chainparams::Network::Mainnet
+                    .cookie_path(&datadir)
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            cli_both_cleared.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("__cookie__:uptime").unwrap()],
+                true
+            )
+        );
+
+        let cli_cookie_reenabled = parse_options(&[
+            "--conf",
+            conf_str,
+            "--rpc-cookie",
+            alt_cookie_str,
+            "testnet4",
+        ])
+        .unwrap()
+        .rpc
+        .unwrap();
+        assert_eq!(
+            cli_cookie_reenabled.auth.cookie(),
+            Some(alt_cookie.as_path())
+        );
+        assert_eq!(
+            cli_cookie_reenabled.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[
+                    elo::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap(),
+                    elo::rpc::RpcWhitelistEntry::parse("__cookie__:uptime").unwrap(),
+                ],
+                true
+            )
+        );
+
+        assert!(matches!(
+            parse_result(&["--conf", conf_str, "signet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                line: Some(12),
+                kind: elo::config::ConfigErrorKind::Setting(
+                    elo::config::SettingError::UnknownRpcWhitelistUser(ref user)
+                ),
+                ..
+            })) if user == "__cookie__"
+        ));
+        assert_eq!(
+            parse_result(&[
+                "--conf",
+                conf_str,
+                "--no-rpc-cookie",
+                "--rpc-whitelist",
+                "__cookie__:uptime",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::UnknownRpcWhitelistUser(String::from("__cookie__"))
+            ))
+        );
+
+        std::fs::write(
+            &conf_path,
+            format!(
+                "datadir = \"{datadir_str}\"\nrpc = 8332\nrpc-cookie = \"{custom_cookie_str}\"\nrpc-whitelist = [\"__cookie__:uptime\"]\n\n[testnet4]\nno-rpc-cookie = true\n"
+            ),
+        )
+        .unwrap();
+        let default_cookie_keeps_whitelist = parse_options(&["--conf", conf_str, "testnet4"])
+            .unwrap()
+            .rpc
+            .unwrap();
+        assert_eq!(
+            default_cookie_keeps_whitelist.auth.cookie(),
+            Some(
+                elo::chainparams::Network::Testnet4
+                    .cookie_path(&datadir)
+                    .as_path()
+            )
+        );
+        assert_eq!(
+            default_cookie_keeps_whitelist.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("__cookie__:uptime").unwrap()],
+                true
+            )
+        );
+
+        std::fs::write(
+            &conf_path,
+            format!(
+                "datadir = \"{datadir_str}\"\nrpc = 8332\nno-rpc-cookie = true\nrpc-auth = [\"{alice}\"]\nrpc-whitelist = [\"__cookie__:uptime\"]\n"
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                line: Some(5),
+                kind: elo::config::ConfigErrorKind::Setting(
+                    elo::config::SettingError::UnknownRpcWhitelistUser(ref user)
+                ),
+                ..
+            })) if user == "__cookie__"
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
