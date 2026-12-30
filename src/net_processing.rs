@@ -1409,6 +1409,7 @@ enum ChainSyncTimer {
     Asked {
         since: std::time::Instant,
         deadline: std::time::Instant,
+        probed: bool,
     },
 }
 
@@ -2299,6 +2300,7 @@ impl SyncingState {
                                 work_min,
                                 &mut salt,
                                 &mut branch_tip,
+                                best,
                                 post_download,
                                 headers,
                                 clock,
@@ -2804,6 +2806,7 @@ impl SyncedState {
                         work_min,
                         &mut salt,
                         &mut branch_tip,
+                        chain_sync.best,
                         download,
                         headers,
                         clock,
@@ -3095,16 +3098,45 @@ fn receive_block_message(
     }
 }
 
+fn is_redundant_known_main_chain(
+    chain: &impl crate::chain::ChainAccess,
+    best: Option<PeerBest>,
+    last: &crate::block::BlockHeader,
+    headers: &crate::protocol::Headers,
+) -> bool {
+    let Some(best) = best else {
+        return false;
+    };
+    let Some((last_work, _)) = chain.header_work_and_height(last.hash()) else {
+        return false;
+    };
+    if last_work > best.work {
+        return false;
+    }
+    headers
+        .as_slice()
+        .iter()
+        .all(|header| chain.header_work_and_height(header.hash()).is_some())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stale post-sync answer threads store, work_min, salt, branch tip, peer best, download, headers, and clock"
+)]
 fn receive_stale_post_sync_answer<C: ChainStore>(
     store: &mut C,
     work_min: crate::pow::Work,
     salt: &mut Option<crate::headerssync::Salt>,
     branch_tip: &mut Option<crate::chain::BranchTip>,
+    best: Option<PeerBest>,
     download: PostSyncDownload,
     headers: crate::protocol::Headers,
     clock: u64,
 ) -> Result<PostSyncAnswer, PeerError> {
-    if headers.first().is_none() {
+    let Some(last) = headers.last() else {
+        return Ok(PostSyncAnswer::Ready(Answer::Next(None)));
+    };
+    if is_redundant_known_main_chain(store.chain(), best, last, &headers) {
         return Ok(PostSyncAnswer::Ready(Answer::Next(None)));
     }
     match download {
@@ -3812,16 +3844,18 @@ impl ChainSync {
             ChainSyncTimer::Behind(since) => {
                 assert!(since <= now);
                 let deadline = since + CHAIN_SYNC_TIMEOUT;
+                assert!(since < deadline);
                 let warn_at = since + CHAIN_SYNC_STALL_WARN;
-                if synced && now >= deadline {
+                if now >= deadline {
                     let ask_deadline = now + HEADERS_TIMEOUT;
                     assert!(since < ask_deadline);
                     (
                         ChainSyncTimer::Asked {
                             since,
                             deadline: ask_deadline,
+                            probed: synced,
                         },
-                        true,
+                        synced,
                         Some(StallWarning::new(
                             StallKind::ChainSync,
                             now.duration_since(since),
@@ -3843,28 +3877,54 @@ impl ChainSync {
             ChainSyncTimer::BehindWarned(since) => {
                 assert!(since <= now);
                 let deadline = since + CHAIN_SYNC_TIMEOUT;
-                if synced && now >= deadline {
+                assert!(since < deadline);
+                if now >= deadline {
                     let ask_deadline = now + HEADERS_TIMEOUT;
                     assert!(since < ask_deadline);
                     (
                         ChainSyncTimer::Asked {
                             since,
                             deadline: ask_deadline,
+                            probed: synced,
                         },
-                        true,
+                        synced,
                         None,
                     )
                 } else {
                     (ChainSyncTimer::BehindWarned(since), false, None)
                 }
             }
-            ChainSyncTimer::Asked { since, deadline } => {
+            ChainSyncTimer::Asked {
+                since,
+                deadline,
+                probed,
+            } => {
                 assert!(since <= now);
                 assert!(since < deadline);
                 if now >= deadline {
                     return Err(PeerError::ChainSyncTimeout);
                 }
-                (ChainSyncTimer::Asked { since, deadline }, false, None)
+                if !probed && synced {
+                    (
+                        ChainSyncTimer::Asked {
+                            since,
+                            deadline,
+                            probed: true,
+                        },
+                        true,
+                        None,
+                    )
+                } else {
+                    (
+                        ChainSyncTimer::Asked {
+                            since,
+                            deadline,
+                            probed,
+                        },
+                        false,
+                        None,
+                    )
+                }
             }
         };
         assert!(!ask || synced);
@@ -3881,7 +3941,8 @@ impl ChainSync {
             }
             ChainSyncTimer::BehindWarned(since) => {
                 let deadline = since + CHAIN_SYNC_TIMEOUT;
-                (deadline > now).then_some(deadline)
+                assert!(deadline > now);
+                Some(deadline)
             }
             ChainSyncTimer::Asked { deadline, .. } => {
                 assert!(deadline > now);
@@ -5708,7 +5769,10 @@ pub(crate) mod fuzz {
             deadline: std::time::Instant,
             warned: bool,
         },
-        Asked(std::time::Instant),
+        Asked {
+            deadline: std::time::Instant,
+            probed: bool,
+        },
     }
 
     enum DownloadModel {
@@ -6049,8 +6113,11 @@ pub(crate) mod fuzz {
                     deadline,
                     warned: true,
                     ..
-                } if deadline > now => deadline.min(wake),
-                ChainSyncModel::Asked(deadline) => deadline.min(wake),
+                } => {
+                    assert!(deadline > now);
+                    deadline.min(wake)
+                }
+                ChainSyncModel::Asked { deadline, .. } => deadline.min(wake),
                 _ => wake,
             };
             assert!(now < wake);
@@ -6086,9 +6153,12 @@ pub(crate) mod fuzz {
                     since,
                     deadline,
                     warned,
-                } if synced && now >= deadline => (
-                    ChainSyncModel::Asked(now + super::HEADERS_TIMEOUT),
-                    true,
+                } if now >= deadline => (
+                    ChainSyncModel::Asked {
+                        deadline: now + super::HEADERS_TIMEOUT,
+                        probed: synced,
+                    },
+                    synced,
                     (!warned).then(|| {
                         super::StallWarning::new(
                             super::StallKind::ChainSync,
@@ -6112,9 +6182,20 @@ pub(crate) mod fuzz {
                         now.duration_since(since),
                     )),
                 ),
-                ChainSyncModel::Asked(deadline) if now >= deadline => {
+                ChainSyncModel::Asked { deadline, .. } if now >= deadline => {
                     return Err(super::PeerError::ChainSyncTimeout);
                 }
+                ChainSyncModel::Asked {
+                    deadline,
+                    probed: false,
+                } if synced => (
+                    ChainSyncModel::Asked {
+                        deadline,
+                        probed: true,
+                    },
+                    true,
+                    None,
+                ),
                 chain_sync => (chain_sync, false, None),
             };
             self.chain_sync = chain_sync;
@@ -10477,7 +10558,7 @@ mod tests {
         };
         let (_, get_headers, wake) = asked_below_tip(peer, deadline + NANOSECOND);
         assert_eq!(get_headers, get_headers_after(&headers[0]));
-        assert_eq!(wake, deadline + NANOSECOND + super::HEADERS_TIMEOUT);
+        assert_eq!(wake, deadline + super::HEADERS_TIMEOUT);
     }
 
     #[test]
@@ -12386,5 +12467,390 @@ mod tests {
             ),
             Err(super::PeerError::UnsolicitedBlockFlood)
         );
+    }
+
+    #[test]
+    fn chain_sync_tick_transitions_to_asked_even_when_unsynced() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let mut chain = regtest();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let tip = chain.tip();
+
+        let chain_sync = super::ChainSync::enforced(None);
+        let (behind, ask, stall) = chain_sync.tick(start, tip, false).unwrap();
+        assert!(!ask);
+        assert!(stall.is_none());
+
+        let at_timeout = start + super::CHAIN_SYNC_TIMEOUT;
+        let (asked_from_behind, ask, stall) = behind.tick(at_timeout, tip, false).unwrap();
+        assert!(!ask);
+        assert_eq!(
+            stall,
+            Some(super::StallWarning::new(
+                super::StallKind::ChainSync,
+                super::CHAIN_SYNC_TIMEOUT,
+            ))
+        );
+        assert_eq!(
+            asked_from_behind.wake(at_timeout),
+            Some(at_timeout + super::HEADERS_TIMEOUT)
+        );
+        assert_eq!(
+            asked_from_behind
+                .tick(at_timeout + super::HEADERS_TIMEOUT, tip, false)
+                .unwrap_err(),
+            super::PeerError::ChainSyncTimeout
+        );
+
+        let at_warn = start + super::CHAIN_SYNC_STALL_WARN;
+        let (warned, ask, stall) = behind.tick(at_warn, tip, false).unwrap();
+        assert!(!ask);
+        assert!(stall.is_some());
+        assert_eq!(warned.wake(at_warn), Some(at_timeout));
+
+        let (asked_from_warned, ask, stall) = warned.tick(at_timeout, tip, false).unwrap();
+        assert!(!ask);
+        assert!(stall.is_none());
+        assert_eq!(
+            asked_from_warned
+                .tick(at_timeout + super::HEADERS_TIMEOUT, tip, false)
+                .unwrap_err(),
+            super::PeerError::ChainSyncTimeout
+        );
+    }
+
+    #[test]
+    fn synced_state_enforces_chain_sync_timeout_while_post_sync_request_is_active() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let mut chain = regtest();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[..2]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mut blocks = super::Blocks::new();
+        let synced = {
+            let work_min = crate::pow::chain_work_min(chain.network());
+            let salt = crate::headerssync::Salt::new([1, 2], 0);
+            let syncing = super::SyncingState::new(
+                &chain,
+                work_min,
+                salt,
+                i64::try_from(crate::fixtures::CLOCK).unwrap(),
+            );
+            let (syncing, _, _) = syncing.tick(&chain, start, 1).unwrap();
+            let syncing = match syncing
+                .receive_step(
+                    &mut chain,
+                    Some(&mut blocks),
+                    &pong(1),
+                    crate::fixtures::CLOCK,
+                    start,
+                )
+                .unwrap()
+            {
+                super::SyncingStateStep::Done(super::SyncingStateReceived::NoReply(state)) => state,
+                other => panic!("unexpected pong outcome: {other:?}"),
+            };
+            match syncing
+                .receive_step(
+                    &mut chain,
+                    Some(&mut blocks),
+                    &headers_message(&[]),
+                    crate::fixtures::CLOCK,
+                    start,
+                )
+                .unwrap()
+            {
+                super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(state, _)) => {
+                    *state
+                }
+                other => panic!("unexpected syncing outcome: {other:?}"),
+            }
+        };
+
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[2..]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let (mut state, _, _) = synced.tick(&chain, None, start, 2).unwrap();
+        assert!(state.is_synced());
+
+        let mut inv_payload = Vec::with_capacity(37);
+        crate::serialize::write_compact_size(&mut inv_payload, 1);
+        inv_payload.extend_from_slice(&2_u32.to_le_bytes());
+        inv_payload.extend_from_slice(&[0xee; 32]);
+        let inv = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::INV,
+            &inv_payload,
+        ));
+
+        let at_warn = start + super::CHAIN_SYNC_STALL_WARN;
+        let (next, _, _) = state.tick(&chain, None, at_warn, 3).unwrap();
+        state = next;
+        let (next, _) = match state
+            .receive_step_non_block(
+                &mut chain,
+                &mut blocks,
+                &inv,
+                crate::fixtures::CLOCK,
+                at_warn,
+            )
+            .unwrap()
+        {
+            super::SyncedStateStep::Done(state, received) => (state, received),
+            super::SyncedStateStep::Commit(..) => panic!("in-memory chain commits synchronously"),
+        };
+        state = next;
+        assert!(!state.is_synced());
+
+        let at_timeout = start + super::CHAIN_SYNC_TIMEOUT;
+        let (next, outbound, _) = state.tick(&chain, None, at_timeout, 4).unwrap();
+        state = next;
+        if let Some(nonce) = outbound.ping {
+            state = match state
+                .receive_step_non_block(
+                    &mut chain,
+                    &mut blocks,
+                    &pong(nonce),
+                    crate::fixtures::CLOCK,
+                    at_timeout,
+                )
+                .unwrap()
+            {
+                super::SyncedStateStep::Done(state, _) => state,
+                super::SyncedStateStep::Commit(..) => panic!("pong never commits"),
+            };
+        }
+        assert!(!state.is_synced());
+
+        let before_ask_deadline =
+            at_timeout + super::HEADERS_TIMEOUT - std::time::Duration::from_secs(5);
+        state = match state
+            .receive_step_non_block(
+                &mut chain,
+                &mut blocks,
+                &headers_message(&[]),
+                crate::fixtures::CLOCK,
+                before_ask_deadline,
+            )
+            .unwrap()
+        {
+            super::SyncedStateStep::Done(state, _) => state,
+            super::SyncedStateStep::Commit(..) => panic!("empty headers never commits"),
+        };
+        state = match state
+            .receive_step_non_block(
+                &mut chain,
+                &mut blocks,
+                &inv,
+                crate::fixtures::CLOCK,
+                before_ask_deadline,
+            )
+            .unwrap()
+        {
+            super::SyncedStateStep::Done(state, _) => state,
+            super::SyncedStateStep::Commit(..) => panic!("inv never commits"),
+        };
+        let (next, outbound, _) = state.tick(&chain, None, before_ask_deadline, 5).unwrap();
+        state = next;
+        if let Some(nonce) = outbound.ping {
+            state = match state
+                .receive_step_non_block(
+                    &mut chain,
+                    &mut blocks,
+                    &pong(nonce),
+                    crate::fixtures::CLOCK,
+                    before_ask_deadline,
+                )
+                .unwrap()
+            {
+                super::SyncedStateStep::Done(state, _) => state,
+                super::SyncedStateStep::Commit(..) => panic!("pong never commits"),
+            };
+        }
+        assert!(!state.is_synced());
+
+        let at_ask_deadline = at_timeout + super::HEADERS_TIMEOUT;
+        let err = state.tick(&chain, None, at_ask_deadline, 6).unwrap_err();
+        assert_eq!(err, super::PeerError::ChainSyncTimeout);
+    }
+
+    #[test]
+    fn receive_stale_post_sync_answer_stops_redundant_known_main_chain_branch_walks() {
+        let headers = crate::fixtures::headers_on_genesis(2_005);
+        let fork = crate::fixtures::branch_on(&headers[1_999], 3);
+        let mut chain = regtest();
+        for batch in crate::protocol::Headers::batches(headers.clone()) {
+            chain.extend(batch, crate::fixtures::CLOCK).unwrap();
+        }
+        let work_min = crate::pow::chain_work_min(chain.network());
+        let (work_2000, _) = chain.header_work_and_height(headers[1_999].hash()).unwrap();
+        let (work_2002, _) = chain.header_work_and_height(headers[2_001].hash()).unwrap();
+        let (work_1999, _) = chain.header_work_and_height(headers[1_998].hash()).unwrap();
+
+        let make_branch = |chain: &mut crate::chain::Chain| {
+            let mut store = super::ChainWithOptionalBlocks { chain, reorg: None };
+            let mut salt = Some(crate::headerssync::Salt::new([1, 2], 0));
+            let mut branch_tip = None;
+            let mut context = super::PostSyncContext {
+                chain: &mut store,
+                work_min,
+                salt: &mut salt,
+                branch_tip: &mut branch_tip,
+            };
+            match context
+                .receive_answer(
+                    super::PostSyncDownload::Chain,
+                    crate::protocol::Headers::new(headers[..2_000].to_vec()),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap()
+            {
+                super::PostSyncAnswer::Ready(super::Answer::Next(Some(download))) => download,
+                _ => panic!("expected branch download"),
+            }
+        };
+
+        let mut salt = Some(crate::headerssync::Salt::new([3, 4], 0));
+        let mut branch_tip = None;
+
+        let branch_eq = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_eq = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            Some(super::PeerBest::for_test(work_2000, 2_000)),
+            branch_eq,
+            crate::protocol::Headers::new(headers[..2_000].to_vec()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_eq,
+            super::PostSyncAnswer::Ready(super::Answer::Next(None))
+        ));
+
+        let branch_lt = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_lt = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            Some(super::PeerBest::for_test(work_2002, 2_002)),
+            branch_lt,
+            crate::protocol::Headers::new(headers[..2_000].to_vec()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_lt,
+            super::PostSyncAnswer::Ready(super::Answer::Next(None))
+        ));
+
+        let branch_gt = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_gt = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            Some(super::PeerBest::for_test(work_1999, 1_999)),
+            branch_gt,
+            crate::protocol::Headers::new(headers[..2_000].to_vec()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_gt,
+            super::PostSyncAnswer::Ready(super::Answer::Next(Some(super::PostSyncDownload::Chain)))
+        ));
+
+        let branch_none = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_none = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            None,
+            branch_none,
+            crate::protocol::Headers::new(headers[..2_000].to_vec()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_none,
+            super::PostSyncAnswer::Ready(super::Answer::Next(Some(super::PostSyncDownload::Chain)))
+        ));
+
+        let branch_fork = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_fork = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            Some(super::PeerBest::for_test(work_2002, 2_002)),
+            branch_fork,
+            crate::protocol::Headers::new(fork.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_fork,
+            super::PostSyncAnswer::Ready(super::Answer::Next(Some(super::PostSyncDownload::Chain)))
+        ));
+
+        let branch_mixed = make_branch(&mut chain);
+        let mut store = super::ChainWithOptionalBlocks {
+            chain: &mut chain,
+            reorg: None,
+        };
+        let answer_mixed = super::receive_stale_post_sync_answer(
+            &mut store,
+            work_min,
+            &mut salt,
+            &mut branch_tip,
+            Some(super::PeerBest::for_test(work_2002, 2_002)),
+            branch_mixed,
+            crate::protocol::Headers::new(vec![fork[0], headers[1_999]]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            answer_mixed,
+            super::PostSyncAnswer::Ready(super::Answer::Next(Some(super::PostSyncDownload::Chain)))
+        ));
     }
 }
