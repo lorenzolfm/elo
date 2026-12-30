@@ -50,6 +50,10 @@ Options:
   --no-utreexobridge
       Disable Utreexo bridge forest consumer (overrides config).
       Mutually exclusive with --utreexobridge.
+  --utreexoproofsfrom <height>
+      Keep Utreexo block inclusion proofs only from <height> onward (0..=4294967295).
+      Default: 0 (store proofs from block 1). Requires --utreexobridge.
+      Lowering the height on an existing bridge requires a rebuild.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -253,7 +257,8 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, electrumindex, utreexobridge, nursery-bytes, prune,
+flags (datadir, blockfilterindex, txindex, electrumindex, utreexobridge,
+utreexoproofsfrom, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
 rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock, zmqpubrawtx,
@@ -334,13 +339,18 @@ fn main() -> std::process::ExitCode {
     code
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UtreexoBridgeOptions {
+    proofs_from: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct StorageOptions {
     datadir: std::path::PathBuf,
     blockfilterindex: bool,
     txindex: bool,
     electrumindex: bool,
-    utreexobridge: bool,
+    utreexobridge: Option<UtreexoBridgeOptions>,
     nursery_bytes: std::num::NonZeroUsize,
     prune: elo::chain::PruneMode,
 }
@@ -689,15 +699,16 @@ async fn run_opened(
         } else {
             (None, elo::index::IndexHeights::default())
         };
-    let (mut utreexo_bridge_runner, utreexo_bridge_handle) = if options
+    let (mut utreexo_bridge_runner, utreexo_bridge_handle) = if let Some(bridge) = options
         .storage
         .as_ref()
-        .is_some_and(|storage| storage.utreexobridge)
+        .and_then(|storage| storage.utreexobridge)
     {
         let dir = network_dir(options).expect("utreexobridge requires datadir");
         let mut opening = std::pin::pin!(elo::utreexo_bridge::UtreexoBridgeRunner::open(
             chain.clone(),
-            dir
+            dir,
+            bridge.proofs_from,
         ));
         let opened = match signals.unless(opening.as_mut()).await {
             Ok(opened) => opened,
@@ -2023,6 +2034,19 @@ fn parse_max_connections(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsi
         .ok_or_else(invalid)
 }
 
+fn parse_utreexo_proofs_from(value: &std::ffi::OsStr) -> Result<u32, ParseError> {
+    let invalid = || {
+        ParseError::Setting(elo::config::SettingError::InvalidUtreexoProofsFrom(
+            value.to_string_lossy().into_owned(),
+        ))
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse::<u32>().map_err(|_| invalid())
+}
+
 fn parse_prune(value: &std::ffi::OsStr) -> Result<elo::chain::PruneMode, ParseError> {
     let invalid = || {
         ParseError::Setting(elo::config::SettingError::InvalidPrune(
@@ -2208,6 +2232,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut txindex = None;
     let mut electrumindex = None;
     let mut utreexobridge = None;
+    let mut utreexoproofsfrom: Option<u32> = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut prune: Option<elo::chain::PruneMode> = None;
     let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
@@ -2344,6 +2369,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             utreexobridge,
                             ["--utreexobridge", "--no-utreexobridge"],
                         )?);
+                    }
+                    b"--utreexoproofsfrom" => {
+                        if utreexoproofsfrom.is_some() {
+                            return Err(ParseError::DuplicateFlag("--utreexoproofsfrom"));
+                        }
+                        let value = take_value("--utreexoproofsfrom", inline, args, &mut index)?;
+                        utreexoproofsfrom = Some(parse_utreexo_proofs_from(value)?);
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -2901,7 +2933,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut electrumindex = electrumindex.map(|enabled| (enabled, OptionSource::Cli));
+    let utreexobridge_cli_disabled = utreexobridge == Some(false);
     let mut utreexobridge = utreexobridge.map(|enabled| (enabled, OptionSource::Cli));
+    let mut utreexoproofsfrom = utreexoproofsfrom.map(|height| (height, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut prune = prune.map(|mode| (mode, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
@@ -2964,6 +2998,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         utreexobridge = utreexobridge.or_else(|| {
             section
                 .utreexobridge
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        utreexoproofsfrom = utreexoproofsfrom.or_else(|| {
+            section
+                .utreexoproofsfrom
                 .map(|entry| (entry.value, source(entry.line)))
         });
         nursery_bytes = nursery_bytes.or_else(|| {
@@ -3071,6 +3110,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
     let utreexobridge = utreexobridge.and_then(|(enabled, source)| enabled.then_some(source));
+    let utreexoproofsfrom = match (utreexobridge, utreexoproofsfrom) {
+        (Some(_), Some((height, _))) => Some(height),
+        (Some(_), None) => Some(0),
+        (None, Some((_, source))) => {
+            let suppressed =
+                utreexobridge_cli_disabled && matches!(source, OptionSource::Config(..));
+            if !suppressed {
+                return Err(source.setting_error(
+                    elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom"),
+                ));
+            }
+            None
+        }
+        (None, None) => None,
+    };
     let storage = if let Some((datadir, source)) = datadir {
         let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
         if prune_mode.is_enabled() {
@@ -3101,7 +3155,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 blockfilterindex: blockfilterindex.is_some(),
                 txindex: txindex.is_some(),
                 electrumindex: electrumindex.is_some(),
-                utreexobridge: utreexobridge.is_some(),
+                utreexobridge: utreexoproofsfrom
+                    .map(|proofs_from| UtreexoBridgeOptions { proofs_from }),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
                 prune: prune_mode,
@@ -3820,7 +3875,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -3877,7 +3932,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -4386,7 +4441,7 @@ mod tests {
                 blockfilterindex: true,
                 txindex: false,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5208,7 +5263,7 @@ mod tests {
                 blockfilterindex: false,
                 txindex: true,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5230,7 +5285,7 @@ mod tests {
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6011,7 +6066,7 @@ no-asmap = false
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6125,7 +6180,7 @@ no-asmap = true
                 blockfilterindex: true,
                 txindex: true,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6546,7 +6601,7 @@ no-asmap = true
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6633,7 +6688,7 @@ no-asmap = true
                 blockfilterindex: false,
                 txindex: false,
                 electrumindex: false,
-                utreexobridge: false,
+                utreexobridge: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -9384,11 +9439,14 @@ no-rpc-auth = true
         ])
         .unwrap();
         let ok_storage = ok.storage.as_ref().unwrap();
-        assert!(ok_storage.utreexobridge);
+        assert_eq!(
+            ok_storage.utreexobridge,
+            Some(super::UtreexoBridgeOptions { proofs_from: 0 })
+        );
 
         let default_off =
             parse_options(&["mainnet", "--datadir", "/tmp/elo-utreexo-test"]).unwrap();
-        assert!(!default_off.storage.as_ref().unwrap().utreexobridge);
+        assert_eq!(default_off.storage.as_ref().unwrap().utreexobridge, None);
 
         let disabled = parse_options(&[
             "mainnet",
@@ -9397,7 +9455,7 @@ no-rpc-auth = true
             "--no-utreexobridge",
         ])
         .unwrap();
-        assert!(!disabled.storage.as_ref().unwrap().utreexobridge);
+        assert_eq!(disabled.storage.as_ref().unwrap().utreexobridge, None);
 
         let prune_zero = parse_options(&[
             "mainnet",
@@ -9408,7 +9466,67 @@ no-rpc-auth = true
             "0",
         ])
         .unwrap();
-        assert!(prune_zero.storage.as_ref().unwrap().utreexobridge);
+        assert_eq!(
+            prune_zero.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions { proofs_from: 0 })
+        );
+
+        let with_from = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-utreexo-test",
+            "--utreexobridge",
+            "--utreexoproofsfrom",
+            "850000",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_from.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 850_000
+            })
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexoproofsfrom",
+                "100",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresUtreexobridge("utreexoproofsfrom")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--utreexoproofsfrom",
+                "-1",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidUtreexoProofsFrom("-1".to_owned())
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-utreexo-test",
+                "--utreexobridge",
+                "--utreexoproofsfrom",
+                "4294967296",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidUtreexoProofsFrom("4294967296".to_owned())
+            ))
+        );
 
         assert_eq!(
             parse_result(&[
@@ -9471,15 +9589,28 @@ no-rpc-auth = true
         let conf = dir.join("elo.toml");
         std::fs::write(
             &conf,
-            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\n",
+            "datadir = \"/tmp/elo-utreexo-test\"\nutreexobridge = true\nutreexoproofsfrom = 42000\n",
         )
         .unwrap();
         let conf_str = conf.to_str().unwrap();
         let from_conf = parse_options(&["mainnet", "--conf", conf_str]).unwrap();
-        assert!(from_conf.storage.as_ref().unwrap().utreexobridge);
+        assert_eq!(
+            from_conf.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 42_000
+            })
+        );
+        let cli_override =
+            parse_options(&["mainnet", "--conf", conf_str, "--utreexoproofsfrom=90000"]).unwrap();
+        assert_eq!(
+            cli_override.storage.as_ref().unwrap().utreexobridge,
+            Some(super::UtreexoBridgeOptions {
+                proofs_from: 90_000
+            })
+        );
         let cli_off =
             parse_options(&["mainnet", "--conf", conf_str, "--no-utreexobridge"]).unwrap();
-        assert!(!cli_off.storage.as_ref().unwrap().utreexobridge);
+        assert_eq!(cli_off.storage.as_ref().unwrap().utreexobridge, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

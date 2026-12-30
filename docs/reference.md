@@ -137,7 +137,7 @@ and `role=inbound` in logs.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -222,7 +222,7 @@ slots reserved), or at least `9` with `--connect` or standalone regtest (8 manua
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex`, `--no-txindex`, `--no-electrumindex`, and `--no-utreexobridge` disable those features when enabled in
-configuration. With `--utreexobridge`, elo runs a background Utreexo bridge consumer that maintains a live Utreexo Merkle forest in its own `<datadir>/<network>/utreexo_grid` file, catches up from stored blocks and undo records in checkpointed batches without holding back block validation, follows reorganizations through its bounded 288-block undo history (rebuilding from genesis if a reorganization goes deeper), waits for blocks from genesis under AssumeUTXO instead of starting from a snapshot, and verifies the known signet checkpoint at block 331,881 (stopping only the bridge consumer on mismatch while keeping the node running). With `--utreexobridge` off, elo creates no `utreexo_grid` file and does no extra work. `--script-threads <count>` sets the script verification thread count,
+configuration. With `--utreexobridge`, elo runs a background Utreexo bridge consumer that maintains a live Utreexo Merkle forest in its own `<datadir>/<network>/utreexo_grid` file and stores per-block inclusion proofs in checksummed, height-ordered flat segments (`<datadir>/<network>/uproofs/` indexed by `<datadir>/<network>/uproof_meta`) synchronized atomically with the forest tip, catches up from stored blocks and undo records in checkpointed batches without holding back block validation, follows reorganizations through its bounded 288-block undo history (dropping proofs of disconnected blocks, or rebuilding from genesis if a reorganization goes deeper), waits for blocks from genesis under AssumeUTXO instead of starting from a snapshot, and verifies the known signet checkpoint at block 331,881 (stopping only the bridge consumer on mismatch while keeping the node running). `--utreexoproofsfrom <height>` (default `0`, requires `--utreexobridge`) keeps proofs only from `<height>` onward (`0` and `1` both store from block 1); lowering `<height>` later on an existing bridge is refused with an error instead of serving gaps and requires rebuilding `utreexo_grid`, `uproof_meta`, and `uproofs/`. With `--utreexobridge` off, elo creates no `utreexo_grid`, `uproof_meta`, or `uproofs/` files and does no extra work. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
 disables ASMap, or restores the embedded ASMap (`no-asmap = false` in `elo.toml`).
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
@@ -344,8 +344,8 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 46 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `electrumindex`, `utreexobridge`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
+Supported TOML keys match the 47 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
@@ -362,7 +362,7 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
+for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
 `tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-electrum = true` in a section
@@ -605,6 +605,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utreexo_bridge_blocks_per_second` | gauge | The processing rate of the Utreexo bridge consumer in blocks per second during its most recent batch, or 0 when disabled or idle |
 | `elo_utreexo_bridge_grid_blocks` | gauge | The Grid blocks currently allocated by the Utreexo bridge forest, or 0 when disabled |
 | `elo_utreexo_bridge_leaves` | gauge | Total leaves ever added to the Utreexo bridge forest, or 0 when disabled |
+| `elo_utreexo_bridge_proof_height` | gauge | The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proof_first_height` | gauge | The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proof_bytes` | gauge | Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored |
 | `elo_storage_size_bytes` | gauge | The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage |
 | `elo_prune_height` | gauge | The height of the highest block pruned from storage, or 0 when unpruned |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |

@@ -1648,6 +1648,10 @@ impl<S: crate::storage::Storage> Grid<S> {
         &self.storage
     }
 
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
     pub(crate) fn write_block(
         &mut self,
         kind: UserBlockKind,

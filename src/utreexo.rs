@@ -1854,7 +1854,7 @@ impl BlockTtlRecord {
 }
 
 const GRID_MANIFEST_MAGIC: [u8; 4] = *b"ELOU";
-const GRID_FOREST_FORMAT_VERSION: u32 = 1;
+const GRID_FOREST_FORMAT_VERSION: u32 = 2;
 const FOREST_CHUNK_MAGIC: [u8; 4] = *b"ELFC";
 const FOREST_PTR_NODE_MAGIC: [u8; 4] = *b"ELFP";
 const UNDO_INLINE_MAGIC: [u8; 4] = *b"ELUI";
@@ -1931,6 +1931,7 @@ const _: () = assert!(
         + UNDO_HISTORY_MAX * GRID_BLOCK_POINTER_SIZE
         + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE
         + LSM_LEVELS_MAX * 114
+        + crate::utreexo_bridge::PROOF_MANIFEST_ENCODED_MAX
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
 
@@ -3576,6 +3577,7 @@ struct ForestManifest {
     undo_ptrs: Vec<crate::grid::BlockPointer>,
     row_roots: Vec<crate::grid::BlockPointer>,
     lsm_levels: [Option<LsmLevelMeta>; LSM_LEVELS_MAX],
+    proof_state: Option<crate::utreexo_bridge::ProofManifestState>,
 }
 
 impl ForestManifest {
@@ -3588,6 +3590,7 @@ impl ForestManifest {
             undo_ptrs: Vec::new(),
             row_roots: Vec::new(),
             lsm_levels: [None; LSM_LEVELS_MAX],
+            proof_state: None,
         }
     }
 
@@ -3667,6 +3670,16 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
                 out.extend_from_slice(&meta.min_key);
                 out.extend_from_slice(&meta.max_key);
             }
+        }
+    }
+    match &manifest.proof_state {
+        None => out.push(0),
+        Some(proof_state) => {
+            if !proof_state.matches_tip(manifest.tip) {
+                return Err(GridForestError::Corrupt(GridForestCorruptReason::Manifest));
+            }
+            out.push(1);
+            proof_state.encode_into(&mut out);
         }
     }
     assert!(out.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
@@ -3776,6 +3789,18 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
             _ => return Err(GridForestError::Corrupt(reason)),
         }
     }
+    let has_proof_state = take_bytes::<1>(&mut input, reason)?[0];
+    let proof_state = match has_proof_state {
+        0 => None,
+        1 => {
+            let Some(state) = crate::utreexo_bridge::ProofManifestState::decode(&mut input, tip)
+            else {
+                return Err(GridForestError::Corrupt(reason));
+            };
+            Some(state)
+        }
+        _ => return Err(GridForestError::Corrupt(reason)),
+    };
     if !input.is_empty() {
         return Err(GridForestError::Corrupt(reason));
     }
@@ -3787,6 +3812,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
         undo_ptrs,
         row_roots,
         lsm_levels,
+        proof_state,
     })
 }
 
@@ -3976,6 +4002,7 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     working_tip: Option<ForestTip>,
     working_num_leaves: u64,
     working_live_leaves_count: u64,
+    working_proof_state: Option<crate::utreexo_bridge::ProofManifestState>,
     dirty_slots: std::collections::BTreeMap<(u8, u64), Option<Hash>>,
     dirty_leaves: std::collections::BTreeMap<Hash, Option<u64>>,
     retained_committed_start: usize,
@@ -4007,6 +4034,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let working_tip = committed_manifest.tip;
         let working_num_leaves = committed_manifest.num_leaves;
         let working_live_leaves_count = committed_manifest.live_leaves_count;
+        let working_proof_state = committed_manifest.proof_state.clone();
         let retained_committed_end = committed_manifest.undo_ptrs.len();
         Ok(GridForest {
             grid,
@@ -4015,6 +4043,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             working_tip,
             working_num_leaves,
             working_live_leaves_count,
+            working_proof_state,
             dirty_slots: std::collections::BTreeMap::new(),
             dirty_leaves: std::collections::BTreeMap::new(),
             retained_committed_start: 0,
@@ -4074,10 +4103,33 @@ impl<S: crate::storage::Storage> GridForest<S> {
         Ok(Some(oldest_u32))
     }
 
+    pub(crate) fn committed_proof_state(
+        &self,
+    ) -> Option<&crate::utreexo_bridge::ProofManifestState> {
+        self.committed_manifest.proof_state.as_ref()
+    }
+
+    pub(crate) fn set_working_proof_state(
+        &mut self,
+        state: crate::utreexo_bridge::ProofManifestState,
+    ) {
+        self.working_proof_state = Some(state);
+        self.dirty = true;
+    }
+
+    pub(crate) fn storage(&self) -> &S {
+        self.grid.storage()
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut S {
+        self.grid.storage_mut()
+    }
+
     pub(crate) fn discard_uncommitted(&mut self) {
         self.working_tip = self.committed_manifest.tip;
         self.working_num_leaves = self.committed_manifest.num_leaves;
         self.working_live_leaves_count = self.committed_manifest.live_leaves_count;
+        self.working_proof_state = self.committed_manifest.proof_state.clone();
         self.dirty_slots.clear();
         self.dirty_leaves.clear();
         self.retained_committed_start = 0;
@@ -4317,6 +4369,18 @@ impl<S: crate::storage::Storage> GridForest<S> {
         self.dirty = true;
         assert_eq!(self.tip_height(), Some(height));
         Ok(undo)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_block_with_hash(
+        &mut self,
+        height: u32,
+        block_hash: [u8; 32],
+        prev_block_hash: [u8; 32],
+        adds: &[Hash],
+        deletes: &[u64],
+    ) -> Result<ForestUndo, GridForestError> {
+        self.apply_at_height(height, block_hash, prev_block_hash, adds, deletes)
     }
 
     #[cfg(test)]
@@ -4636,6 +4700,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             undo_ptrs: new_undo_ptrs,
             row_roots: new_row_roots,
             lsm_levels: new_lsm_levels,
+            proof_state: self.working_proof_state.clone(),
         };
         let manifest_bytes = encode_manifest(&new_manifest)?;
         let new_manifest_ptr = self
@@ -6760,7 +6825,10 @@ mod tests {
         bad_m[0] ^= 1;
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
-        bad_m[4] = 2;
+        bad_m[4] ^= 1;
+        assert!(super::decode_manifest(&bad_m).is_err());
+        let mut bad_m = encoded_manifest.clone();
+        bad_m[4] = 1;
         assert!(super::decode_manifest(&bad_m).is_err());
         let mut bad_m = encoded_manifest.clone();
         bad_m[28] = 2;

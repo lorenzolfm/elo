@@ -253,6 +253,21 @@ const UTREEXO_BRIDGE_LEAVES: Definition = Definition::gauge(
     "Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.",
 );
 
+const UTREEXO_BRIDGE_PROOF_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_height",
+    "The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.",
+);
+
+const UTREEXO_BRIDGE_PROOF_FIRST_HEIGHT: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_first_height",
+    "The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.",
+);
+
+const UTREEXO_BRIDGE_PROOF_BYTES: Definition = Definition::gauge(
+    "elo_utreexo_bridge_proof_bytes",
+    "Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.",
+);
+
 const STORAGE_SIZE_BYTES: Definition = Definition::gauge(
     "elo_storage_size_bytes",
     "The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.",
@@ -1033,20 +1048,39 @@ impl Metrics {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
         }
-        let (bridge_enabled, bridge_height, bridge_bps, bridge_grid_blocks, bridge_leaves) =
-            match &self.utreexo_bridge {
-                Some(bridge) => {
-                    let s = bridge.snapshot();
-                    (
-                        1u8,
-                        s.height,
-                        s.blocks_per_sec,
-                        s.grid_blocks_used,
-                        s.num_leaves,
-                    )
-                }
-                None => (0u8, 0u32, 0.0f64, 0u64, 0u64),
-            };
+        let (
+            bridge_enabled,
+            bridge_height,
+            bridge_bps,
+            bridge_grid_blocks,
+            bridge_leaves,
+            bridge_proof_height,
+            bridge_proof_first_height,
+            bridge_proof_bytes,
+        ) = match &self.utreexo_bridge {
+            Some(bridge) => {
+                let s = bridge.snapshot();
+                let (proof_height, proof_first, proof_bytes) = match s.proofs {
+                    Some(stats) => (
+                        stats.tip_height.get(),
+                        stats.first_height.get(),
+                        stats.bytes_stored.get(),
+                    ),
+                    None => (0u32, 0u32, 0u64),
+                };
+                (
+                    1u8,
+                    s.height,
+                    s.blocks_per_sec,
+                    s.grid_blocks_used,
+                    s.num_leaves,
+                    proof_height,
+                    proof_first,
+                    proof_bytes,
+                )
+            }
+            None => (0u8, 0u32, 0.0f64, 0u64, 0u64, 0u32, 0u32, 0u64),
+        };
         text.family(UTREEXO_BRIDGE_ENABLED).sample(bridge_enabled);
         text.family(UTREEXO_BRIDGE_HEIGHT)
             .sample(u64::from(bridge_height));
@@ -1055,6 +1089,12 @@ impl Metrics {
         text.family(UTREEXO_BRIDGE_GRID_BLOCKS)
             .sample(bridge_grid_blocks);
         text.family(UTREEXO_BRIDGE_LEAVES).sample(bridge_leaves);
+        text.family(UTREEXO_BRIDGE_PROOF_HEIGHT)
+            .sample(u64::from(bridge_proof_height));
+        text.family(UTREEXO_BRIDGE_PROOF_FIRST_HEIGHT)
+            .sample(u64::from(bridge_proof_first_height));
+        text.family(UTREEXO_BRIDGE_PROOF_BYTES)
+            .sample(bridge_proof_bytes);
         text.family(STORAGE_SIZE_BYTES)
             .sample(snapshot.size_on_disk());
         text.family(PRUNE_HEIGHT)
@@ -1663,6 +1703,15 @@ elo_utreexo_bridge_grid_blocks 0
 # HELP elo_utreexo_bridge_leaves Total leaves ever added to the Utreexo bridge forest, or 0 when disabled.
 # TYPE elo_utreexo_bridge_leaves gauge
 elo_utreexo_bridge_leaves 0
+# HELP elo_utreexo_bridge_proof_height The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_height gauge
+elo_utreexo_bridge_proof_height 0
+# HELP elo_utreexo_bridge_proof_first_height The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_first_height gauge
+elo_utreexo_bridge_proof_first_height 0
+# HELP elo_utreexo_bridge_proof_bytes Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.
+# TYPE elo_utreexo_bridge_proof_bytes gauge
+elo_utreexo_bridge_proof_bytes 0
 # HELP elo_storage_size_bytes The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.
 # TYPE elo_storage_size_bytes gauge
 elo_storage_size_bytes 0

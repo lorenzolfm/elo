@@ -406,6 +406,10 @@ enum ChainCommand {
             >,
         >,
     },
+    ActiveBlockHeight {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<u32>>,
+    },
     PublishSnapshot {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -606,6 +610,7 @@ impl ChainCommand {
             | ChainCommand::PlanIndexBatch { .. }
             | ChainCommand::CheckUtreexoBridgeStartup { .. }
             | ChainCommand::PlanUtreexoBridgeBatch { .. }
+            | ChainCommand::ActiveBlockHeight { .. }
             | ChainCommand::PublishSnapshot { .. }
             | ChainCommand::AttachZmq { .. }
             | ChainCommand::NodeNewSyncing { .. }
@@ -1960,6 +1965,14 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn active_block_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<u32>, ChainCallError> {
+        self.call(|reply| ChainCommand::ActiveBlockHeight { hash, reply })
+            .await
+    }
+
     pub(crate) async fn start_publish_snapshot(
         &self,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, ChainCallError> {
@@ -3215,6 +3228,13 @@ impl Owner {
             ChainCommand::PlanUtreexoBridgeBatch { request, reply } => {
                 let result = crate::utreexo_bridge::prepare_bridge_batch_on_inner(inner, request);
                 let _ = reply.send(result);
+            }
+            ChainCommand::ActiveBlockHeight { hash, reply } => {
+                let height = inner
+                    .height_of(hash)
+                    .filter(|&height| height > 0 && height <= inner.connected_height())
+                    .and_then(|height| u32::try_from(height).ok());
+                let _ = reply.send(height);
             }
             ChainCommand::PublishSnapshot { reply } => {
                 let prune_result = if self.running_job.is_none() {
