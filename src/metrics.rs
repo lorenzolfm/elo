@@ -919,6 +919,14 @@ impl Metrics {
         self.sent.count(msg_type, wire_length);
     }
 
+    pub(crate) fn total_bytes_recv(&self) -> u64 {
+        self.received.total_bytes()
+    }
+
+    pub(crate) fn total_bytes_sent(&self) -> u64 {
+        self.sent.total_bytes()
+    }
+
     pub(crate) fn set_zmq_connections(&self, count: usize) {
         assert!(count <= crate::zmq::SUBSCRIBERS_MAX);
         self.zmq_connections.set(count);
@@ -1428,6 +1436,12 @@ impl Traffic {
         messages.set(messages.get().saturating_add(1));
         let bytes = &self.bytes[index];
         bytes.set(bytes.get().saturating_add(length));
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.bytes
+            .iter()
+            .fold(0_u64, |total, counter| total.saturating_add(counter.get()))
     }
 }
 
@@ -4085,5 +4099,28 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
         ] {
             assert!(text.contains(line), "missing {line:?}\n{text}");
         }
+    }
+
+    #[test]
+    fn total_bytes_sums_received_and_sent_across_message_types() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        assert_eq!(metrics.total_bytes_recv(), 0);
+        assert_eq!(metrics.total_bytes_sent(), 0);
+
+        metrics.received(crate::protocol::PING, 32);
+        metrics.received(crate::protocol::PONG, 40);
+        metrics.received(
+            crate::protocol::MessageType::new(*b"unknown\0\0\0\0\0").unwrap(),
+            12,
+        );
+        assert_eq!(metrics.total_bytes_recv(), 84);
+        assert_eq!(metrics.total_bytes_sent(), 0);
+
+        metrics.sent(crate::protocol::VERSION, 128);
+        metrics.sent(crate::protocol::VERACK, 24);
+        assert_eq!(metrics.total_bytes_sent(), 152);
+        assert_eq!(metrics.total_bytes_recv(), 84);
     }
 }

@@ -1525,6 +1525,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     start_unix_secs: u64,
     wall_clock: fn() -> u64,
     standalone: bool,
+    network_active: bool,
     rpc_requests: RpcRequests,
     _peers_guard: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -1662,6 +1663,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             start_unix_secs: now_secs,
             wall_clock: crate::net::clock,
             standalone: mode.is_standalone(),
+            network_active: true,
             rpc_requests: RpcRequests::default(),
             _peers_guard: peers_guard,
         })
@@ -2400,8 +2402,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<DriveDialsOutcome, RunStop> {
-        let connected_before = self.connected.len();
         let now_instant = tokio::time::Instant::now();
+        if !self.network_active {
+            self.next_manager_tick = now_instant + self.manager_tick_interval();
+            return Ok(DriveDialsOutcome::NoDrop);
+        }
+        let connected_before = self.connected.len();
         let now_secs = self.now_secs(now_instant);
 
         for target in self.manual_targets.iter_mut() {
@@ -2682,7 +2688,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
     fn should_poll_p2p_listener(&self) -> bool {
         assert!(self.pending_inbounds.len() <= PENDING_INBOUND_MAX);
-        self.p2p_listener.is_some()
+        self.network_active
+            && self.p2p_listener.is_some()
             && self.accept_backoff_until.is_none()
             && self.peer_manager.inbound_slots_limit() > 0
             && !self.pending_inbounds.is_full()
@@ -2720,6 +2727,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         addr: std::net::SocketAddr,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), std::io::Error> {
+        assert!(self.network_active);
         assert!(self.peer_manager.inbound_slots_limit() > 0);
         assert!(!self.pending_inbounds.is_full());
         let now_secs = self.now_secs(tokio::time::Instant::now());
@@ -4002,6 +4010,148 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 );
                 reply.send(orphans);
             }
+            Command::SetNetworkActive { active, reply } => {
+                self.set_network_active(active, on_log).await?;
+                reply.send(self.network_active);
+            }
+            Command::NetTotals { reply } => {
+                let time_millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| {
+                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                    });
+                reply.send(crate::peer_control::NetTotals {
+                    total_bytes_recv: self.metrics.total_bytes_recv(),
+                    total_bytes_sent: self.metrics.total_bytes_sent(),
+                    time_millis,
+                });
+            }
+            Command::NodeAddresses {
+                count,
+                network,
+                reply,
+            } => {
+                let addresses = match network {
+                    crate::peer_control::NodeAddressNetwork::All => self
+                        .peer_manager
+                        .addrman()
+                        .get_node_addresses(count, None, now_secs, &mut self.rng),
+                    crate::peer_control::NodeAddressNetwork::Only(addr_network) => self
+                        .peer_manager
+                        .addrman()
+                        .get_node_addresses(count, Some(addr_network), now_secs, &mut self.rng),
+                    crate::peer_control::NodeAddressNetwork::Unsupported => Vec::new(),
+                };
+                reply.send(addresses);
+            }
+            Command::AddrManInfo { reply } => {
+                let addrman = self.peer_manager.addrman();
+                let counts = |network| {
+                    let (new, tried) = addrman.network_counts(network);
+                    crate::peer_control::NetworkCounts { new, tried }
+                };
+                reply.send(crate::peer_control::AddrManInfo {
+                    ipv4: counts(crate::addr_relay::AddrNetwork::Ipv4),
+                    ipv6: counts(crate::addr_relay::AddrNetwork::Ipv6),
+                    onion: counts(crate::addr_relay::AddrNetwork::Onion),
+                });
+            }
+            Command::Ping { reply } => {
+                self.ping_peers(on_log).await?;
+                reply.send(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_network_active(
+        &mut self,
+        active: bool,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        self.network_active = active;
+        if let Some(commands) = self.rpc_requests.peer_commands.as_ref() {
+            commands.set_network_active(active);
+        }
+        if !active {
+            for (peer_id, pending) in std::mem::take(&mut self.pending_dials) {
+                pending.handle.abort();
+                if let Some(idx) = pending.manual_index {
+                    let target = &mut self.manual_targets[idx];
+                    assert_eq!(target.active_peer(), Some(peer_id));
+                    if target.lifetime == ManualLifetime::UntilDisconnect {
+                        self.remove_manual_target(idx);
+                    } else {
+                        target.activity = ManualTargetActivity::Idle;
+                    }
+                }
+            }
+            self.peer_manager.clear_pending_dials();
+            self.pending_inbounds.abort_all();
+            if let Some(seed) = self.seed.as_mut()
+                && let Some(handle) = seed.take_in_flight()
+            {
+                handle.abort();
+            }
+            let reason = crate::peer_manager::DisconnectReason::Requested;
+            let dropped: Vec<_> = self
+                .connected
+                .keys()
+                .copied()
+                .map(|peer_id| (peer_id, reason))
+                .collect();
+            self.apply_peer_change(&dropped, on_log).await?;
+        } else {
+            self.apply_peer_change(&[], on_log).await?;
+        }
+        Ok(())
+    }
+
+    async fn ping_peers(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let now = tokio::time::Instant::now().into_std();
+        let peer_ids: Vec<_> = self.connected.keys().copied().collect();
+        let mut dropped = Vec::new();
+        for peer_id in peer_ids {
+            let nonce = crate::net::nonce();
+            let ping = {
+                let Some(session) = self.connected.get_mut(&peer_id) else {
+                    continue;
+                };
+                let ping = match &mut session.sync {
+                    PeerSync::Waiting(state) => state.request_ping(now, nonce),
+                    PeerSync::Syncing(state) => state.request_ping(now, nonce),
+                    PeerSync::Synced(state) => state.request_ping(now, nonce),
+                };
+                if let Some((ping_nonce, wake)) = ping {
+                    let wake = tokio::time::Instant::from_std(wake);
+                    session.meta.wake = Some(
+                        session
+                            .meta
+                            .wake
+                            .map_or(wake, |existing| existing.min(wake)),
+                    );
+                    Some(ping_nonce)
+                } else {
+                    None
+                }
+            };
+            if let Some(ping_nonce) = ping
+                && let Err(error) = self.send_to_peer(
+                    peer_id,
+                    crate::net_processing::PeerOutbound::Ping(ping_nonce),
+                )
+            {
+                dropped.push((peer_id, error));
+            }
+        }
+        if !dropped.is_empty() {
+            for (peer_id, error) in dropped {
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+            }
+            self.recover_after_peer_drop(on_log).await?;
         }
         Ok(())
     }
@@ -18687,6 +18837,259 @@ mod tests {
             let outcome = node.drive_dials(&mut |event| state.log(event)).unwrap();
             assert_eq!(outcome, super::DriveDialsOutcome::NoDrop);
             assert_eq!(state.take_log(), Vec::<String>::new());
+        });
+    }
+
+    #[test]
+    fn setnetworkactive_toggles_flag_disconnects_peers_aborts_dials_and_resumes() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let state = ControlState::default();
+            let mode = super::PeerMode::Standalone;
+            let v1 = crate::net::Transport::V1Only;
+            let (controller, commands) = crate::peer_control::channel();
+            let mut node =
+                controlled_node(&chain, &metrics, &state, &mode, v1).with_peer_commands(commands);
+            let node = &mut node;
+
+            assert!(controller.is_network_active());
+            assert_eq!(
+                add_node(node, &state, "127.0.0.1:1", KEEP, None).await,
+                Ok(())
+            );
+            let (_peer_id, _outbox) = connect_dialed(node, "127.0.0.1:1", MANUAL);
+            assert_eq!(
+                add_node(node, &state, "127.0.0.1:2", KEEP, None).await,
+                Ok(())
+            );
+            assert_eq!(
+                add_node(node, &state, "127.0.0.1:3", ONCE, None).await,
+                Ok(())
+            );
+            assert_eq!(node.connected_count(), 1);
+            assert_eq!(node.pending_dials.len(), 2);
+
+            let (inbound_tx, _inbound_rx) = tokio::sync::mpsc::channel(1);
+            let inbound_id = node.allocate_peer_id();
+            assert_eq!(
+                node.pending_inbounds.insert(
+                    inbound_id,
+                    super::PendingInboundTask {
+                        tx: inbound_tx,
+                        handle: tokio::spawn(std::future::pending()),
+                    },
+                ),
+                super::PendingInboundInsert::BelowCap
+            );
+            state.take_log();
+
+            let active = command(node, &state, |reply| {
+                crate::peer_control::Command::SetNetworkActive {
+                    active: false,
+                    reply,
+                }
+            })
+            .await;
+            assert!(!active);
+            assert!(!controller.is_network_active());
+            assert_eq!(node.connected_count(), 0);
+            assert!(node.pending_dials.is_empty());
+            assert!(node.pending_inbounds.is_empty());
+            assert_eq!(added_nodes(node, &state).await.len(), 2);
+
+            state.take_log();
+            let outcome = node.drive_dials(&mut |event| state.log(event)).unwrap();
+            assert_eq!(outcome, super::DriveDialsOutcome::NoDrop);
+            assert!(node.pending_dials.is_empty());
+            assert_eq!(state.take_log(), Vec::<String>::new());
+
+            let active = command(node, &state, |reply| {
+                crate::peer_control::Command::SetNetworkActive {
+                    active: true,
+                    reply,
+                }
+            })
+            .await;
+            assert!(active);
+            assert!(controller.is_network_active());
+            assert!(!node.pending_dials.is_empty());
+            node.abort_all_tasks();
+
+            let inbound_chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let inbound_metrics = crate::metrics::Metrics::from_handle(&inbound_chain.handle);
+            let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addrman = crate::addrman::AddrMan::new(
+                [56u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            );
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Standalone,
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap();
+            let mut inbound_node = new_test_node(
+                &inbound_chain,
+                crate::peer_manager::PeerManager::new(pm_config, addrman),
+                DetRng(551),
+                &mode,
+                v1,
+                &inbound_metrics,
+                &state.rpc_peers,
+                &state.rpc_stale_tip,
+                None,
+            )
+            .with_p2p_listener(node_listener);
+            assert!(inbound_node.should_poll_p2p_listener());
+            let active = command(&mut inbound_node, &state, |reply| {
+                crate::peer_control::Command::SetNetworkActive {
+                    active: false,
+                    reply,
+                }
+            })
+            .await;
+            assert!(!active);
+            assert!(!inbound_node.should_poll_p2p_listener());
+            let active = command(&mut inbound_node, &state, |reply| {
+                crate::peer_control::Command::SetNetworkActive {
+                    active: true,
+                    reply,
+                }
+            })
+            .await;
+            assert!(active);
+            assert!(inbound_node.should_poll_p2p_listener());
+        });
+    }
+
+    #[test]
+    fn telemetry_and_ping_commands_query_metrics_addrman_and_ping_idle_peers() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            metrics.received(crate::protocol::PING, 32);
+            metrics.sent(crate::protocol::PONG, 48);
+
+            let state = ControlState::default();
+            let mode = super::PeerMode::Standalone;
+            let v1 = crate::net::Transport::V1Only;
+            let mut node = controlled_node(&chain, &metrics, &state, &mode, v1);
+            let node = &mut node;
+
+            let totals = command(node, &state, |reply| {
+                crate::peer_control::Command::NetTotals { reply }
+            })
+            .await;
+            assert_eq!(totals.total_bytes_recv, 32);
+            assert_eq!(totals.total_bytes_sent, 48);
+            assert!(totals.time_millis > 0);
+
+            let now_secs = node.now_secs(tokio::time::Instant::now());
+            let v4: std::net::SocketAddr = "127.0.0.1:8333".parse().unwrap();
+            let v6: std::net::SocketAddr = "[::1]:8333".parse().unwrap();
+            let onion =
+                crate::net::NetSocketAddr::new(crate::net::NetAddr::TorV3([5_u8; 32]), 8333);
+            let source =
+                crate::net::NetAddr::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            for addr in [
+                crate::net::NetSocketAddr::from(v4),
+                crate::net::NetSocketAddr::from(v6),
+                onion,
+            ] {
+                assert!(node.peer_manager.add_addr(
+                    crate::peer_manager::NewAddr {
+                        addr,
+                        services: 1,
+                        last_seen_secs: now_secs,
+                        source,
+                        time_penalty_secs: 0,
+                    },
+                    now_secs,
+                    &mut node.rng,
+                ));
+            }
+
+            let info = command(node, &state, |reply| {
+                crate::peer_control::Command::AddrManInfo { reply }
+            })
+            .await;
+            assert_eq!(
+                info.ipv4,
+                crate::peer_control::NetworkCounts { new: 1, tried: 0 }
+            );
+            assert_eq!(
+                info.ipv6,
+                crate::peer_control::NetworkCounts { new: 1, tried: 0 }
+            );
+            assert_eq!(
+                info.onion,
+                crate::peer_control::NetworkCounts { new: 1, tried: 0 }
+            );
+
+            let all = command(node, &state, |reply| {
+                crate::peer_control::Command::NodeAddresses {
+                    count: 0,
+                    network: crate::peer_control::NodeAddressNetwork::All,
+                    reply,
+                }
+            })
+            .await;
+            assert_eq!(all.len(), 3);
+
+            let only_v4 = command(node, &state, |reply| {
+                crate::peer_control::Command::NodeAddresses {
+                    count: 0,
+                    network: crate::peer_control::NodeAddressNetwork::Only(
+                        crate::addr_relay::AddrNetwork::Ipv4,
+                    ),
+                    reply,
+                }
+            })
+            .await;
+            assert_eq!(only_v4.len(), 1);
+            assert_eq!(only_v4[0].addr, crate::net::NetSocketAddr::from(v4));
+
+            let unsupported = command(node, &state, |reply| {
+                crate::peer_control::Command::NodeAddresses {
+                    count: 0,
+                    network: crate::peer_control::NodeAddressNetwork::Unsupported,
+                    reply,
+                }
+            })
+            .await;
+            assert!(unsupported.is_empty());
+
+            assert_eq!(
+                add_node(node, &state, "127.0.0.1:11", KEEP, None).await,
+                Ok(())
+            );
+            let (_peer_id, mut outbox) = connect_dialed(node, "127.0.0.1:11", MANUAL);
+            while outbox.try_recv().is_ok() {}
+
+            command(node, &state, |reply| crate::peer_control::Command::Ping {
+                reply,
+            })
+            .await;
+            let sent = outbox.try_recv().unwrap();
+            assert!(matches!(
+                sent,
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Ping(_))
+            ));
+
+            command(node, &state, |reply| crate::peer_control::Command::Ping {
+                reply,
+            })
+            .await;
+            assert!(outbox.try_recv().is_err());
         });
     }
 

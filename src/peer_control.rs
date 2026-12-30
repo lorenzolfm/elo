@@ -37,6 +37,33 @@ pub(crate) struct Bans {
     pub(crate) bans: Vec<crate::ban::Ban>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NetTotals {
+    pub(crate) total_bytes_recv: u64,
+    pub(crate) total_bytes_sent: u64,
+    pub(crate) time_millis: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NetworkCounts {
+    pub(crate) new: usize,
+    pub(crate) tried: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AddrManInfo {
+    pub(crate) ipv4: NetworkCounts,
+    pub(crate) ipv6: NetworkCounts,
+    pub(crate) onion: NetworkCounts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeAddressNetwork {
+    All,
+    Only(crate::addr_relay::AddrNetwork),
+    Unsupported,
+}
+
 #[derive(Debug)]
 pub(crate) struct Reply<T>(tokio::sync::oneshot::Sender<T>);
 
@@ -84,24 +111,60 @@ pub(crate) enum Command {
         verbosity: crate::tx_relay::OrphanVerbosity,
         reply: Reply<Vec<crate::tx_relay::OrphanInfo>>,
     },
+    SetNetworkActive {
+        active: bool,
+        reply: Reply<bool>,
+    },
+    NetTotals {
+        reply: Reply<NetTotals>,
+    },
+    NodeAddresses {
+        count: usize,
+        network: NodeAddressNetwork,
+        reply: Reply<Vec<crate::addr_relay::WireAddr>>,
+    },
+    AddrManInfo {
+        reply: Reply<AddrManInfo>,
+    },
+    Ping {
+        reply: Reply<()>,
+    },
 }
 
 #[derive(Clone, Debug)]
-pub struct PeerController(tokio::sync::mpsc::Sender<Command>);
+pub struct PeerController {
+    tx: tokio::sync::mpsc::Sender<Command>,
+    network_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[derive(Debug)]
-pub struct PeerCommands(tokio::sync::mpsc::Receiver<Command>);
+pub struct PeerCommands {
+    rx: tokio::sync::mpsc::Receiver<Command>,
+    network_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 pub fn channel() -> (PeerController, PeerCommands) {
     let (tx, rx) = tokio::sync::mpsc::channel(COMMANDS_CAPACITY);
-    (PeerController(tx), PeerCommands(rx))
+    let network_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    (
+        PeerController {
+            tx,
+            network_active: std::sync::Arc::clone(&network_active),
+        },
+        PeerCommands { rx, network_active },
+    )
 }
 
 impl PeerController {
     pub(crate) async fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Option<T> {
         let (reply, result) = tokio::sync::oneshot::channel();
-        self.0.send(command(Reply(reply))).await.ok()?;
+        self.tx.send(command(Reply(reply))).await.ok()?;
         result.await.ok()
+    }
+
+    pub(crate) fn is_network_active(&self) -> bool {
+        self.network_active
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -110,6 +173,11 @@ impl PeerCommands {
         &mut self,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Command>> {
-        self.0.poll_recv(context)
+        self.rx.poll_recv(context)
+    }
+
+    pub(crate) fn set_network_active(&self, active: bool) {
+        self.network_active
+            .store(active, std::sync::atomic::Ordering::Relaxed);
     }
 }

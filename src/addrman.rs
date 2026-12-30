@@ -1960,6 +1960,58 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         eligible
     }
 
+    pub(crate) fn get_node_addresses(
+        &self,
+        count: usize,
+        network: Option<crate::addr_relay::AddrNetwork>,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Vec<crate::addr_relay::WireAddr> {
+        assert!(self.entries.len() <= TRIED_CAPACITY + NEW_CAPACITY);
+        let mut eligible: Vec<crate::addr_relay::WireAddr> = self
+            .entries
+            .values()
+            .filter(|record| {
+                let entry = record.entry();
+                !entry.is_terrible(now)
+                    && network.is_none_or(|wanted| {
+                        crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr()) == wanted
+                    })
+            })
+            .map(|record| crate::addr_relay::WireAddr {
+                addr: record.entry().addr,
+                services: record.entry().services,
+                time: u32::try_from(record.entry().last_seen).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let target = if count == 0 {
+            eligible.len()
+        } else {
+            eligible.len().min(count)
+        };
+        assert!(target <= eligible.len());
+        for index in 0..target {
+            let remaining = eligible.len() - index;
+            assert!(remaining >= 1);
+            let swap_index = index + pick_index(rng.next_u64(), remaining);
+            assert!(swap_index >= index);
+            assert!(swap_index < eligible.len());
+            eligible.swap(index, swap_index);
+        }
+        eligible.truncate(target);
+        assert_eq!(eligible.len(), target);
+        assert!(eligible.len() <= self.entries.len());
+        eligible
+    }
+
+    pub(crate) fn network_counts(&self, network: crate::addr_relay::AddrNetwork) -> (usize, usize) {
+        let index = network_index(network);
+        (
+            self.new_table.entry_counts[index],
+            self.tried_table.entry_counts[index],
+        )
+    }
+
     fn table(&self, search_tried: bool) -> &BucketTable {
         if search_tried {
             &self.tried_table
@@ -5205,5 +5257,88 @@ mod tests {
             "encode ({encode_iters} iters): total={encode_elapsed:?} avg={:?}",
             encode_elapsed / encode_iters,
         );
+    }
+
+    #[test]
+    fn get_node_addresses_filters_by_network_count_and_recency() {
+        let mut am = super::AddrMan::new(
+            [7_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            TestPrefixMapper,
+        );
+        let mut rng = super::SystemAddrRng::from_seed(1);
+        let now = 1_700_000_000_u64;
+        let src = std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9));
+        let v4_a = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            8333,
+        );
+        let v4_b = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(5, 6, 7, 8)),
+            8333,
+        );
+        let v6 = std::net::SocketAddr::new(
+            std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            8333,
+        );
+        let onion = crate::net::NetSocketAddr::new(crate::net::NetAddr::TorV3([9_u8; 32]), 8333);
+        let old_v4 = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(2, 3, 4, 5)),
+            8333,
+        );
+
+        assert!(am.add(v4_a, 1, now - 10, src, 0, now, &mut rng));
+        assert!(am.add(v4_b, 9, now - 20, src, 0, now, &mut rng));
+        assert!(am.add(v6, 1, now - 30, src, 0, now, &mut rng));
+        assert!(am.add(onion, 1, now - 40, src, 0, now, &mut rng));
+        assert!(am.add(old_v4, 1, now - 10, src, 0, now, &mut rng));
+        assert!(am.good(v4_a, false, now));
+
+        assert_eq!(
+            am.network_counts(crate::addr_relay::AddrNetwork::Ipv4),
+            (2, 1)
+        );
+        assert_eq!(
+            am.network_counts(crate::addr_relay::AddrNetwork::Ipv6),
+            (1, 0)
+        );
+        assert_eq!(
+            am.network_counts(crate::addr_relay::AddrNetwork::Onion),
+            (1, 0)
+        );
+
+        let all = am.get_node_addresses(0, None, now, &mut rng);
+        assert_eq!(all.len(), 5);
+
+        let two = am.get_node_addresses(2, None, now, &mut rng);
+        assert_eq!(two.len(), 2);
+
+        let only_v4 =
+            am.get_node_addresses(0, Some(crate::addr_relay::AddrNetwork::Ipv4), now, &mut rng);
+        assert_eq!(only_v4.len(), 3);
+        assert!(only_v4.iter().all(|entry| {
+            crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr())
+                == crate::addr_relay::AddrNetwork::Ipv4
+        }));
+
+        let only_v6 =
+            am.get_node_addresses(0, Some(crate::addr_relay::AddrNetwork::Ipv6), now, &mut rng);
+        assert_eq!(only_v6.len(), 1);
+        assert_eq!(only_v6[0].addr, crate::net::NetSocketAddr::from(v6));
+
+        let only_onion = am.get_node_addresses(
+            0,
+            Some(crate::addr_relay::AddrNetwork::Onion),
+            now,
+            &mut rng,
+        );
+        assert_eq!(only_onion.len(), 1);
+        assert_eq!(only_onion[0].addr, onion);
+
+        let future = now + super::HORIZON_SECS + 100;
+        assert!(!am.good(v4_a, true, future));
+        let non_terrible = am.get_node_addresses(0, None, future, &mut rng);
+        assert_eq!(non_terrible.len(), 1);
+        assert_eq!(non_terrible[0].addr, crate::net::NetSocketAddr::from(v4_a));
     }
 }

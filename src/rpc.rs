@@ -199,11 +199,16 @@ enum RpcMethod {
     ClearBanned,
     DisconnectNode,
     GetAddedNodeInfo,
+    GetAddrManInfo,
     GetConnectionCount,
+    GetNetTotals,
     GetNetworkInfo,
+    GetNodeAddresses,
     GetPeerInfo,
     ListBanned,
+    Ping,
     SetBan,
+    SetNetworkActive,
     AnalyzePsbt,
     CombinePsbt,
     CombineRawTransaction,
@@ -550,11 +555,16 @@ impl RpcMethod {
         RpcMethod::ClearBanned,
         RpcMethod::DisconnectNode,
         RpcMethod::GetAddedNodeInfo,
+        RpcMethod::GetAddrManInfo,
         RpcMethod::GetConnectionCount,
+        RpcMethod::GetNetTotals,
         RpcMethod::GetNetworkInfo,
+        RpcMethod::GetNodeAddresses,
         RpcMethod::GetPeerInfo,
         RpcMethod::ListBanned,
+        RpcMethod::Ping,
         RpcMethod::SetBan,
+        RpcMethod::SetNetworkActive,
         RpcMethod::AnalyzePsbt,
         RpcMethod::CombinePsbt,
         RpcMethod::CombineRawTransaction,
@@ -828,8 +838,13 @@ For verbose = true:
             RpcMethod::ClearBanned => peer_control::CLEAR_BANNED_HELP,
             RpcMethod::DisconnectNode => peer_control::DISCONNECT_NODE_HELP,
             RpcMethod::GetAddedNodeInfo => peer_control::GET_ADDED_NODE_INFO_HELP,
+            RpcMethod::GetAddrManInfo => peer_control::GET_ADDR_MAN_INFO_HELP,
+            RpcMethod::GetNetTotals => peer_control::GET_NET_TOTALS_HELP,
+            RpcMethod::GetNodeAddresses => peer_control::GET_NODE_ADDRESSES_HELP,
             RpcMethod::ListBanned => peer_control::LIST_BANNED_HELP,
+            RpcMethod::Ping => peer_control::PING_HELP,
             RpcMethod::SetBan => peer_control::SET_BAN_HELP,
+            RpcMethod::SetNetworkActive => peer_control::SET_NETWORK_ACTIVE_HELP,
             RpcMethod::EstimateSmartFee => mempool::ESTIMATE_SMART_FEE_HELP,
             RpcMethod::GetMempoolAncestors => mempool::GET_MEMPOOL_ANCESTORS_HELP,
             RpcMethod::GetMempoolCluster => mempool::GET_MEMPOOL_CLUSTER_HELP,
@@ -3018,11 +3033,25 @@ impl Server {
             }
             RpcMethod::DisconnectNode => self.disconnect_node(params).await?,
             RpcMethod::GetAddedNodeInfo => self.get_added_node_info(params).await?,
+            RpcMethod::GetAddrManInfo => {
+                require_no_params(params)?;
+                self.get_addrman_info().await?
+            }
+            RpcMethod::GetNetTotals => {
+                require_no_params(params)?;
+                self.get_net_totals().await?
+            }
+            RpcMethod::GetNodeAddresses => self.get_node_addresses(params).await?,
             RpcMethod::ListBanned => {
                 require_no_params(params)?;
                 self.list_banned().await?
             }
+            RpcMethod::Ping => {
+                require_no_params(params)?;
+                self.ping().await?
+            }
             RpcMethod::SetBan => self.set_ban(params).await?,
+            RpcMethod::SetNetworkActive => self.set_network_active(params).await?,
             RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
                 self.get_network_info()
@@ -4025,7 +4054,11 @@ impl Server {
             (String::from("timeoffset"), crate::json::Value::integer(0)),
             (
                 String::from("networkactive"),
-                crate::json::Value::Bool(true),
+                crate::json::Value::Bool(
+                    self.peer_controller
+                        .as_ref()
+                        .is_none_or(crate::peer_control::PeerController::is_network_active),
+                ),
             ),
             (
                 String::from("connections"),

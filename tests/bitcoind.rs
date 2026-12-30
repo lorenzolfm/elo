@@ -2228,6 +2228,28 @@ fn peer_control_rpcs_manage_the_connection_and_give_the_answers_of_bitcoind() {
     let version = elo.event("version", SYNC_TIMEOUT);
     assert!(version.contains("transport=v1"), "{version}");
     assert_eq!(elo_cli(&["getaddednodeinfo"]), "[\n]\n");
+
+    let totals = elo_cli(&["getnettotals"]);
+    assert!(u64_field(&totals, "totalbytesrecv") > 0, "{totals}");
+    assert!(u64_field(&totals, "totalbytessent") > 0, "{totals}");
+    assert!(u64_field(&totals, "timemillis") > 0, "{totals}");
+    assert!(totals.contains("\"timeframe\": 86400"), "{totals}");
+
+    let addrman = elo_cli(&["getaddrmaninfo"]);
+    for key in ["ipv4", "ipv6", "onion", "i2p", "cjdns", "all_networks"] {
+        assert!(addrman.contains(&format!("\"{key}\"")), "{addrman}");
+    }
+    assert_eq!(elo_cli(&["getnodeaddresses", "0", "i2p"]), "[\n]\n");
+    assert_eq!(elo_cli(&["getnodeaddresses", "0", "cjdns"]), "[\n]\n");
+    assert_eq!(elo_cli(&["ping"]), "");
+
+    assert_eq!(elo_cli(&["setnetworkactive", "false"]), "false\n");
+    elo.event("end", END_TIMEOUT);
+    assert_eq!(elo_cli(&["getconnectioncount"]), "0\n");
+    assert!(elo_cli(&["getnetworkinfo"]).contains("\"networkactive\": false"));
+    assert_eq!(elo_cli(&["setnetworkactive", "true"]), "true\n");
+    assert!(elo_cli(&["getnetworkinfo"]).contains("\"networkactive\": true"));
+
     assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
     assert_eq!(elo.process.exit_code(), Some(0));
 }

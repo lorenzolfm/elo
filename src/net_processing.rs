@@ -839,6 +839,16 @@ impl WaitingState {
         self.activity.compact_block_v2()
     }
 
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        let (next, ping) = self.activity.ping.request_ping(now, nonce);
+        self.activity.ping = next;
+        ping
+    }
+
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
         self.activity
             .ping
@@ -2025,6 +2035,16 @@ impl SyncingState {
         self.activity.compact_block_v2()
     }
 
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        let (next, ping) = self.activity.ping.request_ping(now, nonce);
+        self.activity.ping = next;
+        ping
+    }
+
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
         self.activity
             .ping
@@ -2383,6 +2403,16 @@ impl SyncedState {
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
+    }
+
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        let (next, ping) = self.activity.ping.request_ping(now, nonce);
+        self.activity.ping = next;
+        ping
     }
 
     pub(crate) fn active_stall(
@@ -3379,6 +3409,24 @@ impl PingState {
                     Ok(PingState::send(now, nonce, Some(last_rtt)))
                 }
             }
+        }
+    }
+
+    pub(crate) fn request_ping(
+        self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> (PingState, Option<(u64, std::time::Instant)>) {
+        match self {
+            PingState::Unsent => {
+                let (ping, sent_nonce, wake, _) = PingState::send(now, nonce, None);
+                (ping, sent_nonce.map(|value| (value, wake)))
+            }
+            PingState::Answered { last_rtt, .. } => {
+                let (ping, sent_nonce, wake, _) = PingState::send(now, nonce, Some(last_rtt));
+                (ping, sent_nonce.map(|value| (value, wake)))
+            }
+            PingState::Outstanding { .. } | PingState::Warned { .. } => (self, None),
         }
     }
 
@@ -11672,5 +11720,61 @@ mod tests {
             .receive(&sp_v1_msg, crate::fixtures::CLOCK)
             .err();
         assert_eq!(refused, Some(super::PeerError::LateSendPackages));
+    }
+
+    #[test]
+    fn request_ping_sends_only_when_idle_and_preserves_last_rtt() {
+        let now = std::time::Instant::now();
+        let (state, first) = super::PingState::Unsent.request_ping(now, 11);
+        assert_eq!(first, Some((11, now + super::PING_STALL_WARN)));
+
+        let (still_outstanding, dup) =
+            state.request_ping(now + std::time::Duration::from_secs(1), 22);
+        assert_eq!(dup, None);
+
+        let warned_at = now + super::PING_STALL_WARN;
+        let (warned, _, _, stall) = still_outstanding.tick(warned_at, 33).unwrap();
+        assert!(stall.is_some());
+        let (still_warned, dup_warned) = warned.request_ping(warned_at, 44);
+        assert_eq!(dup_warned, None);
+
+        let pong_msg = pong(11);
+        let pong_at = warned_at + std::time::Duration::from_secs(2);
+        let answered = still_warned.receive_pong(&pong_msg, pong_at).unwrap();
+        let expected_rtt = pong_at.duration_since(now);
+        assert_eq!(answered.last_rtt(), Some(expected_rtt));
+
+        let next_at = pong_at + std::time::Duration::from_secs(1);
+        let (resent, second) = answered.request_ping(next_at, 55);
+        assert_eq!(second, Some((55, next_at + super::PING_STALL_WARN)));
+        assert_eq!(resent.last_rtt(), Some(expected_rtt));
+
+        let timestamp = i64::try_from(crate::fixtures::CLOCK).unwrap();
+        let mut waiting =
+            super::WaitingState::new(crate::headerssync::Salt::new([1, 2], 0), timestamp);
+        assert_eq!(
+            waiting.request_ping(now, 71),
+            Some((71, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(waiting.request_ping(now, 72), None);
+
+        let chain = regtest();
+        let mut syncing =
+            super::WaitingState::new(crate::headerssync::Salt::new([3, 4], 0), timestamp)
+                .into_syncing(&chain, crate::pow::Work::ZERO);
+        assert_eq!(
+            syncing.request_ping(now, 81),
+            Some((81, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(syncing.request_ping(now, 82), None);
+
+        let mut synced =
+            super::WaitingState::new(crate::headerssync::Salt::new([5, 6], 0), timestamp)
+                .into_inbound_synced(crate::pow::Work::ZERO);
+        assert_eq!(
+            synced.request_ping(now, 91),
+            Some((91, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(synced.request_ping(now, 92), None);
     }
 }
