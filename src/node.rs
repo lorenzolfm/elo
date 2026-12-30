@@ -628,78 +628,192 @@ impl Drop for FilterServeWorker {
     }
 }
 
+#[must_use]
+enum FilterReadOutcome<T> {
+    Ready(T),
+    Skip,
+    Shutdown,
+}
+
+#[must_use]
+struct FilterStateRead<T, S> {
+    outcome: FilterReadOutcome<T>,
+    state: S,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterReadTask {
+    Filter,
+    Headers,
+    Checkpoints,
+}
+
+impl FilterReadTask {
+    const fn panic_message(self) -> &'static str {
+        match self {
+            FilterReadTask::Filter => "filter read task panicked",
+            FilterReadTask::Headers => "filter headers read task panicked",
+            FilterReadTask::Checkpoints => "filter checkpoints read task panicked",
+        }
+    }
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterSendOutcome {
+    Sent,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterRangeKind {
+    Filters,
+    Headers,
+}
+
+async fn read_filter_with_state_retry<T: Send + 'static, S: Send + 'static, F>(
+    chain: &crate::chain_owner::ChainHandle,
+    read_slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    epoch: crate::storage::FilterReadEpoch,
+    task: FilterReadTask,
+    state: S,
+    blocking_read: impl FnOnce(S) -> (S, Result<Option<T>, crate::index::IndexError>) + Send + 'static,
+    fallback: impl FnOnce(std::sync::Arc<tokio::sync::OwnedSemaphorePermit>) -> F,
+) -> FilterStateRead<T, S>
+where
+    F: std::future::Future<Output = Result<Option<T>, crate::chain_owner::ChainCallError>>,
+{
+    let Ok(permit) = std::sync::Arc::clone(read_slots).acquire_owned().await else {
+        return FilterStateRead {
+            outcome: FilterReadOutcome::Shutdown,
+            state,
+        };
+    };
+    let read_slot = std::sync::Arc::new(permit);
+    let slot_for_task = std::sync::Arc::clone(&read_slot);
+    let panic_message = task.panic_message();
+    let (state, read) = tokio::task::spawn_blocking(move || {
+        let _slot = slot_for_task;
+        blocking_read(state)
+    })
+    .await
+    .expect(panic_message);
+    assert_eq!(std::sync::Arc::strong_count(&read_slot), 1);
+    let outcome = match read {
+        Ok(Some(value)) => FilterReadOutcome::Ready(value),
+        Err(error) if error.is_corrupt() => {
+            let Ok(current_epoch) = chain.filter_read_epoch().await else {
+                return FilterStateRead {
+                    outcome: FilterReadOutcome::Shutdown,
+                    state,
+                };
+            };
+            if current_epoch == Some(epoch) {
+                FilterReadOutcome::Skip
+            } else {
+                match fallback(read_slot).await {
+                    Ok(Some(value)) => FilterReadOutcome::Ready(value),
+                    Ok(None) => FilterReadOutcome::Skip,
+                    Err(_) => FilterReadOutcome::Shutdown,
+                }
+            }
+        }
+        Ok(None) | Err(_) => FilterReadOutcome::Skip,
+    };
+    FilterStateRead { outcome, state }
+}
+
+async fn read_filter_with_retry<T: Send + 'static, F>(
+    chain: &crate::chain_owner::ChainHandle,
+    read_slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    epoch: crate::storage::FilterReadEpoch,
+    task: FilterReadTask,
+    blocking_read: impl FnOnce() -> Result<Option<T>, crate::index::IndexError> + Send + 'static,
+    fallback: impl FnOnce(std::sync::Arc<tokio::sync::OwnedSemaphorePermit>) -> F,
+) -> FilterReadOutcome<T>
+where
+    F: std::future::Future<Output = Result<Option<T>, crate::chain_owner::ChainCallError>>,
+{
+    read_filter_with_state_retry(
+        chain,
+        read_slots,
+        epoch,
+        task,
+        (),
+        move |()| ((), blocking_read()),
+        fallback,
+    )
+    .await
+    .outcome
+}
+
+async fn send_filter_outbound(
+    peer_tx: &tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
+    outbound: crate::net_processing::PeerOutbound,
+) -> FilterSendOutcome {
+    match peer_tx.send(crate::net::OwnerToConn::Send(outbound)).await {
+        Ok(()) => FilterSendOutcome::Sent,
+        Err(_) => FilterSendOutcome::Closed,
+    }
+}
+
 async fn run_filter_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<FilterServeJob>,
     chain: crate::chain_owner::ChainHandle,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
+    use crate::net_processing::PeerOutbound;
+    use crate::protocol::{BlockFilterType, CFCheckPt, CFHeaders, CFilter};
+    use FilterReadOutcome::{Ready, Shutdown, Skip};
+
     while let Some(job) = rx.recv().await {
         if peer_tx.is_closed() {
             return;
         }
         match job {
             FilterServeJob::Filters(range_plan) => {
-                let mut meta_cache = Some(crate::storage::StoredFilterMetaSectorCache::default());
-                for plan in range_plan.into_plans() {
+                let plans = range_plan.into_plans();
+                assert!(!plans.is_empty());
+                assert!(plans.len() <= crate::p2p_bounds::CFILTERS_COUNT_MAX);
+                let mut meta_cache = crate::storage::StoredFilterMetaSectorCache::default();
+                for plan in plans {
                     if peer_tx.is_closed() {
                         return;
                     }
                     let expected_hash = plan.expected_hash();
-                    let epoch = plan.epoch();
-                    let bytes = {
-                        let Ok(permit) = std::sync::Arc::clone(&read_slots).acquire_owned().await
-                        else {
-                            return;
-                        };
-                        let read_slot = std::sync::Arc::new(permit);
-                        let slot_for_task = std::sync::Arc::clone(&read_slot);
-                        let mut cache = meta_cache.take().expect("filter meta cache present");
-                        let (returned_cache, read) = tokio::task::spawn_blocking(move || {
-                            let _slot = slot_for_task;
-                            let result = plan.read_cached(&mut cache);
-                            (cache, result)
-                        })
-                        .await
-                        .expect("filter read task panicked");
-                        meta_cache = Some(returned_cache);
-                        match read {
-                            Ok(Some(stored)) => stored.bytes,
-                            Ok(None) => break,
-                            Err(error) if error.is_corrupt() => {
-                                let Ok(current_epoch) = chain.filter_read_epoch().await else {
-                                    return;
-                                };
-                                if current_epoch == Some(epoch) {
-                                    break;
-                                }
-                                match chain
-                                    .read_filter_by_hash(expected_hash, read_slot, |stored| {
-                                        stored.bytes
-                                    })
-                                    .await
-                                {
-                                    Ok(Ok(bytes)) => bytes,
-                                    Ok(Err(_)) => break,
-                                    Err(_) => return,
-                                }
-                            }
-                            Err(_) => break,
-                        }
+                    let FilterStateRead { outcome, state } = read_filter_with_state_retry(
+                        &chain,
+                        &read_slots,
+                        plan.epoch(),
+                        FilterReadTask::Filter,
+                        meta_cache,
+                        move |mut cache| {
+                            let read = plan
+                                .read_cached(&mut cache)
+                                .map(|stored| stored.map(|filter| filter.bytes));
+                            (cache, read)
+                        },
+                        |slot| async {
+                            chain
+                                .read_filter_by_hash(expected_hash, slot, |stored| stored.bytes)
+                                .await
+                                .map(Result::ok)
+                        },
+                    )
+                    .await;
+                    meta_cache = state;
+                    let bytes = match outcome {
+                        Ready(bytes) => bytes,
+                        Skip => break,
+                        Shutdown => return,
                     };
-                    let Ok(cfilter) = crate::protocol::CFilter::new(
-                        crate::protocol::BlockFilterType::Basic,
-                        expected_hash,
-                        bytes,
-                    ) else {
+                    let Ok(cfilter) = CFilter::new(BlockFilterType::Basic, expected_hash, bytes)
+                    else {
                         break;
                     };
-                    if peer_tx
-                        .send(crate::net::OwnerToConn::Send(
-                            crate::net_processing::PeerOutbound::CFilter(cfilter),
-                        ))
-                        .await
-                        .is_err()
+                    if send_filter_outbound(&peer_tx, PeerOutbound::CFilter(cfilter)).await
+                        == FilterSendOutcome::Closed
                     {
                         return;
                     }
@@ -710,105 +824,64 @@ async fn run_filter_serve_worker(
                 stop_hash,
                 plan,
             } => {
-                let epoch = plan.epoch();
-                let result = {
-                    let Ok(permit) = std::sync::Arc::clone(&read_slots).acquire_owned().await
-                    else {
-                        return;
-                    };
-                    let read_slot = std::sync::Arc::new(permit);
-                    let slot_for_task = std::sync::Arc::clone(&read_slot);
-                    let read = tokio::task::spawn_blocking(move || {
-                        let _slot = slot_for_task;
-                        plan.read()
-                    })
-                    .await
-                    .expect("filter headers read task panicked");
-                    match read {
-                        Ok(Some(result)) => result,
-                        Ok(None) => continue,
-                        Err(error) if error.is_corrupt() => {
-                            let Ok(current_epoch) = chain.filter_read_epoch().await else {
-                                return;
-                            };
-                            if current_epoch == Some(epoch) {
-                                continue;
-                            }
-                            match chain
-                                .read_filter_headers(start_height, stop_hash, read_slot)
-                                .await
-                            {
-                                Ok(Ok(Some(result))) => result,
-                                Ok(Ok(None) | Err(_)) => continue,
-                                Err(_) => return,
-                            }
-                        }
-                        Err(_) => continue,
-                    }
+                let result = match read_filter_with_retry(
+                    &chain,
+                    &read_slots,
+                    plan.epoch(),
+                    FilterReadTask::Headers,
+                    move || plan.read(),
+                    |slot| async {
+                        chain
+                            .read_filter_headers(start_height, stop_hash, slot)
+                            .await
+                            .map(|result| result.ok().flatten())
+                    },
+                )
+                .await
+                {
+                    Ready(result) => result,
+                    Skip => continue,
+                    Shutdown => return,
                 };
-                let cfheaders = crate::protocol::CFHeaders::new(
-                    crate::protocol::BlockFilterType::Basic,
+                assert!(!result.filter_hashes.is_empty());
+                assert!(result.filter_hashes.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+                let cfheaders = CFHeaders::new(
+                    BlockFilterType::Basic,
                     stop_hash,
                     result.previous_filter_header,
                     result.filter_hashes,
                 )
                 .expect("filter headers within BIP157 limit");
-                if peer_tx
-                    .send(crate::net::OwnerToConn::Send(
-                        crate::net_processing::PeerOutbound::CFHeaders(cfheaders),
-                    ))
-                    .await
-                    .is_err()
+                if send_filter_outbound(&peer_tx, PeerOutbound::CFHeaders(cfheaders)).await
+                    == FilterSendOutcome::Closed
                 {
                     return;
                 }
             }
             FilterServeJob::Checkpoints { stop_hash, plan } => {
-                let epoch = plan.epoch();
-                let filter_headers = {
-                    let Ok(permit) = std::sync::Arc::clone(&read_slots).acquire_owned().await
-                    else {
-                        return;
-                    };
-                    let read_slot = std::sync::Arc::new(permit);
-                    let slot_for_task = std::sync::Arc::clone(&read_slot);
-                    let read = tokio::task::spawn_blocking(move || {
-                        let _slot = slot_for_task;
-                        plan.read()
-                    })
-                    .await
-                    .expect("filter checkpoints read task panicked");
-                    match read {
-                        Ok(Some(filter_headers)) => filter_headers,
-                        Ok(None) => continue,
-                        Err(error) if error.is_corrupt() => {
-                            let Ok(current_epoch) = chain.filter_read_epoch().await else {
-                                return;
-                            };
-                            if current_epoch == Some(epoch) {
-                                continue;
-                            }
-                            match chain.read_filter_checkpoints(stop_hash, read_slot).await {
-                                Ok(Ok(Some(filter_headers))) => filter_headers,
-                                Ok(Ok(None) | Err(_)) => continue,
-                                Err(_) => return,
-                            }
-                        }
-                        Err(_) => continue,
-                    }
-                };
-                let cfcheckpt = crate::protocol::CFCheckPt::new(
-                    crate::protocol::BlockFilterType::Basic,
-                    stop_hash,
-                    filter_headers,
+                let filter_headers = match read_filter_with_retry(
+                    &chain,
+                    &read_slots,
+                    plan.epoch(),
+                    FilterReadTask::Checkpoints,
+                    move || plan.read(),
+                    |slot| async {
+                        chain
+                            .read_filter_checkpoints(stop_hash, slot)
+                            .await
+                            .map(|result| result.ok().flatten())
+                    },
                 )
-                .expect("filter checkpoints within BIP157 limit");
-                if peer_tx
-                    .send(crate::net::OwnerToConn::Send(
-                        crate::net_processing::PeerOutbound::CFCheckPt(cfcheckpt),
-                    ))
-                    .await
-                    .is_err()
+                .await
+                {
+                    Ready(filter_headers) => filter_headers,
+                    Skip => continue,
+                    Shutdown => return,
+                };
+                let cfcheckpt = CFCheckPt::new(BlockFilterType::Basic, stop_hash, filter_headers)
+                    .expect("filter checkpoints within BIP157 limit");
+                if send_filter_outbound(&peer_tx, PeerOutbound::CFCheckPt(cfcheckpt)).await
+                    == FilterSendOutcome::Closed
                 {
                     return;
                 }
@@ -2360,25 +2433,79 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.recover_after_peer_drop(on_log).await
     }
 
+    async fn decode_block_filter_request<T>(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        payload: &[u8],
+        decode: fn(&[u8]) -> Result<T, crate::protocol::BlockFilterError>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<Option<T>, RunStop> {
+        self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
+        if !self
+            .local_services
+            .has(crate::protocol::ServiceFlags::COMPACT_FILTERS)
+        {
+            return Ok(None);
+        }
+        match decode(payload) {
+            Ok(request) => Ok(Some(request)),
+            Err(error) => {
+                self.reject_block_filter_peer(peer_id, error, on_log)
+                    .await?;
+                assert!(!self.connected.contains_key(&peer_id));
+                Ok(None)
+            }
+        }
+    }
+
+    async fn reject_filter_range_error(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        error: crate::chain::FilterRangeError,
+        kind: FilterRangeKind,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let block_filter_error = match error {
+            crate::chain::FilterRangeError::StartAfterStop {
+                start_height,
+                stop_height,
+            } => {
+                assert!(start_height > stop_height);
+                crate::protocol::BlockFilterError::StartHeightExceedsStop {
+                    start_height,
+                    stop_height,
+                }
+            }
+            crate::chain::FilterRangeError::TooMany { count } => match kind {
+                FilterRangeKind::Filters => {
+                    assert!(count > crate::p2p_bounds::CFILTERS_COUNT_MAX);
+                    crate::protocol::BlockFilterError::TooManyFilters(count)
+                }
+                FilterRangeKind::Headers => {
+                    assert!(count > crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+                    crate::protocol::BlockFilterError::TooManyFilterHeaders(count)
+                }
+            },
+        };
+        self.reject_block_filter_peer(peer_id, block_filter_error, on_log)
+            .await?;
+        assert!(!self.connected.contains_key(&peer_id));
+        Ok(())
+    }
+
     async fn handle_getcfilters(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         payload: &[u8],
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let now_tokio = tokio::time::Instant::now();
-        self.update_rpc_stats(peer_id, now_tokio.into_std());
-        if !self
-            .local_services
-            .has(crate::protocol::ServiceFlags::COMPACT_FILTERS)
-        {
+        use crate::protocol::GetCFilters;
+
+        let Some(request) = self
+            .decode_block_filter_request(peer_id, payload, GetCFilters::from_bytes, on_log)
+            .await?
+        else {
             return Ok(());
-        }
-        let request = match crate::protocol::GetCFilters::from_bytes(payload) {
-            Ok(request) => request,
-            Err(error) => {
-                return self.reject_block_filter_peer(peer_id, error, on_log).await;
-            }
         };
         let range_plan = match self
             .chain
@@ -2388,28 +2515,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             Ok(Some(range_plan)) => range_plan,
             Ok(None) => return Ok(()),
-            Err(crate::chain::FilterRangeError::StartAfterStop {
-                start_height,
-                stop_height,
-            }) => {
+            Err(error) => {
                 return self
-                    .reject_block_filter_peer(
-                        peer_id,
-                        crate::protocol::BlockFilterError::StartHeightExceedsStop {
-                            start_height,
-                            stop_height,
-                        },
-                        on_log,
-                    )
-                    .await;
-            }
-            Err(crate::chain::FilterRangeError::TooMany { count }) => {
-                return self
-                    .reject_block_filter_peer(
-                        peer_id,
-                        crate::protocol::BlockFilterError::TooManyFilters(count),
-                        on_log,
-                    )
+                    .reject_filter_range_error(peer_id, error, FilterRangeKind::Filters, on_log)
                     .await;
             }
         };
@@ -2423,19 +2531,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         payload: &[u8],
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let now_tokio = tokio::time::Instant::now();
-        self.update_rpc_stats(peer_id, now_tokio.into_std());
-        if !self
-            .local_services
-            .has(crate::protocol::ServiceFlags::COMPACT_FILTERS)
-        {
+        use crate::protocol::GetCFHeaders;
+
+        let Some(request) = self
+            .decode_block_filter_request(peer_id, payload, GetCFHeaders::from_bytes, on_log)
+            .await?
+        else {
             return Ok(());
-        }
-        let request = match crate::protocol::GetCFHeaders::from_bytes(payload) {
-            Ok(request) => request,
-            Err(error) => {
-                return self.reject_block_filter_peer(peer_id, error, on_log).await;
-            }
         };
         let plan = match self
             .chain
@@ -2445,28 +2547,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             Ok(Some(plan)) => plan,
             Ok(None) => return Ok(()),
-            Err(crate::chain::FilterRangeError::StartAfterStop {
-                start_height,
-                stop_height,
-            }) => {
+            Err(error) => {
                 return self
-                    .reject_block_filter_peer(
-                        peer_id,
-                        crate::protocol::BlockFilterError::StartHeightExceedsStop {
-                            start_height,
-                            stop_height,
-                        },
-                        on_log,
-                    )
-                    .await;
-            }
-            Err(crate::chain::FilterRangeError::TooMany { count }) => {
-                return self
-                    .reject_block_filter_peer(
-                        peer_id,
-                        crate::protocol::BlockFilterError::TooManyFilterHeaders(count),
-                        on_log,
-                    )
+                    .reject_filter_range_error(peer_id, error, FilterRangeKind::Headers, on_log)
                     .await;
             }
         };
@@ -2487,19 +2570,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         payload: &[u8],
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let now_tokio = tokio::time::Instant::now();
-        self.update_rpc_stats(peer_id, now_tokio.into_std());
-        if !self
-            .local_services
-            .has(crate::protocol::ServiceFlags::COMPACT_FILTERS)
-        {
+        use crate::protocol::GetCFCheckPt;
+
+        let Some(request) = self
+            .decode_block_filter_request(peer_id, payload, GetCFCheckPt::from_bytes, on_log)
+            .await?
+        else {
             return Ok(());
-        }
-        let request = match crate::protocol::GetCFCheckPt::from_bytes(payload) {
-            Ok(request) => request,
-            Err(error) => {
-                return self.reject_block_filter_peer(peer_id, error, on_log).await;
-            }
         };
         let Some(plan) = self
             .chain
