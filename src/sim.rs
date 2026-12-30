@@ -12661,7 +12661,7 @@ mod tests {
         let fee_reject = Err(crate::mempool_accept::Error::Reject(
             crate::mempool_accept::Reject::Detailed(
                 crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                    fee: crate::transaction::Amount::ZERO,
+                    fee_sats: 0,
                     fee_sats_min: 100,
                 },
             ),

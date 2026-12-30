@@ -2498,7 +2498,7 @@ mod tests {
         relay.receive_transaction(A, parent.clone(), None);
         let low_fee = Err(Error::Reject(Reject::Detailed(
             crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                fee: crate::transaction::Amount::ZERO,
+                fee_sats: 0,
                 fee_sats_min: 100,
             },
         )));
@@ -2881,7 +2881,7 @@ mod tests {
         relay.keep_orphan(super::Received::new(A, good_child.clone(), None), now);
 
         let low_fee_detail = crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-            fee: crate::transaction::Amount::ZERO,
+            fee_sats: 0,
             fee_sats_min: 100,
         };
         let low_fee = Err(Error::Reject(Reject::Detailed(low_fee_detail)));
@@ -3292,7 +3292,7 @@ mod tests {
             &parent,
             Err(Error::Reject(Reject::Detailed(
                 crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                    fee: crate::transaction::Amount::ZERO,
+                    fee_sats: 0,
                     fee_sats_min: 100,
                 },
             ))),
@@ -3539,7 +3539,7 @@ mod tests {
         );
         let fee_reject = Err(Error::Reject(Reject::Detailed(
             crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                fee: crate::transaction::Amount::ZERO,
+                fee_sats: 0,
                 fee_sats_min: 100,
             },
         )));
@@ -3590,7 +3590,7 @@ mod tests {
         assert_eq!(request(&mut relay, now), Some((A, vec![parent_wtxid_hash])));
         let fee_reject = Err(Error::Reject(Reject::Detailed(
             crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                fee: crate::transaction::Amount::ZERO,
+                fee_sats: 0,
                 fee_sats_min: 100,
             },
         )));
@@ -3825,7 +3825,7 @@ mod tests {
 
         let low_fee = Err(Error::Reject(Reject::Detailed(
             crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                fee: crate::transaction::Amount::ZERO,
+                fee_sats: 0,
                 fee_sats_min: 100,
             },
         )));
@@ -4006,6 +4006,7 @@ mod tests {
         let fee = crate::transaction::Amount::from_satoshis(100).unwrap();
         let tested = crate::mempool_accept::Tested {
             fee,
+            modified_fee_sats: fee.satoshis(),
             virtual_size: 100,
         };
         let parent_only_accepted = crate::mempool_accept::PackageResult::Evaluated {
@@ -4248,7 +4249,7 @@ mod tests {
         );
         let low_fee = Err(Error::Reject(Reject::Detailed(
             crate::mempool_accept::RejectDetail::BelowMinRelayFee {
-                fee: crate::transaction::Amount::ZERO,
+                fee_sats: 0,
                 fee_sats_min: 100,
             },
         )));

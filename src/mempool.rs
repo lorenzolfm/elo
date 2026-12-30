@@ -156,6 +156,7 @@ impl FeeDelta {
 pub(crate) enum PrioritiseError {
     FeeOutOfRange,
     TooManyDeltas,
+    DustOutputs,
     Graph(crate::txgraph::Error),
 }
 
@@ -399,14 +400,7 @@ impl Entry {
     }
 
     fn modified_fee_sats(&self, delta: i64) -> i64 {
-        let fee_max = crate::cluster_linearize::FEE_MAX;
-        let modified = self
-            .fee
-            .satoshis()
-            .saturating_add(delta)
-            .clamp(-fee_max, fee_max);
-        assert!((-fee_max..=fee_max).contains(&modified));
-        modified
+        modified_fee_sats(self.fee, delta)
     }
 
     fn fee_rate_with_delta(&self, delta: i64) -> crate::cluster_linearize::FeeFrac {
@@ -881,6 +875,16 @@ pub(crate) struct SpendingPrevout {
     pub(crate) spending_txid: Option<Hash>,
 }
 
+pub(crate) fn modified_fee_sats(fee: crate::transaction::Amount, delta: i64) -> i64 {
+    let fee_max = crate::cluster_linearize::FEE_MAX;
+    let modified = fee
+        .satoshis()
+        .saturating_add(delta)
+        .clamp(-fee_max, fee_max);
+    assert!((-fee_max..=fee_max).contains(&modified));
+    modified
+}
+
 pub(crate) fn sat_per_kvb(fee: crate::transaction::Amount, virtual_size: usize) -> u64 {
     const { assert!(usize::BITS <= u128::BITS) };
     let fee = u128::try_from(fee.satoshis()).unwrap_or(0);
@@ -1297,16 +1301,8 @@ impl Mempool {
             .map_or(0, FeeDelta::satoshis)
     }
 
-    fn modified_fee_sats(&self, entry: &Entry) -> i64 {
+    pub(crate) fn modified_fee_sats(&self, entry: &Entry) -> i64 {
         entry.modified_fee_sats(self.fee_delta_sats(entry.transaction.txid()))
-    }
-
-    fn total(&self, ids: &std::collections::BTreeSet<TxId>) -> Total {
-        let mut total = Total::default();
-        for entry in ids.iter().filter_map(|&id| self.entry(id)) {
-            total.add(entry);
-        }
-        total
     }
 
     fn modified_total(&self, ids: &std::collections::BTreeSet<TxId>) -> Total {
@@ -1327,6 +1323,15 @@ impl Mempool {
         let fee_max = crate::cluster_linearize::FEE_MAX;
         if !(-fee_max..=fee_max).contains(&fee_delta) {
             return Err(PrioritiseError::FeeOutOfRange);
+        }
+        if let Some(id) = self.entries.id(txid) {
+            let entry = self.entry(id).expect("indexed tx id exists in mempool");
+            if crate::policy::dust_outputs(entry.transaction.checked())
+                .next()
+                .is_some()
+            {
+                return Err(PrioritiseError::DustOutputs);
+            }
         }
         if fee_delta == 0 {
             return Ok(());
@@ -1893,6 +1898,10 @@ impl ChangeSet<'_> {
         self.pool.min_fee_rate(now)
     }
 
+    pub(crate) fn fee_delta_sats(&self, txid: Hash) -> i64 {
+        self.pool.fee_delta_sats(txid)
+    }
+
     pub(crate) fn conflicts(&self, transaction: &UnconfirmedTransaction) -> Vec<Hash> {
         let ids: std::collections::BTreeSet<TxId> = transaction
             .inputs()
@@ -1912,7 +1921,9 @@ impl ChangeSet<'_> {
             return Ok(ConflictTotals::TooManyClusters);
         }
         let replaced = self.pool.graph.descendants(&ids, main)?;
-        Ok(ConflictTotals::Replaced(self.pool.total(&replaced)))
+        Ok(ConflictTotals::Replaced(
+            self.pool.modified_total(&replaced),
+        ))
     }
 
     pub(crate) fn improves_diagram(&mut self) -> Result<bool, Error> {
@@ -3778,5 +3789,67 @@ mod tests {
         let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
         assert_eq!(txids, vec![final_sequence_tx.txid(), final_tx.txid()]);
         assert_eq!(selection.total_fees.satoshis(), 3_000);
+    }
+
+    #[test]
+    fn prioritise_rejects_in_mempool_dust_and_allows_out_of_mempool_txids() {
+        let mut pool = pool(10_000_000);
+        let dust_tx = crate::transaction::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: outpoint(txid(1), 0),
+                script_sig: vec![],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 10_000,
+                    script_pubkey: vec![
+                        0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                        19, 20,
+                    ],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let unknown_txid = txid(99);
+        assert_eq!(pool.prioritise_transaction(unknown_txid, 500), Ok(()));
+        add(&mut pool, &dust_tx, 0);
+        for delta in [0, 1_000, -1_000] {
+            assert_eq!(
+                pool.prioritise_transaction(dust_tx.txid(), delta),
+                Err(super::PrioritiseError::DustOutputs)
+            );
+        }
+        let prioritised = pool.prioritised_transactions();
+        assert_eq!(prioritised.len(), 1);
+        assert_eq!(prioritised[0].txid, unknown_txid);
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn conflict_totals_uses_modified_fees() {
+        let mut pool = pool(10_000_000);
+        let parent = spend(&[(txid(1), 0)], 1, 0);
+        let child = spend(&[(parent.txid(), 0)], 1, 0);
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 2_000);
+        pool.prioritise_transaction(parent.txid(), 5_000).unwrap();
+        pool.prioritise_transaction(child.txid(), -3_500).unwrap();
+
+        let mut changes = pool.change_set().unwrap();
+        let super::ConflictTotals::Replaced(total) =
+            changes.conflict_totals(&[parent.txid()]).unwrap()
+        else {
+            panic!("expected replaced totals");
+        };
+        assert_eq!(total.count, 2);
+        assert_eq!(total.fee_sats, 4_500);
     }
 }

@@ -2532,7 +2532,7 @@ pub(super) mod tests {
         for (reject, reason, details) in [
             (
                 Reject::Detailed(RejectDetail::BelowMempoolMinFee {
-                    fee: crate::transaction::Amount::from_satoshis(100).unwrap(),
+                    fee_sats: 100,
                     fee_sats_min: 250,
                 }),
                 "mempool min fee not met",

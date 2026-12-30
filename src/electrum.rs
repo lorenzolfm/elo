@@ -4910,6 +4910,7 @@ mod tests {
         let fee_too_high = crate::mempool_accept::FeeTooHigh::check(
             crate::mempool_accept::Tested {
                 fee: crate::transaction::Amount::from_satoshis(50_000).unwrap(),
+                modified_fee_sats: 50_000,
                 virtual_size: 100,
             },
             std::num::NonZeroU64::new(100_000),
