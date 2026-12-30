@@ -294,6 +294,14 @@ fn output_json(
     output: &crate::mempool_desk::UnspentOutput,
     network: crate::chainparams::Network,
 ) -> crate::json::Value {
+    let (confirmations, is_coinbase) = match output.status {
+        crate::mempool_desk::UnspentStatus::Mempool => (0, false),
+        crate::mempool_desk::UnspentStatus::Confirmed {
+            confirmations,
+            is_coinbase,
+            ..
+        } => (confirmations.get(), is_coinbase),
+    };
     super::object([
         (
             "bestblock",
@@ -301,7 +309,7 @@ fn output_json(
         ),
         (
             "confirmations",
-            crate::json::Value::unsigned(super::usize_to_u64(output.confirmations)),
+            crate::json::Value::unsigned(super::usize_to_u64(confirmations)),
         ),
         (
             "value",
@@ -311,7 +319,7 @@ fn output_json(
             "scriptPubKey",
             crate::script_text::script_pubkey_json(&output.script_pubkey, network),
         ),
-        ("coinbase", crate::json::Value::Bool(output.is_coinbase)),
+        ("coinbase", crate::json::Value::Bool(is_coinbase)),
     ])
 }
 

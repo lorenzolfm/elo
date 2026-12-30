@@ -339,8 +339,8 @@ pub(super) const JOIN_PSBTS_HELP: super::HelpEntry = super::HelpEntry {
 pub(super) const UTXO_UPDATE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "utxoupdatepsbt",
-    synopsis: "utxoupdatepsbt \"psbt\" ( [\"\",{\"desc\":\"str\",\"range\":n or [n,n]},...] )",
-    description: "Updates all segwit inputs and outputs in a PSBT with data from output descriptors, the UTXO set, txindex, or the mempool.",
+    synopsis: "utxoupdatepsbt \"psbt\" ( descriptors )",
+    description: "Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo.",
     args: &UTXO_UPDATE_PSBT_ARGS,
     result: "\"str\"    (string) The base64-encoded partially signed transaction with inputs updated.",
 };
@@ -3572,17 +3572,25 @@ impl super::Server {
         })
         .await??;
 
-        let outpoints: Vec<crate::transaction::OutPoint> = psbt
-            .unsigned_tx
-            .inputs()
-            .iter()
-            .map(|txin| txin.previous_output)
-            .collect();
+        assert_eq!(psbt.inputs.len(), psbt.unsigned_tx.inputs().len());
+        assert!(psbt.inputs.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
 
-        for (outpoint, psbt_in) in outpoints.into_iter().zip(&mut psbt.inputs) {
-            if psbt_in.is_final() {
+        let mut non_witness_utxo_by_txid: std::collections::HashMap<
+            bitcoin_hashes::sha256d::Hash,
+            usize,
+        > = std::collections::HashMap::new();
+        for (input_index, psbt_in) in psbt.inputs.iter().enumerate() {
+            if psbt_in.non_witness_utxo.is_some() {
+                let txid = psbt.unsigned_tx.inputs()[input_index].previous_output.txid;
+                non_witness_utxo_by_txid.entry(txid).or_insert(input_index);
+            }
+        }
+
+        for input_index in 0..psbt.inputs.len() {
+            if psbt.inputs[input_index].is_final() {
                 continue;
             }
+            let outpoint = psbt.unsigned_tx.inputs()[input_index].previous_output;
             let Some(non_null) = crate::transaction::NonNullOutPoint::new(outpoint) else {
                 continue;
             };
@@ -3600,54 +3608,40 @@ impl super::Server {
                 value: coin.value,
                 script_pubkey: coin.script_pubkey,
             };
-            if let Some(existing) = &psbt_in.witness_utxo
+            if let Some(existing) = &psbt.inputs[input_index].witness_utxo
                 && existing != &coin_utxo
             {
                 continue;
             }
 
-            let is_segwit = is_segwit_script(&coin_utxo.script_pubkey);
-            let p2sh_hash: Option<[u8; 20]> = match coin_utxo.script_pubkey.as_slice() {
-                [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => {
-                    Some(hash.try_into().expect("20 bytes"))
-                }
-                _ => None,
-            };
-            let matching_redeem = p2sh_hash.and_then(|expected| {
-                psbt_in
-                    .redeem_script
-                    .as_deref()
-                    .filter(|redeem| hash160(redeem) == expected)
-            });
-            let p2sh_known_witness = matching_redeem.is_some_and(is_segwit_script);
-            let p2sh_known_legacy = matching_redeem.is_some_and(|redeem| !is_segwit_script(redeem));
-
-            if (is_segwit || p2sh_known_witness) && psbt_in.witness_utxo.is_none() {
-                psbt_in.witness_utxo = Some(coin_utxo.clone());
+            let script_kind = classify_psbt_input_script(
+                &coin_utxo.script_pubkey,
+                psbt.inputs[input_index].redeem_script.as_deref(),
+            );
+            if matches!(
+                script_kind,
+                PsbtInputScriptKind::Segwit | PsbtInputScriptKind::P2shWitness
+            ) && psbt.inputs[input_index].witness_utxo.is_none()
+            {
+                psbt.inputs[input_index].witness_utxo = Some(coin_utxo.clone());
             }
 
-            if !is_segwit && psbt_in.non_witness_utxo.is_none() {
-                let prev_tx = if let Some(raw_prev) = self
-                    .chain
-                    .raw_mempool_transaction(outpoint.txid)
-                    .await
-                    .map_err(super::chain_unavailable)?
-                {
-                    decode_exact_tx(&raw_prev)
-                } else {
-                    match self
-                        .chain
-                        .read_indexed_transaction(outpoint.txid, (), |indexed| {
-                            indexed.transaction.transaction().clone()
-                        })
-                        .await
-                        .map_err(super::chain_unavailable)?
-                    {
-                        Ok(tx) => Some(tx),
-                        Err(crate::chain::ReadIndexError::TransactionNotFound) => None,
-                        Err(error) => return Err(super::index_error(error)),
-                    }
-                };
+            if let Some(need) = script_kind.non_witness_utxo_need()
+                && psbt.inputs[input_index].non_witness_utxo.is_none()
+            {
+                let prev_tx =
+                    if let Some(&cached_index) = non_witness_utxo_by_txid.get(&outpoint.txid) {
+                        Some(
+                            psbt.inputs[cached_index]
+                                .non_witness_utxo
+                                .as_ref()
+                                .expect("cached input has non_witness_utxo")
+                                .clone(),
+                        )
+                    } else {
+                        self.resolve_non_witness_utxo(outpoint.txid, coin.status, need)
+                            .await?
+                    };
                 if let Some(prev_tx) = prev_tx {
                     let vout_index = usize::try_from(outpoint.vout).expect("u32 fits in usize");
                     if prev_tx.txid() == outpoint.txid
@@ -3656,19 +3650,170 @@ impl super::Server {
                             .get(vout_index)
                             .is_some_and(|txout| coin_utxo.matches_txout(txout))
                     {
-                        psbt_in.non_witness_utxo = Some(prev_tx);
+                        psbt.inputs[input_index].non_witness_utxo = Some(prev_tx);
+                        non_witness_utxo_by_txid
+                            .entry(outpoint.txid)
+                            .or_insert(input_index);
                     }
-                } else if p2sh_hash.is_some()
-                    && !p2sh_known_legacy
-                    && psbt_in.witness_utxo.is_none()
+                } else if script_kind == PsbtInputScriptKind::P2shUnknownRedeem
+                    && psbt.inputs[input_index].witness_utxo.is_none()
                 {
-                    psbt_in.witness_utxo = Some(coin_utxo);
+                    psbt.inputs[input_index].witness_utxo = Some(coin_utxo);
                 }
             }
         }
 
         let encoded = super::run_blocking(move || psbt.encode_base64()).await?;
         Ok(crate::json::Value::String(encoded))
+    }
+
+    async fn resolve_non_witness_utxo(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        status: crate::mempool_desk::UnspentStatus,
+        need: NonWitnessUtxoNeed,
+    ) -> Result<Option<crate::transaction::Transaction>, super::RpcError> {
+        if let Some(raw_prev) = self
+            .chain
+            .raw_mempool_transaction(txid)
+            .await
+            .map_err(super::chain_unavailable)?
+        {
+            return Ok(decode_exact_tx(&raw_prev));
+        }
+        if self.indexes.txindex {
+            let read_slot = self.block_read_slot().await;
+            match self
+                .chain
+                .read_indexed_transaction(txid, read_slot, move |indexed| {
+                    assert_eq!(indexed.transaction.txid(), txid);
+                    indexed.transaction.transaction().clone()
+                })
+                .await
+                .map_err(super::chain_unavailable)?
+            {
+                Ok(tx) => return Ok(Some(tx)),
+                Err(crate::chain::ReadIndexError::TransactionNotFound) => {}
+                Err(error) => return Err(super::index_error(error)),
+            }
+        }
+        match status {
+            crate::mempool_desk::UnspentStatus::Confirmed { height, .. } => {
+                self.read_confirmed_transaction_at_height(height, txid, need)
+                    .await
+            }
+            crate::mempool_desk::UnspentStatus::Mempool => Ok(None),
+        }
+    }
+
+    async fn read_confirmed_transaction_at_height(
+        &self,
+        height: std::num::NonZeroU32,
+        txid: bitcoin_hashes::sha256d::Hash,
+        need: NonWitnessUtxoNeed,
+    ) -> Result<Option<crate::transaction::Transaction>, super::RpcError> {
+        let height_usize = usize::try_from(height.get()).expect("u32 fits in usize");
+        let read_slot = self.block_read_slot().await;
+        let plan = match self
+            .chain
+            .block_read_plan_by_height(height_usize)
+            .await
+            .map_err(super::chain_unavailable)?
+        {
+            Ok(plan) => plan,
+            Err(error) => return map_psbt_block_read_error(error, need),
+        };
+        assert_eq!(plan.info().height, height_usize);
+        super::run_blocking(move || {
+            let _read_slot = read_slot;
+            let raw_block = match plan.read_raw() {
+                Ok(raw_block) => raw_block,
+                Err(error) => return map_psbt_block_read_error(error, need),
+            };
+            match crate::block::Block::find_stored_transaction(&raw_block, txid) {
+                Ok(Some(tx)) => {
+                    assert_eq!(tx.txid(), txid);
+                    Ok(Some(tx.decode().transaction().clone()))
+                }
+                Ok(None) => Ok(None),
+                Err(crate::block::RawBlockTransactionError::Decode) => Err(super::RpcError::new(
+                    super::RPC_INTERNAL_ERROR,
+                    "Block data could not be decoded",
+                )),
+                Err(crate::block::RawBlockTransactionError::Empty) => Err(super::RpcError::new(
+                    super::RPC_INTERNAL_ERROR,
+                    "Block data has no transactions",
+                )),
+            }
+        })
+        .await?
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonWitnessUtxoNeed {
+    Required,
+    Optional,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsbtInputScriptKind {
+    Segwit,
+    P2shWitness,
+    P2shLegacy,
+    P2shUnknownRedeem,
+    Legacy,
+}
+
+impl PsbtInputScriptKind {
+    fn non_witness_utxo_need(self) -> Option<NonWitnessUtxoNeed> {
+        match self {
+            Self::Segwit => None,
+            Self::P2shWitness | Self::P2shUnknownRedeem => Some(NonWitnessUtxoNeed::Optional),
+            Self::P2shLegacy | Self::Legacy => Some(NonWitnessUtxoNeed::Required),
+        }
+    }
+}
+
+fn classify_psbt_input_script(
+    script_pubkey: &[u8],
+    redeem_script: Option<&[u8]>,
+) -> PsbtInputScriptKind {
+    if is_segwit_script(script_pubkey) {
+        return PsbtInputScriptKind::Segwit;
+    }
+    let p2sh_hash: Option<[u8; 20]> = match script_pubkey {
+        [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => Some(hash.try_into().expect("20 bytes")),
+        _ => None,
+    };
+    let Some(expected) = p2sh_hash else {
+        return PsbtInputScriptKind::Legacy;
+    };
+    match redeem_script.filter(|redeem| hash160(redeem) == expected) {
+        Some(redeem) if is_segwit_script(redeem) => PsbtInputScriptKind::P2shWitness,
+        Some(_) => PsbtInputScriptKind::P2shLegacy,
+        None => PsbtInputScriptKind::P2shUnknownRedeem,
+    }
+}
+
+fn map_psbt_block_read_error(
+    error: crate::chain::ReadStoredBlockError,
+    need: NonWitnessUtxoNeed,
+) -> Result<Option<crate::transaction::Transaction>, super::RpcError> {
+    use crate::chain::ReadStoredBlockError;
+    match (error, need) {
+        (ReadStoredBlockError::NotFound, _) => Ok(None),
+        (ReadStoredBlockError::Pruned, NonWitnessUtxoNeed::Required) => Err(super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            "Cannot populate non_witness_utxo for confirmed legacy input: block is pruned",
+        )),
+        (
+            ReadStoredBlockError::Pruned
+            | ReadStoredBlockError::NoDatadir
+            | ReadStoredBlockError::NotStored,
+            NonWitnessUtxoNeed::Optional,
+        ) => Ok(None),
+        (other, _) => Err(super::read_stored_block_error(other)),
     }
 }
 
@@ -4225,6 +4370,428 @@ mod tests {
         assert!(decoded.contains(r#""witness_utxo""#));
         assert!(decoded.contains(r#""non_witness_utxo""#));
         assert!(decoded.contains(r#""fee":0.01000000"#));
+    }
+
+    fn build_confirmed_block1_chain(
+        pk: &[u8],
+        p2sh_redeem: &[u8],
+        extra_blocks: usize,
+        prune_mode: crate::storage::PruneMode,
+    ) -> (
+        crate::chain::Chain,
+        crate::transaction::Transaction,
+        crate::transaction::TxOut,
+        crate::transaction::TxOut,
+        crate::transaction::TxOut,
+    ) {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let now = u64::from(genesis.time) + 10_000;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(regtest, Box::new(shared), now)
+            .expect("open persistent chain");
+        if prune_mode != crate::storage::PruneMode::Disabled {
+            chain.set_segment_sectors_max_for_test(1);
+        }
+
+        let p2wpkh_out = crate::transaction::TxOut {
+            value: 2_000_000_000,
+            script_pubkey: p2wpkh_script(pk),
+        };
+        let p2pkh_out = crate::transaction::TxOut {
+            value: 1_500_000_000,
+            script_pubkey: p2pkh_script(pk),
+        };
+        let p2sh_out = crate::transaction::TxOut {
+            value: 1_500_000_000,
+            script_pubkey: p2sh_script(p2sh_redeem),
+        };
+        let mut script_sig1 = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig1.push(0x00);
+        let coinbase1 = build_transaction(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: script_sig1,
+                sequence: SEQUENCE_FINAL,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![p2wpkh_out.clone(), p2pkh_out.clone(), p2sh_out.clone()],
+            0,
+        )
+        .expect("coinbase1");
+
+        let mut headers = Vec::with_capacity(1 + extra_blocks);
+        let mut blocks = Vec::with_capacity(1 + extra_blocks);
+
+        let header1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: *coinbase1.txid().as_byte_array(),
+            time: genesis.time + 1,
+            bits: genesis.bits,
+            nonce: 0,
+        });
+        blocks.push(crate::block::Block {
+            header: header1,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase1.clone(),
+                rest: Vec::new(),
+            }),
+        });
+        headers.push(header1);
+
+        let mut prev_header = header1;
+        for height in 2..=(1 + extra_blocks) {
+            let mut script_sig = crate::block::encode_bip34_height(
+                std::num::NonZeroUsize::new(height).expect("non-zero height"),
+            )
+            .as_slice()
+            .to_vec();
+            script_sig.push(0x00);
+            let cb = build_transaction(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: SEQUENCE_FINAL,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000 >> (height / 150),
+                    script_pubkey: p2wpkh_script(pk),
+                }],
+                0,
+            )
+            .expect("coinbase");
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev_header.hash(),
+                merkle_root: *cb.txid().as_byte_array(),
+                time: prev_header.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: cb,
+                    rest: Vec::new(),
+                }),
+            });
+            headers.push(header);
+            prev_header = header;
+        }
+
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), now)
+            .expect("extend headers");
+        for (idx, block) in blocks.iter().enumerate() {
+            let height = std::num::NonZeroUsize::new(idx + 1).expect("non-zero height");
+            let pos = chain.block_position(height).expect("block position");
+            let mut raw = Vec::new();
+            block.encode(&mut raw);
+            let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).expect("checked block");
+            chain.connect_blocks(&checked, &[]).expect("connect block");
+        }
+        if prune_mode != crate::storage::PruneMode::Disabled {
+            chain.checkpoint_utxo_for_test().expect("checkpoint utxo");
+            chain.set_prune_mode_for_test(prune_mode);
+        }
+
+        (chain, coinbase1, p2wpkh_out, p2pkh_out, p2sh_out)
+    }
+
+    fn call_rpc_json(
+        server: &super::super::Server,
+        method: &str,
+        params: &str,
+    ) -> crate::json::Value {
+        let auth = super::super::tests::basic_auth(server);
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        super::super::tests::ok_json(super::super::tests::post(server, Some(&auth), &body))
+    }
+
+    #[test]
+    fn utxoupdatepsbt_resolves_confirmed_legacy_inputs_with_and_without_txindex() {
+        let pk = sample_pubkey(9);
+        let legacy_redeem = p2pkh_script(&pk);
+        let (chain, coinbase1, p2wpkh_out, p2pkh_out, p2sh_out) = build_confirmed_block1_chain(
+            &pk,
+            &legacy_redeem,
+            0,
+            crate::storage::PruneMode::Disabled,
+        );
+        let test_chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let server_off = super::super::tests::start_server(
+            &test_chain,
+            super::super::tests::temp_cookie("psbt-no-txindex"),
+        )
+        .expect("start server without txindex");
+
+        let cb_txid = txid(&coinbase1);
+        let create_reply = call_rpc_json(
+            &server_off,
+            "createpsbt",
+            &format!(
+                r#"[
+                    [
+                        {{"txid":"{cb_txid}","vout":0}},
+                        {{"txid":"{cb_txid}","vout":1}},
+                        {{"txid":"{cb_txid}","vout":2}}
+                    ],
+                    [{{"{REGTEST_P2WPKH_ADDR}":30.0}}]
+                ]"#
+            ),
+        );
+        let raw_psbt_b64 =
+            parse_json_str(&super::super::tests::field(&create_reply, "result").to_json());
+        let mut prepared_psbt =
+            Psbt::decode_base64_str(&raw_psbt_b64).expect("decode created psbt");
+        prepared_psbt.inputs[2].redeem_script = Some(legacy_redeem);
+        let psbt_b64 = prepared_psbt.encode_base64();
+
+        let updated_off_reply =
+            call_rpc_json(&server_off, "utxoupdatepsbt", &format!(r#"["{psbt_b64}"]"#));
+        assert!(
+            !super::super::tests::has_field(&updated_off_reply, "error"),
+            "unexpected error without txindex: {updated_off_reply:?}"
+        );
+        let updated_off_b64 =
+            parse_json_str(&super::super::tests::field(&updated_off_reply, "result").to_json());
+        let updated_off = Psbt::decode_base64_str(&updated_off_b64).expect("decode updated psbt");
+        assert_eq!(
+            updated_off.inputs[0].witness_utxo,
+            UtxoOutput::from_txout(&p2wpkh_out)
+        );
+        assert!(updated_off.inputs[0].non_witness_utxo.is_none());
+        assert_eq!(
+            updated_off.inputs[1].non_witness_utxo,
+            Some(coinbase1.clone())
+        );
+        assert_eq!(
+            updated_off.inputs[1]
+                .non_witness_utxo
+                .as_ref()
+                .expect("non_witness_utxo")
+                .outputs()[1],
+            p2pkh_out
+        );
+        assert_eq!(
+            updated_off.inputs[2].non_witness_utxo,
+            Some(coinbase1.clone())
+        );
+        assert_eq!(
+            updated_off.inputs[2]
+                .non_witness_utxo
+                .as_ref()
+                .expect("non_witness_utxo")
+                .outputs()[2],
+            p2sh_out
+        );
+
+        let indexes = crate::index::IndexConfig {
+            blockfilterindex: false,
+            txindex: true,
+            electrumindex: false,
+        };
+        let server_on = super::super::Server::start_with_handle_and_proxy(
+            test_chain.handle.clone(),
+            super::super::tests::temp_cookie("psbt-with-txindex"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+            crate::net::ProxyConfig::default(),
+        )
+        .expect("start server with txindex")
+        .with_indexes(indexes);
+
+        let updated_syncing_reply =
+            call_rpc_json(&server_on, "utxoupdatepsbt", &format!(r#"["{psbt_b64}"]"#));
+        assert!(
+            !super::super::tests::has_field(&updated_syncing_reply, "error"),
+            "unexpected error while txindex is catching up: {updated_syncing_reply:?}"
+        );
+        let updated_syncing_b64 =
+            parse_json_str(&super::super::tests::field(&updated_syncing_reply, "result").to_json());
+        let updated_syncing =
+            Psbt::decode_base64_str(&updated_syncing_b64).expect("decode syncing psbt");
+        assert_eq!(
+            updated_syncing.inputs[1].non_witness_utxo,
+            Some(coinbase1.clone())
+        );
+        assert_eq!(
+            updated_syncing.inputs[2].non_witness_utxo,
+            Some(coinbase1.clone())
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let mut runner =
+                crate::index::IndexRunner::open_handle(test_chain.handle.clone(), indexes)
+                    .await
+                    .expect("open index runner");
+            runner.run_all_to_height(indexes, 1).await;
+        });
+
+        let updated_on_reply =
+            call_rpc_json(&server_on, "utxoupdatepsbt", &format!(r#"["{psbt_b64}"]"#));
+        assert!(
+            !super::super::tests::has_field(&updated_on_reply, "error"),
+            "unexpected error with txindex: {updated_on_reply:?}"
+        );
+        let updated_on_b64 =
+            parse_json_str(&super::super::tests::field(&updated_on_reply, "result").to_json());
+        let updated_on = Psbt::decode_base64_str(&updated_on_b64).expect("decode updated psbt");
+        assert_eq!(
+            updated_on.inputs[0].witness_utxo,
+            UtxoOutput::from_txout(&p2wpkh_out)
+        );
+        assert_eq!(
+            updated_on.inputs[1].non_witness_utxo,
+            Some(coinbase1.clone())
+        );
+        assert_eq!(updated_on.inputs[2].non_witness_utxo, Some(coinbase1));
+    }
+
+    #[test]
+    fn utxoupdatepsbt_errors_on_pruned_legacy_input_and_preserves_p2sh_fallback() {
+        let pk = sample_pubkey(11);
+        let legacy_redeem = p2pkh_script(&pk);
+        let (chain, coinbase1, _p2wpkh_out, _p2pkh_out, p2sh_out) = build_confirmed_block1_chain(
+            &pk,
+            &legacy_redeem,
+            crate::storage::PRUNE_KEEP_BLOCKS + 10,
+            crate::storage::PruneMode::Manual,
+        );
+
+        let test_chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let server = super::super::tests::start_server(
+            &test_chain,
+            super::super::tests::temp_cookie("psbt-pruned"),
+        )
+        .expect("start pruned server");
+        let prune_reply = call_rpc_json(&server, "pruneblockchain", "[10]");
+        assert!(
+            !super::super::tests::has_field(&prune_reply, "error"),
+            "unexpected pruneblockchain error: {prune_reply:?}"
+        );
+        let pruned_to = super::super::tests::field(&prune_reply, "result")
+            .as_i64()
+            .expect("pruned height");
+        assert!(
+            pruned_to >= 1,
+            "expected block 1 to be pruned, got {pruned_to}"
+        );
+
+        let cb_txid = txid(&coinbase1);
+        let legacy_psbt_reply = call_rpc_json(
+            &server,
+            "createpsbt",
+            &format!(r#"[[{{"txid":"{cb_txid}","vout":1}}],[{{"{REGTEST_P2WPKH_ADDR}":10.0}}]]"#),
+        );
+        let legacy_psbt_b64 =
+            parse_json_str(&super::super::tests::field(&legacy_psbt_reply, "result").to_json());
+
+        let pruned_reply = call_rpc_json(
+            &server,
+            "utxoupdatepsbt",
+            &format!(r#"["{legacy_psbt_b64}"]"#),
+        );
+        let err = super::super::tests::field(&pruned_reply, "error");
+        assert_eq!(
+            super::super::tests::field(err, "code").as_i64(),
+            Some(super::super::RPC_MISC_ERROR)
+        );
+        let err_msg = super::super::tests::field(err, "message")
+            .as_str()
+            .expect("error message");
+        assert!(err_msg.contains("pruned"), "unexpected message: {err_msg}");
+        assert!(
+            !err_msg.contains("--txindex"),
+            "pruned error should not suggest incompatible --txindex: {err_msg}"
+        );
+
+        let p2sh_psbt_reply = call_rpc_json(
+            &server,
+            "createpsbt",
+            &format!(r#"[[{{"txid":"{cb_txid}","vout":2}}],[{{"{REGTEST_P2WPKH_ADDR}":10.0}}]]"#),
+        );
+        let p2sh_psbt_b64 =
+            parse_json_str(&super::super::tests::field(&p2sh_psbt_reply, "result").to_json());
+        let p2sh_updated_reply = call_rpc_json(
+            &server,
+            "utxoupdatepsbt",
+            &format!(r#"["{p2sh_psbt_b64}"]"#),
+        );
+        assert!(
+            !super::super::tests::has_field(&p2sh_updated_reply, "error"),
+            "unexpected error for p2sh fallback: {p2sh_updated_reply:?}"
+        );
+        let p2sh_updated_b64 =
+            parse_json_str(&super::super::tests::field(&p2sh_updated_reply, "result").to_json());
+        let p2sh_updated =
+            Psbt::decode_base64_str(&p2sh_updated_b64).expect("decode p2sh fallback psbt");
+        assert_eq!(
+            p2sh_updated.inputs[0].witness_utxo,
+            UtxoOutput::from_txout(&p2sh_out)
+        );
+        assert!(p2sh_updated.inputs[0].non_witness_utxo.is_none());
+
+        let mut p2sh_legacy_psbt =
+            Psbt::decode_base64_str(&p2sh_psbt_b64).expect("decode p2sh psbt");
+        p2sh_legacy_psbt.inputs[0].redeem_script = Some(legacy_redeem.clone());
+        let p2sh_legacy_reply = call_rpc_json(
+            &server,
+            "utxoupdatepsbt",
+            &format!(r#"["{}"]"#, p2sh_legacy_psbt.encode_base64()),
+        );
+        let p2sh_legacy_err = super::super::tests::field(&p2sh_legacy_reply, "error");
+        assert_eq!(
+            super::super::tests::field(p2sh_legacy_err, "code").as_i64(),
+            Some(super::super::RPC_MISC_ERROR)
+        );
+
+        let multi_psbt_reply = call_rpc_json(
+            &server,
+            "createpsbt",
+            &format!(
+                r#"[[{{"txid":"{cb_txid}","vout":1}},{{"txid":"{cb_txid}","vout":2}}],[{{"{REGTEST_P2WPKH_ADDR}":20.0}}]]"#
+            ),
+        );
+        let multi_psbt_b64 =
+            parse_json_str(&super::super::tests::field(&multi_psbt_reply, "result").to_json());
+        let mut multi_psbt =
+            Psbt::decode_base64_str(&multi_psbt_b64).expect("decode multi-input psbt");
+        multi_psbt.inputs[0].non_witness_utxo = Some(coinbase1.clone());
+        multi_psbt.inputs[1].redeem_script = Some(legacy_redeem);
+        let multi_reply = call_rpc_json(
+            &server,
+            "utxoupdatepsbt",
+            &format!(r#"["{}"]"#, multi_psbt.encode_base64()),
+        );
+        assert!(
+            !super::super::tests::has_field(&multi_reply, "error"),
+            "unexpected error reusing existing non_witness_utxo: {multi_reply:?}"
+        );
+        let multi_updated_b64 =
+            parse_json_str(&super::super::tests::field(&multi_reply, "result").to_json());
+        let multi_updated =
+            Psbt::decode_base64_str(&multi_updated_b64).expect("decode multi updated psbt");
+        assert_eq!(multi_updated.inputs[1].non_witness_utxo, Some(coinbase1));
     }
 
     #[test]

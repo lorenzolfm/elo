@@ -18,13 +18,22 @@ pub(crate) enum CoinView {
     ChainAndMempool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnspentStatus {
+    Mempool,
+    Confirmed {
+        height: std::num::NonZeroU32,
+        confirmations: std::num::NonZeroUsize,
+        is_coinbase: bool,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspentOutput {
     pub(crate) best_block: Hash,
-    pub(crate) confirmations: usize,
+    pub(crate) status: UnspentStatus,
     pub(crate) value: crate::transaction::Amount,
     pub(crate) script_pubkey: Vec<u8>,
-    pub(crate) is_coinbase: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,10 +589,9 @@ impl MempoolDesk {
                     .and_then(|vout| outputs.iter().nth(vout));
                 return Ok(output.map(|output| UnspentOutput {
                     best_block,
-                    confirmations: 0,
+                    status: UnspentStatus::Mempool,
                     value: output.value(),
                     script_pubkey: output.script_pubkey().to_vec(),
-                    is_coinbase: false,
                 }));
             }
         }
@@ -591,14 +599,20 @@ impl MempoolDesk {
             return Ok(None);
         };
         const { assert!(u32::BITS <= usize::BITS) };
-        let coin_height = coin.height().get() as usize;
+        let height = coin.height();
+        let coin_height = usize::try_from(height.get()).expect("u32 fits in usize");
         assert!(coin_height <= best_height);
+        let confirmations = std::num::NonZeroUsize::new(best_height - coin_height + 1)
+            .expect("confirmed coin has at least one confirmation");
         Ok(Some(UnspentOutput {
             best_block,
-            confirmations: best_height - coin_height + 1,
+            status: UnspentStatus::Confirmed {
+                height,
+                confirmations,
+                is_coinbase: coin.is_coinbase(),
+            },
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
-            is_coinbase: coin.is_coinbase(),
         }))
     }
 
