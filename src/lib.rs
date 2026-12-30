@@ -8,7 +8,7 @@ mod address;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;
-mod ban;
+pub mod ban;
 pub mod bip324;
 mod block;
 mod block_decode_pool;

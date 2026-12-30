@@ -25,7 +25,7 @@ Options:
       Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
       The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
-      Store chain state, blocks, undo data, mempool, address table, and anchors under <path>/<network>/.
+      Store chain state, blocks, undo data, mempool, address table, anchors, and bans under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
@@ -941,7 +941,23 @@ async fn run_opened(
     if let Some(bound) = &p2p_listener {
         peer_config = peer_config.with_max_connections(bound.max_connections.get());
     }
-    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
+    let bans = match &network_dir {
+        Some(dir) => match elo::ban::load(dir, clock())
+            .map_err(|error| RunFailure::Startup(format!("banlist: {error}")))?
+        {
+            elo::ban::LoadOutcome::Loaded(bans) => bans,
+            elo::ban::LoadOutcome::Missing => elo::ban::BanList::default(),
+            elo::ban::LoadOutcome::Corrupt => {
+                log(&elo::logging::Event::PeerCache(
+                    elo::logging::PeerCacheWarning::BanListReset,
+                ))
+                .map_err(RunFailure::StartupStdout)?;
+                elo::ban::BanList::default()
+            }
+        },
+        None => elo::ban::BanList::default(),
+    };
+    let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman).with_bans(bans);
     let local_services = if p2p_listener.is_some() {
         let mut services = if options
             .storage
