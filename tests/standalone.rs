@@ -1309,6 +1309,30 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
     assert_eq!(text(&headers_proof, "hex").len(), 5 * 160);
     assert_eq!(text(&headers_proof, "root").len(), 64);
 
+    let invalid_cp_range = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":90,"method":"blockchain.block.headers","params":[0,5,3]}"#,
+    );
+    assert!(
+        invalid_cp_range.contains("\"code\":-32602"),
+        "{invalid_cp_range}"
+    );
+
+    let excessive_cp_batch_items: Vec<String> = (0..=elo::electrum::BATCH_CHECKPOINT_REQUESTS_MAX)
+        .map(|i| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{i},"method":"blockchain.block.header","params":[0,10]}}"#
+            )
+        })
+        .collect();
+    let excessive_cp_batch = format!("[{}]", excessive_cp_batch_items.join(","));
+    let excessive_cp_reply = electrum_call(&mut reader, &mut writer, &excessive_cp_batch);
+    assert!(
+        excessive_cp_reply.contains("\"code\":-32600"),
+        "{excessive_cp_reply}"
+    );
+
     let merkle = electrum_call(
         &mut reader,
         &mut writer,

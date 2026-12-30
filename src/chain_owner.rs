@@ -263,8 +263,10 @@ enum ChainCommand {
     HeadersWithCheckpoint {
         start_height: usize,
         count: usize,
-        checkpoint_height: Option<std::num::NonZeroUsize>,
-        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeadersWithCheckpoint>>,
+        checkpoint: crate::chain::CheckpointRequest,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::HeadersWithCheckpoint, crate::chain::HeadersWithCheckpointError>,
+        >,
     },
     BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
@@ -1258,12 +1260,15 @@ impl ChainHandle {
         &self,
         start_height: usize,
         count: usize,
-        checkpoint_height: Option<std::num::NonZeroUsize>,
-    ) -> Result<Option<crate::chain::HeadersWithCheckpoint>, ChainCallError> {
+        checkpoint: crate::chain::CheckpointRequest,
+    ) -> Result<
+        Result<crate::chain::HeadersWithCheckpoint, crate::chain::HeadersWithCheckpointError>,
+        ChainCallError,
+    > {
         self.call(|reply| ChainCommand::HeadersWithCheckpoint {
             start_height,
             count,
-            checkpoint_height,
+            checkpoint,
             reply,
         })
         .await
@@ -3485,14 +3490,10 @@ impl Owner {
             ChainCommand::HeadersWithCheckpoint {
                 start_height,
                 count,
-                checkpoint_height,
+                checkpoint,
                 reply,
             } => {
-                let _ = reply.send(inner.headers_with_checkpoint(
-                    start_height,
-                    count,
-                    checkpoint_height,
-                ));
+                let _ = reply.send(inner.headers_with_checkpoint(start_height, count, checkpoint));
             }
             ChainCommand::BlockReadPlan { hash, reply } => {
                 let _ = reply.send(inner.block_read_plan(hash));
