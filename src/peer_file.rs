@@ -3,8 +3,19 @@ const NETWORK_MAGIC_LEN: usize = 4;
 pub(crate) const ENVELOPE_HEADER_LEN: usize = MAGIC_LEN + NETWORK_MAGIC_LEN;
 pub(crate) const CHECKSUM_LEN: usize = 32;
 
+const O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_NOFOLLOW: i32 = 0o100000;
+
 const _: () = assert!(ENVELOPE_HEADER_LEN == 12);
 const _: () = assert!(CHECKSUM_LEN == 32);
+const _: () = assert!(O_NONBLOCK != 0);
+const _: () = assert!(O_NOFOLLOW != 0);
+const _: () = assert!((O_NONBLOCK & O_NOFOLLOW) == 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
@@ -102,6 +113,54 @@ pub(crate) fn read_bounded(
     path: &std::path::Path,
     file_bytes_max: usize,
 ) -> std::io::Result<BoundedRead> {
+    assert!(!path.as_os_str().is_empty());
+    assert!(
+        file_bytes_max >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN,
+        "{file_bytes_max}"
+    );
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BoundedRead::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    read_bounded_file(file, file_bytes_max)
+}
+
+pub(crate) fn read_bounded_regular(
+    path: &std::path::Path,
+    file_bytes_max: usize,
+) -> std::io::Result<BoundedRead> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    assert!(!path.as_os_str().is_empty());
+    assert!(
+        file_bytes_max >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN,
+        "{file_bytes_max}"
+    );
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BoundedRead::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be a regular file",
+        ));
+    }
+    read_bounded_file(file, file_bytes_max)
+}
+
+fn read_bounded_file(file: std::fs::File, file_bytes_max: usize) -> std::io::Result<BoundedRead> {
     assert!(
         file_bytes_max >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN,
         "{file_bytes_max}"
@@ -110,13 +169,6 @@ pub(crate) fn read_bounded(
         .checked_add(1)
         .expect("file_bytes_max + 1 fits in usize");
     let read_bytes_max_u64 = u64::try_from(read_bytes_max).expect("file_bytes_max + 1 fits in u64");
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BoundedRead::Missing);
-        }
-        Err(error) => return Err(error),
-    };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(file, read_bytes_max_u64),

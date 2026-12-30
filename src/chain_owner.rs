@@ -699,7 +699,8 @@ impl ChainCommand {
                 crate::mempool_desk::MempoolCommand::Accept { .. }
                 | crate::mempool_desk::MempoolCommand::Send { .. }
                 | crate::mempool_desk::MempoolCommand::SubmitPackage { .. }
-                | crate::mempool_desk::MempoolCommand::Test { .. } => CommandAccess::IdleStorage,
+                | crate::mempool_desk::MempoolCommand::Test { .. }
+                | crate::mempool_desk::MempoolCommand::Import { .. } => CommandAccess::IdleStorage,
             },
             #[cfg(test)]
             ChainCommand::SetConnectPauseGate { .. } | ChainCommand::BlockPosition { .. } => {
@@ -2517,6 +2518,24 @@ impl ChainHandle {
     > {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Snapshot { reply })
             .await
+    }
+
+    pub(crate) async fn import_mempool(
+        &self,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        clock: u64,
+        options: crate::mempool_accept::ImportOptions,
+    ) -> Result<
+        Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Import {
+            entries,
+            clock,
+            options,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn mempool_script_hash(

@@ -1477,6 +1477,35 @@ fn resolve<'a>(
     resolved
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImportOptions {
+    pub(crate) use_current_time: bool,
+    pub(crate) apply_unbroadcast_set: bool,
+    pub(crate) broadcast_transactions: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> ImportOptions {
+        ImportOptions {
+            use_current_time: true,
+            apply_unbroadcast_set: false,
+            broadcast_transactions: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportResult {
+    pub(crate) report: crate::mempool_persist::ReloadReport,
+    pub(crate) accepted_txids: Vec<crate::mempool::Hash>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ImportStorageError {
+    pub(crate) accepted_txids: Vec<crate::mempool::Hash>,
+    pub(crate) error: crate::storage::StorageError,
+}
+
 impl crate::mempool::Mempool {
     pub(crate) fn accept(
         &mut self,
@@ -1515,6 +1544,71 @@ impl crate::mempool::Mempool {
             return Err(Rule::MempoolFull.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn import(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        now: u64,
+        options: ImportOptions,
+    ) -> Result<ImportResult, ImportStorageError> {
+        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
+        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
+        let mut report = crate::mempool_persist::ReloadReport::default();
+        let mut accepted_txids = Vec::new();
+        for saved in entries {
+            let entry_time = if options.use_current_time {
+                now
+            } else {
+                if saved.time < cutoff {
+                    report.expired += 1;
+                    continue;
+                }
+                saved.time
+            };
+            assert!(entry_time >= cutoff);
+            let txid = saved.transaction.txid();
+            match self.check_and_add(chain, saved.transaction, entry_time, now, Origin::Single) {
+                Ok(()) => {
+                    if options.apply_unbroadcast_set && saved.unbroadcast {
+                        self.mark_unbroadcast(txid);
+                    }
+                    accepted_txids.push(txid);
+                    report.loaded += 1;
+                }
+                Err(Error::Reject(_)) => {
+                    report.rejected += 1;
+                }
+                Err(Error::Fault(Fault::Mempool(_))) => {
+                    self.count_accept_error();
+                    report.errors += 1;
+                }
+                Err(Error::Fault(Fault::Storage(error))) => {
+                    assert_eq!(
+                        u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+                        report.loaded
+                    );
+                    return Err(ImportStorageError {
+                        accepted_txids,
+                        error,
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            report.loaded + report.expired + report.rejected + report.errors,
+            total
+        );
+        assert_eq!(
+            u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+            report.loaded
+        );
+        Ok(ImportResult {
+            report,
+            accepted_txids,
+        })
     }
 
     pub(crate) fn reload<E>(
@@ -3923,11 +4017,40 @@ mod tests {
         assert_eq!(stats_capped.errors.accept, stats_after.errors.accept + 1);
 
         let nursery_only_tx = spend(&[nursery_live_3], &[VALUE - 2_000]);
+        let nursery_only_outpoint = output_of(&nursery_only_tx);
         let locks_before = chain.persistent_lock_count();
         let prefetches_before = chain.forest_prefetch_calls();
         assert_eq!(pool.accept(&mut chain, nursery_only_tx, 0), Ok(()));
         assert_eq!(chain.persistent_lock_count(), locks_before);
         assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+
+        let partial_ok_tx = spend(&[nursery_only_outpoint], &[VALUE - 4_000]);
+        let partial_ok_txid = partial_ok_tx.txid();
+        let partial_fail_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        let partial_import = pool.import(
+            &mut chain,
+            vec![
+                crate::mempool_persist::SavedEntry {
+                    transaction: partial_ok_tx,
+                    time: 0,
+                    unbroadcast: false,
+                },
+                crate::mempool_persist::SavedEntry {
+                    transaction: partial_fail_tx,
+                    time: 0,
+                    unbroadcast: false,
+                },
+            ],
+            0,
+            super::ImportOptions::default(),
+        );
+        storage.disk().clear_fail();
+        let failed = partial_import.expect_err("second entry hits injected storage error");
+        assert_eq!(failed.accepted_txids, vec![partial_ok_txid]);
+        assert!(pool.get(partial_ok_txid).is_some());
     }
 
     fn plain_outputs(values: &[i64]) -> Vec<crate::transaction::TxOut> {
