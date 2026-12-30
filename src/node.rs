@@ -2387,6 +2387,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         };
         let min_fee_filter = self.relay.peer_fee_filter(peer_id);
         if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
+            assert_eq!(min_fee_filter.is_some(), info.relays_transactions());
             info.update_stats(stats);
             info.set_compact_block_v2(compact_block_v2);
             if let Some(sat_per_kvb) = min_fee_filter {
@@ -3664,29 +3665,18 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let peer = self.peer_manager.peer(peer_id).expect("accepted peer");
                 assert_eq!(peer.role(), role);
                 let asn = peer.group().asn();
-                let mut rpc_info = if role == crate::peer_manager::PeerRole::Inbound {
-                    crate::rpc::PeerInfo::inbound(
-                        peer_id.get(),
-                        address.clone(),
-                        &version,
-                        now_secs,
-                        session_id,
-                        asn,
-                    )
-                } else {
-                    crate::rpc::PeerInfo::outbound(
-                        peer_id.get(),
-                        address.clone(),
-                        &version,
-                        now_secs,
-                        session_id,
-                        crate::rpc::ConnectionType::from(peer),
-                        asn,
-                    )
-                };
-                if rpc_info.relays_transactions() {
-                    rpc_info.set_tx_relay_protocol(tx_relay);
-                }
+                let connection_type = crate::rpc::ConnectionType::from(peer);
+                assert_eq!(connection_type.peer_role(), role);
+                let rpc_info = crate::rpc::PeerInfo::connected(crate::rpc::PeerInfoInit {
+                    id: peer_id.get(),
+                    address: address.clone(),
+                    version: &version,
+                    conntime: now_secs,
+                    session_id,
+                    connection_type,
+                    mapped_as: asn,
+                    tx_relay_protocol: tx_relay,
+                });
                 let previous_rpc = self.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
                 assert!(previous_rpc.is_none());
                 assert!(self.rpc_peers.borrow().len() <= crate::peer_manager::PEERS_COUNT_MAX);
@@ -15007,7 +14997,11 @@ mod tests {
             let mode = super::PeerMode::Automatic {
                 manual_peers: Vec::new(),
             };
-            let policy = mode.build_policy(Vec::new()).unwrap();
+            let policy = mode
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_inbound_slots(4)
+                .unwrap();
             let addrman = crate::addrman::AddrMan::new(
                 [214u8; 32],
                 crate::chainparams::Network::Regtest,
@@ -15270,6 +15264,103 @@ mod tests {
             assert_eq!(
                 find_field(p2, "compact_block_v2").and_then(crate::json::Value::as_str),
                 Some("high-bandwidth")
+            );
+
+            node.handle_peer_message(
+                crate::peer_manager::PeerId::new(2),
+                test_message(crate::protocol::SENDCMPCT, &low_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let after_downgrade = server.get_peer_info();
+            let p2_downgraded = peer_by_id(&after_downgrade, 2);
+            assert_eq!(
+                find_field(p2_downgraded, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                find_field(p2_downgraded, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("low-bandwidth")
+            );
+
+            let inbound_id = crate::peer_manager::PeerId::new(7);
+            let inbound_addr: std::net::SocketAddr = "7.7.7.7:41007".parse().unwrap();
+            let (inbound_tx, _inbound_rx) =
+                tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+            let inbound_dest = crate::net::Destination::Address(
+                crate::net::PeerAddress::new(inbound_addr).unwrap(),
+            );
+            node.pending_inbounds.insert(
+                inbound_id,
+                super::PendingInboundTask {
+                    tx: inbound_tx,
+                    handle: tokio::spawn(std::future::pending::<()>()),
+                },
+            );
+            let mut inbound_relay_version = fake_version();
+            inbound_relay_version.relay = true;
+            node.handle_conn_event(
+                crate::net::ConnToOwner::Connected {
+                    peer_id: inbound_id,
+                    destination: inbound_dest,
+                    address: inbound_addr.into(),
+                    role: crate::peer_manager::PeerRole::Inbound,
+                    tx_relay: crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+                    version: inbound_relay_version,
+                    addr_format: crate::addr_relay::AddrFormat::V2,
+                    session_id: None,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    traffic: crate::net::ConnTraffic::default(),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            node.handle_peer_message(
+                inbound_id,
+                test_message(crate::protocol::SENDCMPCT, &high_bw_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            node.handle_peer_message(
+                inbound_id,
+                test_message(crate::protocol::FEEFILTER, &feefilter_bytes),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let after_inbound = server.get_peer_info();
+            let p7 = peer_by_id(&after_inbound, 7);
+            assert_eq!(
+                find_field(p7, "inbound").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                find_field(p7, "connection_type").and_then(crate::json::Value::as_str),
+                Some("inbound")
+            );
+            assert_eq!(
+                find_field(p7, "relaytxes").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                find_field(p7, "bip152_hb_from").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                find_field(p7, "compact_block_v2").and_then(crate::json::Value::as_str),
+                Some("high-bandwidth")
+            );
+            assert_eq!(
+                find_field(p7, "minfeefilter").map(crate::json::Value::to_json),
+                Some(String::from("0.00002500"))
+            );
+            assert_eq!(
+                find_field(p7, "tx_relay_protocol").and_then(crate::json::Value::as_str),
+                Some("wtxid-packages-v1")
             );
 
             let p3 = peer_by_id(&after_updates, 3);
@@ -19901,6 +19992,20 @@ mod tests {
                 None,
                 super::PeerSync::Synced(synced2),
             );
+            let mut peer2_version = fake_version();
+            peer2_version.relay = true;
+            let mut peer2_rpc = crate::rpc::PeerInfo::connected(crate::rpc::PeerInfoInit {
+                id: peer2.get(),
+                address: addr2.into(),
+                version: &peer2_version,
+                conntime: now_secs + 1,
+                session_id: None,
+                connection_type: crate::rpc::ConnectionType::OutboundFullRelay,
+                mapped_as: None,
+                tx_relay_protocol: crate::tx_relay::PeerProtocol::Wtxid,
+            });
+            peer2_rpc.set_synced_headers(node.tip().height());
+            node.rpc_peers.borrow_mut().insert(peer2, peer2_rpc);
             node.relay.add_peer(
                 peer2,
                 crate::tx_relay::PeerProtocol::Wtxid,

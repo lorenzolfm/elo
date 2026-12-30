@@ -716,7 +716,7 @@ impl PeerActivity {
 
     #[cfg(test)]
     fn wants_compact_block_announce(&self) -> bool {
-        self.compact_block_v2 == CompactBlockV2Mode::HighBandwidth
+        self.compact_block_v2.is_high_bandwidth()
     }
 
     fn receive_sendcmpct(&mut self, payload: &[u8]) {

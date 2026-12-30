@@ -1378,7 +1378,7 @@ impl ConnectionType {
         matches!(self, ConnectionType::Inbound)
     }
 
-    const fn peer_role(self) -> crate::peer_manager::PeerRole {
+    pub(crate) const fn peer_role(self) -> crate::peer_manager::PeerRole {
         match self {
             ConnectionType::BlockRelayOnly => crate::peer_manager::PeerRole::BlockRelayOnly,
             ConnectionType::OutboundFullRelay => crate::peer_manager::PeerRole::OutboundFull,
@@ -1407,7 +1407,18 @@ impl ConnectionType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PeerTxRelayInfo {
     protocol: crate::tx_relay::PeerProtocol,
-    min_fee_filter: u64,
+    min_fee_filter_sat_per_kvb: u64,
+}
+
+pub(crate) struct PeerInfoInit<'a> {
+    pub(crate) id: u64,
+    pub(crate) address: crate::net::RemoteAddr,
+    pub(crate) version: &'a crate::protocol::Version,
+    pub(crate) conntime: u64,
+    pub(crate) session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    pub(crate) connection_type: ConnectionType,
+    pub(crate) mapped_as: Option<std::num::NonZeroU32>,
+    pub(crate) tx_relay_protocol: crate::tx_relay::PeerProtocol,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1437,36 +1448,29 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
-    fn new(
-        id: u64,
-        address: impl Into<crate::net::RemoteAddr>,
-        version: &crate::protocol::Version,
-        conntime: u64,
-        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
-        connection_type: ConnectionType,
-        mapped_as: Option<std::num::NonZeroU32>,
-    ) -> PeerInfo {
-        let offset = i128::from(version.timestamp()) - i128::from(conntime);
+    pub(crate) fn connected(init: PeerInfoInit<'_>) -> PeerInfo {
+        let offset = i128::from(init.version.timestamp()) - i128::from(init.conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
             .expect("clamped offset fits in i64");
-        let relays_transactions = connection_type.relays_transactions() && version.relay();
+        let relays_transactions =
+            init.connection_type.relays_transactions() && init.version.relay();
         PeerInfo {
-            id,
-            address: address.into(),
-            services: version.services(),
-            version: version.version(),
-            subver: sanitize_subver(version.user_agent().as_bytes()),
-            conntime,
+            id: init.id,
+            address: init.address,
+            services: init.version.services(),
+            version: init.version.version(),
+            subver: sanitize_subver(init.version.user_agent().as_bytes()),
+            conntime: init.conntime,
             time_offset,
-            session_id,
-            connection_type,
+            session_id: init.session_id,
+            connection_type: init.connection_type,
             tx_relay: relays_transactions.then_some(PeerTxRelayInfo {
-                protocol: crate::tx_relay::PeerProtocol::Txid,
-                min_fee_filter: 0,
+                protocol: init.tx_relay_protocol,
+                min_fee_filter_sat_per_kvb: 0,
             }),
             compact_block_v2: crate::net_processing::CompactBlockV2Mode::Unsupported,
-            mapped_as,
-            starting_height: version.start_height(),
+            mapped_as: init.mapped_as,
+            starting_height: init.version.start_height(),
             last_send: 0,
             last_recv: 0,
             bytes_sent: 0,
@@ -1479,7 +1483,8 @@ impl PeerInfo {
         }
     }
 
-    pub fn outbound(
+    #[cfg(test)]
+    pub(crate) fn outbound(
         id: u64,
         address: impl Into<crate::net::RemoteAddr>,
         version: &crate::protocol::Version,
@@ -1489,18 +1494,20 @@ impl PeerInfo {
         mapped_as: Option<std::num::NonZeroU32>,
     ) -> PeerInfo {
         assert!(!connection_type.is_inbound());
-        Self::new(
+        Self::connected(PeerInfoInit {
             id,
-            address,
+            address: address.into(),
             version,
             conntime,
             session_id,
             connection_type,
             mapped_as,
-        )
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::Txid,
+        })
     }
 
-    pub fn inbound(
+    #[cfg(test)]
+    pub(crate) fn inbound(
         id: u64,
         address: impl Into<crate::net::RemoteAddr>,
         version: &crate::protocol::Version,
@@ -1508,15 +1515,16 @@ impl PeerInfo {
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         mapped_as: Option<std::num::NonZeroU32>,
     ) -> PeerInfo {
-        Self::new(
+        Self::connected(PeerInfoInit {
             id,
-            address,
+            address: address.into(),
             version,
             conntime,
             session_id,
-            ConnectionType::Inbound,
+            connection_type: ConnectionType::Inbound,
             mapped_as,
-        )
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::Txid,
+        })
     }
 
     pub const fn is_inbound(&self) -> bool {
@@ -1527,21 +1535,19 @@ impl PeerInfo {
         self.tx_relay.is_some()
     }
 
-    pub(crate) fn set_tx_relay_protocol(&mut self, protocol: crate::tx_relay::PeerProtocol) {
-        assert!(self.tx_relay.is_some());
-        if let Some(tx_relay) = &mut self.tx_relay {
-            tx_relay.protocol = protocol;
-        }
-    }
-
     pub(crate) fn set_compact_block_v2(&mut self, mode: crate::net_processing::CompactBlockV2Mode) {
+        if self.compact_block_v2 != crate::net_processing::CompactBlockV2Mode::Unsupported {
+            assert_ne!(mode, crate::net_processing::CompactBlockV2Mode::Unsupported);
+        }
         self.compact_block_v2 = mode;
     }
 
     pub(crate) fn set_min_fee_filter(&mut self, sat_per_kvb: u64) {
-        if let Some(tx_relay) = &mut self.tx_relay {
-            tx_relay.min_fee_filter = sat_per_kvb;
-        }
+        let tx_relay = self
+            .tx_relay
+            .as_mut()
+            .expect("min fee filter requires transaction relay");
+        tx_relay.min_fee_filter_sat_per_kvb = sat_per_kvb;
     }
 
     pub fn set_synced_headers(&mut self, height: usize) {
@@ -4188,7 +4194,7 @@ impl Server {
                 if let Some(tx_relay) = peer.tx_relay {
                     fields.push((
                         String::from("minfeefilter"),
-                        mempool::rate_value(tx_relay.min_fee_filter),
+                        mempool::rate_value(tx_relay.min_fee_filter_sat_per_kvb),
                     ));
                     fields.push((
                         String::from("tx_relay_protocol"),
@@ -15604,31 +15610,31 @@ mod tests {
             super::ConnectionType::OutboundFullRelay,
             None,
         );
-        let mut low_bw_wtxid = super::PeerInfo::outbound(
-            2,
-            addr,
-            &version_relay,
-            1_700_000_002,
-            None,
-            super::ConnectionType::OutboundFullRelay,
-            None,
-        );
+        let mut low_bw_wtxid = super::PeerInfo::connected(super::PeerInfoInit {
+            id: 2,
+            address: addr.into(),
+            version: &version_relay,
+            conntime: 1_700_000_002,
+            session_id: None,
+            connection_type: super::ConnectionType::OutboundFullRelay,
+            mapped_as: None,
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::Wtxid,
+        });
         low_bw_wtxid.set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::LowBandwidth);
-        low_bw_wtxid.set_tx_relay_protocol(crate::tx_relay::PeerProtocol::Wtxid);
         low_bw_wtxid.set_min_fee_filter(1_500);
 
-        let mut high_bw_packages = super::PeerInfo::outbound(
-            3,
-            addr,
-            &version_relay,
-            1_700_000_003,
-            None,
-            super::ConnectionType::Manual,
-            None,
-        );
+        let mut high_bw_packages = super::PeerInfo::connected(super::PeerInfoInit {
+            id: 3,
+            address: addr.into(),
+            version: &version_relay,
+            conntime: 1_700_000_003,
+            session_id: None,
+            connection_type: super::ConnectionType::Manual,
+            mapped_as: None,
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+        });
         high_bw_packages
             .set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::HighBandwidth);
-        high_bw_packages.set_tx_relay_protocol(crate::tx_relay::PeerProtocol::WtxidPackagesV1);
         high_bw_packages.set_min_fee_filter(u64::MAX);
 
         let mut block_relay_only = super::PeerInfo::outbound(
@@ -15733,6 +15739,55 @@ mod tests {
         );
         assert!(!has_field(&entries[4], "minfeefilter"));
         assert!(!has_field(&entries[4], "tx_relay_protocol"));
+    }
+
+    #[test]
+    #[should_panic(expected = "min fee filter requires transaction relay")]
+    fn set_min_fee_filter_rejects_non_relay_peer() {
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let version_relay = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket(addr.into()),
+            1_700_000_000,
+            101,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            12,
+        );
+        let mut peer = super::PeerInfo::outbound(
+            1,
+            addr,
+            &version_relay,
+            1_700_000_001,
+            None,
+            super::ConnectionType::BlockRelayOnly,
+            None,
+        );
+        peer.set_min_fee_filter(1_000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn set_compact_block_v2_rejects_regression_to_unsupported() {
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let version_relay = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket(addr.into()),
+            1_700_000_000,
+            101,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            12,
+        );
+        let mut peer = super::PeerInfo::outbound(
+            1,
+            addr,
+            &version_relay,
+            1_700_000_001,
+            None,
+            super::ConnectionType::OutboundFullRelay,
+            None,
+        );
+        peer.set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::LowBandwidth);
+        peer.set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::Unsupported);
     }
 
     #[test]
