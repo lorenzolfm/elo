@@ -131,8 +131,27 @@ elo accepts incoming connections, rejects banned, discouraged, or duplicate addr
 an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
 unless `--v1` is set, with unpruned persistent storage (`--datadir` without `--prune`) also
 advertises `NODE_NETWORK` and `NODE_WITNESS`, and with `--blockfilterindex` also advertises
-`NODE_COMPACT_FILTERS`. Inbound peers appear with `role="inbound"` in metrics
-and `role=inbound` in logs.
+`NODE_COMPACT_FILTERS`. With `--utreexobridge` and `--listen`, elo advertises `NODE_UTREEXO`
+(`1 << 12`) once the Utreexo bridge forest has caught up to a chain tip that meets the network's
+minimum work, and also advertises `NODE_UTREEXO_ARCHIVE` (`1 << 13`) when proofs are stored from
+genesis (`--utreexoproofsfrom` 0 or 1); neither Utreexo service bit is advertised while catching
+up, when `--utreexobridge` is off, or when not listening. Inbound peers appear with
+`role="inbound"` in metrics and `role=inbound` in logs.
+
+With `--utreexobridge` and `--listen`, elo answers `getuproof` requests from inbound peers over v1
+and BIP324 v2 on a bounded read pool (at most 4 concurrent disk reads, 16 requests in flight per
+peer, 16 MiB queued per peer, and 64 MiB queued globally). Each `getuproof` honours the request
+mask (`0x01` targets, `0x02` all proof hashes, `0x04` all leaf data) and both bitmaps
+(`proof_bitmap`, `leaf_bitmap`; an empty bitmap with the corresponding mask bit set requests the
+full list). elo replies with `uproof` when the encoded reply fits within the peer's transport
+payload limit (4,000,000 bytes on v1, 16,777,214 bytes on BIP324 v2), and replies immediately with
+`notfound` (`MSG_UTREEXO_BLOCK`) without dropping the peer when the block is unknown, above the
+bridge forest tip, below `--utreexoproofsfrom`, too large for the transport, when the bridge is
+unavailable, or when the peer's in-flight request bound is full. Malformed or oversized `getuproof`
+requests disconnect and discourage the peer under the standard misbehavior rules. While the bridge
+is running, elo announces each newly connected block to inbound peers (`headers` for a 1-8 block
+extension when the peer sent `sendheaders`, otherwise `inv`) only after the bridge commits that
+block's proof.
 
 ## CLI
 
@@ -608,6 +627,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utreexo_bridge_proof_height` | gauge | The highest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
 | `elo_utreexo_bridge_proof_first_height` | gauge | The lowest block height with a stored Utreexo block proof, or 0 when disabled or no proofs are stored |
 | `elo_utreexo_bridge_proof_bytes` | gauge | Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored |
+| `elo_utreexo_bridge_proofs_served_total` | counter | Utreexo `uproof` replies queued to inbound peers, by `transport` (`v1` or `v2`) |
+| `elo_utreexo_bridge_proof_bytes_served_total` | counter | Utreexo `uproof` payload bytes queued to inbound peers, by `transport` (`v1` or `v2`) |
+| `elo_utreexo_bridge_proof_notfound_total` | counter | Utreexo `getuproof` requests answered with `notfound`, by `transport` (`v1` or `v2`) and `reason` (`unavailable`, `unknown_block`, `above_tip`, `below_first_height`, `too_large`, or `busy`) |
 | `elo_storage_size_bytes` | gauge | The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage |
 | `elo_prune_height` | gauge | The height of the highest block pruned from storage, or 0 when unpruned |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
@@ -624,7 +646,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, `getuproof`, `uproof`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |

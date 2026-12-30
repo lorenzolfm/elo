@@ -47,6 +47,7 @@ struct Elo {
     process: std::process::Child,
     address: std::net::SocketAddr,
     metrics: Option<std::net::SocketAddr>,
+    p2p: Option<std::net::SocketAddr>,
     cookie: std::path::PathBuf,
     log: std::sync::mpsc::Receiver<Vec<String>>,
 }
@@ -60,6 +61,7 @@ impl Drop for Elo {
 
 impl Elo {
     fn start(datadir: &TempDir, args: &[&str]) -> Elo {
+        let expect_p2p = args.contains(&"--listen") || args.contains(&"--bind");
         let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
             .arg("--datadir")
             .arg(&datadir.0)
@@ -72,6 +74,7 @@ impl Elo {
         let stdout = std::io::BufReader::new(process.stdout.take().unwrap());
         let (address_tx, address_rx) = std::sync::mpsc::channel();
         let (metrics_tx, metrics_rx) = std::sync::mpsc::channel();
+        let (p2p_tx, p2p_rx) = std::sync::mpsc::channel();
         let (log_tx, log) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut lines = Vec::new();
@@ -82,14 +85,25 @@ impl Elo {
                 if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
                     let _ = metrics_tx.send(String::from(rest.split(' ').next().unwrap()));
                 }
+                if let Some(rest) = line.strip_prefix("level=info event=p2p_listen address=") {
+                    let _ = p2p_tx.send(String::from(rest.split(' ').next().unwrap()));
+                }
                 lines.push(line);
             }
             let _ = log_tx.send(lines);
         });
+        let address = address_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap();
+        let metrics = Some(metrics_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap());
+        let p2p = if expect_p2p {
+            Some(p2p_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap())
+        } else {
+            None
+        };
         Elo {
             process,
-            address: address_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
-            metrics: Some(metrics_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap()),
+            address,
+            metrics,
+            p2p,
             cookie: datadir.0.join("regtest").join(".cookie"),
             log,
         }
@@ -1175,6 +1189,7 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
         process,
         address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
         metrics: None,
+        p2p: None,
         cookie: datadir.0.join("regtest").join(".cookie"),
         log,
     };
@@ -1627,6 +1642,7 @@ fn electrum_broadcast_package_accepts_1p1c_cpfp() {
         process,
         address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
         metrics: None,
+        p2p: None,
         cookie: datadir.0.join("regtest").join(".cookie"),
         log,
     };
@@ -1958,4 +1974,1299 @@ fn utreexoproofsfrom_reports_metrics_and_refuses_lowering() {
     let roots = restarted.result("getutreexoroots", "[]");
     assert!(roots.contains("\"height\":10,"), "{roots}");
     restarted.stop();
+}
+
+mod utreexo_p2p {
+    use bitcoin_hashes::{sha256, sha256d};
+    use std::io::{Read, Write};
+
+    pub const REGTEST_MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda];
+    pub const SERVICE_UTREEXO: u64 = 1 << 12;
+    pub const SERVICE_UTREEXO_ARCHIVE: u64 = 1 << 13;
+    pub const INV_TYPE_BLOCK: u32 = 2;
+    pub const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
+    pub const INV_TYPE_UTREEXO_BLOCK: u32 = 0x0100_0002;
+    pub const V1_PAYLOAD_MAX: usize = 4_000_000;
+
+    const UTREEXO_TAG_V1: [u8; 64] = [
+        0x5b, 0x83, 0x2d, 0xb8, 0xca, 0x26, 0xc2, 0x5b, 0xe1, 0xc5, 0x42, 0xd6, 0xcc, 0xed, 0xdd,
+        0xa8, 0xc1, 0x45, 0x61, 0x5c, 0xff, 0x5c, 0x35, 0x72, 0x7f, 0xb3, 0x46, 0x26, 0x10, 0x80,
+        0x7e, 0x20, 0xae, 0x53, 0x4d, 0xc3, 0xf6, 0x42, 0x99, 0x19, 0x99, 0x31, 0x77, 0x2e, 0x03,
+        0x78, 0x7d, 0x18, 0x15, 0x6e, 0xb3, 0x15, 0x1e, 0x0e, 0xd1, 0xb3, 0x09, 0x8b, 0xdc, 0x84,
+        0x45, 0x86, 0x18, 0x85,
+    ];
+
+    const V2_SHORT_IDS: [&str; 30] = [
+        "addr",
+        "block",
+        "blocktxn",
+        "cmpctblock",
+        "feefilter",
+        "filteradd",
+        "filterclear",
+        "filterload",
+        "getblocks",
+        "getblocktxn",
+        "getdata",
+        "getheaders",
+        "headers",
+        "inv",
+        "mempool",
+        "merkleblock",
+        "notfound",
+        "ping",
+        "pong",
+        "sendcmpct",
+        "tx",
+        "getcfilters",
+        "cfilter",
+        "getcfheaders",
+        "cfheaders",
+        "getcfcheckpt",
+        "cfcheckpt",
+        "addrv2",
+        "uproof",
+        "getuproof",
+    ];
+
+    pub fn write_compact_size(out: &mut Vec<u8>, value: usize) {
+        if value < 0xfd {
+            out.push(value as u8);
+        } else if value <= u16::MAX as usize {
+            out.push(0xfd);
+            out.extend_from_slice(&(value as u16).to_le_bytes());
+        } else if value <= u32::MAX as usize {
+            out.push(0xfe);
+            out.extend_from_slice(&(value as u32).to_le_bytes());
+        } else {
+            out.push(0xff);
+            out.extend_from_slice(&(value as u64).to_le_bytes());
+        }
+    }
+
+    pub fn read_compact_u64(input: &mut &[u8]) -> u64 {
+        let first = input[0];
+        *input = &input[1..];
+        match first {
+            0..=0xfc => u64::from(first),
+            0xfd => {
+                let bytes: [u8; 2] = input[..2].try_into().unwrap();
+                *input = &input[2..];
+                u64::from(u16::from_le_bytes(bytes))
+            }
+            0xfe => {
+                let bytes: [u8; 4] = input[..4].try_into().unwrap();
+                *input = &input[4..];
+                u64::from(u32::from_le_bytes(bytes))
+            }
+            0xff => {
+                let bytes: [u8; 8] = input[..8].try_into().unwrap();
+                *input = &input[8..];
+                u64::from_le_bytes(bytes)
+            }
+        }
+    }
+
+    pub fn read_compact_size(input: &mut &[u8]) -> usize {
+        usize::try_from(read_compact_u64(input)).unwrap()
+    }
+
+    pub fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            write!(&mut out, "{byte:02x}").unwrap();
+        }
+        out
+    }
+
+    pub fn hash_from_display_hex(hex: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let s = std::str::from_utf8(chunk).unwrap();
+            out[31 - i] = u8::from_str_radix(s, 16).unwrap();
+        }
+        out
+    }
+
+    pub fn large_op_true_script() -> Vec<u8> {
+        let mut script = Vec::with_capacity(19 * 524 + 1);
+        for _ in 0..19 {
+            script.push(0x4d);
+            script.extend_from_slice(&520u16.to_le_bytes());
+            script.extend_from_slice(&[0xaa; 520]);
+            script.push(0x75);
+        }
+        script.push(0x51);
+        assert_eq!(script.len(), 9_957);
+        script
+    }
+
+    pub fn build_fanout_tx(
+        coinbase_txid_display: &str,
+        outputs_count: usize,
+        script: &[u8],
+    ) -> String {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&2i32.to_le_bytes());
+        tx.extend_from_slice(&[0x00, 0x01]);
+        write_compact_size(&mut tx, 1);
+        tx.extend_from_slice(&hash_from_display_hex(coinbase_txid_display));
+        tx.extend_from_slice(&0u32.to_le_bytes());
+        write_compact_size(&mut tx, 0);
+        tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        write_compact_size(&mut tx, outputs_count);
+        for _ in 0..outputs_count {
+            tx.extend_from_slice(&50_000i64.to_le_bytes());
+            write_compact_size(&mut tx, script.len());
+            tx.extend_from_slice(script);
+        }
+        write_compact_size(&mut tx, 1);
+        write_compact_size(&mut tx, 1);
+        tx.push(0x51);
+        tx.extend_from_slice(&0u32.to_le_bytes());
+        hex_encode(&tx)
+    }
+
+    pub fn build_spend_many_tx(outpoints: &[([u8; 32], u32)], total_value: i64) -> String {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&2i32.to_le_bytes());
+        write_compact_size(&mut tx, outpoints.len());
+        for (txid, vout) in outpoints {
+            tx.extend_from_slice(txid);
+            tx.extend_from_slice(&vout.to_le_bytes());
+            write_compact_size(&mut tx, 0);
+            tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        write_compact_size(&mut tx, 1);
+        tx.extend_from_slice(&total_value.to_le_bytes());
+        write_compact_size(&mut tx, 1);
+        tx.push(0x51);
+        tx.extend_from_slice(&0u32.to_le_bytes());
+        hex_encode(&tx)
+    }
+
+    pub fn encode_version_payload(nonce: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(100);
+        out.extend_from_slice(&70016i32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        out.extend_from_slice(&[0u8; 26]);
+        out.extend_from_slice(&[0u8; 26]);
+        out.extend_from_slice(&nonce.to_le_bytes());
+        write_compact_size(&mut out, 8);
+        out.extend_from_slice(b"/csn:01/");
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.push(0);
+        out
+    }
+
+    pub fn encode_getheaders(locator: &[[u8; 32]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&70016i32.to_le_bytes());
+        write_compact_size(&mut out, locator.len());
+        for hash in locator {
+            out.extend_from_slice(hash);
+        }
+        out.extend_from_slice(&[0u8; 32]);
+        out
+    }
+
+    pub fn encode_getdata_block(hash: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(37);
+        write_compact_size(&mut out, 1);
+        out.extend_from_slice(&INV_TYPE_WITNESS_BLOCK.to_le_bytes());
+        out.extend_from_slice(hash);
+        out
+    }
+
+    pub fn encode_getuproof(
+        block_hash: &[u8; 32],
+        mask: u8,
+        proof_bitmap: &[u8],
+        leaf_bitmap: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(block_hash);
+        out.push(mask);
+        write_compact_size(&mut out, proof_bitmap.len());
+        out.extend_from_slice(proof_bitmap);
+        write_compact_size(&mut out, leaf_bitmap.len());
+        out.extend_from_slice(leaf_bitmap);
+        out
+    }
+
+    pub fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
+        let mut bm = vec![0u8; end.div_ceil(8)];
+        for idx in start..end {
+            bm[idx / 8] |= 1u8 << (idx % 8);
+        }
+        bm
+    }
+
+    pub enum PeerConn {
+        V1(std::net::TcpStream),
+        V2 {
+            stream: std::net::TcpStream,
+            cipher: Box<elo::bip324::Bip324Cipher>,
+            buf: Vec<u8>,
+        },
+    }
+
+    impl PeerConn {
+        pub fn connect_v1(addr: std::net::SocketAddr, timeout: std::time::Duration) -> Self {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+            PeerConn::V1(stream)
+        }
+
+        pub fn connect_v2(
+            addr: std::net::SocketAddr,
+            seed: u8,
+            timeout: std::time::Duration,
+        ) -> Self {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+
+            let mut sk_bytes = [seed; elo::bip324::KEY_LEN];
+            sk_bytes[0] = (seed & 0x7f) | 1;
+            let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).unwrap();
+            let kp = elo::bip324::KeyPair::new(sk, [seed.wrapping_add(1); elo::bip324::KEY_LEN]);
+            stream.write_all(&kp.pubkey()).unwrap();
+            stream.flush().unwrap();
+
+            let mut resp_pub = [0u8; elo::bip324::ELLSWIFT_PUBKEY_LEN];
+            stream.read_exact(&mut resp_pub).unwrap();
+
+            let mut cipher = kp.derive_cipher(
+                &resp_pub,
+                elo::chainparams::Network::Regtest,
+                elo::bip324::Role::Initiator,
+            );
+
+            let mut init_reply =
+                vec![0u8; elo::bip324::GARBAGE_TERMINATOR_LEN + elo::bip324::PACKET_EXPANSION];
+            init_reply[..elo::bip324::GARBAGE_TERMINATOR_LEN]
+                .copy_from_slice(cipher.send_garbage_terminator());
+            cipher
+                .encrypt(
+                    &[],
+                    &[],
+                    elo::bip324::PacketKind::Genuine,
+                    &mut init_reply[elo::bip324::GARBAGE_TERMINATOR_LEN..],
+                )
+                .unwrap();
+            stream.write_all(&init_reply).unwrap();
+            stream.flush().unwrap();
+
+            let term = *cipher.recv_garbage_terminator();
+            let mut garbage = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                garbage.push(byte[0]);
+                if garbage.len() >= term.len() && garbage[garbage.len() - term.len()..] == term {
+                    garbage.truncate(garbage.len() - term.len());
+                    break;
+                }
+                assert!(garbage.len() <= 4095 + term.len());
+            }
+
+            let mut first = true;
+            loop {
+                let mut len_enc = [0u8; elo::bip324::LENGTH_LEN];
+                stream.read_exact(&mut len_enc).unwrap();
+                let contents_len = cipher.decrypt_length(&len_enc);
+                let mut ct =
+                    vec![0u8; contents_len + elo::bip324::HEADER_LEN + elo::bip324::TAG_LEN];
+                stream.read_exact(&mut ct).unwrap();
+                let mut plain = vec![0u8; contents_len];
+                let aad = if first {
+                    first = false;
+                    garbage.as_slice()
+                } else {
+                    &[]
+                };
+                let kind = cipher.decrypt(&ct, aad, &mut plain).unwrap();
+                if kind == elo::bip324::PacketKind::Genuine {
+                    break;
+                }
+            }
+
+            PeerConn::V2 {
+                stream,
+                cipher: Box::new(cipher),
+                buf: Vec::new(),
+            }
+        }
+
+        pub fn send(&mut self, command: &str, payload: &[u8]) {
+            match self {
+                PeerConn::V1(stream) => {
+                    let mut header = [0u8; 24];
+                    header[..4].copy_from_slice(&REGTEST_MAGIC);
+                    header[4..4 + command.len()].copy_from_slice(command.as_bytes());
+                    header[16..20]
+                        .copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+                    let checksum = sha256d::Hash::hash(payload);
+                    header[20..24].copy_from_slice(&checksum.as_byte_array()[..4]);
+                    stream.write_all(&header).unwrap();
+                    stream.write_all(payload).unwrap();
+                    stream.flush().unwrap();
+                }
+                PeerConn::V2 { stream, cipher, .. } => {
+                    let contents = if let Some(idx) =
+                        V2_SHORT_IDS.iter().position(|&known| known == command)
+                    {
+                        let mut c = Vec::with_capacity(1 + payload.len());
+                        c.push(u8::try_from(idx + 1).unwrap());
+                        c.extend_from_slice(payload);
+                        c
+                    } else {
+                        let mut c = Vec::with_capacity(13 + payload.len());
+                        c.push(0);
+                        let mut cmd_bytes = [0u8; 12];
+                        cmd_bytes[..command.len()].copy_from_slice(command.as_bytes());
+                        c.extend_from_slice(&cmd_bytes);
+                        c.extend_from_slice(payload);
+                        c
+                    };
+                    let mut pkt = vec![0u8; contents.len() + elo::bip324::PACKET_EXPANSION];
+                    cipher
+                        .encrypt(&contents, &[], elo::bip324::PacketKind::Genuine, &mut pkt)
+                        .unwrap();
+                    stream.write_all(&pkt).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+        }
+
+        pub fn recv(&mut self) -> Result<(String, Vec<u8>), std::io::Error> {
+            match self {
+                PeerConn::V1(stream) => {
+                    let mut header = [0u8; 24];
+                    stream.read_exact(&mut header)?;
+                    assert_eq!(&header[..4], &REGTEST_MAGIC);
+                    let end = header[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+                    let cmd = std::str::from_utf8(&header[4..4 + end]).unwrap().to_owned();
+                    let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+                    let mut payload = vec![0u8; len];
+                    stream.read_exact(&mut payload)?;
+                    let checksum = sha256d::Hash::hash(&payload);
+                    assert_eq!(&checksum.as_byte_array()[..4], &header[20..24]);
+                    Ok((cmd, payload))
+                }
+                PeerConn::V2 {
+                    stream,
+                    cipher,
+                    buf,
+                } => loop {
+                    let mut len_enc = [0u8; elo::bip324::LENGTH_LEN];
+                    stream.read_exact(&mut len_enc)?;
+                    let contents_len = cipher.decrypt_length(&len_enc);
+                    buf.resize(
+                        contents_len + elo::bip324::HEADER_LEN + elo::bip324::TAG_LEN,
+                        0,
+                    );
+                    stream.read_exact(buf)?;
+                    let mut plain = vec![0u8; contents_len];
+                    let kind = cipher.decrypt(buf, &[], &mut plain).unwrap();
+                    if kind == elo::bip324::PacketKind::Decoy {
+                        continue;
+                    }
+                    let first = plain[0];
+                    if first == 0 {
+                        let raw = &plain[1..13];
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(12);
+                        let cmd = std::str::from_utf8(&raw[..end]).unwrap().to_owned();
+                        return Ok((cmd, plain[13..].to_vec()));
+                    }
+                    let cmd = V2_SHORT_IDS[usize::from(first - 1)].to_owned();
+                    return Ok((cmd, plain[1..].to_vec()));
+                },
+            }
+        }
+
+        pub fn handshake(&mut self, nonce: u64) -> u64 {
+            self.send("version", &encode_version_payload(nonce));
+            let mut peer_services = None;
+            let mut got_verack = false;
+            while peer_services.is_none() || !got_verack {
+                let (cmd, payload) = self.recv().unwrap();
+                if cmd == "version" {
+                    peer_services = Some(u64::from_le_bytes(payload[4..12].try_into().unwrap()));
+                } else if cmd == "verack" {
+                    got_verack = true;
+                }
+            }
+            self.send("verack", &[]);
+            peer_services.unwrap()
+        }
+    }
+
+    pub struct ParsedInput {
+        pub prev_txid: [u8; 32],
+        pub vout: u32,
+        pub witness: Vec<Vec<u8>>,
+    }
+
+    pub struct ParsedTx {
+        pub txid: [u8; 32],
+        pub inputs: Vec<ParsedInput>,
+        pub outputs: Vec<(i64, Vec<u8>)>,
+    }
+
+    pub struct ParsedBlock {
+        pub hash: [u8; 32],
+        pub txs: Vec<ParsedTx>,
+    }
+
+    pub fn parse_block(raw: &[u8]) -> ParsedBlock {
+        let header = &raw[..80];
+        let hash = *sha256d::Hash::hash(header).as_byte_array();
+        let mut cur = &raw[80..];
+        let tx_count = read_compact_size(&mut cur);
+        let mut txs = Vec::with_capacity(tx_count);
+        for _ in 0..tx_count {
+            let mut stripped = Vec::new();
+            stripped.extend_from_slice(&cur[..4]);
+            cur = &cur[4..];
+            let has_witness = cur[0] == 0x00 && cur[1] == 0x01;
+            if has_witness {
+                cur = &cur[2..];
+            }
+            let in_count = read_compact_size(&mut cur);
+            write_compact_size(&mut stripped, in_count);
+            let mut inputs = Vec::with_capacity(in_count);
+            for _ in 0..in_count {
+                let prev_txid: [u8; 32] = cur[..32].try_into().unwrap();
+                let vout = u32::from_le_bytes(cur[32..36].try_into().unwrap());
+                stripped.extend_from_slice(&cur[..36]);
+                cur = &cur[36..];
+                let script_len = read_compact_size(&mut cur);
+                let script_sig = cur[..script_len].to_vec();
+                write_compact_size(&mut stripped, script_len);
+                stripped.extend_from_slice(&script_sig);
+                cur = &cur[script_len..];
+                stripped.extend_from_slice(&cur[..4]);
+                cur = &cur[4..];
+                inputs.push(ParsedInput {
+                    prev_txid,
+                    vout,
+                    witness: Vec::new(),
+                });
+            }
+            let out_count = read_compact_size(&mut cur);
+            write_compact_size(&mut stripped, out_count);
+            let mut outputs = Vec::with_capacity(out_count);
+            for _ in 0..out_count {
+                let value = i64::from_le_bytes(cur[..8].try_into().unwrap());
+                stripped.extend_from_slice(&cur[..8]);
+                cur = &cur[8..];
+                let script_len = read_compact_size(&mut cur);
+                let spk = cur[..script_len].to_vec();
+                write_compact_size(&mut stripped, script_len);
+                stripped.extend_from_slice(&spk);
+                cur = &cur[script_len..];
+                outputs.push((value, spk));
+            }
+            if has_witness {
+                for input in &mut inputs {
+                    let item_count = read_compact_size(&mut cur);
+                    for _ in 0..item_count {
+                        let len = read_compact_size(&mut cur);
+                        input.witness.push(cur[..len].to_vec());
+                        cur = &cur[len..];
+                    }
+                }
+            }
+            stripped.extend_from_slice(&cur[..4]);
+            cur = &cur[4..];
+            let txid = *sha256d::Hash::hash(&stripped).as_byte_array();
+            txs.push(ParsedTx {
+                txid,
+                inputs,
+                outputs,
+            });
+        }
+        assert!(cur.is_empty());
+        ParsedBlock { hash, txs }
+    }
+
+    #[derive(Clone)]
+    pub struct DecodedLeaf {
+        pub header_code: u32,
+        pub amount: i64,
+        pub script_tag: u8,
+        pub other_script: Vec<u8>,
+    }
+
+    pub struct DecodedUProof {
+        pub block_hash: [u8; 32],
+        pub proof_hashes: Vec<[u8; 32]>,
+        pub targets: Vec<u64>,
+        pub leaves: Vec<DecodedLeaf>,
+    }
+
+    pub fn decode_uproof(raw: &[u8]) -> DecodedUProof {
+        let mut cur = raw;
+        let block_hash: [u8; 32] = cur[..32].try_into().unwrap();
+        cur = &cur[32..];
+        let hash_count = read_compact_size(&mut cur);
+        let mut proof_hashes = Vec::with_capacity(hash_count);
+        for _ in 0..hash_count {
+            proof_hashes.push(cur[..32].try_into().unwrap());
+            cur = &cur[32..];
+        }
+        let target_count = read_compact_size(&mut cur);
+        let mut targets = Vec::with_capacity(target_count);
+        for _ in 0..target_count {
+            targets.push(read_compact_u64(&mut cur));
+        }
+        let leaf_count = read_compact_size(&mut cur);
+        let mut leaves = Vec::with_capacity(leaf_count);
+        for _ in 0..leaf_count {
+            let header_code = u32::from_le_bytes(cur[..4].try_into().unwrap());
+            let amount = i64::from_le_bytes(cur[4..12].try_into().unwrap());
+            let script_tag = cur[12];
+            cur = &cur[13..];
+            let other_script = if script_tag == 0x00 {
+                let len = read_compact_size(&mut cur);
+                let bytes = cur[..len].to_vec();
+                cur = &cur[len..];
+                bytes
+            } else {
+                Vec::new()
+            };
+            leaves.push(DecodedLeaf {
+                header_code,
+                amount,
+                script_tag,
+                other_script,
+            });
+        }
+        assert!(cur.is_empty());
+        DecodedUProof {
+            block_hash,
+            proof_hashes,
+            targets,
+            leaves,
+        }
+    }
+
+    pub fn utreexo_leaf_hash(
+        block_hash: &[u8; 32],
+        txid: &[u8; 32],
+        vout: u32,
+        header_code: u32,
+        amount: i64,
+        script_pubkey: &[u8],
+    ) -> [u8; 32] {
+        let mut pre = Vec::with_capacity(208 + 5 + script_pubkey.len());
+        pre.extend_from_slice(&UTREEXO_TAG_V1);
+        pre.extend_from_slice(&UTREEXO_TAG_V1);
+        pre.extend_from_slice(block_hash);
+        pre.extend_from_slice(txid);
+        pre.extend_from_slice(&vout.to_le_bytes());
+        pre.extend_from_slice(&header_code.to_le_bytes());
+        pre.extend_from_slice(&amount.to_le_bytes());
+        write_compact_size(&mut pre, script_pubkey.len());
+        pre.extend_from_slice(script_pubkey);
+        elo::utreexo::sha512_256(&pre)
+    }
+
+    fn is_spendable(script: &[u8]) -> bool {
+        script.first() != Some(&0x6a) && script.len() <= 10_000
+    }
+
+    fn reconstruct_script(leaf: &DecodedLeaf, witness: &[Vec<u8>]) -> Vec<u8> {
+        match leaf.script_tag {
+            0x04 => {
+                let witness_script = witness.last().expect("p2wsh witness script");
+                let digest = sha256::Hash::hash(witness_script);
+                let mut spk = Vec::with_capacity(34);
+                spk.push(0x00);
+                spk.push(0x20);
+                spk.extend_from_slice(digest.as_byte_array());
+                spk
+            }
+            0x00 => leaf.other_script.clone(),
+            other => panic!("unexpected compact script tag {other:#x} in test block"),
+        }
+    }
+
+    pub fn verify_and_apply_block(
+        stump: &mut elo::utreexo::Stump,
+        header_hashes: &[[u8; 32]],
+        height: u32,
+        block: &ParsedBlock,
+        proof: &DecodedUProof,
+    ) {
+        assert_eq!(proof.block_hash, block.hash);
+        assert_eq!(proof.targets.len(), proof.leaves.len());
+
+        let mut intra_block: std::collections::HashSet<([u8; 32], u32)> =
+            std::collections::HashSet::new();
+        for tx in &block.txs {
+            for (vout, _) in tx.outputs.iter().enumerate() {
+                intra_block.insert((tx.txid, u32::try_from(vout).unwrap()));
+            }
+        }
+        let mut spent_intra: std::collections::HashSet<([u8; 32], u32)> =
+            std::collections::HashSet::new();
+        let mut spent_hashes = Vec::new();
+        let mut leaf_idx = 0usize;
+        for tx in block.txs.iter().skip(1) {
+            for input in &tx.inputs {
+                if intra_block.contains(&(input.prev_txid, input.vout)) {
+                    spent_intra.insert((input.prev_txid, input.vout));
+                    continue;
+                }
+                let leaf = &proof.leaves[leaf_idx];
+                leaf_idx += 1;
+                let created_height = usize::try_from(leaf.header_code >> 1).unwrap();
+                let created_block_hash = &header_hashes[created_height];
+                let spk = reconstruct_script(leaf, &input.witness);
+                spent_hashes.push(utreexo_leaf_hash(
+                    created_block_hash,
+                    &input.prev_txid,
+                    input.vout,
+                    leaf.header_code,
+                    leaf.amount,
+                    &spk,
+                ));
+            }
+        }
+        assert_eq!(leaf_idx, proof.leaves.len());
+
+        let mut pairs: Vec<(u64, [u8; 32])> =
+            proof.targets.iter().copied().zip(spent_hashes).collect();
+        pairs.sort_unstable_by_key(|&(target, _)| target);
+        let sorted_targets: Vec<u64> = pairs.iter().map(|&(t, _)| t).collect();
+        let sorted_hashes: Vec<[u8; 32]> = pairs.iter().map(|&(_, h)| h).collect();
+
+        let mut adds = Vec::new();
+        for (tx_idx, tx) in block.txs.iter().enumerate() {
+            let is_coinbase = tx_idx == 0;
+            let header_code = height * 2 + u32::from(is_coinbase);
+            for (vout, (amount, spk)) in tx.outputs.iter().enumerate() {
+                let vout_u32 = u32::try_from(vout).unwrap();
+                if !is_spendable(spk) || spent_intra.contains(&(tx.txid, vout_u32)) {
+                    continue;
+                }
+                adds.push(utreexo_leaf_hash(
+                    &block.hash,
+                    &tx.txid,
+                    vout_u32,
+                    header_code,
+                    *amount,
+                    spk,
+                ));
+            }
+        }
+
+        let uproof = elo::utreexo::Proof::new(sorted_targets, proof.proof_hashes.clone()).unwrap();
+        stump.modify(&adds, &sorted_hashes, &uproof).unwrap();
+    }
+
+    pub fn stump_matches_rpc(stump: &elo::utreexo::Stump, rpc_reply: &str) {
+        assert!(
+            rpc_reply.contains(&format!("\"num_leaves\":{}", stump.num_leaves())),
+            "num_leaves mismatch: stump={} rpc={rpc_reply}",
+            stump.num_leaves()
+        );
+        let expected_roots: Vec<String> = stump
+            .roots()
+            .iter()
+            .map(|r| match r {
+                Some(bytes) => format!("\"{}\"", hex_encode(bytes)),
+                None => format!("\"{}\"", "0".repeat(64)),
+            })
+            .collect();
+        let expected_json = format!("\"roots\":[{}]", expected_roots.join(","));
+        assert!(
+            rpc_reply.contains(&expected_json),
+            "roots mismatch:\nexpected: {expected_json}\nrpc: {rpc_reply}"
+        );
+    }
+
+    pub fn fetch_headers(conn: &mut PeerConn, locator: &[[u8; 32]]) -> Vec<([u8; 32], [u8; 32])> {
+        conn.send("getheaders", &encode_getheaders(locator));
+        loop {
+            let (cmd, payload) = conn.recv().unwrap();
+            if cmd == "headers" {
+                let mut cur = payload.as_slice();
+                let count = read_compact_size(&mut cur);
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let hdr = &cur[..80];
+                    let hash = *sha256d::Hash::hash(hdr).as_byte_array();
+                    let prev: [u8; 32] = hdr[4..36].try_into().unwrap();
+                    cur = &cur[80..];
+                    let tx_count = read_compact_size(&mut cur);
+                    assert_eq!(tx_count, 0);
+                    out.push((hash, prev));
+                }
+                assert!(cur.is_empty());
+                return out;
+            }
+        }
+    }
+
+    pub fn fetch_block(conn: &mut PeerConn, hash: &[u8; 32]) -> ParsedBlock {
+        conn.send("getdata", &encode_getdata_block(hash));
+        loop {
+            let (cmd, payload) = conn.recv().unwrap();
+            if cmd == "block" {
+                let block = parse_block(&payload);
+                assert_eq!(block.hash, *hash);
+                return block;
+            }
+        }
+    }
+
+    pub fn fetch_uproof_full(
+        conn: &mut PeerConn,
+        hash: &[u8; 32],
+    ) -> Result<(DecodedUProof, usize), Vec<u8>> {
+        conn.send("getuproof", &encode_getuproof(hash, 0x07, &[], &[]));
+        loop {
+            let (cmd, payload) = conn.recv().unwrap();
+            if cmd == "uproof" {
+                let len = payload.len();
+                return Ok((decode_uproof(&payload), len));
+            }
+            if cmd == "notfound" {
+                return Err(payload);
+            }
+        }
+    }
+
+    pub fn fetch_uproof_partial_v1(conn: &mut PeerConn, hash: &[u8; 32]) -> DecodedUProof {
+        conn.send("getuproof", &encode_getuproof(hash, 0x01, &[], &[]));
+        let targets = loop {
+            let (cmd, payload) = conn.recv().unwrap();
+            if cmd == "uproof" {
+                assert!(payload.len() <= V1_PAYLOAD_MAX);
+                let part = decode_uproof(&payload);
+                assert_eq!(part.block_hash, *hash);
+                assert!(part.proof_hashes.is_empty());
+                assert!(part.leaves.is_empty());
+                break part.targets;
+            }
+        };
+
+        conn.send("getuproof", &encode_getuproof(hash, 0x02, &[], &[]));
+        let proof_hashes = loop {
+            let (cmd, payload) = conn.recv().unwrap();
+            if cmd == "uproof" {
+                assert!(payload.len() <= V1_PAYLOAD_MAX);
+                let part = decode_uproof(&payload);
+                assert_eq!(part.block_hash, *hash);
+                assert!(part.targets.is_empty());
+                assert!(part.leaves.is_empty());
+                break part.proof_hashes;
+            }
+        };
+
+        let mut leaves = Vec::with_capacity(targets.len());
+        let chunk_size = 100usize;
+        let mut start = 0usize;
+        while start < targets.len() {
+            let end = (start + chunk_size).min(targets.len());
+            let bm = bitmap_from_range(start, end);
+            conn.send("getuproof", &encode_getuproof(hash, 0x00, &[], &bm));
+            loop {
+                let (cmd, payload) = conn.recv().unwrap();
+                if cmd == "uproof" {
+                    assert!(payload.len() <= V1_PAYLOAD_MAX);
+                    let part = decode_uproof(&payload);
+                    assert_eq!(part.block_hash, *hash);
+                    assert!(part.targets.is_empty());
+                    assert!(part.proof_hashes.is_empty());
+                    assert_eq!(part.leaves.len(), end - start);
+                    leaves.extend(part.leaves);
+                    break;
+                }
+            }
+            start = end;
+        }
+        assert_eq!(leaves.len(), targets.len());
+        DecodedUProof {
+            block_hash: *hash,
+            proof_hashes,
+            targets,
+            leaves,
+        }
+    }
+}
+
+fn scrape_metrics(addr: std::net::SocketAddr) -> String {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    body
+}
+
+fn wait_for_bridge_tip(node: &Elo, target_height: u32, expected_hash: &str) -> String {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let reply = node.result("getutreexoroots", "[]");
+        if reply.contains(&format!("\"height\":{target_height},"))
+            && reply.contains(&format!("\"blockhash\":\"{expected_hash}\""))
+        {
+            return reply;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bridge did not reach height {target_height} ({expected_hash}); last: {reply}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_misbehavior() {
+    let datadir = TempDir::new("utreexo-l3");
+    let elo_off = Elo::start(&datadir, &["--listen", "--bind", "127.0.0.1:0"]);
+    let off_p2p = elo_off.p2p.unwrap();
+    let off_netinfo = elo_off.result("getnetworkinfo", "[]");
+    assert!(!off_netinfo.contains("\"UTREEXO\""), "{off_netinfo}");
+    assert!(
+        !off_netinfo.contains("\"UTREEXO_ARCHIVE\""),
+        "{off_netinfo}"
+    );
+    {
+        let mut off_conn = utreexo_p2p::PeerConn::connect_v1(off_p2p, TIMEOUT);
+        let services = off_conn.handshake(0x1111);
+        assert_eq!(services & utreexo_p2p::SERVICE_UTREEXO, 0);
+        assert_eq!(services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+        let fake_hash = [0x42u8; 32];
+        assert!(utreexo_p2p::fetch_uproof_full(&mut off_conn, &fake_hash).is_err());
+    }
+
+    let coinbase_blocks = elo_off.generate(5, WITNESS_TRUE);
+    let _maturity = elo_off.generate(100, ADDRESSES[0].0);
+    let big_script = utreexo_p2p::large_op_true_script();
+    let mut big_outpoints = Vec::with_capacity(450);
+    for cb_hash in &coinbase_blocks {
+        let cb_txid = elo_off.transaction_id(cb_hash, 0);
+        let fanout_hex = utreexo_p2p::build_fanout_tx(&cb_txid, 90, &big_script);
+        let mined = elo_off.result("generateblock", &format!(r#"["raw(51)",["{fanout_hex}"]]"#));
+        let block_hash = text(&mined, "hash");
+        let fanout_txid_display = elo_off.transaction_id(block_hash, 1);
+        let fanout_txid = utreexo_p2p::hash_from_display_hex(&fanout_txid_display);
+        for vout in 0..90u32 {
+            big_outpoints.push((fanout_txid, vout));
+        }
+    }
+    let spend_all_hex = utreexo_p2p::build_spend_many_tx(&big_outpoints, 450 * 50_000 - 10_000);
+    let big_mined = elo_off.result(
+        "generateblock",
+        &format!(r#"["raw(51)",["{spend_all_hex}"]]"#),
+    );
+    let big_block_hash_display = text(&big_mined, "hash").to_owned();
+    let big_block_hash = utreexo_p2p::hash_from_display_hex(&big_block_hash_display);
+    let tail_hashes = elo_off.generate(2, ADDRESSES[0].0);
+    let tip_113 = tail_hashes[1].clone();
+
+    let mut chain_112_hexes = Vec::with_capacity(112);
+    for h in 1..=112u32 {
+        let hash_reply = elo_off.result("getblockhash", &format!("[{h}]"));
+        let h_str = text(&hash_reply, "result").to_owned();
+        chain_112_hexes.push(elo_off.block_hex(&h_str));
+    }
+    let genesis_reply = elo_off.result("getblockhash", "[0]");
+    let genesis_hash = utreexo_p2p::hash_from_display_hex(text(&genesis_reply, "result"));
+    elo_off.stop();
+
+    let fork_dir_a = TempDir::new("utreexo-l3-fork-a");
+    let fork_node_a = Elo::start(&fork_dir_a, &[]);
+    for hex in &chain_112_hexes {
+        assert!(
+            fork_node_a
+                .result("submitblock", &format!(r#"["{hex}"]"#))
+                .contains("\"result\":null")
+        );
+    }
+    let fork_a_hashes = fork_node_a.generate(2, ADDRESSES[1].0);
+    let fork_a_hexes: Vec<String> = fork_a_hashes
+        .iter()
+        .map(|h| fork_node_a.block_hex(h))
+        .collect();
+    fork_node_a.stop();
+
+    let fork_dir_b = TempDir::new("utreexo-l3-fork-b");
+    let fork_node_b = Elo::start(&fork_dir_b, &[]);
+    for hex in &chain_112_hexes {
+        assert!(
+            fork_node_b
+                .result("submitblock", &format!(r#"["{hex}"]"#))
+                .contains("\"result\":null")
+        );
+    }
+    let fork_b_hashes = fork_node_b.generate(3, ADDRESSES[2].0);
+    let fork_b_hexes: Vec<String> = fork_b_hashes
+        .iter()
+        .map(|h| fork_node_b.block_hex(h))
+        .collect();
+    fork_node_b.stop();
+
+    let elo = Elo::start(
+        &datadir,
+        &["--utreexobridge", "--listen", "--bind", "127.0.0.1:0"],
+    );
+    let p2p_addr = elo.p2p.unwrap();
+    let roots_113_rpc = wait_for_bridge_tip(&elo, 113, &tip_113);
+
+    let netinfo_at_tip = elo.result("getnetworkinfo", "[]");
+    assert!(netinfo_at_tip.contains("\"UTREEXO\""), "{netinfo_at_tip}");
+    assert!(
+        netinfo_at_tip.contains("\"UTREEXO_ARCHIVE\""),
+        "{netinfo_at_tip}"
+    );
+
+    let mut v2 = utreexo_p2p::PeerConn::connect_v2(p2p_addr, 0x31, TIMEOUT);
+    let v2_services = v2.handshake(0x2222);
+    assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO, 0);
+    assert_ne!(v2_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+    v2.send("sendheaders", &[]);
+
+    let v2_headers = utreexo_p2p::fetch_headers(&mut v2, &[genesis_hash]);
+    assert_eq!(v2_headers.len(), 113);
+    let mut v2_chain_hashes = vec![genesis_hash];
+    let mut v2_stump = elo::utreexo::Stump::new();
+    let mut v2_stump_at_112 = None;
+    let mut saw_oversized_v2_proof = false;
+    for (idx, (hash, prev)) in v2_headers.iter().enumerate() {
+        let height = u32::try_from(idx + 1).unwrap();
+        assert_eq!(*prev, *v2_chain_hashes.last().unwrap());
+        v2_chain_hashes.push(*hash);
+        let block = utreexo_p2p::fetch_block(&mut v2, hash);
+        let (proof, wire_len) =
+            utreexo_p2p::fetch_uproof_full(&mut v2, hash).expect("v2 carries every proof whole");
+        if *hash == big_block_hash {
+            assert!(
+                wire_len > utreexo_p2p::V1_PAYLOAD_MAX,
+                "expected big proof > 4MB, got {wire_len}"
+            );
+            saw_oversized_v2_proof = true;
+        }
+        utreexo_p2p::verify_and_apply_block(
+            &mut v2_stump,
+            &v2_chain_hashes,
+            height,
+            &block,
+            &proof,
+        );
+        if height == 112 {
+            v2_stump_at_112 = Some(v2_stump.clone());
+        }
+    }
+    assert!(saw_oversized_v2_proof);
+    utreexo_p2p::stump_matches_rpc(&v2_stump, &roots_113_rpc);
+
+    assert!(
+        elo.result("submitblock", &format!(r#"["{}"]"#, fork_a_hexes[0]))
+            .contains("\"result\":\"inconclusive\"")
+    );
+    assert!(
+        elo.result("submitblock", &format!(r#"["{}"]"#, fork_a_hexes[1]))
+            .contains("\"result\":null")
+    );
+    let expected_fork_a_tip = utreexo_p2p::hash_from_display_hex(&fork_a_hashes[1]);
+    loop {
+        let (cmd, payload) = v2.recv().unwrap();
+        if cmd == "inv" {
+            let mut cur = payload.as_slice();
+            let count = utreexo_p2p::read_compact_size(&mut cur);
+            assert_eq!(count, 1);
+            let inv_type = u32::from_le_bytes(cur[..4].try_into().unwrap());
+            let hash: [u8; 32] = cur[4..36].try_into().unwrap();
+            assert_eq!(inv_type, utreexo_p2p::INV_TYPE_BLOCK);
+            if hash == expected_fork_a_tip {
+                break;
+            }
+        }
+    }
+    let reorg_headers_v2 =
+        utreexo_p2p::fetch_headers(&mut v2, &[v2_chain_hashes[113], v2_chain_hashes[112]]);
+    assert_eq!(reorg_headers_v2.len(), 2);
+    assert_eq!(reorg_headers_v2[0].1, v2_chain_hashes[112]);
+    v2_chain_hashes.truncate(113);
+    v2_stump = v2_stump_at_112.unwrap();
+    for (idx, (hash, prev)) in reorg_headers_v2.iter().enumerate() {
+        let height = u32::try_from(113 + idx).unwrap();
+        assert_eq!(*prev, *v2_chain_hashes.last().unwrap());
+        v2_chain_hashes.push(*hash);
+        let block = utreexo_p2p::fetch_block(&mut v2, hash);
+        let (proof, _) = utreexo_p2p::fetch_uproof_full(&mut v2, hash)
+            .expect("proof is ready when announced after reorg");
+        utreexo_p2p::verify_and_apply_block(
+            &mut v2_stump,
+            &v2_chain_hashes,
+            height,
+            &block,
+            &proof,
+        );
+    }
+    let roots_114_rpc = wait_for_bridge_tip(&elo, 114, &fork_a_hashes[1]);
+    utreexo_p2p::stump_matches_rpc(&v2_stump, &roots_114_rpc);
+    drop(v2);
+
+    let mut v1 = utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT);
+    let v1_services = v1.handshake(0x3333);
+    assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO, 0);
+    assert_ne!(v1_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+
+    let v1_headers = utreexo_p2p::fetch_headers(&mut v1, &[genesis_hash]);
+    assert_eq!(v1_headers.len(), 114);
+    let mut v1_chain_hashes = vec![genesis_hash];
+    let mut v1_stump = elo::utreexo::Stump::new();
+    let mut v1_stump_at_112 = None;
+    let mut saw_v1_too_large_partial = false;
+    for (idx, (hash, prev)) in v1_headers.iter().enumerate() {
+        let height = u32::try_from(idx + 1).unwrap();
+        assert_eq!(*prev, *v1_chain_hashes.last().unwrap());
+        v1_chain_hashes.push(*hash);
+        let block = utreexo_p2p::fetch_block(&mut v1, hash);
+        let proof = if *hash == big_block_hash {
+            let nf_payload = utreexo_p2p::fetch_uproof_full(&mut v1, hash)
+                .err()
+                .expect("v1 full request for >4MB proof must return notfound");
+            let mut cur = nf_payload.as_slice();
+            assert_eq!(utreexo_p2p::read_compact_size(&mut cur), 1);
+            assert_eq!(
+                u32::from_le_bytes(cur[..4].try_into().unwrap()),
+                utreexo_p2p::INV_TYPE_UTREEXO_BLOCK
+            );
+            assert_eq!(&cur[4..36], hash);
+
+            let ping_nonce = 0xabcd_ef01_2345_6789u64;
+            v1.send("ping", &ping_nonce.to_le_bytes());
+            loop {
+                let (cmd, payload) = v1.recv().unwrap();
+                if cmd == "pong" {
+                    assert_eq!(payload, ping_nonce.to_le_bytes());
+                    break;
+                }
+            }
+            saw_v1_too_large_partial = true;
+            utreexo_p2p::fetch_uproof_partial_v1(&mut v1, hash)
+        } else {
+            utreexo_p2p::fetch_uproof_full(&mut v1, hash)
+                .expect("normal proof fits in v1")
+                .0
+        };
+        utreexo_p2p::verify_and_apply_block(
+            &mut v1_stump,
+            &v1_chain_hashes,
+            height,
+            &block,
+            &proof,
+        );
+        if height == 112 {
+            v1_stump_at_112 = Some(v1_stump.clone());
+        }
+    }
+    assert!(saw_v1_too_large_partial);
+    utreexo_p2p::stump_matches_rpc(&v1_stump, &roots_114_rpc);
+
+    assert!(
+        elo.result("submitblock", &format!(r#"["{}"]"#, fork_b_hexes[0]))
+            .contains("\"result\":\"inconclusive\"")
+    );
+    assert!(
+        elo.result("submitblock", &format!(r#"["{}"]"#, fork_b_hexes[1]))
+            .contains("\"result\":\"inconclusive\"")
+    );
+    assert!(
+        elo.result("submitblock", &format!(r#"["{}"]"#, fork_b_hexes[2]))
+            .contains("\"result\":null")
+    );
+    let expected_fork_b_tip = utreexo_p2p::hash_from_display_hex(&fork_b_hashes[2]);
+    loop {
+        let (cmd, payload) = v1.recv().unwrap();
+        if cmd == "inv" {
+            let mut cur = payload.as_slice();
+            let count = utreexo_p2p::read_compact_size(&mut cur);
+            assert_eq!(count, 1);
+            let inv_type = u32::from_le_bytes(cur[..4].try_into().unwrap());
+            let hash: [u8; 32] = cur[4..36].try_into().unwrap();
+            assert_eq!(inv_type, utreexo_p2p::INV_TYPE_BLOCK);
+            if hash == expected_fork_b_tip {
+                break;
+            }
+        }
+    }
+    let reorg_headers_v1 = utreexo_p2p::fetch_headers(
+        &mut v1,
+        &[
+            v1_chain_hashes[114],
+            v1_chain_hashes[113],
+            v1_chain_hashes[112],
+        ],
+    );
+    assert_eq!(reorg_headers_v1.len(), 3);
+    assert_eq!(reorg_headers_v1[0].1, v1_chain_hashes[112]);
+    v1_chain_hashes.truncate(113);
+    v1_stump = v1_stump_at_112.unwrap();
+    for (idx, (hash, prev)) in reorg_headers_v1.iter().enumerate() {
+        let height = u32::try_from(113 + idx).unwrap();
+        assert_eq!(*prev, *v1_chain_hashes.last().unwrap());
+        v1_chain_hashes.push(*hash);
+        let block = utreexo_p2p::fetch_block(&mut v1, hash);
+        let (proof, _) = utreexo_p2p::fetch_uproof_full(&mut v1, hash)
+            .expect("v1 fork proof ready when announced");
+        utreexo_p2p::verify_and_apply_block(
+            &mut v1_stump,
+            &v1_chain_hashes,
+            height,
+            &block,
+            &proof,
+        );
+    }
+    let roots_115_rpc = wait_for_bridge_tip(&elo, 115, &fork_b_hashes[2]);
+    utreexo_p2p::stump_matches_rpc(&v1_stump, &roots_115_rpc);
+
+    let metrics_body = scrape_metrics(elo.metrics.unwrap());
+    assert!(
+        metrics_body.contains(
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"too_large\"} 1\n"
+        ) && metrics_body.contains(
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"too_large\"} 0\n"
+        ),
+        "{metrics_body}"
+    );
+    for (metric, min_value) in [
+        (
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v2\"} ",
+            115u64,
+        ),
+        (
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v1\"} ",
+            115u64,
+        ),
+        (
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v2\"} ",
+            4_000_000u64,
+        ),
+        (
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v1\"} ",
+            4_000_000u64,
+        ),
+    ] {
+        let line = metrics_body
+            .lines()
+            .find(|l| l.starts_with(metric))
+            .unwrap_or_else(|| panic!("missing {metric} in {metrics_body}"));
+        let val: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert!(val >= min_value, "{line} < {min_value}");
+    }
+
+    let mut bad = utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT);
+    let _ = bad.handshake(0x4444);
+    bad.send("getuproof", &[0xff; 7]);
+    let mut bad_disconnected = false;
+    for _ in 0..16 {
+        if bad.recv().is_err() {
+            bad_disconnected = true;
+            break;
+        }
+    }
+    assert!(bad_disconnected);
+
+    let ping_nonce = 0x1234_5678_9abc_def0u64;
+    v1.send("ping", &ping_nonce.to_le_bytes());
+    loop {
+        let (cmd, payload) = v1.recv().unwrap();
+        if cmd == "pong" {
+            assert_eq!(payload, ping_nonce.to_le_bytes());
+            break;
+        }
+    }
+    let after_bad_metrics = scrape_metrics(elo.metrics.unwrap());
+    assert!(
+        after_bad_metrics.contains("elo_peer_misbehavior_total 1\n")
+            && after_bad_metrics.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n"),
+        "{after_bad_metrics}"
+    );
+    drop(v1);
+    elo.stop();
+
+    let pruned_dir = TempDir::new("utreexo-l3-from5");
+    let elo_from5 = Elo::start(
+        &pruned_dir,
+        &[
+            "--utreexobridge",
+            "--utreexoproofsfrom",
+            "5",
+            "--listen",
+            "--bind",
+            "127.0.0.1:0",
+        ],
+    );
+    let from5_hashes = elo_from5.generate(6, ADDRESSES[0].0);
+    let _ = wait_for_bridge_tip(&elo_from5, 6, &from5_hashes[5]);
+    let from5_netinfo = elo_from5.result("getnetworkinfo", "[]");
+    assert!(from5_netinfo.contains("\"UTREEXO\""), "{from5_netinfo}");
+    assert!(
+        !from5_netinfo.contains("\"UTREEXO_ARCHIVE\""),
+        "{from5_netinfo}"
+    );
+    let mut from5_conn = utreexo_p2p::PeerConn::connect_v1(elo_from5.p2p.unwrap(), TIMEOUT);
+    let from5_services = from5_conn.handshake(0x5555);
+    assert_ne!(from5_services & utreexo_p2p::SERVICE_UTREEXO, 0);
+    assert_eq!(from5_services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+    let h1 = utreexo_p2p::hash_from_display_hex(&from5_hashes[0]);
+    assert!(utreexo_p2p::fetch_uproof_full(&mut from5_conn, &h1).is_err());
+    let h5 = utreexo_p2p::hash_from_display_hex(&from5_hashes[4]);
+    let (p5, _) = utreexo_p2p::fetch_uproof_full(&mut from5_conn, &h5).unwrap();
+    assert_eq!(p5.block_hash, h5);
+
+    let mut oversized_conn = utreexo_p2p::PeerConn::connect_v1(elo_from5.p2p.unwrap(), TIMEOUT);
+    let _ = oversized_conn.handshake(0x6666);
+    let mut oversized_header = [0u8; 24];
+    oversized_header[..4].copy_from_slice(&utreexo_p2p::REGTEST_MAGIC);
+    oversized_header[4..13].copy_from_slice(b"getuproof");
+    oversized_header[16..20].copy_from_slice(&(4_000_001u32).to_le_bytes());
+    let utreexo_p2p::PeerConn::V1(ref mut raw_stream) = oversized_conn else {
+        unreachable!()
+    };
+    raw_stream.write_all(&oversized_header).unwrap();
+    raw_stream.flush().unwrap();
+    let mut oversized_disconnected = false;
+    for _ in 0..16 {
+        if oversized_conn.recv().is_err() {
+            oversized_disconnected = true;
+            break;
+        }
+    }
+    assert!(oversized_disconnected);
+
+    let from5_ping = 0x7777_8888_9999_aaaau64;
+    from5_conn.send("ping", &from5_ping.to_le_bytes());
+    loop {
+        let (cmd, payload) = from5_conn.recv().unwrap();
+        if cmd == "pong" {
+            assert_eq!(payload, from5_ping.to_le_bytes());
+            break;
+        }
+    }
+    let from5_metrics = scrape_metrics(elo_from5.metrics.unwrap());
+    assert!(
+        from5_metrics.contains(
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"below_first_height\"} 1\n"
+        ) && from5_metrics.contains("elo_peer_misbehavior_total 1\n")
+            && from5_metrics.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n"),
+        "{from5_metrics}"
+    );
+    drop(from5_conn);
+    elo_from5.stop();
 }

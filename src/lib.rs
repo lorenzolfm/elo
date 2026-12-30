@@ -9,7 +9,7 @@ pub mod addrman;
 pub mod anchors;
 pub mod asmap;
 mod ban;
-mod bip324;
+pub mod bip324;
 mod block;
 mod block_decode_pool;
 mod block_download;
@@ -70,7 +70,7 @@ mod tx_relay;
 mod txgraph;
 mod txindex;
 mod undo;
-mod utreexo;
+pub mod utreexo;
 pub mod utreexo_bridge;
 #[cfg(test)]
 mod utreexo_client;

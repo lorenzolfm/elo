@@ -180,7 +180,7 @@ impl PeerTraffic {
     fn record_send(&mut self, wire_length: usize, now: u64) {
         const { assert!(usize::BITS <= u64::BITS) };
         assert!(wire_length > 0);
-        assert!(wire_length <= crate::transport::WIRE_MESSAGE_LEN_MAX);
+        assert!(wire_length <= crate::transport::V2_UPROOF_WIRE_LEN_MAX);
         self.bytes_sent = self.bytes_sent.saturating_add(wire_length as u64);
         self.last_send = now;
     }
@@ -2267,8 +2267,9 @@ async fn accept_transport(
         filled += count;
         assert!(filled <= v1_prefix.len());
         if received[..filled] != v1_prefix[..filled] {
-            let (stream, v2) =
+            let (stream, mut v2) =
                 v2_responder_handshake_stream(stream, network, &received[..filled]).await?;
+            v2.enable_utreexo_send();
             return Ok(PeerSocket::v2(stream, v2));
         }
     }
@@ -2363,6 +2364,183 @@ fn salt_words() -> std::io::Result<([u64; 2], usize)> {
         [u64::from_le_bytes(key_0), u64::from_le_bytes(key_1)],
         usize::from_le_bytes(offset),
     ))
+}
+
+pub(crate) const UPROOF_QUEUED_BYTES_PER_PEER_MAX: usize = 16 * 1024 * 1024;
+
+pub(crate) const UPROOF_QUEUED_BYTES_GLOBAL_MAX: usize = 64 * 1024 * 1024;
+
+const _: () =
+    assert!(UPROOF_QUEUED_BYTES_PER_PEER_MAX >= crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX);
+const _: () = assert!(UPROOF_QUEUED_BYTES_GLOBAL_MAX >= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
+const _: () = assert!(UPROOF_QUEUED_BYTES_GLOBAL_MAX <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+
+#[derive(Default)]
+struct ProofSendBudgetState {
+    global_bytes: usize,
+    peer_bytes: std::collections::BTreeMap<crate::peer_manager::PeerId, usize>,
+}
+
+struct ProofSendBudgetInner {
+    state: std::sync::Mutex<ProofSendBudgetState>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProofSendBudget {
+    inner: std::sync::Arc<ProofSendBudgetInner>,
+}
+
+impl ProofSendBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(ProofSendBudgetInner {
+                state: std::sync::Mutex::new(ProofSendBudgetState::default()),
+                notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProofSendBudgetState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_acquire(
+        &self,
+        peer_id: crate::peer_manager::PeerId,
+        bytes: usize,
+    ) -> Option<ProofQueuedPermit> {
+        assert!(bytes <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
+        let mut state = self.lock_state();
+        let peer_used = state.peer_bytes.get(&peer_id).copied().unwrap_or(0);
+        let next_peer = peer_used.checked_add(bytes)?;
+        let next_global = state.global_bytes.checked_add(bytes)?;
+        if next_peer > UPROOF_QUEUED_BYTES_PER_PEER_MAX
+            || next_global > UPROOF_QUEUED_BYTES_GLOBAL_MAX
+        {
+            return None;
+        }
+        state.global_bytes = next_global;
+        state.peer_bytes.insert(peer_id, next_peer);
+        Some(ProofQueuedPermit {
+            budget: self.clone(),
+            peer_id,
+            bytes,
+        })
+    }
+
+    pub(crate) async fn acquire_unless_closed(
+        &self,
+        peer_id: crate::peer_manager::PeerId,
+        bytes: usize,
+        peer_tx: &tokio::sync::mpsc::Sender<OwnerToConn>,
+    ) -> Option<ProofQueuedPermit> {
+        assert!(bytes <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
+        loop {
+            if peer_tx.is_closed() {
+                return None;
+            }
+            let mut notified = std::pin::pin!(self.inner.notify.notified());
+            notified.as_mut().enable();
+            if let Some(permit) = self.try_acquire(peer_id, bytes) {
+                return Some(permit);
+            }
+            let mut closed = std::pin::pin!(peer_tx.closed());
+            let still_open = std::future::poll_fn(|cx| {
+                if closed.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(false);
+                }
+                if notified.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(true);
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            if !still_open {
+                return None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_queued_bytes(&self, peer_id: crate::peer_manager::PeerId) -> usize {
+        self.lock_state()
+            .peer_bytes
+            .get(&peer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_queued_bytes(&self) -> usize {
+        self.lock_state().global_bytes
+    }
+}
+
+pub(crate) struct ProofQueuedPermit {
+    budget: ProofSendBudget,
+    peer_id: crate::peer_manager::PeerId,
+    bytes: usize,
+}
+
+impl Drop for ProofQueuedPermit {
+    fn drop(&mut self) {
+        let mut state = self.budget.lock_state();
+        assert!(state.global_bytes >= self.bytes);
+        state.global_bytes -= self.bytes;
+        let entry = state
+            .peer_bytes
+            .get_mut(&self.peer_id)
+            .expect("peer queued proof bytes tracked");
+        assert!(*entry >= self.bytes);
+        *entry -= self.bytes;
+        if *entry == 0 {
+            state.peer_bytes.remove(&self.peer_id);
+        }
+        drop(state);
+        self.budget.inner.notify.notify_waiters();
+    }
+}
+
+pub(crate) struct QueuedUProof {
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    payload: Vec<u8>,
+    _permit: ProofQueuedPermit,
+}
+
+impl std::fmt::Debug for QueuedUProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedUProof")
+            .field("block_hash", &self.block_hash)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl QueuedUProof {
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        payload: Vec<u8>,
+        permit: ProofQueuedPermit,
+    ) -> Self {
+        assert_eq!(payload.len(), permit.bytes);
+        Self {
+            block_hash,
+            payload,
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.payload
+    }
 }
 
 pub(crate) const OWNER_INBOX_CAPACITY: usize = 1024;
@@ -2962,6 +3140,11 @@ impl PeerSocket {
                     headers.encode(&mut payload);
                     (crate::protocol::HEADERS, std::borrow::Cow::Owned(payload))
                 }
+                crate::net_processing::PeerOutbound::BlockInv(hash) => {
+                    let mut payload = Vec::new();
+                    crate::protocol::NotFound::encode_block_inv(*hash, &mut payload);
+                    (crate::protocol::INV, std::borrow::Cow::Owned(payload))
+                }
                 crate::net_processing::PeerOutbound::GetData(get_data) => {
                     let mut payload = Vec::new();
                     get_data.encode(&mut payload);
@@ -2982,6 +3165,27 @@ impl PeerSocket {
                 crate::net_processing::PeerOutbound::NotFound(not_found) => {
                     let mut payload = Vec::new();
                     not_found.encode(&mut payload);
+                    (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::UProof(queued) => {
+                    if let Some(frame) = self
+                        .framing
+                        .try_encode(crate::protocol::UPROOF, queued.payload())
+                    {
+                        let wire_length = frame.len();
+                        let write = self.stream.get_mut().write_all(&frame);
+                        return match tokio::time::timeout(SEND_TIMEOUT, write).await {
+                            Ok(Ok(())) => {
+                                self.traffic.record_send(wire_length, clock());
+                                Ok((crate::protocol::UPROOF, wire_length))
+                            }
+                            Ok(Err(error)) => Err(RunError::Io(error)),
+                            Err(_elapsed) => Err(RunError::SendTimeout),
+                        };
+                    }
+                    let mut payload = Vec::new();
+                    crate::protocol::NotFound::utreexo_proof(queued.block_hash())
+                        .encode(&mut payload);
                     (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
                 }
                 crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
@@ -3314,7 +3518,10 @@ async fn run_connection_handshake(
         let address = target.remote_addr();
         let mut socket = if try_v2 {
             match v2_handshake_stream(stream, network).await? {
-                V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
+                V2Attempt::Ready(stream, mut v2) => {
+                    v2.enable_utreexo_send();
+                    PeerSocket::v2(stream, v2)
+                }
                 V2Attempt::FallbackV1 => {
                     v2_fallback = true;
                     let v1_stream = connect_target(target, proxy).await.map_err(|error| {
@@ -8063,5 +8270,81 @@ mod tests {
             ),
             "{block_event:?}"
         );
+    }
+
+    #[test]
+    fn proof_send_budget_enforces_per_peer_and_global_bounds_and_unblocks_on_drop_or_close() {
+        block_on(async {
+            let budget = super::ProofSendBudget::new();
+            let peer_a = crate::peer_manager::PeerId::new(1);
+            let peer_b = crate::peer_manager::PeerId::new(2);
+            let (tx_a, _rx_a) = tokio::sync::mpsc::channel(4);
+            let (tx_b, rx_b) = tokio::sync::mpsc::channel(4);
+
+            let half = super::UPROOF_QUEUED_BYTES_PER_PEER_MAX / 2;
+            let p1 = budget
+                .acquire_unless_closed(peer_a, half, &tx_a)
+                .await
+                .unwrap();
+            let p2 = budget
+                .acquire_unless_closed(peer_a, half, &tx_a)
+                .await
+                .unwrap();
+            assert_eq!(
+                budget.peer_queued_bytes(peer_a),
+                super::UPROOF_QUEUED_BYTES_PER_PEER_MAX
+            );
+            assert_eq!(
+                budget.global_queued_bytes(),
+                super::UPROOF_QUEUED_BYTES_PER_PEER_MAX
+            );
+
+            let budget_wait = budget.clone();
+            let tx_a_wait = tx_a.clone();
+            let waiter = tokio::spawn(async move {
+                budget_wait
+                    .acquire_unless_closed(peer_a, 1024, &tx_a_wait)
+                    .await
+            });
+            tokio::task::yield_now().await;
+            assert!(!waiter.is_finished());
+
+            drop(p1);
+            let p3 = waiter.await.unwrap().expect("waiter unblocked after drop");
+            assert_eq!(budget.peer_queued_bytes(peer_a), half + 1024);
+            drop(p2);
+            drop(p3);
+            assert_eq!(budget.peer_queued_bytes(peer_a), 0);
+            assert_eq!(budget.global_queued_bytes(), 0);
+
+            let mut global_permits = Vec::new();
+            let slots =
+                super::UPROOF_QUEUED_BYTES_GLOBAL_MAX / super::UPROOF_QUEUED_BYTES_PER_PEER_MAX;
+            for idx in 0..slots {
+                let peer = crate::peer_manager::PeerId::new(10 + idx as u64);
+                let (tx, _rx) = tokio::sync::mpsc::channel(1);
+                let permit = budget
+                    .acquire_unless_closed(peer, super::UPROOF_QUEUED_BYTES_PER_PEER_MAX, &tx)
+                    .await
+                    .unwrap();
+                global_permits.push((permit, _rx));
+            }
+            assert_eq!(
+                budget.global_queued_bytes(),
+                super::UPROOF_QUEUED_BYTES_GLOBAL_MAX
+            );
+
+            let budget_close = budget.clone();
+            let close_waiter = tokio::spawn(async move {
+                budget_close.acquire_unless_closed(peer_b, 512, &tx_b).await
+            });
+            tokio::task::yield_now().await;
+            assert!(!close_waiter.is_finished());
+            drop(rx_b);
+            assert!(close_waiter.await.unwrap().is_none());
+
+            drop(global_permits);
+            assert_eq!(budget.global_queued_bytes(), 0);
+        });
     }
 }

@@ -1,6 +1,4 @@
 use crate::serialize::{Decode, Encode};
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeError {
@@ -258,7 +256,6 @@ impl BlockProof {
         Ok(proof)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn selected_encoded_size(
         &self,
         request: &crate::protocol::GetUtreexoProof,
@@ -313,7 +310,6 @@ impl BlockProof {
         self.selected_encoded_size(&crate::protocol::GetUtreexoProof::all(self.block_hash))
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn select(
         &self,
         request: &crate::protocol::GetUtreexoProof,
@@ -936,11 +932,72 @@ impl std::fmt::Display for ProofLookupError {
 
 impl std::error::Error for ProofLookupError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UProofNotFoundReason {
+    Unavailable,
+    UnknownBlock,
+    AboveTip,
+    BelowFirstHeight,
+    TooLarge,
+    Busy,
+}
+
+impl UProofNotFoundReason {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Unavailable,
+        Self::UnknownBlock,
+        Self::AboveTip,
+        Self::BelowFirstHeight,
+        Self::TooLarge,
+        Self::Busy,
+    ];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Unavailable => 0,
+            Self::UnknownBlock => 1,
+            Self::AboveTip => 2,
+            Self::BelowFirstHeight => 3,
+            Self::TooLarge => 4,
+            Self::Busy => 5,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::UnknownBlock => "unknown_block",
+            Self::AboveTip => "above_tip",
+            Self::BelowFirstHeight => "below_first_height",
+            Self::TooLarge => "too_large",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofLookupOutcome {
+    Found(std::sync::Arc<BlockProof>),
+    NotFound(UProofNotFoundReason),
+}
+
 pub trait ProofLookup {
     fn lookup_proof(
         &self,
         block_hash: &bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<std::sync::Arc<BlockProof>>, ProofLookupError>;
+
+    fn lookup_proof_outcome(
+        &self,
+        block_hash: &bitcoin_hashes::sha256d::Hash,
+    ) -> Result<ProofLookupOutcome, ProofLookupError> {
+        match self.lookup_proof(block_hash)? {
+            Some(proof) => Ok(ProofLookupOutcome::Found(proof)),
+            None => Ok(ProofLookupOutcome::NotFound(
+                UProofNotFoundReason::UnknownBlock,
+            )),
+        }
+    }
 }
 
 pub trait ActiveChainHeight {
@@ -1140,23 +1197,23 @@ impl UtreexoProofReader {
         storage: &dyn crate::storage::UtreexoProofRead,
         view: &CommittedProofView,
         height: u32,
-    ) -> Result<Option<ProofMeta>, ProofLookupError> {
+    ) -> Result<Result<ProofMeta, UProofNotFoundReason>, ProofLookupError> {
         if height == 0 {
-            return Ok(None);
+            return Ok(Err(UProofNotFoundReason::UnknownBlock));
         }
         let Some((tip_height, _)) = view.forest_tip else {
-            return Ok(None);
+            return Ok(Err(UProofNotFoundReason::AboveTip));
         };
         if height > tip_height {
-            return Ok(None);
+            return Ok(Err(UProofNotFoundReason::AboveTip));
         }
-        let Some(cursor) = &view.proofs.cursor else {
-            return Ok(None);
-        };
         let first_height = view.proofs.first_height().get();
         if height < first_height {
-            return Ok(None);
+            return Ok(Err(UProofNotFoundReason::BelowFirstHeight));
         }
+        let Some(cursor) = &view.proofs.cursor else {
+            return Ok(Err(UProofNotFoundReason::BelowFirstHeight));
+        };
         let slot = height - first_height;
         assert!(slot < cursor.proof_count.get());
         let per_sector = u32::try_from(PROOF_METAS_PER_SECTOR).expect("fits in u32");
@@ -1165,7 +1222,7 @@ impl UtreexoProofReader {
         let full_sectors = cursor.full_meta_sectors();
         if sector_index == full_sectors {
             let meta = cursor.meta_tail[row_index];
-            return Ok(Some(meta));
+            return Ok(Ok(meta));
         }
         assert!(sector_index < full_sectors);
         let mut sector = crate::storage::Sector::ZERO;
@@ -1179,7 +1236,7 @@ impl UtreexoProofReader {
         let Some(decoded) = decode_proof_meta_sector(u64::from(sector_index), &sector) else {
             return Err(ProofLookupError::corrupt(ProofCorruptReason::MetaSector));
         };
-        Ok(Some(decoded.rows[row_index]))
+        Ok(Ok(decoded.rows[row_index]))
     }
 
     fn read_verified_raw_under_guard(
@@ -1225,8 +1282,21 @@ impl UtreexoProofReader {
         height: u32,
         expected_hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<std::sync::Arc<BlockProof>>, ProofLookupError> {
+        match self.read_proof_at_height_outcome(height, expected_hash)? {
+            ProofLookupOutcome::Found(proof) => Ok(Some(proof)),
+            ProofLookupOutcome::NotFound(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn read_proof_at_height_outcome(
+        &self,
+        height: u32,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<ProofLookupOutcome, ProofLookupError> {
         if height == 0 {
-            return Ok(None);
+            return Ok(ProofLookupOutcome::NotFound(
+                UProofNotFoundReason::UnknownBlock,
+            ));
         }
         {
             let view = self
@@ -1234,20 +1304,22 @@ impl UtreexoProofReader {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some((tip_height, _)) = view.forest_tip else {
-                return Ok(None);
+                return Ok(ProofLookupOutcome::NotFound(UProofNotFoundReason::AboveTip));
             };
-            if height > tip_height
-                || view.proofs.cursor.is_none()
-                || height < view.proofs.first_height().get()
-            {
-                return Ok(None);
+            if height > tip_height {
+                return Ok(ProofLookupOutcome::NotFound(UProofNotFoundReason::AboveTip));
+            }
+            if height < view.proofs.first_height().get() || view.proofs.cursor.is_none() {
+                return Ok(ProofLookupOutcome::NotFound(
+                    UProofNotFoundReason::BelowFirstHeight,
+                ));
             }
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cached) = cache.get(view.epoch, height, expected_hash) {
-                return Ok(Some(cached));
+                return Ok(ProofLookupOutcome::Found(cached));
             }
         }
         let _permit = self.limiter.acquire();
@@ -1256,12 +1328,14 @@ impl UtreexoProofReader {
                 .view
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(meta) = Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)?
-            else {
-                return Ok(None);
+            let meta = match Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)? {
+                Ok(meta) => meta,
+                Err(reason) => return Ok(ProofLookupOutcome::NotFound(reason)),
             };
             if meta.block_hash != *expected_hash.as_byte_array() {
-                return Ok(None);
+                return Ok(ProofLookupOutcome::NotFound(
+                    UProofNotFoundReason::UnknownBlock,
+                ));
             }
             let raw = Self::read_verified_raw_under_guard(self.storage.as_ref(), &view, &meta)?;
             (view.epoch, raw)
@@ -1288,7 +1362,7 @@ impl UtreexoProofReader {
                 std::sync::Arc::clone(&proof),
             );
         }
-        Ok(Some(proof))
+        Ok(ProofLookupOutcome::Found(proof))
     }
 
     #[cfg(test)]
@@ -1302,8 +1376,7 @@ impl UtreexoProofReader {
             .view
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(meta) = Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)?
-        else {
+        let Ok(meta) = Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)? else {
             return Ok(None);
         };
         if meta.block_hash != *expected_hash.as_byte_array() {
@@ -1351,6 +1424,19 @@ impl<C: ActiveChainHeight> ProofLookup for SegmentProofLookup<C> {
             return Ok(None);
         };
         self.reader.read_proof_at_height(height, *block_hash)
+    }
+
+    fn lookup_proof_outcome(
+        &self,
+        block_hash: &bitcoin_hashes::sha256d::Hash,
+    ) -> Result<ProofLookupOutcome, ProofLookupError> {
+        let Some(height) = self.chain.active_height_of(block_hash) else {
+            return Ok(ProofLookupOutcome::NotFound(
+                UProofNotFoundReason::UnknownBlock,
+            ));
+        };
+        self.reader
+            .read_proof_at_height_outcome(height, *block_hash)
     }
 }
 
@@ -1457,11 +1543,10 @@ impl ProofLookup for ProofStore {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeReply {
     Proof(crate::protocol::UtreexoProofMessage),
-    NotFound(crate::protocol::NotFound),
+    NotFound(crate::protocol::NotFound, UProofNotFoundReason),
 }
 
 #[cfg(test)]
@@ -1469,14 +1554,14 @@ impl BridgeReply {
     pub(crate) fn msg_type(&self) -> crate::protocol::MessageType {
         match self {
             BridgeReply::Proof(_) => crate::protocol::UPROOF,
-            BridgeReply::NotFound(_) => crate::protocol::NOTFOUND,
+            BridgeReply::NotFound(_, _) => crate::protocol::NOTFOUND,
         }
     }
 
     pub(crate) fn encode_payload(&self) -> Vec<u8> {
         match self {
             BridgeReply::Proof(proof) => proof.to_bytes(),
-            BridgeReply::NotFound(not_found) => {
+            BridgeReply::NotFound(not_found, _) => {
                 let mut out = Vec::new();
                 not_found.encode(&mut out);
                 out
@@ -1485,7 +1570,6 @@ impl BridgeReply {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn serve_getuproof(
     store: &impl ProofLookup,
     wire: crate::transport::WireVersion,
@@ -1498,145 +1582,38 @@ pub(crate) fn serve_getuproof(
     )
 }
 
-#[cfg(test)]
 pub(crate) fn serve_getuproof_with_limit(
     store: &impl ProofLookup,
     max_payload_len: usize,
     request: &crate::protocol::GetUtreexoProof,
 ) -> BridgeReply {
-    let Ok(Some(proof)) = store.lookup_proof(&request.block_hash()) else {
-        return BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(
-            request.block_hash(),
-        ));
+    let proof = match store.lookup_proof_outcome(&request.block_hash()) {
+        Ok(ProofLookupOutcome::Found(proof)) => proof,
+        Ok(ProofLookupOutcome::NotFound(reason)) => {
+            return BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+                reason,
+            );
+        }
+        Err(_) => {
+            return BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+                UProofNotFoundReason::Unavailable,
+            );
+        }
     };
     assert_eq!(proof.block_hash(), request.block_hash());
     let encoded_size = proof.selected_encoded_size(request);
     if encoded_size > max_payload_len {
-        return BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(
-            request.block_hash(),
-        ));
+        return BridgeReply::NotFound(
+            crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+            UProofNotFoundReason::TooLarge,
+        );
     }
     let reply = proof.select(request);
     assert_eq!(reply.encoded_size(), encoded_size);
     assert!(reply.encoded_size() <= max_payload_len);
     BridgeReply::Proof(reply)
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) enum ConnectionError {
-    Io(std::io::Error),
-    Transport(crate::transport::Error),
-    Ping(crate::serialize::Error),
-    GetUtreexoProof(crate::protocol::GetUtreexoProofError),
-}
-
-#[cfg(test)]
-impl std::fmt::Display for ConnectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConnectionError::Io(error) => write!(f, "socket: {error}"),
-            ConnectionError::Transport(error) => write!(f, "frame: {error}"),
-            ConnectionError::Ping(error) => write!(f, "ping payload: {error}"),
-            ConnectionError::GetUtreexoProof(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-#[cfg(test)]
-impl std::error::Error for ConnectionError {}
-
-#[cfg(test)]
-pub(crate) fn handle_bridge_message(
-    store: &impl ProofLookup,
-    wire: crate::transport::WireVersion,
-    message: &crate::transport::Message,
-) -> Result<Option<(crate::protocol::MessageType, Vec<u8>)>, ConnectionError> {
-    handle_bridge_message_with_limit(
-        store,
-        wire.max_payload_len(crate::protocol::UPROOF),
-        message,
-    )
-}
-
-#[cfg(test)]
-fn handle_bridge_message_with_limit(
-    store: &impl ProofLookup,
-    uproof_payload_len_max: usize,
-    message: &crate::transport::Message,
-) -> Result<Option<(crate::protocol::MessageType, Vec<u8>)>, ConnectionError> {
-    assert!(uproof_payload_len_max >= crate::transport::PAYLOAD_LENGTH_MAX as usize);
-    assert!(uproof_payload_len_max <= crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX);
-    let msg_type = message.msg_type();
-    if msg_type == crate::protocol::GETUPROOF {
-        let request = crate::protocol::GetUtreexoProof::from_bytes(message.payload())
-            .map_err(ConnectionError::GetUtreexoProof)?;
-        let reply = serve_getuproof_with_limit(store, uproof_payload_len_max, &request);
-        let reply_type = reply.msg_type();
-        let payload = reply.encode_payload();
-        let reply_limit = if reply_type == crate::protocol::UPROOF {
-            uproof_payload_len_max
-        } else {
-            crate::transport::PAYLOAD_LENGTH_MAX as usize
-        };
-        assert!(payload.len() <= reply_limit);
-        Ok(Some((reply_type, payload)))
-    } else if msg_type == crate::protocol::PING {
-        let mut input = message.payload();
-        let nonce = u64::decode(&mut input).map_err(ConnectionError::Ping)?;
-        let mut payload = Vec::with_capacity(size_of::<u64>());
-        nonce.encode(&mut payload);
-        assert_eq!(payload.len(), size_of::<u64>());
-        Ok(Some((crate::protocol::PONG, payload)))
-    } else {
-        Ok(None)
-    }
-}
-
-#[cfg(test)]
-async fn read_bridge_message<S>(
-    framing: &mut crate::transport::PeerFraming,
-    stream: &mut S,
-) -> Result<Option<crate::transport::Message>, ConnectionError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    match framing.read_message(stream).await {
-        Ok(message) => Ok(Some(message)),
-        Err(crate::transport::ReadError::Closed) => Ok(None),
-        Err(crate::transport::ReadError::Truncated) => Err(ConnectionError::Io(
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated message"),
-        )),
-        Err(crate::transport::ReadError::Io(error)) => Err(ConnectionError::Io(error)),
-        Err(crate::transport::ReadError::Transport(error)) => {
-            Err(ConnectionError::Transport(error))
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn serve_connection<S>(
-    mut stream: S,
-    mut framing: crate::transport::PeerFraming,
-    store: &impl ProofLookup,
-) -> Result<(), ConnectionError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let uproof_payload_len_max = framing.max_payload_len(crate::protocol::UPROOF);
-    while let Some(message) = read_bridge_message(&mut framing, &mut stream).await? {
-        if let Some((reply_type, payload)) =
-            handle_bridge_message_with_limit(store, uproof_payload_len_max, &message)?
-        {
-            let frame = framing.encode(reply_type, &payload);
-            stream
-                .write_all(&frame)
-                .await
-                .map_err(ConnectionError::Io)?;
-            stream.flush().await.map_err(ConnectionError::Io)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(any(test, fuzzing))]
@@ -2012,8 +1989,15 @@ pub struct UtreexoBridgeSnapshot {
     pub roots: Vec<Option<crate::utreexo::Hash>>,
     pub grid_blocks_used: u64,
     pub blocks_per_sec: f64,
+    pub first_proof_height: std::num::NonZeroU32,
     pub proofs: Option<UtreexoProofStats>,
     pub status: UtreexoBridgeStatus,
+}
+
+impl UtreexoBridgeSnapshot {
+    pub fn stores_proofs_from_genesis(&self) -> bool {
+        self.first_proof_height.get() == 1
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2277,8 +2261,48 @@ impl UtreexoBridgeHandle {
         self.snapshot.borrow().clone()
     }
 
+    pub fn watch_snapshot(&self) -> tokio::sync::watch::Receiver<UtreexoBridgeSnapshot> {
+        self.snapshot.clone()
+    }
+
     pub fn proof_reader(&self) -> Option<UtreexoProofReader> {
         self.proof_reader.clone()
+    }
+
+    pub(crate) fn advertised_service_flags(
+        bridge: Option<&Self>,
+        chain_snapshot: &crate::chain::ChainSnapshot,
+        listening: bool,
+    ) -> crate::protocol::ServiceFlags {
+        if !listening {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        let Some(bridge) = bridge else {
+            return crate::protocol::ServiceFlags::NONE;
+        };
+        let snap = bridge.snapshot();
+        if snap.status != UtreexoBridgeStatus::Running {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        if !chain_snapshot.has_minimum_work() {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        let header_tip_height = chain_snapshot.tip().height();
+        let connected_height = chain_snapshot.block_count();
+        if connected_height != header_tip_height {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        if usize::try_from(snap.height) != Ok(connected_height) {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        if snap.block_hash != chain_snapshot.best_block_hash() {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        let mut flags = crate::protocol::ServiceFlags::UTREEXO;
+        if snap.stores_proofs_from_genesis() {
+            flags = flags.with(crate::protocol::ServiceFlags::UTREEXO_ARCHIVE);
+        }
+        flags
     }
 
     pub async fn lookup_proof(
@@ -3321,6 +3345,7 @@ impl BridgeResources {
             UtreexoBridgeStatus::Stopped(_) => 0.0,
         };
         let proofs = self.store.proof_stats(height);
+        let first_proof_height = self.store.proof_state.first_height();
         Ok(UtreexoBridgeSnapshot {
             height,
             block_hash,
@@ -3328,6 +3353,7 @@ impl BridgeResources {
             roots,
             grid_blocks_used: self.store.forest().grid_blocks_used(),
             blocks_per_sec,
+            first_proof_height,
             proofs,
             status,
         })
@@ -4427,7 +4453,6 @@ async fn bridge_yield_now() {
 #[cfg(test)]
 mod tests {
     use crate::serialize::Decode;
-    use tokio::io::AsyncWriteExt;
 
     const BLOCK_978274_HEIGHT: u32 = 978_274;
     const BLOCK_978274_HASH: &str =
@@ -4716,51 +4741,8 @@ mod tests {
         (client, server)
     }
 
-    async fn send_v1_request(
-        stream: &mut tokio::net::TcpStream,
-        network: crate::chainparams::Network,
-        msg_type: crate::protocol::MessageType,
-        payload: &[u8],
-    ) {
-        let frame = crate::transport::encode(network, msg_type, payload);
-        stream.write_all(&frame).await.unwrap();
-        stream.flush().await.unwrap();
-    }
-
-    async fn recv_v1_reply(
-        stream: &mut tokio::net::TcpStream,
-        network: crate::chainparams::Network,
-    ) -> crate::transport::Message {
-        let mut framing = crate::transport::PeerFraming::v1(network);
-        super::read_bridge_message(&mut framing, stream)
-            .await
-            .unwrap()
-            .expect("peer replied before closing")
-    }
-
-    async fn send_v2_request(
-        stream: &mut tokio::net::TcpStream,
-        client: &mut crate::transport::PeerFraming,
-        msg_type: crate::protocol::MessageType,
-        payload: &[u8],
-    ) {
-        let packet = client.encode(msg_type, payload);
-        stream.write_all(&packet).await.unwrap();
-        stream.flush().await.unwrap();
-    }
-
-    async fn recv_v2_reply(
-        stream: &mut tokio::net::TcpStream,
-        client: &mut crate::transport::PeerFraming,
-    ) -> crate::transport::Message {
-        super::read_bridge_message(client, stream)
-            .await
-            .unwrap()
-            .expect("peer replied before closing")
-    }
-
     #[test]
-    fn block_978274_v1_full_request_gets_notfound_and_parts_verify_over_same_connection() {
+    fn block_978274_v1_full_request_gets_notfound_and_parts_verify() {
         let (block_proof, stump, leaf_hashes) = block_978274_fixture();
         let block_hash = block_proof.block_hash();
 
@@ -4769,146 +4751,97 @@ mod tests {
         store.set_bridge_tip(Some(BLOCK_978274_HEIGHT));
 
         let network = crate::chainparams::Network::Mainnet;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-
-        runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            let server_store = store.clone();
-            let server_task = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(
-                    stream,
-                    crate::transport::PeerFraming::v1(network),
-                    &server_store,
-                )
-                .await
-            });
-
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-
-            let full_request = crate::protocol::GetUtreexoProof::all(block_hash);
-            send_v1_request(
-                &mut client,
-                network,
-                crate::protocol::GETUPROOF,
-                &full_request.to_bytes(),
+        let full_request = crate::protocol::GetUtreexoProof::all(block_hash);
+        assert_eq!(
+            super::serve_getuproof(&store, crate::transport::WireVersion::V1, &full_request),
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(block_hash),
+                super::UProofNotFoundReason::TooLarge,
             )
-            .await;
+        );
 
-            let full_reply = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                recv_v1_reply(&mut client, network),
-            )
-            .await
-            .expect("notfound arrived within one round trip");
-            assert_eq!(full_reply.msg_type(), crate::protocol::NOTFOUND);
-            assert_eq!(
-                crate::protocol::NotFound::from_bytes(full_reply.payload()),
-                Ok(crate::protocol::NotFound::utreexo_proof(block_hash))
-            );
-
-            let ping_nonce = 0x1122_3344_5566_7788_u64;
-            send_v1_request(
-                &mut client,
-                network,
-                crate::protocol::PING,
-                &ping_nonce.to_le_bytes(),
-            )
-            .await;
-            let pong = recv_v1_reply(&mut client, network).await;
-            assert_eq!(pong.msg_type(), crate::protocol::PONG);
-            assert_eq!(u64::decode(&mut pong.payload()).unwrap(), ping_nonce);
-
-            let mut assembler = super::PartialProofAssembler::new(
+        let mut assembler = super::PartialProofAssembler::new(
+            block_hash,
+            BLOCK_978274_PROOF_HASHES_COUNT,
+            BLOCK_978274_TARGETS_COUNT,
+        );
+        let partial_requests = [
+            crate::protocol::GetUtreexoProof::partial(
                 block_hash,
-                BLOCK_978274_PROOF_HASHES_COUNT,
-                BLOCK_978274_TARGETS_COUNT,
-            );
-            let partial_requests = [
-                crate::protocol::GetUtreexoProof::partial(
-                    block_hash,
-                    crate::protocol::GETUPROOF_MASK_TARGETS,
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap(),
-                crate::protocol::GetUtreexoProof::partial(
-                    block_hash,
-                    0,
-                    Vec::new(),
-                    crate::protocol::bitmap_from_range(0, 6_000),
-                )
-                .unwrap(),
-                crate::protocol::GetUtreexoProof::partial(
-                    block_hash,
-                    0,
-                    Vec::new(),
-                    crate::protocol::bitmap_from_range(6_000, BLOCK_978274_TARGETS_COUNT),
-                )
-                .unwrap(),
-                crate::protocol::GetUtreexoProof::partial(
-                    block_hash,
-                    0,
-                    crate::protocol::bitmap_from_range(0, 60_000),
-                    Vec::new(),
-                )
-                .unwrap(),
-                crate::protocol::GetUtreexoProof::partial(
-                    block_hash,
-                    0,
-                    crate::protocol::bitmap_from_range(60_000, BLOCK_978274_PROOF_HASHES_COUNT),
-                    Vec::new(),
-                )
-                .unwrap(),
-            ];
-
-            for request in &partial_requests {
-                send_v1_request(
-                    &mut client,
-                    network,
-                    crate::protocol::GETUPROOF,
-                    &request.to_bytes(),
-                )
-                .await;
-                let reply_msg = recv_v1_reply(&mut client, network).await;
-                assert_eq!(reply_msg.msg_type(), crate::protocol::UPROOF);
-                assert!(reply_msg.payload().len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
-                let uproof =
-                    crate::protocol::UtreexoProofMessage::from_bytes(reply_msg.payload()).unwrap();
-                assembler.apply(request, &uproof).unwrap();
-            }
-
-            let assembled = assembler.finish().unwrap();
-            assert_eq!(assembled, block_proof);
-            assert_eq!(assembled.verify(&stump, &leaf_hashes), Ok(()));
-
-            let mut corrupted_hashes = assembled.proof_hashes().to_vec();
-            corrupted_hashes[0][0] ^= 0x01;
-            let corrupted = super::BlockProof::new(
-                block_hash,
-                assembled.targets().to_vec(),
-                corrupted_hashes,
-                assembled.leaf_data().to_vec(),
+                crate::protocol::GETUPROOF_MASK_TARGETS,
+                Vec::new(),
+                Vec::new(),
             )
-            .unwrap();
-            assert_eq!(
-                corrupted.verify(&stump, &leaf_hashes),
-                Err(crate::utreexo::Error::InvalidProof)
-            );
+            .unwrap(),
+            crate::protocol::GetUtreexoProof::partial(
+                block_hash,
+                0,
+                Vec::new(),
+                crate::protocol::bitmap_from_range(0, 6_000),
+            )
+            .unwrap(),
+            crate::protocol::GetUtreexoProof::partial(
+                block_hash,
+                0,
+                Vec::new(),
+                crate::protocol::bitmap_from_range(6_000, BLOCK_978274_TARGETS_COUNT),
+            )
+            .unwrap(),
+            crate::protocol::GetUtreexoProof::partial(
+                block_hash,
+                0,
+                crate::protocol::bitmap_from_range(0, 60_000),
+                Vec::new(),
+            )
+            .unwrap(),
+            crate::protocol::GetUtreexoProof::partial(
+                block_hash,
+                0,
+                crate::protocol::bitmap_from_range(60_000, BLOCK_978274_PROOF_HASHES_COUNT),
+                Vec::new(),
+            )
+            .unwrap(),
+        ];
 
-            drop(client);
-            server_task.await.unwrap().unwrap();
-        });
+        for request in &partial_requests {
+            let super::BridgeReply::Proof(uproof) =
+                super::serve_getuproof(&store, crate::transport::WireVersion::V1, request)
+            else {
+                panic!("expected partial v1 proof");
+            };
+            let payload = uproof.to_bytes();
+            assert!(payload.len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
+            let frame = crate::transport::try_encode(network, crate::protocol::UPROOF, &payload)
+                .expect("partial v1 proof encodes within v1 frame limit");
+            let (hdr, body) = frame.split_first_chunk().unwrap();
+            let header = crate::transport::decode_header(network, hdr).unwrap();
+            let decoded_msg = crate::transport::check_payload(header, body.to_vec()).unwrap();
+            let decoded =
+                crate::protocol::UtreexoProofMessage::from_bytes(decoded_msg.payload()).unwrap();
+            assembler.apply(request, &decoded).unwrap();
+        }
+
+        let assembled = assembler.finish().unwrap();
+        assert_eq!(assembled, block_proof);
+        assert_eq!(assembled.verify(&stump, &leaf_hashes), Ok(()));
+
+        let mut corrupted_hashes = assembled.proof_hashes().to_vec();
+        corrupted_hashes[0][0] ^= 0x01;
+        let corrupted = super::BlockProof::new(
+            block_hash,
+            assembled.targets().to_vec(),
+            corrupted_hashes,
+            assembled.leaf_data().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            corrupted.verify(&stump, &leaf_hashes),
+            Err(crate::utreexo::Error::InvalidProof)
+        );
     }
 
     #[test]
-    fn block_978274_v2_serves_full_proof_and_keeps_connection_up() {
+    fn block_978274_v2_serves_full_proof() {
         let (block_proof, stump, leaf_hashes) = block_978274_fixture();
         let block_hash = block_proof.block_hash();
 
@@ -4917,75 +4850,50 @@ mod tests {
         store.set_bridge_tip(Some(BLOCK_978274_HEIGHT));
 
         let network = crate::chainparams::Network::Mainnet;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
+        let (mut client_v2, mut server_v2) = v2_utreexo_pair(network);
+        let full_request = crate::protocol::GetUtreexoProof::all(block_hash);
+        let super::BridgeReply::Proof(uproof) =
+            super::serve_getuproof(&store, crate::transport::WireVersion::V2, &full_request)
+        else {
+            panic!("expected full v2 proof");
+        };
+        let payload = uproof.to_bytes();
+        assert_eq!(payload.len(), BLOCK_978274_UPROOF_PAYLOAD_LEN);
+        let packet = server_v2
+            .try_encode(crate::protocol::UPROOF, &payload)
+            .expect("v2 encodes 4,016,584-byte uproof");
+        let mut wire = packet.as_slice();
+        let reply = client_v2.feed(&mut wire).unwrap().unwrap();
+        assert!(wire.is_empty());
+        assert_eq!(reply.msg_type(), crate::protocol::UPROOF);
+        assert_eq!(reply.payload().len(), BLOCK_978274_UPROOF_PAYLOAD_LEN);
+        let decoded = crate::protocol::UtreexoProofMessage::from_bytes(reply.payload()).unwrap();
+        let received = super::BlockProof::new(
+            decoded.block_hash(),
+            decoded.targets().to_vec(),
+            decoded.proof_hashes().to_vec(),
+            decoded.leaf_data().to_vec(),
+        )
+        .unwrap();
+        assert_eq!(received, block_proof);
+        assert_eq!(received.verify(&stump, &leaf_hashes), Ok(()));
 
-        runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (client_v2, server_v2) = v2_utreexo_pair(network);
-            let mut client_v2 = crate::transport::PeerFraming::v2(Box::new(client_v2));
-
-            let server_store = store.clone();
-            let server_task = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(
-                    stream,
-                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
-                    &server_store,
-                )
-                .await
-            });
-
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let full_request = crate::protocol::GetUtreexoProof::all(block_hash);
-            send_v2_request(
-                &mut client,
-                &mut client_v2,
-                crate::protocol::GETUPROOF,
-                &full_request.to_bytes(),
+        let missing_hash = crate::fixtures::hash_from_display_hex(BLOCK_978275_HASH);
+        assert_eq!(
+            super::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V2,
+                &crate::protocol::GetUtreexoProof::all(missing_hash)
+            ),
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(missing_hash),
+                super::UProofNotFoundReason::UnknownBlock,
             )
-            .await;
-
-            let reply = recv_v2_reply(&mut client, &mut client_v2).await;
-            assert_eq!(reply.msg_type(), crate::protocol::UPROOF);
-            assert_eq!(reply.payload().len(), BLOCK_978274_UPROOF_PAYLOAD_LEN);
-            let uproof = crate::protocol::UtreexoProofMessage::from_bytes(reply.payload()).unwrap();
-            let received = super::BlockProof::new(
-                uproof.block_hash(),
-                uproof.targets().to_vec(),
-                uproof.proof_hashes().to_vec(),
-                uproof.leaf_data().to_vec(),
-            )
-            .unwrap();
-            assert_eq!(received, block_proof);
-            assert_eq!(received.verify(&stump, &leaf_hashes), Ok(()));
-
-            let missing_hash = crate::fixtures::hash_from_display_hex(BLOCK_978275_HASH);
-            send_v2_request(
-                &mut client,
-                &mut client_v2,
-                crate::protocol::GETUPROOF,
-                &crate::protocol::GetUtreexoProof::all(missing_hash).to_bytes(),
-            )
-            .await;
-            let not_found_reply = recv_v2_reply(&mut client, &mut client_v2).await;
-            assert_eq!(not_found_reply.msg_type(), crate::protocol::NOTFOUND);
-            assert_eq!(
-                crate::protocol::NotFound::from_bytes(not_found_reply.payload()),
-                Ok(crate::protocol::NotFound::utreexo_proof(missing_hash))
-            );
-
-            drop(client);
-            server_task.await.unwrap().unwrap();
-        });
+        );
     }
 
     #[test]
-    fn missing_above_bridge_tip_and_pruned_proofs_get_notfound_within_one_round_trip() {
+    fn missing_above_bridge_tip_and_pruned_proofs_get_notfound() {
         let hash_1 = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
         let hash_2 = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_2_HASH);
         let unknown_hash = crate::fixtures::hash_from_display_hex(BLOCK_978275_HASH);
@@ -5004,91 +4912,47 @@ mod tests {
                 crate::transport::WireVersion::V1,
                 &crate::protocol::GetUtreexoProof::all(hash_1)
             ),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash_1))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash_1),
+                super::UProofNotFoundReason::UnknownBlock,
+            )
         );
 
         store.set_bridge_tip(Some(10));
         assert_eq!(store.bridge_tip(), Some(10));
 
-        let network = crate::chainparams::Network::Regtest;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-
-        runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            let server_store = store.clone();
-            let server_task = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(
-                    stream,
-                    crate::transport::PeerFraming::v1(network),
-                    &server_store,
-                )
-                .await
-            });
-
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-
-            send_v1_request(
-                &mut client,
-                network,
-                crate::protocol::GETUPROOF,
-                &crate::protocol::GetUtreexoProof::all(hash_2).to_bytes(),
+        assert_eq!(
+            super::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &crate::protocol::GetUtreexoProof::all(hash_2)
+            ),
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash_2),
+                super::UProofNotFoundReason::UnknownBlock,
             )
-            .await;
-            let above_tip_reply = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                recv_v1_reply(&mut client, network),
+        );
+        assert_eq!(
+            super::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &crate::protocol::GetUtreexoProof::all(unknown_hash)
+            ),
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(unknown_hash),
+                super::UProofNotFoundReason::UnknownBlock,
             )
-            .await
-            .expect("height above bridge tip answered within one round trip");
-            assert_eq!(above_tip_reply.msg_type(), crate::protocol::NOTFOUND);
-            assert_eq!(
-                crate::protocol::NotFound::from_bytes(above_tip_reply.payload()),
-                Ok(crate::protocol::NotFound::utreexo_proof(hash_2))
-            );
-
-            send_v1_request(
-                &mut client,
-                network,
-                crate::protocol::GETUPROOF,
-                &crate::protocol::GetUtreexoProof::all(unknown_hash).to_bytes(),
-            )
-            .await;
-            let unknown_reply = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                recv_v1_reply(&mut client, network),
-            )
-            .await
-            .expect("unknown block answered within one round trip");
-            assert_eq!(unknown_reply.msg_type(), crate::protocol::NOTFOUND);
-            assert_eq!(
-                crate::protocol::NotFound::from_bytes(unknown_reply.payload()),
-                Ok(crate::protocol::NotFound::utreexo_proof(unknown_hash))
-            );
-
-            send_v1_request(
-                &mut client,
-                network,
-                crate::protocol::GETUPROOF,
-                &crate::protocol::GetUtreexoProof::all(hash_1).to_bytes(),
-            )
-            .await;
-            let indexed_reply = recv_v1_reply(&mut client, network).await;
-            assert_eq!(indexed_reply.msg_type(), crate::protocol::UPROOF);
-            assert_eq!(
-                crate::protocol::UtreexoProofMessage::from_bytes(indexed_reply.payload()).unwrap(),
+        );
+        assert_eq!(
+            super::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &crate::protocol::GetUtreexoProof::all(hash_1)
+            ),
+            super::BridgeReply::Proof(
                 proof_1.select(&crate::protocol::GetUtreexoProof::all(hash_1))
-            );
-
-            drop(client);
-            server_task.await.unwrap().unwrap();
-        });
+            )
+        );
 
         store.set_bridge_tip(Some(11));
         assert!(matches!(
@@ -5110,7 +4974,10 @@ mod tests {
                 crate::transport::WireVersion::V1,
                 &crate::protocol::GetUtreexoProof::all(hash_1)
             ),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash_1))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash_1),
+                super::UProofNotFoundReason::UnknownBlock,
+            )
         );
         assert!(matches!(
             super::serve_getuproof(
@@ -5128,7 +4995,10 @@ mod tests {
                 crate::transport::WireVersion::V1,
                 &crate::protocol::GetUtreexoProof::all(hash_1)
             ),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash_1))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash_1),
+                super::UProofNotFoundReason::UnknownBlock,
+            )
         );
 
         let (replacement, _, _) = small_forest_proof(unknown_hash);
@@ -5139,7 +5009,10 @@ mod tests {
                 crate::transport::WireVersion::V1,
                 &crate::protocol::GetUtreexoProof::all(hash_2)
             ),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash_2))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash_2),
+                super::UProofNotFoundReason::UnknownBlock,
+            )
         );
         assert!(matches!(
             super::serve_getuproof(
@@ -5211,7 +5084,10 @@ mod tests {
         );
         assert_eq!(
             super::serve_getuproof_with_limit(&store, exact_size - 1, &full_req),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash),
+                super::UProofNotFoundReason::TooLarge,
+            )
         );
 
         let mut assembler = super::PartialProofAssembler::new(
@@ -5452,50 +5328,6 @@ mod tests {
             Err(super::AssemblyError::MissingLeafData { index: 0 })
         );
 
-        let store = super::ProofStore::new();
-        let frame = crate::transport::encode(
-            crate::chainparams::Network::Regtest,
-            crate::protocol::VERACK,
-            &[],
-        );
-        let (hdr, body) = frame.split_first_chunk().unwrap();
-        let header =
-            crate::transport::decode_header(crate::chainparams::Network::Regtest, hdr).unwrap();
-        let verack = crate::transport::check_payload(header, body.to_vec()).unwrap();
-        assert_eq!(
-            super::handle_bridge_message(&store, crate::transport::WireVersion::V1, &verack)
-                .unwrap(),
-            None
-        );
-
-        let bad_getuproof_frame = crate::transport::encode(
-            crate::chainparams::Network::Regtest,
-            crate::protocol::GETUPROOF,
-            &[0u8; 5],
-        );
-        let (hdr, body) = bad_getuproof_frame.split_first_chunk().unwrap();
-        let header =
-            crate::transport::decode_header(crate::chainparams::Network::Regtest, hdr).unwrap();
-        let bad_msg = crate::transport::check_payload(header, body.to_vec()).unwrap();
-        assert!(matches!(
-            super::handle_bridge_message(&store, crate::transport::WireVersion::V1, &bad_msg),
-            Err(super::ConnectionError::GetUtreexoProof(_))
-        ));
-
-        let bad_ping_frame = crate::transport::encode(
-            crate::chainparams::Network::Regtest,
-            crate::protocol::PING,
-            &[0u8; 3],
-        );
-        let (hdr, body) = bad_ping_frame.split_first_chunk().unwrap();
-        let header =
-            crate::transport::decode_header(crate::chainparams::Network::Regtest, hdr).unwrap();
-        let bad_ping = crate::transport::check_payload(header, body.to_vec()).unwrap();
-        assert!(matches!(
-            super::handle_bridge_message(&store, crate::transport::WireVersion::V1, &bad_ping),
-            Err(super::ConnectionError::Ping(_))
-        ));
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
@@ -5505,9 +5337,8 @@ mod tests {
             let mut v1_framing =
                 crate::transport::PeerFraming::v1(crate::chainparams::Network::Regtest);
             assert!(matches!(
-                super::read_bridge_message(&mut v1_framing, &mut truncated_v1).await,
-                Err(super::ConnectionError::Io(error))
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                v1_framing.read_message(&mut truncated_v1).await,
+                Err(crate::transport::ReadError::Truncated)
             ));
 
             let (mut client_v2, server_v2) = v2_utreexo_pair(crate::chainparams::Network::Regtest);
@@ -5515,9 +5346,8 @@ mod tests {
             let mut truncated_v2 = &pkt[..5];
             let mut v2_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             assert!(matches!(
-                super::read_bridge_message(&mut v2_framing, &mut truncated_v2).await,
-                Err(super::ConnectionError::Io(error))
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                v2_framing.read_message(&mut truncated_v2).await,
+                Err(crate::transport::ReadError::Truncated)
             ));
 
             let (mut client_v2, mut server_v2) =
@@ -5526,10 +5356,7 @@ mod tests {
             server_v2.push_unread(&pkt);
             let mut v2_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             let mut empty: &[u8] = &[];
-            let buffered = super::read_bridge_message(&mut v2_framing, &mut empty)
-                .await
-                .unwrap()
-                .unwrap();
+            let buffered = v2_framing.read_message(&mut empty).await.unwrap();
             assert_eq!(buffered.msg_type(), crate::protocol::PING);
             assert_eq!(u64::decode(&mut buffered.payload()).unwrap(), 9u64);
         });
@@ -5560,7 +5387,10 @@ mod tests {
         let full_req = crate::protocol::GetUtreexoProof::all(hash);
         assert_eq!(
             super::serve_getuproof(&store, crate::transport::WireVersion::V2, &full_req),
-            super::BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(hash))
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(hash),
+                super::UProofNotFoundReason::TooLarge,
+            )
         );
 
         let half = hashes_count / 2;
@@ -5609,57 +5439,25 @@ mod tests {
         let init_kp = test_key_pair(0x31, 0x32);
         let resp_kp = test_key_pair(0x33, 0x34);
         let init_pub = init_kp.pubkey();
-        let resp_pub = resp_kp.pubkey();
-        let mut client_v2 =
-            crate::transport::PeerFraming::v2(Box::new(crate::transport::V2Transport::new(
-                init_kp.derive_cipher(&resp_pub, network, crate::bip324::Role::Initiator),
-            )));
         let server_v2 = crate::transport::V2Transport::new(resp_kp.derive_cipher(
             &init_pub,
             network,
             crate::bip324::Role::Responder,
         ));
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-
-        runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            let server_store = store.clone();
-            let server_task = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(
-                    stream,
-                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
-                    &server_store,
-                )
-                .await
-            });
-
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            send_v2_request(
-                &mut client,
-                &mut client_v2,
-                crate::protocol::GETUPROOF,
-                &crate::protocol::GetUtreexoProof::all(block_hash).to_bytes(),
+        let framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
+        let max_len = framing.max_payload_len(crate::protocol::UPROOF);
+        assert_eq!(max_len, crate::transport::PAYLOAD_LENGTH_MAX as usize);
+        assert_eq!(
+            super::serve_getuproof_with_limit(
+                &store,
+                max_len,
+                &crate::protocol::GetUtreexoProof::all(block_hash)
+            ),
+            super::BridgeReply::NotFound(
+                crate::protocol::NotFound::utreexo_proof(block_hash),
+                super::UProofNotFoundReason::TooLarge,
             )
-            .await;
-
-            let reply = recv_v2_reply(&mut client, &mut client_v2).await;
-            assert_eq!(reply.msg_type(), crate::protocol::NOTFOUND);
-            assert_eq!(
-                crate::protocol::NotFound::from_bytes(reply.payload()),
-                Ok(crate::protocol::NotFound::utreexo_proof(block_hash))
-            );
-
-            drop(client);
-            server_task.await.unwrap().unwrap();
-        });
+        );
     }
 
     #[test]
@@ -5789,12 +5587,10 @@ mod tests {
                 .encrypt(b"pad", &[], crate::bip324::PacketKind::Decoy, &mut decoy)
                 .unwrap();
             let mut stream = decoy.as_slice();
-            assert_eq!(
-                super::read_bridge_message(&mut server_framing, &mut stream)
-                    .await
-                    .unwrap(),
-                None
-            );
+            assert!(matches!(
+                server_framing.read_message(&mut stream).await,
+                Err(crate::transport::ReadError::Closed)
+            ));
 
             let (mut client_v2, mut server_v2) = v2_utreexo_pair(network);
             let pkt = client_v2.encode(crate::protocol::PING, &7u64.to_le_bytes());
@@ -5802,9 +5598,8 @@ mod tests {
             let mut server_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             let mut empty: &[u8] = &[];
             assert!(matches!(
-                super::read_bridge_message(&mut server_framing, &mut empty).await,
-                Err(super::ConnectionError::Io(error))
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                server_framing.read_message(&mut empty).await,
+                Err(crate::transport::ReadError::Truncated)
             ));
         });
     }

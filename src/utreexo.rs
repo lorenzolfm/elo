@@ -1,6 +1,6 @@
 use crate::serialize::{Decode, Encode};
 
-pub(crate) type Hash = [u8; 32];
+pub type Hash = [u8; 32];
 
 pub(crate) const FOREST_ROWS_MAX: u8 = 62;
 
@@ -124,15 +124,8 @@ const SHA512_K: [u64; SHA512_ROUNDS] = [
     0x6c44_198c_4a47_5817,
 ];
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof and TTL codecs in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     UnsortedOrDuplicateTarget,
     InvalidPosition(u64),
     TargetNotLeaf(u64),
@@ -283,7 +276,7 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; SHA512_BLOCK_SIZE]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-pub(crate) fn sha512_256(data: &[u8]) -> Hash {
+pub fn sha512_256(data: &[u8]) -> Hash {
     let mut state = SHA512_256_IV;
     let (blocks, remainder) = data.as_chunks::<SHA512_BLOCK_SIZE>();
     assert!(remainder.len() < SHA512_BLOCK_SIZE);
@@ -656,20 +649,13 @@ pub(crate) fn expected_proof_hashes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Proof {
+pub struct Proof {
     targets: Vec<u64>,
     hashes: Vec<Hash>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof encoding in follow-up slices of #123"
-    )
-)]
 impl Proof {
-    pub(crate) fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
+    pub fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
         if targets.len() > PROOF_TARGETS_MAX {
             return Err(Error::TooManyTargets {
                 count: targets.len(),
@@ -685,14 +671,15 @@ impl Proof {
         Ok(Self { targets, hashes })
     }
 
-    pub(crate) fn targets(&self) -> &[u64] {
+    pub fn targets(&self) -> &[u64] {
         &self.targets
     }
 
-    pub(crate) fn hashes(&self) -> &[Hash] {
+    pub fn hashes(&self) -> &[Hash] {
         &self.hashes
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.targets.len() <= PROOF_TARGETS_MAX);
         assert!(self.hashes.len() <= PROOF_HASHES_MAX);
@@ -713,6 +700,7 @@ impl Proof {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let encoded_len = crate::serialize::compact_size_length(self.targets.len())
             + self.targets.len() * size_of::<u64>()
@@ -724,6 +712,7 @@ impl Proof {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, Error> {
         let targets_count = crate::serialize::read_compact_size(input).map_err(Error::Serialize)?;
         if targets_count > PROOF_TARGETS_MAX {
@@ -752,6 +741,7 @@ impl Proof {
         Ok(Self { targets, hashes })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut input = bytes;
         let proof = Self::decode(&mut input)?;
@@ -768,27 +758,20 @@ struct VerifiedProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stump {
+pub struct Stump {
     roots: Vec<Option<Hash>>,
     num_leaves: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl Stump {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             roots: Vec::new(),
             num_leaves: 0,
         }
     }
 
-    pub(crate) fn from_parts(roots: Vec<Option<Hash>>, num_leaves: u64) -> Result<Self, Error> {
+    pub fn from_parts(roots: Vec<Option<Hash>>, num_leaves: u64) -> Result<Self, Error> {
         if num_leaves > LEAVES_MAX {
             return Err(Error::ForestFull);
         }
@@ -802,11 +785,11 @@ impl Stump {
         Ok(Self { roots, num_leaves })
     }
 
-    pub(crate) fn roots(&self) -> &[Option<Hash>] {
+    pub fn roots(&self) -> &[Option<Hash>] {
         &self.roots
     }
 
-    pub(crate) fn num_leaves(&self) -> u64 {
+    pub fn num_leaves(&self) -> u64 {
         self.num_leaves
     }
 
@@ -905,12 +888,12 @@ impl Stump {
         })
     }
 
-    pub(crate) fn verify(&self, proof: &Proof, target_hashes: &[Hash]) -> Result<(), Error> {
+    pub fn verify(&self, proof: &Proof, target_hashes: &[Hash]) -> Result<(), Error> {
         let _ = self.verify_and_collect(proof, target_hashes)?;
         Ok(())
     }
 
-    pub(crate) fn add(&mut self, adds: &[Hash]) -> Result<(), Error> {
+    pub fn add(&mut self, adds: &[Hash]) -> Result<(), Error> {
         let empty = Proof {
             targets: Vec::new(),
             hashes: Vec::new(),
@@ -918,11 +901,11 @@ impl Stump {
         self.modify(adds, &[], &empty)
     }
 
-    pub(crate) fn delete(&mut self, target_hashes: &[Hash], proof: &Proof) -> Result<(), Error> {
+    pub fn delete(&mut self, target_hashes: &[Hash], proof: &Proof) -> Result<(), Error> {
         self.modify(&[], target_hashes, proof)
     }
 
-    pub(crate) fn modify(
+    pub fn modify(
         &mut self,
         adds: &[Hash],
         target_hashes: &[Hash],
@@ -1024,6 +1007,12 @@ impl Stump {
         self.roots = next_roots;
         self.num_leaves = next_num_leaves;
         Ok(())
+    }
+}
+
+impl Default for Stump {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

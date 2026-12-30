@@ -3030,7 +3030,8 @@ impl SimPeerManager {
             | crate::misbehavior::Violation::InvalidCompactBlock
             | crate::misbehavior::Violation::OversizedCompactBlockMessage
             | crate::misbehavior::Violation::InvalidPackageRelay
-            | crate::misbehavior::Violation::InvalidBlockFilterRequest => {}
+            | crate::misbehavior::Violation::InvalidBlockFilterRequest
+            | crate::misbehavior::Violation::InvalidUtreexoProofRequest => {}
         }
     }
 

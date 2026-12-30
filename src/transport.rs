@@ -19,14 +19,15 @@ const _: () = assert!(usize::BITS >= u32::BITS);
 pub(crate) const V2_CONTENTS_LEN_MAX: usize =
     1 + crate::protocol::MESSAGE_TYPE_SIZE + PAYLOAD_LENGTH_MAX as usize;
 
-#[cfg(test)]
 pub(crate) const V2_UPROOF_CONTENTS_LEN_MAX: usize = crate::bip324::PACKET_CONTENTS_MAX;
 
-#[cfg(test)]
 pub(crate) const V2_UPROOF_PAYLOAD_LENGTH_MAX: usize = V2_UPROOF_CONTENTS_LEN_MAX - 1;
 
 pub(crate) const WIRE_MESSAGE_LEN_MAX: usize =
     crate::bip324::PACKET_EXPANSION + V2_CONTENTS_LEN_MAX;
+
+pub(crate) const V2_UPROOF_WIRE_LEN_MAX: usize =
+    crate::bip324::PACKET_EXPANSION + V2_UPROOF_CONTENTS_LEN_MAX;
 
 pub(crate) const V2_HANDSHAKE_REPLY_LEN: usize =
     crate::bip324::GARBAGE_TERMINATOR_LEN + crate::bip324::PACKET_EXPANSION;
@@ -73,13 +74,12 @@ const V2_SHORT_IDS: [crate::protocol::MessageType; 30] = [
 const _: () = assert!((GARBAGE_LEN_MAX + 1).is_power_of_two());
 const _: () = assert!(V2_GARBAGE_BUFFER_MAX == 4111);
 const _: () = assert!(V2_CONTENTS_LEN_MAX == 4_000_013);
-#[cfg(test)]
 const _: () = assert!(V2_UPROOF_CONTENTS_LEN_MAX == (1 << 24) - 1);
-#[cfg(test)]
 const _: () = assert!(V2_UPROOF_PAYLOAD_LENGTH_MAX == (1 << 24) - 2);
-#[cfg(test)]
 const _: () = assert!(V2_UPROOF_PAYLOAD_LENGTH_MAX > PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(WIRE_MESSAGE_LEN_MAX == 4_000_033);
+const _: () = assert!(V2_UPROOF_WIRE_LEN_MAX == 16_777_235);
+const _: () = assert!(WIRE_MESSAGE_LEN_MAX < V2_UPROOF_WIRE_LEN_MAX);
 const _: () = assert!(V2_CONTENTS_LEN_MAX <= crate::bip324::PACKET_CONTENTS_MAX);
 const _: () = assert!(MESSAGE_HEADER_SIZE + PAYLOAD_LENGTH_MAX as usize <= WIRE_MESSAGE_LEN_MAX);
 const _: () = assert!(V2_HANDSHAKE_REPLY_LEN == 36);
@@ -91,7 +91,6 @@ const _: () = assert!(READ_POLL_STEPS_MAX > 0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V2PacketLimit {
     Standard,
-    #[cfg(test)]
     Utreexo,
 }
 
@@ -99,16 +98,13 @@ impl V2PacketLimit {
     const fn contents_len_max(self) -> usize {
         match self {
             V2PacketLimit::Standard => V2_CONTENTS_LEN_MAX,
-            #[cfg(test)]
             V2PacketLimit::Utreexo => V2_UPROOF_CONTENTS_LEN_MAX,
         }
     }
 
     const fn payload_limit(self, msg_type: crate::protocol::MessageType) -> usize {
-        let _ = msg_type;
         match self {
             V2PacketLimit::Standard => PAYLOAD_LENGTH_MAX as usize,
-            #[cfg(test)]
             V2PacketLimit::Utreexo => {
                 if msg_type.const_eq(crate::protocol::UPROOF) {
                     V2_UPROOF_PAYLOAD_LENGTH_MAX
@@ -120,14 +116,12 @@ impl V2PacketLimit {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireVersion {
     V1,
     V2,
 }
 
-#[cfg(test)]
 impl WireVersion {
     pub(crate) const fn max_payload_len(self, msg_type: crate::protocol::MessageType) -> usize {
         match self {
@@ -873,7 +867,8 @@ pub(crate) struct V2Transport {
     recv: Option<Box<crate::bip324::Bip324RecvCipher>>,
     packet: PartialV2Packet,
     unread: Unread,
-    limit: V2PacketLimit,
+    send_limit: V2PacketLimit,
+    recv_limit: V2PacketLimit,
 }
 
 impl V2Transport {
@@ -886,8 +881,13 @@ impl V2Transport {
             recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
-            limit: V2PacketLimit::Standard,
+            send_limit: V2PacketLimit::Standard,
+            recv_limit: V2PacketLimit::Standard,
         }
+    }
+
+    pub(crate) fn enable_utreexo_send(&mut self) {
+        self.send_limit = V2PacketLimit::Utreexo;
     }
 
     #[cfg(any(test, fuzzing))]
@@ -904,12 +904,13 @@ impl V2Transport {
             recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
-            limit: V2PacketLimit::Utreexo,
+            send_limit: V2PacketLimit::Utreexo,
+            recv_limit: V2PacketLimit::Utreexo,
         }
     }
 
     pub(crate) fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
-        self.limit.payload_limit(msg_type)
+        self.send_limit.payload_limit(msg_type)
     }
 
     pub(crate) fn at_packet_boundary(&self) -> bool {
@@ -947,7 +948,7 @@ impl V2Transport {
         if payload.len() > self.max_payload_len(msg_type) {
             return None;
         }
-        let contents = encode_v2_contents(msg_type, payload, self.limit);
+        let contents = encode_v2_contents(msg_type, payload, self.send_limit);
         let mut packet = vec![0; contents.len() + crate::bip324::PACKET_EXPANSION];
         let encrypted = self.send.encrypt(
             &contents,
@@ -975,7 +976,7 @@ impl V2Transport {
         let Some(recv) = self.recv.as_mut() else {
             unreachable!("v2 receive cipher must be present when reading length");
         };
-        self.packet.finish_length(recv, self.limit)
+        self.packet.finish_length(recv, self.recv_limit)
     }
 
     pub(crate) fn take_ready_decrypt_job(&mut self) -> Option<V2DecryptJob> {
@@ -987,7 +988,7 @@ impl V2Transport {
         Some(V2DecryptJob {
             recv,
             ciphertext,
-            limit: self.limit,
+            limit: self.recv_limit,
         })
     }
 
@@ -1034,7 +1035,7 @@ impl V2Transport {
         let remaining = &bytes[*pos..];
         let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
         let start_len = slice.len();
-        let result = feed_app(recv, &mut self.packet, self.limit, &mut slice);
+        let result = feed_app(recv, &mut self.packet, self.recv_limit, &mut slice);
         let consumed = start_len - slice.len();
         assert!(consumed > 0);
         *pos += consumed;
@@ -1050,7 +1051,7 @@ impl V2Transport {
         let Some(recv) = self.recv.as_mut() else {
             unreachable!("v2 receive cipher must be present when feeding input");
         };
-        feed_app(recv, &mut self.packet, self.limit, input)
+        feed_app(recv, &mut self.packet, self.recv_limit, input)
     }
 }
 
@@ -1258,7 +1259,6 @@ impl PeerFraming {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn try_encode(
         &mut self,
         msg_type: crate::protocol::MessageType,

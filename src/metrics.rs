@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 32 * 1024;
+const BODY_LENGTH_MAX: usize = 48 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -268,6 +268,21 @@ const UTREEXO_BRIDGE_PROOF_BYTES: Definition = Definition::gauge(
     "Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.",
 );
 
+const UTREEXO_BRIDGE_PROOFS_SERVED: Definition = Definition::counter(
+    "elo_utreexo_bridge_proofs_served_total",
+    "The Utreexo block proofs served to peers, by transport.",
+);
+
+const UTREEXO_BRIDGE_PROOF_BYTES_SERVED: Definition = Definition::counter(
+    "elo_utreexo_bridge_proof_bytes_served_total",
+    "The Utreexo block proof payload bytes served to peers, by transport.",
+);
+
+const UTREEXO_BRIDGE_PROOF_NOTFOUND: Definition = Definition::counter(
+    "elo_utreexo_bridge_proof_notfound_total",
+    "The notfound replies sent for Utreexo block proof requests, by transport and reason.",
+);
+
 const STORAGE_SIZE_BYTES: Definition = Definition::gauge(
     "elo_storage_size_bytes",
     "The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.",
@@ -421,6 +436,51 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
     "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
 );
 
+fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
+    let _ = counter.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| Some(current.saturating_add(delta)),
+    );
+}
+
+#[derive(Debug)]
+pub(crate) struct UtreexoServeCounters {
+    proofs_served: [std::sync::atomic::AtomicU64; 2],
+    bytes_served: [std::sync::atomic::AtomicU64; 2],
+    notfound:
+        [[std::sync::atomic::AtomicU64; crate::utreexo_bridge::UProofNotFoundReason::ALL.len()]; 2],
+}
+
+impl Default for UtreexoServeCounters {
+    fn default() -> Self {
+        Self {
+            proofs_served: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            bytes_served: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            notfound: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))
+            }),
+        }
+    }
+}
+
+impl UtreexoServeCounters {
+    pub(crate) fn record_served(&self, transport: PeerTransport, payload_bytes: usize) {
+        let idx = transport.index();
+        atomic_saturating_add(&self.proofs_served[idx], 1);
+        let bytes = u64::try_from(payload_bytes).expect("payload bytes fit in u64");
+        atomic_saturating_add(&self.bytes_served[idx], bytes);
+    }
+
+    pub(crate) fn record_notfound(
+        &self,
+        transport: PeerTransport,
+        reason: crate::utreexo_bridge::UProofNotFoundReason,
+    ) {
+        atomic_saturating_add(&self.notfound[transport.index()][reason.index()], 1);
+    }
+}
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -431,6 +491,7 @@ pub struct Metrics {
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
+    utreexo_serve: std::sync::Arc<UtreexoServeCounters>,
     blocks_disconnected: std::cell::Cell<u64>,
     header_reorgs: std::cell::Cell<u64>,
     block_reorgs: std::cell::Cell<u64>,
@@ -470,6 +531,24 @@ pub struct Metrics {
 pub(crate) enum PeerTransport {
     V1,
     V2,
+}
+
+impl PeerTransport {
+    const ALL: [Self; 2] = [Self::V1, Self::V2];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::V1 => 0,
+            Self::V2 => 1,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -602,6 +681,7 @@ impl Metrics {
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
             utreexo_bridge: None,
+            utreexo_serve: std::sync::Arc::new(UtreexoServeCounters::default()),
             blocks_disconnected: std::cell::Cell::new(0),
             header_reorgs: std::cell::Cell::new(0),
             block_reorgs: std::cell::Cell::new(0),
@@ -647,6 +727,10 @@ impl Metrics {
     ) -> Self {
         self.utreexo_bridge = Some(handle);
         self
+    }
+
+    pub(crate) fn utreexo_serve_counters(&self) -> std::sync::Arc<UtreexoServeCounters> {
+        std::sync::Arc::clone(&self.utreexo_serve)
     }
 
     pub(crate) fn synced(&self) {
@@ -1095,6 +1179,37 @@ impl Metrics {
             .sample(u64::from(bridge_proof_first_height));
         text.family(UTREEXO_BRIDGE_PROOF_BYTES)
             .sample(bridge_proof_bytes);
+        let mut family = text.family(UTREEXO_BRIDGE_PROOFS_SERVED);
+        for transport in PeerTransport::ALL {
+            family.sample_labelled(
+                "transport",
+                transport.name(),
+                self.utreexo_serve.proofs_served[transport.index()]
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        let mut family = text.family(UTREEXO_BRIDGE_PROOF_BYTES_SERVED);
+        for transport in PeerTransport::ALL {
+            family.sample_labelled(
+                "transport",
+                transport.name(),
+                self.utreexo_serve.bytes_served[transport.index()]
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        let mut family = text.family(UTREEXO_BRIDGE_PROOF_NOTFOUND);
+        for transport in PeerTransport::ALL {
+            for reason in crate::utreexo_bridge::UProofNotFoundReason::ALL {
+                family.sample_labelled_2(
+                    "transport",
+                    transport.name(),
+                    "reason",
+                    reason.name(),
+                    self.utreexo_serve.notfound[transport.index()][reason.index()]
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+        }
         text.family(STORAGE_SIZE_BYTES)
             .sample(snapshot.size_on_disk());
         text.family(PRUNE_HEIGHT)
@@ -1262,10 +1377,12 @@ impl Traffic {
             .unwrap_or(COMMAND_OTHER_INDEX);
         const { assert!(usize::BITS <= u64::BITS) };
         let length = wire_length as u64;
-        assert!(
-            length <= crate::transport::WIRE_MESSAGE_LEN_MAX as u64,
-            "{length}"
-        );
+        let max_length = if msg_type == crate::protocol::UPROOF {
+            crate::transport::V2_UPROOF_WIRE_LEN_MAX as u64
+        } else {
+            crate::transport::WIRE_MESSAGE_LEN_MAX as u64
+        };
+        assert!(length <= max_length, "{length}");
         let messages = &self.messages[index];
         messages.set(messages.get().saturating_add(1));
         let bytes = &self.bytes[index];
@@ -1495,6 +1612,30 @@ impl Family<'_> {
         assert!(written.is_ok(), "{name}");
         self.text.value(value);
     }
+
+    fn sample_labelled_2(
+        &mut self,
+        label_1: &'static str,
+        value_1: &'static str,
+        label_2: &'static str,
+        value_2: &'static str,
+        value: impl Value,
+    ) {
+        let name = self.name;
+        for (label, label_value) in [(label_1, value_1), (label_2, value_2)] {
+            assert!(!label.is_empty(), "{name}");
+            assert!(!label.as_bytes()[0].is_ascii_digit(), "{name}");
+            assert!(label.bytes().all(name_byte), "{name}");
+            assert!(!label_value.contains(['"', '\\', '\n']), "{name}");
+        }
+        assert_ne!(label_1, label_2, "{name}");
+        let written = write!(
+            self.text.text,
+            "{name}{{{label_1}=\"{value_1}\",{label_2}=\"{value_2}\"}} "
+        );
+        assert!(written.is_ok(), "{name}");
+        self.text.value(value);
+    }
 }
 
 const fn name_byte(byte: u8) -> bool {
@@ -1712,6 +1853,28 @@ elo_utreexo_bridge_proof_first_height 0
 # HELP elo_utreexo_bridge_proof_bytes Total bytes stored on disk by the Utreexo bridge proof segments and index, or 0 when disabled or no proofs are stored.
 # TYPE elo_utreexo_bridge_proof_bytes gauge
 elo_utreexo_bridge_proof_bytes 0
+# HELP elo_utreexo_bridge_proofs_served_total The Utreexo block proofs served to peers, by transport.
+# TYPE elo_utreexo_bridge_proofs_served_total counter
+elo_utreexo_bridge_proofs_served_total{transport=\"v1\"} 0
+elo_utreexo_bridge_proofs_served_total{transport=\"v2\"} 0
+# HELP elo_utreexo_bridge_proof_bytes_served_total The Utreexo block proof payload bytes served to peers, by transport.
+# TYPE elo_utreexo_bridge_proof_bytes_served_total counter
+elo_utreexo_bridge_proof_bytes_served_total{transport=\"v1\"} 0
+elo_utreexo_bridge_proof_bytes_served_total{transport=\"v2\"} 0
+# HELP elo_utreexo_bridge_proof_notfound_total The notfound replies sent for Utreexo block proof requests, by transport and reason.
+# TYPE elo_utreexo_bridge_proof_notfound_total counter
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"unavailable\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"unknown_block\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"above_tip\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"below_first_height\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"too_large\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"busy\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unavailable\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unknown_block\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"above_tip\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"below_first_height\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"too_large\"} 0
+elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"busy\"} 0
 # HELP elo_storage_size_bytes The estimated bytes used on disk by block and undo storage, or 0 for in-memory storage.
 # TYPE elo_storage_size_bytes gauge
 elo_storage_size_bytes 0
@@ -1869,7 +2032,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 ",
     ];
 
-    const COMMAND_NAMES: [&str; 31] = [
+    const COMMAND_NAMES: [&str; 33] = [
         "version",
         "verack",
         "ping",
@@ -1900,6 +2063,8 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         "cfheaders",
         "getcfcheckpt",
         "cfcheckpt",
+        "getuproof",
+        "uproof",
         "other",
     ];
 
@@ -2084,7 +2249,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         )
     }
 
-    fn traffic(family: usize, counts: [u64; 31]) -> String {
+    fn traffic(family: usize, counts: [u64; COMMAND_NAMES.len()]) -> String {
         let name = [
             "elo_peer_received_messages_total",
             "elo_peer_received_bytes_total",
@@ -2192,10 +2357,10 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         let expected = format!(
             "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
-            traffic(0, [0; 31]),
-            traffic(1, [0; 31]),
-            traffic(2, [0; 31]),
-            traffic(3, [0; 31]),
+            traffic(0, [0; COMMAND_NAMES.len()]),
+            traffic(1, [0; COMMAND_NAMES.len()]),
+            traffic(2, [0; COMMAND_NAMES.len()]),
+            traffic(3, [0; COMMAND_NAMES.len()]),
             rpc_failures(0, 0, 0, 0),
             rpc_denials(0, 0, 0, 0, 0),
             failures(0, 0, 0, 0)
@@ -2393,7 +2558,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
     fn text_has_each_message_and_its_bytes_with_the_header_by_its_command_and_other_for_an_unknown_one()
      {
         let metrics = metrics();
-        let none = [0; 31];
+        let none = [0; COMMAND_NAMES.len()];
         for (step, received, expected) in [
             (
                 (crate::protocol::VERSION, 126),
@@ -2401,11 +2566,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2417,11 +2582,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2433,11 +2598,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 1,
+                        0, 0, 0, 0, 0, 0, 0, 1,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 33,
+                        0, 0, 0, 0, 0, 0, 0, 0, 33,
                     ],
                     none,
                     none,
@@ -2449,11 +2614,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2465,11 +2630,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2481,19 +2646,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2503,19 +2668,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2525,19 +2690,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2771,15 +2936,15 @@ elo_electrum_failures_total{kind=\"busy\"} 0
             let mut text = super::Text::new();
             let mut family = text.family(super::Definition::gauge(
                 "elo_a",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             ));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(1_211).len() + 1_211 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(1_212));
+        assert_eq!(text(1_817).len() + 1_817 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(1_818));
         assert!(ended.is_err());
     }
 
@@ -3801,6 +3966,55 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 mem_text.contains(zero_line),
                 "missing {zero_line:?}\n{mem_text}"
             );
+        }
+    }
+
+    #[test]
+    fn utreexo_bridge_serve_counters_render_by_transport_and_reason() {
+        let metrics = metrics();
+        let counters = metrics.utreexo_serve_counters();
+        counters.record_served(super::PeerTransport::V1, 1_200);
+        counters.record_served(super::PeerTransport::V2, 4_016_584);
+        counters.record_served(super::PeerTransport::V2, 500);
+        counters.record_notfound(
+            super::PeerTransport::V1,
+            crate::utreexo_bridge::UProofNotFoundReason::TooLarge,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V1,
+            crate::utreexo_bridge::UProofNotFoundReason::AboveTip,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::UnknownBlock,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::BelowFirstHeight,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
+        );
+        counters.record_notfound(
+            super::PeerTransport::V2,
+            crate::utreexo_bridge::UProofNotFoundReason::Busy,
+        );
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for line in [
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v1\"} 1\n",
+            "elo_utreexo_bridge_proofs_served_total{transport=\"v2\"} 2\n",
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v1\"} 1200\n",
+            "elo_utreexo_bridge_proof_bytes_served_total{transport=\"v2\"} 4017084\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"too_large\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v1\",reason=\"above_tip\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unknown_block\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"below_first_height\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"unavailable\"} 1\n",
+            "elo_utreexo_bridge_proof_notfound_total{transport=\"v2\",reason=\"busy\"} 1\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?}\n{text}");
         }
     }
 }
