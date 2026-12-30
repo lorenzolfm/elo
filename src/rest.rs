@@ -5,6 +5,8 @@ pub(crate) const PREFIX: &str = "/rest/";
 
 const HEADERS_COUNT_MAX: usize = 2_000;
 
+const _: () = assert!(HEADERS_COUNT_MAX == crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+
 const HEADERS_COUNT_DEFAULT: &str = "5";
 
 const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
@@ -160,7 +162,7 @@ pub(crate) async fn answer(
                 name: "chaininfo",
                 format: Some(Format::Json),
                 ..
-            } => Ok(json_response(chain_info().to_json())),
+            } => Ok(json_response(chain_info().to_json(), CacheControl::NoStore)),
             Resource { name, .. } if name.split('.').next() == Some("chaininfo") => Err(
                 Failure::not_found("output format not found (available: json)"),
             ),
@@ -170,11 +172,11 @@ pub(crate) async fn answer(
     result.unwrap_or_else(Response::from)
 }
 
-fn json_response(mut json: String) -> Response {
+fn json_response(mut json: String, cache_control: CacheControl) -> Response {
     json.push('\n');
     Response::Content {
         content_type: CONTENT_TYPE_JSON,
-        cache_control: CacheControl::NoStore,
+        cache_control,
         body: json.into_bytes(),
     }
 }
@@ -222,9 +224,10 @@ async fn block_hash_by_height(
     Ok(match require_format(resource.format)? {
         Format::Binary => binary_response(hash.as_byte_array().to_vec(), CacheControl::NoStore),
         Format::Hex => hex_response(display, CacheControl::NoStore),
-        Format::Json => {
-            json_response(Value::Object(vec![field("blockhash", Value::String(display))]).to_json())
-        }
+        Format::Json => json_response(
+            Value::Object(vec![field("blockhash", Value::String(display))]).to_json(),
+            CacheControl::NoStore,
+        ),
     })
 }
 
@@ -278,6 +281,7 @@ fn encode_headers(headers: Vec<crate::chain::HeaderInfo>, format: Format) -> Res
                     .collect(),
             )
             .to_json(),
+            CacheControl::NoStore,
         ),
     }
 }
@@ -340,7 +344,7 @@ async fn block(
             (Format::Json, TransactionsView::Txids) => {
                 let raw = plan.read_raw().map_err(read_failure)?;
                 crate::rpc::block_json(&raw, plan.info())
-                    .map(|value| json_response(value.to_json()))
+                    .map(|value| json_response(value.to_json(), CacheControl::NoStore))
                     .map_err(Failure::internal)
             }
             (Format::Json, TransactionsView::Details) => {
@@ -353,7 +357,7 @@ async fn block(
                     })?;
                 block
                     .into_json(crate::rpc::block_details::TransactionDetails::FeeAndPrevouts)
-                    .map(json_response)
+                    .map(|json| json_response(json, CacheControl::NoStore))
                     .map_err(Failure::internal)
             }
         }
@@ -465,8 +469,8 @@ async fn transaction(
     if txid.as_byte_array() == &network.genesis().merkle_root {
         return Err(Failure::not_found(format!("{} not found", resource.name)));
     }
+    let format = require_format(resource.format)?;
     if let Some(raw) = chain.raw_mempool_transaction(txid).await? {
-        let format = require_format(resource.format)?;
         return match format {
             Format::Binary => Ok(binary_response(raw, CacheControl::NoStore)),
             Format::Hex => tokio::task::spawn_blocking(move || {
@@ -475,14 +479,18 @@ async fn transaction(
             .await
             .map_err(|_| Failure::internal("Transaction could not be encoded")),
             Format::Json => tokio::task::spawn_blocking(move || {
+                let mut input = raw.as_slice();
                 let decoded =
                     <crate::transaction::Transaction as crate::serialize::Decode>::decode(
-                        &mut raw.as_slice(),
+                        &mut input,
                     )
                     .map_err(|_| Failure::internal("Transaction decode failed"))?;
+                assert!(input.is_empty());
                 let hashed = crate::transaction::HashedTransaction::new(decoded);
+                assert_eq!(hashed.txid(), txid);
                 Ok(json_response(
                     crate::rpc::rest_transaction_json(&hashed, &raw, None, network).to_json(),
+                    CacheControl::NoStore,
                 ))
             })
             .await
@@ -492,26 +500,27 @@ async fn transaction(
     if !indexes.txindex {
         return Err(Failure::not_found(format!("{} not found", resource.name)));
     }
-    let format = resource.format;
     let read_slot = block_read_slot(block_reads).await;
     chain
         .read_indexed_transaction(txid, read_slot, move |indexed| {
             encode_confirmed_transaction(&indexed, format, network)
         })
         .await?
-        .map_err(|error| read_index_failure(error, resource.name))?
+        .map_err(|error| read_index_failure(error, resource.name))
 }
 
 fn encode_confirmed_transaction(
     indexed: &crate::chain::IndexedTransaction,
-    format: Option<Format>,
+    format: Format,
     network: crate::chainparams::Network,
-) -> Result<Response, Failure> {
+) -> Response {
     let bytes = indexed.stored.bytes();
-    match require_format(format)? {
-        Format::Binary => Ok(binary_response(bytes.to_vec(), CacheControl::Immutable)),
-        Format::Hex => Ok(hex_response(hex_lower(bytes), CacheControl::Immutable)),
-        Format::Json => Ok(json_response(
+    assert!(!bytes.is_empty());
+    assert_eq!(indexed.transaction.txid(), indexed.stored.txid);
+    match format {
+        Format::Binary => binary_response(bytes.to_vec(), CacheControl::NoStore),
+        Format::Hex => hex_response(hex_lower(bytes), CacheControl::NoStore),
+        Format::Json => json_response(
             crate::rpc::rest_transaction_json(
                 &indexed.transaction,
                 bytes,
@@ -519,8 +528,28 @@ fn encode_confirmed_transaction(
                 network,
             )
             .to_json(),
-        )),
+            CacheControl::NoStore,
+        ),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MempoolContentsMode {
+    Verbose,
+    Txids,
+    TxidsWithSequence,
+}
+
+fn is_mempool_resource_with_wrong_format(resource: Resource<'_>, expected: &str) -> bool {
+    if resource.name == expected {
+        return resource.format != Some(Format::Json);
+    }
+    resource.format.is_none()
+        && resource
+            .name
+            .strip_prefix(expected)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|extension| !extension.contains('.'))
 }
 
 async fn mempool(
@@ -536,31 +565,49 @@ async fn mempool(
             let info = chain.mempool_info(crate::net::clock()).await?;
             Ok(json_response(
                 crate::rpc::mempool::info_json(info).to_json(),
+                CacheControl::NoStore,
             ))
         }
-        Resource { name, .. } if name.split('.').next() == Some("info") => Err(Failure::not_found(
-            "output format not found (available: json)",
-        )),
         Resource {
             name: "contents",
             format: Some(Format::Json),
             ..
         } => mempool_contents(chain, resource).await,
-        Resource { name, .. } if name.split('.').next() == Some("contents") => Err(
-            Failure::not_found("output format not found (available: json)"),
-        ),
-        _ => Err(Failure::not_found(ENDPOINTS)),
+        _ if is_mempool_resource_with_wrong_format(resource, "info")
+            || is_mempool_resource_with_wrong_format(resource, "contents") =>
+        {
+            Err(Failure::not_found(
+                "output format not found (available: json)",
+            ))
+        }
+        _ => Err(Failure::bad_request(
+            "Invalid URI format. Expected /rest/mempool/<info|contents>.json",
+        )),
     }
 }
 
 fn parse_bool_parameter(resource: Resource<'_>, key: &str, default: bool) -> Result<bool, Failure> {
+    assert!(!key.is_empty());
     match resource.parameter(key) {
         None => Ok(default),
         Some("true") => Ok(true),
         Some("false") => Ok(false),
-        Some(value) => Err(Failure::bad_request(format!(
-            "Invalid boolean parameter {key}: {value}"
+        Some(_) => Err(Failure::bad_request(format!(
+            "The \"{key}\" query parameter must be either \"true\" or \"false\"."
         ))),
+    }
+}
+
+fn parse_mempool_contents_mode(resource: Resource<'_>) -> Result<MempoolContentsMode, Failure> {
+    let is_verbose = parse_bool_parameter(resource, "verbose", true)?;
+    let has_sequence = parse_bool_parameter(resource, "mempool_sequence", false)?;
+    match (is_verbose, has_sequence) {
+        (true, false) => Ok(MempoolContentsMode::Verbose),
+        (false, false) => Ok(MempoolContentsMode::Txids),
+        (false, true) => Ok(MempoolContentsMode::TxidsWithSequence),
+        (true, true) => Err(Failure::bad_request(
+            "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
+        )),
     }
 }
 
@@ -568,57 +615,57 @@ async fn mempool_contents(
     chain: &crate::chain::ChainHandle,
     resource: Resource<'_>,
 ) -> Result<Response, Failure> {
-    let is_verbose = parse_bool_parameter(resource, "verbose", true)?;
-    let has_sequence = parse_bool_parameter(resource, "mempool_sequence", false)?;
-    if is_verbose && has_sequence {
-        return Err(Failure::bad_request(
-            "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
-        ));
+    match parse_mempool_contents_mode(resource)? {
+        MempoolContentsMode::Verbose => {
+            let entries = chain
+                .mempool_entries()
+                .await?
+                .map_err(|error| mempool_failure(&error))?;
+            tokio::task::spawn_blocking(move || {
+                let object = Value::Object(
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            let txid = crate::chain::hash_display(entry.txid).to_string();
+                            (txid, crate::rpc::mempool::entry_json(entry))
+                        })
+                        .collect(),
+                );
+                json_response(object.to_json(), CacheControl::NoStore)
+            })
+            .await
+            .map_err(|_| Failure::internal("Mempool contents could not be encoded"))
+        }
+        MempoolContentsMode::TxidsWithSequence => {
+            let (txids, sequence) = chain
+                .mempool_txids_with_sequence()
+                .await?
+                .map_err(|error| mempool_failure(&error))?;
+            tokio::task::spawn_blocking(move || {
+                let object = Value::Object(vec![
+                    field("txids", crate::rpc::mempool::hashes_value(txids)),
+                    field("mempool_sequence", Value::unsigned(sequence.get())),
+                ]);
+                json_response(object.to_json(), CacheControl::NoStore)
+            })
+            .await
+            .map_err(|_| Failure::internal("Mempool contents could not be encoded"))
+        }
+        MempoolContentsMode::Txids => {
+            let txids = chain
+                .mempool_txids()
+                .await?
+                .map_err(|error| mempool_failure(&error))?;
+            tokio::task::spawn_blocking(move || {
+                json_response(
+                    crate::rpc::mempool::hashes_value(txids).to_json(),
+                    CacheControl::NoStore,
+                )
+            })
+            .await
+            .map_err(|_| Failure::internal("Mempool contents could not be encoded"))
+        }
     }
-    if is_verbose {
-        let entries = chain
-            .mempool_entries()
-            .await?
-            .map_err(|error| mempool_failure(&error))?;
-        return tokio::task::spawn_blocking(move || {
-            let object = Value::Object(
-                entries
-                    .iter()
-                    .map(|entry| {
-                        let txid = crate::chain::hash_display(entry.txid).to_string();
-                        (txid, crate::rpc::mempool::entry_json(entry))
-                    })
-                    .collect(),
-            );
-            json_response(object.to_json())
-        })
-        .await
-        .map_err(|_| Failure::internal("Mempool contents could not be encoded"));
-    }
-    if has_sequence {
-        let (txids, sequence) = chain
-            .mempool_txids_with_sequence()
-            .await?
-            .map_err(|error| mempool_failure(&error))?;
-        return tokio::task::spawn_blocking(move || {
-            let object = Value::Object(vec![
-                field("txids", crate::rpc::mempool::hashes_value(txids)),
-                field("mempool_sequence", Value::unsigned(sequence)),
-            ]);
-            json_response(object.to_json())
-        })
-        .await
-        .map_err(|_| Failure::internal("Mempool contents could not be encoded"));
-    }
-    let txids = chain
-        .mempool_txids()
-        .await?
-        .map_err(|error| mempool_failure(&error))?;
-    tokio::task::spawn_blocking(move || {
-        json_response(crate::rpc::mempool::hashes_value(txids).to_json())
-    })
-    .await
-    .map_err(|_| Failure::internal("Mempool contents could not be encoded"))
 }
 
 fn parse_getutxos_request(
@@ -633,23 +680,25 @@ fn parse_getutxos_request(
     if name.is_empty() {
         return Err(Failure::bad_request("Error: empty request"));
     }
-    let parts: Vec<&str> = name.split('/').collect();
-    let (view, outpoint_parts) = match parts.first().copied() {
-        Some("checkmempool") => (crate::mempool_desk::CoinView::ChainAndMempool, &parts[1..]),
-        _ => (crate::mempool_desk::CoinView::Chain, parts.as_slice()),
+    let mut parts = name.split('/');
+    let first = parts.next().expect("split yields at least one segment");
+    let (view, first_outpoint) = if first == "checkmempool" {
+        (crate::mempool_desk::CoinView::ChainAndMempool, None)
+    } else {
+        (crate::mempool_desk::CoinView::Chain, Some(first))
     };
-    if outpoint_parts.is_empty() {
+    let count = usize::from(first_outpoint.is_some()) + parts.clone().count();
+    if count == 0 {
         return Err(Failure::bad_request("Error: empty request"));
     }
-    if outpoint_parts.len() > crate::mempool_desk::UNSPENT_BATCH_MAX {
+    if count > crate::mempool_desk::UNSPENT_BATCH_MAX {
         return Err(Failure::bad_request(format!(
-            "Error: max outpoints exceeded (max: {}, tried: {})",
+            "Error: max outpoints exceeded (max: {}, tried: {count})",
             crate::mempool_desk::UNSPENT_BATCH_MAX,
-            outpoint_parts.len()
         )));
     }
-    let mut outpoints = Vec::with_capacity(outpoint_parts.len());
-    for part in outpoint_parts {
+    let mut outpoints = Vec::with_capacity(count);
+    for part in first_outpoint.into_iter().chain(parts) {
         let Some((raw_txid, raw_vout)) = part.split_once('-') else {
             return Err(Failure::bad_request("Parse error"));
         };
@@ -661,7 +710,9 @@ fn parse_getutxos_request(
         };
         outpoints.push(crate::transaction::OutPoint { txid, vout });
     }
-    assert_eq!(outpoints.len(), outpoint_parts.len());
+    assert!(!outpoints.is_empty());
+    assert_eq!(outpoints.len(), count);
+    assert!(outpoints.len() <= crate::mempool_desk::UNSPENT_BATCH_MAX);
     Ok((view, outpoints))
 }
 
@@ -681,42 +732,52 @@ async fn get_utxos(
         .map_err(|_| Failure::internal("UTXO response could not be encoded"))?
 }
 
+fn encode_getutxos_binary(batch: &crate::mempool_desk::UnspentBatch, chain_height: i32) -> Vec<u8> {
+    assert!(!batch.coins.is_empty());
+    assert!(batch.coins.len() <= crate::mempool_desk::UNSPENT_BATCH_MAX);
+    let mut bitmap = vec![0u8; batch.coins.len().div_ceil(8)];
+    let mut hit_count = 0usize;
+    for (index, coin) in batch.coins.iter().enumerate() {
+        if coin.is_some() {
+            bitmap[index / 8] |= 1u8 << (index % 8);
+            hit_count += 1;
+        }
+    }
+    assert!(hit_count <= batch.coins.len());
+    let mut out = Vec::new();
+    out.extend_from_slice(&chain_height.to_le_bytes());
+    out.extend_from_slice(batch.chain_tip_hash.as_byte_array());
+    crate::serialize::write_compact_size(&mut out, bitmap.len());
+    out.extend_from_slice(&bitmap);
+    crate::serialize::write_compact_size(&mut out, hit_count);
+    for coin in batch.coins.iter().flatten() {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&coin.height.wire_height().to_le_bytes());
+        out.extend_from_slice(&coin.value.satoshis().to_le_bytes());
+        crate::serialize::write_compact_size(&mut out, coin.script_pubkey.len());
+        out.extend_from_slice(&coin.script_pubkey);
+    }
+    out
+}
+
 fn encode_getutxos(
     batch: crate::mempool_desk::UnspentBatch,
     format: Format,
     network: crate::chainparams::Network,
 ) -> Result<Response, Failure> {
+    assert!(!batch.coins.is_empty());
+    assert!(batch.coins.len() <= crate::mempool_desk::UNSPENT_BATCH_MAX);
     let chain_height = i32::try_from(batch.chain_height)
         .map_err(|_| Failure::internal("Chain height exceeds i32"))?;
     match format {
-        Format::Binary | Format::Hex => {
-            let mut bitmap = vec![0u8; batch.coins.len().div_ceil(8)];
-            let mut hit_count = 0usize;
-            for (index, coin) in batch.coins.iter().enumerate() {
-                if coin.is_some() {
-                    bitmap[index / 8] |= 1u8 << (index % 8);
-                    hit_count += 1;
-                }
-            }
-            let mut out = Vec::new();
-            out.extend_from_slice(&chain_height.to_le_bytes());
-            out.extend_from_slice(batch.chain_tip_hash.as_byte_array());
-            crate::serialize::write_compact_size(&mut out, bitmap.len());
-            out.extend_from_slice(&bitmap);
-            crate::serialize::write_compact_size(&mut out, hit_count);
-            for coin in batch.coins.iter().flatten() {
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&coin.height.to_le_bytes());
-                out.extend_from_slice(&coin.value.satoshis().to_le_bytes());
-                crate::serialize::write_compact_size(&mut out, coin.script_pubkey.len());
-                out.extend_from_slice(&coin.script_pubkey);
-            }
-            Ok(match format {
-                Format::Binary => binary_response(out, CacheControl::NoStore),
-                Format::Hex => hex_response(hex_lower(&out), CacheControl::NoStore),
-                Format::Json => unreachable!(),
-            })
-        }
+        Format::Binary => Ok(binary_response(
+            encode_getutxos_binary(&batch, chain_height),
+            CacheControl::NoStore,
+        )),
+        Format::Hex => Ok(hex_response(
+            hex_lower(&encode_getutxos_binary(&batch, chain_height)),
+            CacheControl::NoStore,
+        )),
         Format::Json => {
             let mut bitmap = String::with_capacity(batch.coins.len());
             let mut utxos = Vec::new();
@@ -724,7 +785,10 @@ fn encode_getutxos(
                 if let Some(coin) = coin {
                     bitmap.push('1');
                     utxos.push(Value::Object(vec![
-                        field("height", Value::unsigned(u64::from(coin.height))),
+                        field(
+                            "height",
+                            Value::unsigned(u64::from(coin.height.wire_height())),
+                        ),
                         field("value", Value::btc_amount(coin.value.satoshis())),
                         field(
                             "scriptPubKey",
@@ -735,6 +799,8 @@ fn encode_getutxos(
                     bitmap.push('0');
                 }
             }
+            assert_eq!(bitmap.len(), batch.coins.len());
+            assert!(utxos.len() <= batch.coins.len());
             let object = Value::Object(vec![
                 field("chainHeight", Value::integer(i64::from(chain_height))),
                 field(
@@ -744,8 +810,15 @@ fn encode_getutxos(
                 field("bitmap", Value::String(bitmap)),
                 field("utxos", Value::Array(utxos)),
             ]);
-            Ok(json_response(object.to_json()))
+            Ok(json_response(object.to_json(), CacheControl::NoStore))
         }
+    }
+}
+
+fn parse_filter_type(raw: &str) -> Result<crate::protocol::BlockFilterType, Failure> {
+    match raw {
+        "basic" => Ok(crate::protocol::BlockFilterType::Basic),
+        _ => Err(Failure::bad_request(format!("Unknown filtertype {raw}"))),
     }
 }
 
@@ -756,7 +829,7 @@ async fn block_filter(
     resource: Resource<'_>,
 ) -> Result<Response, Failure> {
     let mut parts = resource.name.split('/');
-    let (filtertype, raw_hash) = match (parts.next(), parts.next(), parts.next()) {
+    let (raw_filtertype, raw_hash) = match (parts.next(), parts.next(), parts.next()) {
         (Some(filtertype), Some(hash), None) => (filtertype, hash),
         _ => {
             return Err(Failure::bad_request(
@@ -764,47 +837,45 @@ async fn block_filter(
             ));
         }
     };
-    if filtertype != "basic" {
+    let hash = parse_hash(raw_hash)?;
+    let filter_type = parse_filter_type(raw_filtertype)?;
+    if !indexes.blockfilterindex {
         return Err(Failure::bad_request(format!(
-            "Unknown filtertype {filtertype}"
+            "Index is not enabled for filtertype {raw_filtertype}"
         )));
     }
-    let hash = parse_hash(raw_hash)?;
-    if !indexes.blockfilterindex {
-        return Err(Failure::not_found(
-            "Block filter index is not enabled for filtertype basic",
-        ));
-    }
-    let format = resource.format;
+    let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     chain
         .read_filter_by_hash(hash, read_slot, move |stored| {
-            encode_block_filter(stored, format)
+            encode_block_filter(filter_type, stored, format)
         })
         .await?
-        .map_err(|error| read_index_failure(error, raw_hash))?
+        .map_err(|error| read_index_failure(error, raw_hash))
 }
 
 fn encode_block_filter(
+    filter_type: crate::protocol::BlockFilterType,
     stored: crate::index::StoredFilter,
-    format: Option<Format>,
-) -> Result<Response, Failure> {
+    format: Format,
+) -> Response {
     let bytes = stored.bytes();
     let serialized = || -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len() + 9);
+        let mut out = Vec::with_capacity(1 + 32 + 9 + bytes.len());
+        out.push(filter_type.to_wire());
+        out.extend_from_slice(stored.block_hash.as_byte_array());
         crate::serialize::write_compact_size(&mut out, bytes.len());
         out.extend_from_slice(bytes);
+        assert!(out.len() >= 1 + 32 + 1 + bytes.len());
         out
     };
-    match require_format(format)? {
-        Format::Binary => Ok(binary_response(serialized(), CacheControl::Immutable)),
-        Format::Hex => Ok(hex_response(
-            hex_lower(&serialized()),
-            CacheControl::Immutable,
-        )),
-        Format::Json => Ok(json_response(
+    match format {
+        Format::Binary => binary_response(serialized(), CacheControl::Immutable),
+        Format::Hex => hex_response(hex_lower(&serialized()), CacheControl::Immutable),
+        Format::Json => json_response(
             Value::Object(vec![field("filter", Value::String(hex_lower(bytes)))]).to_json(),
-        )),
+            CacheControl::Immutable,
+        ),
     }
 }
 
@@ -815,7 +886,7 @@ async fn block_filter_headers(
     resource: Resource<'_>,
 ) -> Result<Response, Failure> {
     let mut parts = resource.name.split('/');
-    let (filtertype, raw_count, raw_hash) = match (
+    let (raw_filtertype, raw_count, raw_hash) = match (
         parts.next(),
         parts.next(),
         parts.next(),
@@ -833,11 +904,6 @@ async fn block_filter_headers(
             ));
         }
     };
-    if filtertype != "basic" {
-        return Err(Failure::bad_request(format!(
-            "Unknown filtertype {filtertype}"
-        )));
-    }
     let count = parse_digits::<usize>(raw_count)
         .filter(|count| (1..=HEADERS_COUNT_MAX).contains(count))
         .ok_or_else(|| {
@@ -846,12 +912,13 @@ async fn block_filter_headers(
             ))
         })?;
     let hash = parse_hash(raw_hash)?;
-    let format = require_format(resource.format)?;
+    let _filter_type = parse_filter_type(raw_filtertype)?;
     if !indexes.blockfilterindex {
-        return Err(Failure::not_found(
-            "Block filter index is not enabled for filtertype basic",
-        ));
+        return Err(Failure::bad_request(format!(
+            "Index is not enabled for filtertype {raw_filtertype}"
+        )));
     }
+    let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     let headers = chain
         .read_connected_filter_headers(hash, count, read_slot)
@@ -863,11 +930,13 @@ async fn block_filter_headers(
 }
 
 fn encode_filter_headers(headers: Vec<bitcoin_hashes::sha256d::Hash>, format: Format) -> Response {
+    assert!(headers.len() <= HEADERS_COUNT_MAX);
     let raw = || -> Vec<u8> {
         let mut out = Vec::with_capacity(headers.len() * 32);
         for header in &headers {
             out.extend_from_slice(header.as_byte_array());
         }
+        assert_eq!(out.len(), headers.len() * 32);
         out
     };
     match format {
@@ -881,6 +950,7 @@ fn encode_filter_headers(headers: Vec<bitcoin_hashes::sha256d::Hash>, format: Fo
                     .collect(),
             )
             .to_json(),
+            CacheControl::NoStore,
         ),
     }
 }
@@ -890,8 +960,14 @@ async fn spent_txouts(
     block_reads: &std::sync::Arc<tokio::sync::Semaphore>,
     resource: Resource<'_>,
 ) -> Result<Response, Failure> {
+    if resource.name.contains('/') {
+        return Err(Failure::bad_request(
+            "Invalid URI format. Expected /rest/spenttxouts/<hash>.<ext>",
+        ));
+    }
+    let _hash = parse_hash(resource.name)?;
+    let format = require_format(resource.format)?;
     let network = chain.network();
-    let format = resource.format;
     with_block(chain, block_reads, resource.name, move |plan, name| {
         let read_failure = |error| read_failure(error, name);
         let block = crate::rpc::block_details::BlockWithSpent::read(plan, network)
@@ -899,7 +975,7 @@ async fn spent_txouts(
             .ok_or_else(|| {
                 Failure::internal(format!("The outputs that {name} spends are too large"))
             })?;
-        match require_format(format)? {
+        match format {
             Format::Binary => block
                 .into_spent_txouts_binary()
                 .map(|bytes| binary_response(bytes, CacheControl::Immutable))
@@ -910,7 +986,7 @@ async fn spent_txouts(
                 .map_err(Failure::internal),
             Format::Json => block
                 .into_spent_txouts_json()
-                .map(json_response)
+                .map(|json| json_response(json, CacheControl::Immutable))
                 .map_err(Failure::internal),
         }
     })
@@ -1019,14 +1095,21 @@ mod tests {
     #[test]
     fn encode_getutxos_encodes_binary_hex_and_json_with_multibyte_bitmap() {
         let tip = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
-        let coin =
-            |height: u32, satoshis: i64, script: &[u8]| crate::mempool_desk::UnspentBatchCoin {
-                height,
-                value: crate::transaction::Amount::from_satoshis(satoshis).unwrap(),
-                script_pubkey: script.to_vec(),
-            };
+        let coin = |height: crate::mempool_desk::UnspentCoinHeight,
+                    satoshis: i64,
+                    script: &[u8]| crate::mempool_desk::UnspentBatchCoin {
+            height,
+            value: crate::transaction::Amount::from_satoshis(satoshis).unwrap(),
+            script_pubkey: script.to_vec(),
+        };
         let coins = vec![
-            Some(coin(10, 5_000, &[0x51])),
+            Some(coin(
+                crate::mempool_desk::UnspentCoinHeight::Confirmed(
+                    std::num::NonZeroU32::new(10).unwrap(),
+                ),
+                5_000,
+                &[0x51],
+            )),
             None,
             None,
             None,
@@ -1035,7 +1118,7 @@ mod tests {
             None,
             None,
             Some(coin(
-                crate::mempool_desk::MEMPOOL_COIN_HEIGHT,
+                crate::mempool_desk::UnspentCoinHeight::Mempool,
                 1_000,
                 &[0x52],
             )),
@@ -1120,46 +1203,67 @@ mod tests {
 
     #[test]
     fn encode_block_filter_and_headers_match_formats_and_cache_control() {
+        let block_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x01; 32]);
         let filter = crate::index::StoredFilter {
-            block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x01; 32]),
+            block_hash,
             filter_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x02; 32]),
             filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array([0x03; 32]),
             bytes: vec![0x01, 0xaa, 0xbb],
         };
+        let mut expected_bin = Vec::with_capacity(1 + 32 + 4);
+        expected_bin.push(crate::blockfilter::BASIC_FILTER_TYPE);
+        expected_bin.extend_from_slice(block_hash.as_byte_array());
+        expected_bin.extend_from_slice(&[0x03, 0x01, 0xaa, 0xbb]);
+
         let crate::http::Response::Content {
             content_type,
             cache_control,
             body,
-        } = super::encode_block_filter(filter.clone(), Some(super::Format::Binary)).unwrap()
+        } = super::encode_block_filter(
+            crate::protocol::BlockFilterType::Basic,
+            filter.clone(),
+            super::Format::Binary,
+        )
         else {
             panic!("expected content");
         };
         assert_eq!(content_type, "application/octet-stream");
         assert_eq!(cache_control, crate::http::CacheControl::Immutable);
-        assert_eq!(body, vec![0x03, 0x01, 0xaa, 0xbb]);
+        assert_eq!(body, expected_bin);
 
         let crate::http::Response::Content {
             content_type,
             cache_control,
             body,
-        } = super::encode_block_filter(filter.clone(), Some(super::Format::Hex)).unwrap()
+        } = super::encode_block_filter(
+            crate::protocol::BlockFilterType::Basic,
+            filter.clone(),
+            super::Format::Hex,
+        )
         else {
             panic!("expected content");
         };
         assert_eq!(content_type, "text/plain");
         assert_eq!(cache_control, crate::http::CacheControl::Immutable);
-        assert_eq!(body, b"0301aabb\n");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{}\n", crate::json::hex_lower(&expected_bin))
+        );
 
         let crate::http::Response::Content {
             content_type,
             cache_control,
             body,
-        } = super::encode_block_filter(filter, Some(super::Format::Json)).unwrap()
+        } = super::encode_block_filter(
+            crate::protocol::BlockFilterType::Basic,
+            filter,
+            super::Format::Json,
+        )
         else {
             panic!("expected content");
         };
         assert_eq!(content_type, "application/json");
-        assert_eq!(cache_control, crate::http::CacheControl::NoStore);
+        assert_eq!(cache_control, crate::http::CacheControl::Immutable);
         assert_eq!(body, b"{\"filter\":\"01aabb\"}\n");
 
         let h1 = bitcoin_hashes::sha256d::Hash::from_byte_array([0x10; 32]);
@@ -1201,31 +1305,48 @@ mod tests {
     }
 
     #[test]
-    fn parse_bool_parameter_handles_defaults_and_rejects_invalid_values() {
+    fn parse_mempool_contents_mode_handles_defaults_and_rejects_invalid_values() {
         let empty = super::Resource::parse("contents.json");
         assert_eq!(
-            super::parse_bool_parameter(empty, "verbose", true),
-            Ok(true)
+            super::parse_mempool_contents_mode(empty),
+            Ok(super::MempoolContentsMode::Verbose)
         );
+        let txids_only = super::Resource::parse("contents.json?verbose=false");
         assert_eq!(
-            super::parse_bool_parameter(empty, "mempool_sequence", false),
-            Ok(false)
+            super::parse_mempool_contents_mode(txids_only),
+            Ok(super::MempoolContentsMode::Txids)
         );
-        let explicit = super::Resource::parse("contents.json?verbose=false&mempool_sequence=true");
+        let with_sequence =
+            super::Resource::parse("contents.json?verbose=false&mempool_sequence=true");
         assert_eq!(
-            super::parse_bool_parameter(explicit, "verbose", true),
-            Ok(false)
+            super::parse_mempool_contents_mode(with_sequence),
+            Ok(super::MempoolContentsMode::TxidsWithSequence)
         );
+        let conflict = super::Resource::parse("contents.json?verbose=true&mempool_sequence=true");
         assert_eq!(
-            super::parse_bool_parameter(explicit, "mempool_sequence", false),
-            Ok(true)
-        );
-        let invalid = super::Resource::parse("contents.json?verbose=1");
-        assert_eq!(
-            super::parse_bool_parameter(invalid, "verbose", true)
+            super::parse_mempool_contents_mode(conflict)
                 .unwrap_err()
                 .status,
             crate::http::ErrorStatus::BadRequest
         );
+        let invalid = super::Resource::parse("contents.json?verbose=1");
+        let err = super::parse_mempool_contents_mode(invalid).unwrap_err();
+        assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
+        assert_eq!(
+            err.message,
+            "The \"verbose\" query parameter must be either \"true\" or \"false\"."
+        );
+        assert!(super::is_mempool_resource_with_wrong_format(
+            super::Resource::parse("info.bin"),
+            "info"
+        ));
+        assert!(super::is_mempool_resource_with_wrong_format(
+            super::Resource::parse("info.xml"),
+            "info"
+        ));
+        assert!(!super::is_mempool_resource_with_wrong_format(
+            super::Resource::parse("info.bin.json"),
+            "info"
+        ));
     }
 }

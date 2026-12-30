@@ -1877,7 +1877,9 @@ impl ChainHandle {
                     if self.filter_read_epoch().await? != Some(epoch) {
                         Ok(IndexReadAttempt::Stale)
                     } else {
-                        Ok(IndexReadAttempt::Settled(Ok(Vec::new())))
+                        Ok(IndexReadAttempt::Settled(Err(
+                            crate::chain::ReadIndexError::FilterNotFound,
+                        )))
                     }
                 }
                 Err(error) => {
@@ -2362,8 +2364,10 @@ impl ChainHandle {
 
     pub(crate) async fn mempool_txids_with_sequence(
         &self,
-    ) -> Result<Result<(Vec<crate::mempool::Hash>, u64), crate::mempool::Error>, ChainCallError>
-    {
+    ) -> Result<
+        Result<(Vec<crate::mempool::Hash>, std::num::NonZeroU64), crate::mempool::Error>,
+        ChainCallError,
+    > {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::TxidsWithSequence { reply })
             .await
     }

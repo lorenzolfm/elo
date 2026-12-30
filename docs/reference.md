@@ -1206,24 +1206,24 @@ curl http://127.0.0.1:8332/rest/chaininfo.json
 | `/rest/blockfilter/<filtertype>/<hash>.<bin\|hex\|json>` | The BIP 157 `basic` block filter for `<hash>`. Requires `--blockfilterindex`. |
 | `/rest/blockfilterheaders/<filtertype>/<hash>.<bin\|hex\|json>?count=<count>` | Up to `count` BIP 157 `basic` filter headers of connected blocks, from `<hash>` up. `count` is 1 to 2,000, 5 by default. Requires `--blockfilterindex`. |
 | `/rest/blockfilterheaders/<filtertype>/<count>/<hash>.<bin\|hex\|json>` | The same, with the count in the path. |
-| `/rest/spenttxouts/<hash>.<bin\|hex\|json>` | The outputs spent by each non-coinbase transaction in `<hash>` (`CBlockUndo` in `.bin` and `.hex`, or per-transaction arrays in `.json`). |
+| `/rest/spenttxouts/<hash>.<bin\|hex\|json>` | Per-transaction lists of outputs spent in `<hash>`, starting with an empty list for the coinbase (`CTxOut` lists in `.bin` and `.hex`, `prevout` objects in `.json`). |
 
 `.bin` is `application/octet-stream`, `.hex` is `text/plain` and `.json` is `application/json`. A
 binary hash has the byte order of the P2P protocol, the reverse of the order in hex. Errors are
-`text/plain`: `400` for a malformed hash, height, count, offset, size, outpoint, filter type or
-query parameter, `404` for a missing block, transaction, index or unknown format, and `500` for a
-failed read. Another method gets `405` with `Allow: GET`. Blocks other than genesis require
-`--datadir`.
+`text/plain`: `400` for a malformed hash, height, count, offset, size, outpoint, filter type,
+query parameter, mempool subpath or disabled block filter index, `404` for a missing block,
+transaction, filter or unknown format, and `500` for a failed read. Another method gets `405` with
+`Allow: GET`. Blocks other than genesis require `--datadir`.
 
-The JSON of `/rest/block/` and `/rest/spenttxouts/` read the scripts of the outputs that the block
-spends, and these scripts can be much larger than the block. If the undo data of a block is more
-than 4 MiB, these paths get `500`, which Bitcoin Core does not do. Blocks that spend only standard
-outputs stay below the limit. The other paths and formats still serve such a block.
+The JSON of `/rest/block/` and all formats of `/rest/spenttxouts/` read the scripts of the outputs
+that the block spends, and these scripts can be much larger than the block. If the undo data of a
+block is more than 4 MiB, these paths get `500`, which Bitcoin Core does not do. Blocks that spend
+only standard outputs stay below the limit. The other paths and formats still serve such a block.
 
-Raw blocks, block parts, confirmed raw transactions, raw block filters and raw spent outputs have
+Raw blocks, block parts, block filters in all formats and spent outputs in all formats have
 `Cache-Control: public, immutable, max-age=86400`. All other replies have `Cache-Control: no-store`,
-because a new block, mempool change or reorganization can change them. This includes the JSON of a
-block, which has its confirmations and the next block.
+because a new block, mempool change or reorganization can change them. This includes `/rest/tx/` in
+all formats and the JSON of a block, which has its confirmations and the next block.
 
 elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 

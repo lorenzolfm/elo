@@ -4002,31 +4002,23 @@ impl ChainInner {
         if start > self.connected_height() {
             return Ok(None);
         }
-        let StoreState::Persistent(store) = &self.store else {
-            return Ok(None);
+        let target_end = (self.connected_height() + 1).min(start.saturating_add(count_max));
+        let stop_height = target_end - 1;
+        let Some(active) = self.lock_active_filter_store(stop_height) else {
+            return Err(ReadIndexError::FilterNotFound);
         };
-        let store = lock_header_store(store);
-        let Some(filter_height) = self.active_filter_height(&store) else {
-            return Ok(None);
-        };
-        if start > filter_height {
-            return Ok(None);
-        }
-        let epoch = store.filter_read_epoch();
-        let end = (filter_height + 1).min(start.saturating_add(count_max));
-        let count = end - start;
+        let count = target_end - start;
         assert!(count >= 1);
         assert!(count <= count_max);
         let mut plans = Vec::with_capacity(count);
-        for height in start..end {
-            plans.push(FilterMetaReadPlan {
-                height,
-                expected_hash: self.header_at(height).hash(),
-                plan: store.filter_meta_read_plan(height),
-            });
+        for height in start..=stop_height {
+            plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
-        Ok(Some(ConnectedFilterHeadersReadPlan { epoch, plans }))
+        Ok(Some(ConnectedFilterHeadersReadPlan {
+            epoch: active.epoch,
+            plans,
+        }))
     }
 
     pub(crate) fn filter_checkpoints_read_plan(

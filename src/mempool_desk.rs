@@ -22,6 +22,9 @@ pub(crate) const MEMPOOL_COIN_HEIGHT: u32 = 0x7fff_ffff;
 
 pub(crate) const UNSPENT_BATCH_MAX: usize = 15;
 
+const _: () = assert!(MEMPOOL_COIN_HEIGHT == crate::undo::COIN_HEIGHT_MAX);
+const _: () = assert!(UNSPENT_BATCH_MAX == 15);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnspentStatus {
     Mempool,
@@ -30,6 +33,21 @@ pub(crate) enum UnspentStatus {
         confirmations: std::num::NonZeroUsize,
         is_coinbase: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnspentCoinHeight {
+    Confirmed(std::num::NonZeroU32),
+    Mempool,
+}
+
+impl UnspentCoinHeight {
+    pub(crate) const fn wire_height(self) -> u32 {
+        match self {
+            UnspentCoinHeight::Confirmed(height) => height.get(),
+            UnspentCoinHeight::Mempool => MEMPOOL_COIN_HEIGHT,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +60,7 @@ pub(crate) struct UnspentOutput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspentBatchCoin {
-    pub(crate) height: u32,
+    pub(crate) height: UnspentCoinHeight,
     pub(crate) value: crate::transaction::Amount,
     pub(crate) script_pubkey: Vec<u8>,
 }
@@ -99,7 +117,7 @@ pub(crate) enum MempoolCommand {
         reply: Reply<Result<Vec<Hash>, crate::mempool::Error>>,
     },
     TxidsWithSequence {
-        reply: Reply<Result<(Vec<Hash>, u64), crate::mempool::Error>>,
+        reply: Reply<Result<(Vec<Hash>, std::num::NonZeroU64), crate::mempool::Error>>,
     },
     Entry {
         txid: Hash,
@@ -684,7 +702,7 @@ impl MempoolDesk {
                         .ok()
                         .and_then(|vout| outputs.iter().nth(vout))
                         .map(|output| UnspentBatchCoin {
-                            height: MEMPOOL_COIN_HEIGHT,
+                            height: UnspentCoinHeight::Mempool,
                             value: output.value(),
                             script_pubkey: output.script_pubkey().to_vec(),
                         });
@@ -692,10 +710,17 @@ impl MempoolDesk {
                     continue;
                 }
             }
-            let found = chain.unspent_coin(outpoint)?.map(|coin| UnspentBatchCoin {
-                height: coin.height().get(),
-                value: coin.value(),
-                script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+            let found = chain.unspent_coin(outpoint)?.map(|coin| {
+                const { assert!(u32::BITS <= usize::BITS) };
+                let coin_height = coin.height();
+                let coin_height_usize =
+                    usize::try_from(coin_height.get()).expect("u32 fits in usize");
+                assert!(coin_height_usize <= chain_height);
+                UnspentBatchCoin {
+                    height: UnspentCoinHeight::Confirmed(coin_height),
+                    value: coin.value(),
+                    script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+                }
             });
             coins.push(found);
         }

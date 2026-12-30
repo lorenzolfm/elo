@@ -4896,81 +4896,17 @@ pub(crate) fn rest_transaction_json(
     block_hash: Option<bitcoin_hashes::sha256d::Hash>,
     network: crate::chainparams::Network,
 ) -> crate::json::Value {
-    let tx = hashed.transaction();
-    assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
-    assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-    let is_coinbase = tx.coinbase_input().is_some();
-
-    let mut vin = Vec::with_capacity(tx.inputs().len());
-    for input in tx.inputs() {
-        let mut entry = Vec::with_capacity(if is_coinbase { 3 } else { 5 });
-        if is_coinbase {
-            entry.push((
-                String::from("coinbase"),
-                crate::json::Value::String(hex_lower(&input.script_sig)),
-            ));
-        } else {
-            entry.push((
-                String::from("txid"),
-                crate::json::Value::String(
-                    crate::chain::hash_display(input.previous_output.txid).to_string(),
-                ),
-            ));
-            entry.push((
-                String::from("vout"),
-                crate::json::Value::unsigned(u64::from(input.previous_output.vout)),
-            ));
-            entry.push((
-                String::from("scriptSig"),
-                crate::script_text::script_sig_json(&input.script_sig),
-            ));
-        }
-        if !input.witness.is_empty() {
-            entry.push((
-                String::from("txinwitness"),
-                crate::json::Value::hex_array(input.witness.items()),
-            ));
-        }
-        entry.push((
-            String::from("sequence"),
-            crate::json::Value::unsigned(u64::from(input.sequence)),
-        ));
-        vin.push(crate::json::Value::Object(entry));
-    }
-
-    let mut vout = Vec::with_capacity(tx.outputs().len());
-    for (index, output) in tx.outputs().iter().enumerate() {
-        vout.push(crate::json::Value::Object(vec![
-            (
-                String::from("value"),
-                crate::json::Value::btc_amount(output.value),
-            ),
-            (
-                String::from("n"),
-                crate::json::Value::unsigned(usize_to_u64(index)),
-            ),
-            (
-                String::from("scriptPubKey"),
-                crate::script_text::script_pubkey_json(&output.script_pubkey, network),
-            ),
-        ]));
-    }
-
-    let mut fields = transaction_head_fields(hashed, raw_tx);
-    fields.extend([
-        (String::from("vin"), crate::json::Value::Array(vin)),
-        (String::from("vout"), crate::json::Value::Array(vout)),
-        (
-            String::from("hex"),
-            crate::json::Value::String(hex_lower(raw_tx)),
-        ),
-    ]);
+    let mut fields = transaction_body_fields(hashed, raw_tx, network);
     if let Some(hash) = block_hash {
         fields.push((
             String::from("blockhash"),
             crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
         ));
     }
+    fields.push((
+        String::from("hex"),
+        crate::json::Value::String(hex_lower(raw_tx)),
+    ));
     crate::json::Value::Object(fields)
 }
 
@@ -4999,6 +4935,14 @@ fn decoded_transaction_json(
     raw_tx: &[u8],
     network: crate::chainparams::Network,
 ) -> crate::json::Value {
+    crate::json::Value::Object(transaction_body_fields(hashed, raw_tx, network))
+}
+
+fn transaction_body_fields(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    network: crate::chainparams::Network,
+) -> Vec<(String, crate::json::Value)> {
     let tx = hashed.transaction();
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
     assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
@@ -5066,7 +5010,7 @@ fn decoded_transaction_json(
     let mut fields = transaction_head_fields(hashed, raw_tx);
     fields.push((String::from("vin"), crate::json::Value::Array(vin)));
     fields.push((String::from("vout"), crate::json::Value::Array(vout)));
-    crate::json::Value::Object(fields)
+    fields
 }
 
 fn p2sh_address_for_script(script: &[u8], network: crate::chainparams::Network) -> String {

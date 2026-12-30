@@ -935,8 +935,8 @@ impl Mempool {
         !self.pending_sequence_events.is_empty()
     }
 
-    pub(crate) fn sequence(&self) -> u64 {
-        self.next_sequence.get()
+    pub(crate) fn sequence(&self) -> std::num::NonZeroU64 {
+        self.next_sequence
     }
 
     pub(crate) fn take_sequence_events(&mut self) -> Vec<SequenceEvent> {

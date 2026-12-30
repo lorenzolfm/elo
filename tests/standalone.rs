@@ -3483,10 +3483,7 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
 
     let (head, body) = elo.request("GET", &format!("/rest/tx/{confirmed_txid}.hex"));
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    assert!(
-        head.contains("\r\nCache-Control: public, immutable, max-age=86400\r\n"),
-        "{head}"
-    );
+    assert!(head.contains("\r\nCache-Control: no-store\r\n"), "{head}");
     assert_eq!(
         String::from_utf8(body).unwrap(),
         format!("{confirmed_hex}\n")
@@ -3562,6 +3559,9 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
     let (head, _) = elo.request("GET", "/rest/mempool/contents.json?mempool_sequence=true");
     assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
 
+    let (head, _) = elo.request("GET", "/rest/mempool/not-a-valid-path");
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+
     let (head, body) = elo.request(
         "GET",
         &format!("/rest/getutxos/{confirmed_txid}-0/{cb2_txid}-0/{mempool_txid}-0.json"),
@@ -3609,6 +3609,10 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
 
     let (head, body) = elo.request("GET", &format!("/rest/blockfilter/basic/{mined_hash}.json"));
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nCache-Control: public, immutable, max-age=86400\r\n"),
+        "{head}"
+    );
     assert_eq!(
         String::from_utf8(body).unwrap(),
         format!("{{\"filter\":\"{expected_filter}\"}}\n")
@@ -3621,7 +3625,14 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
         head.contains("\r\nCache-Control: public, immutable, max-age=86400\r\n"),
         "{head}"
     );
-    assert!(!bin_filter.is_empty());
+    assert!(bin_filter.len() > 34);
+    assert_eq!(bin_filter[0], 0);
+    let block_hash_from_filter: String = bin_filter[1..33]
+        .iter()
+        .rev()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(block_hash_from_filter, mined_hash);
 
     let (head, _) = elo.request(
         "GET",
@@ -3658,10 +3669,14 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
 
     let (head, body) = elo.request("GET", &format!("/rest/spenttxouts/{mined_hash}.json"));
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    assert!(head.contains("\r\nCache-Control: no-store\r\n"), "{head}");
-    let spent_json = String::from_utf8(body).unwrap();
     assert!(
-        spent_json.contains("\"coinbase\":true,\"height\":1,\"value\":50.00000000,"),
+        head.contains("\r\nCache-Control: public, immutable, max-age=86400\r\n"),
+        "{head}"
+    );
+    let spent_json = String::from_utf8(body).unwrap();
+    assert!(spent_json.starts_with("[[],[{"), "{spent_json}");
+    assert!(
+        spent_json.contains("\"generated\":true,\"height\":1,\"value\":50.00000000,"),
         "{spent_json}"
     );
 
@@ -3671,6 +3686,7 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
         head.contains("\r\nCache-Control: public, immutable, max-age=86400\r\n"),
         "{head}"
     );
+    assert_eq!(&spent_bin[..3], &[0x02, 0x00, 0x01]);
     let (head, spent_hex) = elo.request("GET", &format!("/rest/spenttxouts/{mined_hash}.hex"));
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     let spent_bin_hex: String = spent_bin.iter().map(|b| format!("{b:02x}")).collect();
@@ -3679,17 +3695,26 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
         format!("{spent_bin_hex}\n")
     );
 
+    let (head, genesis_spent_json) =
+        elo.request("GET", &format!("/rest/spenttxouts/{genesis_hash}.json"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(String::from_utf8(genesis_spent_json).unwrap(), "[[]]\n");
+    let (head, genesis_spent_bin) =
+        elo.request("GET", &format!("/rest/spenttxouts/{genesis_hash}.bin"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(genesis_spent_bin, vec![0x01, 0x00]);
+
     elo.stop();
 
     let no_index = Elo::start(&datadir, &["--rest"]);
     let (head, _) = no_index.request("GET", &format!("/rest/tx/{confirmed_txid}.json"));
     assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
     let (head, _) = no_index.request("GET", &format!("/rest/blockfilter/basic/{mined_hash}.json"));
-    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
     let (head, _) = no_index.request(
         "GET",
         &format!("/rest/blockfilterheaders/basic/1/{mined_hash}.json"),
     );
-    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
     no_index.stop();
 }
