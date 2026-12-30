@@ -150,6 +150,12 @@ pub(crate) enum DumpTxOutSetCallError {
     Dump(crate::utxo::DumpSnapshotError),
 }
 
+#[derive(Debug)]
+pub(crate) enum DumpSwiftSyncHintsCallError {
+    Scan(crate::chain::HintsScanError),
+    Dump(crate::utxo::DumpHintsError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionState {
     Idle,
@@ -293,6 +299,15 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<
             Result<(crate::utxo::UtxoScan, u64), crate::chain::ReadUtxoError>,
         >,
+    },
+    HintsScan {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::HintsScan, crate::chain::HintsScanError>,
+        >,
+    },
+    HintsScanVersion {
+        reply: tokio::sync::oneshot::Sender<crate::chain::HintsScanVersion>,
     },
     ChainStates {
         clock: u64,
@@ -593,6 +608,7 @@ impl ChainCommand {
             | ChainCommand::FilterHeight { .. }
             | ChainCommand::BlockFilterReadPlan { .. }
             | ChainCommand::ForestVersion { .. }
+            | ChainCommand::HintsScanVersion { .. }
             | ChainCommand::TxposHeight { .. }
             | ChainCommand::TxidHeight { .. }
             | ChainCommand::ReadTransactionByTxid { .. }
@@ -622,6 +638,7 @@ impl ChainCommand {
             | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
+            | ChainCommand::HintsScan { .. }
             | ChainCommand::MiningBase { .. }
             | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
@@ -1450,6 +1467,67 @@ impl ChainHandle {
         }
         Ok(Err(DumpTxOutSetCallError::ReadUtxo(
             crate::chain::ReadUtxoError::ChangedDuringScan,
+        )))
+    }
+
+    pub(crate) async fn dump_swiftsync_hints(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<
+        Result<crate::utxo::DumpSwiftSyncHintsInfo, DumpSwiftSyncHintsCallError>,
+        ChainCallError,
+    > {
+        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        let slot = std::sync::Arc::new(slot);
+        let stop = StopOnDrop::default();
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            let scan_result = self
+                .call(|reply| ChainCommand::HintsScan {
+                    stop: std::sync::Arc::clone(&stop.0),
+                    reply,
+                })
+                .await?;
+            let scan = match scan_result {
+                Ok(scan) => scan,
+                Err(error) => return Ok(Err(DumpSwiftSyncHintsCallError::Scan(error))),
+            };
+            let version = scan.version();
+            let slot = std::sync::Arc::clone(&slot);
+            let path_clone = path.clone();
+            let stop_flag = std::sync::Arc::clone(&stop.0);
+            let dumped = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                scan.dump_to_file(&path_clone, &stop_flag)
+            })
+            .await;
+            let error = match dumped {
+                Ok(Ok(info)) => return Ok(Ok(info)),
+                Ok(Err(error)) => error,
+                Err(_) => {
+                    return Ok(Err(DumpSwiftSyncHintsCallError::Scan(
+                        crate::chain::HintsScanError::ReadUtxo(
+                            crate::chain::ReadUtxoError::ScanTaskFailed,
+                        ),
+                    )));
+                }
+            };
+            if matches!(
+                error,
+                crate::utxo::DumpHintsError::FileExists
+                    | crate::utxo::DumpHintsError::Interrupted
+                    | crate::utxo::DumpHintsError::Io(_)
+            ) {
+                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
+            }
+            let current = self
+                .call(|reply| ChainCommand::HintsScanVersion { reply })
+                .await?;
+            if version == current {
+                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
+            }
+        }
+        Ok(Err(DumpSwiftSyncHintsCallError::Scan(
+            crate::chain::HintsScanError::ReadUtxo(crate::chain::ReadUtxoError::ChangedDuringScan),
         )))
     }
 
@@ -3128,6 +3206,12 @@ impl Owner {
             ChainCommand::DumpUtxoScan { stop, reply } => {
                 let nchaintx = inner.connected_tx_total();
                 let _ = reply.send(inner.utxo_scan(&stop).map(|scan| (scan, nchaintx)));
+            }
+            ChainCommand::HintsScan { stop, reply } => {
+                let _ = reply.send(inner.hints_scan(&stop));
+            }
+            ChainCommand::HintsScanVersion { reply } => {
+                let _ = reply.send(inner.hints_scan_version());
             }
             ChainCommand::ChainStates { clock, reply } => {
                 let _ = reply.send(inner.chain_states(clock));

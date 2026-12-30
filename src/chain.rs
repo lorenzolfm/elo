@@ -345,10 +345,51 @@ impl ActiveIndexHeights {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HintsScanVersion {
+    pub(crate) forest: Option<crate::utxo_forest::ForestVersion>,
+    pub(crate) reorg_epoch: Option<u64>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct HintsScan {
+    utxo: crate::utxo::UtxoScan,
+    block_ranges: crate::utxo::BlockOutRangeSource,
+}
+
+impl HintsScan {
+    pub(crate) fn version(&self) -> HintsScanVersion {
+        HintsScanVersion {
+            forest: self.utxo.version(),
+            reorg_epoch: self.block_ranges.reorg_epoch(),
+        }
+    }
+
+    pub(crate) fn dump_to_file(
+        self,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::utxo::DumpSwiftSyncHintsInfo, crate::utxo::DumpHintsError> {
+        self.utxo
+            .dump_swiftsync_hints(self.block_ranges, dest_path, stop)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HintsScanError {
+    ReadUtxo(ReadUtxoError),
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
+    Hintsfile(crate::swiftsync::HintsfileError),
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
+    SnapshotValidationIncomplete,
+    SnapshotBackedUnsupported,
     Hintsfile(crate::swiftsync::HintsfileError),
     Storage(crate::storage::StorageError),
     CorruptBlockMeta,
@@ -364,6 +405,14 @@ impl std::fmt::Display for ProduceHintsError {
             } => write!(
                 f,
                 "cannot produce hints for height {requested} while connected height is {connected}"
+            ),
+            ProduceHintsError::SnapshotValidationIncomplete => write!(
+                f,
+                "cannot produce hints while assumeutxo background validation is incomplete"
+            ),
+            ProduceHintsError::SnapshotBackedUnsupported => write!(
+                f,
+                "cannot produce hints on a snapshot-backed chain without per-block output ranges"
             ),
             ProduceHintsError::Hintsfile(error) => write!(f, "hintsfile: {error}"),
             ProduceHintsError::Storage(error) => write!(f, "storage: {error}"),
@@ -5657,6 +5706,53 @@ impl ChainInner {
         )?)
     }
 
+    pub(crate) fn hints_scan(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<HintsScan, HintsScanError> {
+        if self.is_commit_in_flight() {
+            return Err(HintsScanError::ReadUtxo(ReadUtxoError::CommitInFlight));
+        }
+        if self.mode.is_snapshot_backed() {
+            if self.mode.background().is_some() {
+                return Err(HintsScanError::SnapshotValidationIncomplete);
+            }
+            return Err(HintsScanError::SnapshotBackedUnsupported);
+        }
+        let connected = self.connected_height();
+        crate::swiftsync::check_hintsfile_height(connected).map_err(HintsScanError::Hintsfile)?;
+        let utxo = self.utxo_scan(stop).map_err(HintsScanError::ReadUtxo)?;
+        let block_ranges = match &self.store {
+            StoreState::Memory => {
+                let ranges = self
+                    .utxo
+                    .nursery_out_ranges()
+                    .expect("in-memory chain uses NurseryOnly backend");
+                assert_eq!(ranges.len(), connected);
+                crate::utxo::BlockOutRangeSource::InMemory(ranges)
+            }
+            StoreState::Persistent(store) => {
+                let store = lock_header_store(store);
+                assert_eq!(store.staged_blocks_height(), connected);
+                assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
+                crate::utxo::BlockOutRangeSource::Persistent(store.block_out_range_scan(connected))
+            }
+            StoreState::CommitInFlight => unreachable!("commit in flight checked above"),
+        };
+        Ok(HintsScan { utxo, block_ranges })
+    }
+
+    pub(crate) fn hints_scan_version(&self) -> HintsScanVersion {
+        let reorg_epoch = match &self.store {
+            StoreState::Persistent(store) => Some(lock_header_store(store).reorg_epoch()),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        };
+        HintsScanVersion {
+            forest: self.forest_version(),
+            reorg_epoch,
+        }
+    }
+
     pub(crate) fn chain_states(&self, clock: u64) -> ChainStatesInfo {
         let headers = self.below_tip.len();
         let network = self.network();
@@ -6222,6 +6318,12 @@ impl ChainInner {
         &self,
         height: usize,
     ) -> Result<crate::swiftsync::Hintsfile, ProduceHintsError> {
+        if self.mode.is_snapshot_backed() {
+            if self.mode.background().is_some() {
+                return Err(ProduceHintsError::SnapshotValidationIncomplete);
+            }
+            return Err(ProduceHintsError::SnapshotBackedUnsupported);
+        }
         let connected = self.connected_height();
         if height != connected {
             return Err(ProduceHintsError::HeightMismatch {

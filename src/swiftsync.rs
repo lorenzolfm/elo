@@ -1,53 +1,53 @@
 use crate::serialize::{CompactSizeReadError, Decode, Encode, read_compact_u64, write_compact_u64};
-#[cfg(test)]
 use bitcoin_hashes::HashEngine;
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 
-#[cfg(any(test, fuzzing))]
 const ELIAS_FANO_COUNT_MAX: usize = 131_072;
 
-#[cfg(any(test, fuzzing))]
 const ELIAS_FANO_LOW_WIDTH_MAX: u32 = 63;
 
-#[cfg(any(test, fuzzing))]
-const HINTSFILE_MAGIC: [u8; 4] = *b"UTXO";
+pub const HINTSFILE_MAGIC: [u8; 4] = *b"UTXO";
 
-#[cfg(any(test, fuzzing))]
-const HINTSFILE_VERSION: u8 = 0;
+pub const HINTSFILE_VERSION: u8 = 0;
 
-#[cfg(any(test, fuzzing))]
-const HINTSFILE_HEADER_SIZE: usize = 9;
+pub const HINTSFILE_HEADER_SIZE: usize = 9;
 
-#[cfg(any(test, fuzzing))]
-const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
+pub const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
 
-#[cfg(any(test, fuzzing))]
+pub(crate) const HINTSFILE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+const HINTSFILE_BLOCK_LOW_WIDTH_MAX: u32 =
+    (crate::transaction::TX_OUTPUTS_COUNT_MAX as u32).ilog2();
+
+pub(crate) const HINTSFILE_BLOCK_RECORD_BYTES_MAX: usize = 18
+    + (crate::transaction::TX_OUTPUTS_COUNT_MAX * (HINTSFILE_BLOCK_LOW_WIDTH_MAX as usize))
+        .div_ceil(8)
+    + (3 * crate::transaction::TX_OUTPUTS_COUNT_MAX).div_ceil(8);
+
+pub const HINTSFILE_STREAM_SCRATCH_BYTES_MAX: usize = 2 * 1024 * 1024;
+
 const SPENT_BITSET_PAGE_WORDS: usize = 512;
 
-#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS: usize = SPENT_BITSET_PAGE_WORDS * (u64::BITS as usize);
 
-#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
 
-#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(HINTSFILE_HEADER_SIZE == HINTSFILE_MAGIC.len() + 1 + size_of::<u32>());
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_COUNT_MAX > crate::transaction::TX_OUTPUTS_COUNT_MAX);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
-#[cfg(any(test, fuzzing))]
+const _: () = assert!(
+    HINTSFILE_WRITE_BUFFER_BYTES
+        + crate::transaction::TX_OUTPUTS_COUNT_MAX * size_of::<u64>()
+        + 2 * HINTSFILE_BLOCK_RECORD_BYTES_MAX
+        <= HINTSFILE_STREAM_SCRATCH_BYTES_MAX
+);
 const _: () = assert!(SPENT_BITSET_PAGE_WORDS * size_of::<u64>() == 4096);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SPENT_BITSET_PAGE_BITS == 32_768);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(SPENT_BITSET_PAGE_BITS_U32 as usize == SPENT_BITSET_PAGE_BITS);
 
 const SNAPSHOT_MAGIC: [u8; 5] = *b"utxo\xff";
@@ -69,7 +69,6 @@ const _: () = assert!(
             + size_of::<u64>()
 );
 const _: () = assert!(COIN_HEIGHT_MAX == 0x7fff_ffff);
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EliasFanoError {
     UnexpectedEnd,
@@ -81,7 +80,6 @@ pub enum EliasFanoError {
     MaxValueMismatch,
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for EliasFanoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -115,10 +113,8 @@ impl std::fmt::Display for EliasFanoError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for EliasFanoError {}
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HintsfileError {
     UnexpectedEnd,
@@ -129,7 +125,6 @@ pub enum HintsfileError {
     BlockRecord { height: u32, error: EliasFanoError },
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for HintsfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -152,7 +147,6 @@ impl std::fmt::Display for HintsfileError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for HintsfileError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,7 +268,6 @@ impl From<crate::coin_compression::CompressionError> for SnapshotError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl From<CompactSizeReadError> for EliasFanoError {
     fn from(error: CompactSizeReadError) -> Self {
         match error {
@@ -293,7 +286,6 @@ impl From<CompactSizeReadError> for SnapshotError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn low_bits_width(count: usize, max_value: u64) -> u32 {
     assert!(count > 0);
     assert!(count <= ELIAS_FANO_COUNT_MAX);
@@ -309,7 +301,6 @@ fn low_bits_width(count: usize, max_value: u64) -> u32 {
     width
 }
 
-#[cfg(any(test, fuzzing))]
 fn write_low_bits(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
     assert!(width <= ELIAS_FANO_LOW_WIDTH_MAX);
     if width == 0 {
@@ -340,7 +331,6 @@ fn write_low_bits(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
     assert_eq!(remaining_value, 0);
 }
 
-#[cfg(any(test, fuzzing))]
 fn read_low_bits(buf: &[u8], bit_offset: usize, width: u32) -> u64 {
     assert!(width <= ELIAS_FANO_LOW_WIDTH_MAX);
     if width == 0 {
@@ -367,7 +357,6 @@ fn read_low_bits(buf: &[u8], bit_offset: usize, width: u32) -> u64 {
     result
 }
 
-#[cfg(any(test, fuzzing))]
 fn trailing_padding_is_zero(bytes: &[u8], used_bits: usize) -> bool {
     assert_eq!(bytes.len(), used_bits.div_ceil(8));
     let remainder = used_bits % 8;
@@ -380,7 +369,6 @@ fn trailing_padding_is_zero(bytes: &[u8], used_bits: usize) -> bool {
     (last >> remainder) == 0
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug)]
 struct EliasFanoLayout {
     low_width: u32,
@@ -388,7 +376,6 @@ struct EliasFanoLayout {
     high_bit_count: usize,
 }
 
-#[cfg(any(test, fuzzing))]
 fn elias_fano_bit_layouts(count: usize, max_value: u64) -> EliasFanoLayout {
     assert!(count > 0);
     assert!(count <= ELIAS_FANO_COUNT_MAX);
@@ -408,7 +395,6 @@ fn elias_fano_bit_layouts(count: usize, max_value: u64) -> EliasFanoLayout {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonEmptyEliasFano {
     count: std::num::NonZeroUsize,
@@ -418,14 +404,11 @@ struct NonEmptyEliasFano {
     high_bits: Vec<u8>,
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EliasFano(Option<NonEmptyEliasFano>);
 
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(size_of::<EliasFano>() == size_of::<NonEmptyEliasFano>());
 
-#[cfg(any(test, fuzzing))]
 impl EliasFano {
     pub fn empty() -> EliasFano {
         EliasFano(None)
@@ -577,7 +560,6 @@ impl EliasFano {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn validate_elias_fano_values(
     count: usize,
     max_value: u64,
@@ -622,7 +604,6 @@ fn validate_elias_fano_values(
     Ok(())
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 struct NonEmptyEliasFanoIter<'a> {
     sequence: &'a NonEmptyEliasFano,
@@ -631,11 +612,9 @@ struct NonEmptyEliasFanoIter<'a> {
     current_byte: u8,
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 pub struct EliasFanoIter<'a>(Option<NonEmptyEliasFanoIter<'a>>);
 
-#[cfg(any(test, fuzzing))]
 impl Iterator for EliasFanoIter<'_> {
     type Item = u64;
 
@@ -681,7 +660,6 @@ impl Iterator for EliasFanoIter<'_> {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl ExactSizeIterator for EliasFanoIter<'_> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -710,7 +688,6 @@ impl BlockOutRange {
         self.first_out_num
     }
 
-    #[cfg(any(test, fuzzing))]
     pub fn out_count(self) -> std::num::NonZeroU32 {
         self.out_count
     }
@@ -739,14 +716,12 @@ enum PageTruncate {
     Evict { removed: u32 },
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BitsetPage {
     words: [u64; SPENT_BITSET_PAGE_WORDS],
     unspent_count: std::num::NonZeroU32,
 }
 
-#[cfg(any(test, fuzzing))]
 impl BitsetPage {
     fn with_single_unspent(local_bit: usize) -> Box<BitsetPage> {
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
@@ -764,6 +739,7 @@ impl BitsetPage {
         (self.words[local_bit / 64] & (1u64 << (local_bit % 64))) != 0
     }
 
+    #[cfg(any(test, fuzzing))]
     fn mark_spent(&mut self, local_bit: usize) -> PageSpend {
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
         let mask = 1u64 << (local_bit % 64);
@@ -795,6 +771,7 @@ impl BitsetPage {
         self.unspent_count = next;
     }
 
+    #[cfg(any(test, fuzzing))]
     fn truncate_from(&mut self, local_bit: usize) -> PageTruncate {
         assert!(local_bit >= 1);
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
@@ -819,7 +796,6 @@ impl BitsetPage {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpentBitset {
     len: u64,
@@ -827,7 +803,6 @@ pub struct SpentBitset {
     pages: std::collections::BTreeMap<u64, Box<BitsetPage>>,
 }
 
-#[cfg(any(test, fuzzing))]
 impl SpentBitset {
     pub fn new() -> SpentBitset {
         SpentBitset {
@@ -851,7 +826,6 @@ impl SpentBitset {
         self.len
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -861,7 +835,6 @@ impl SpentBitset {
         self.unspent_count
     }
 
-    #[cfg(test)]
     pub fn spent_count(&self) -> u64 {
         assert!(self.unspent_count <= self.len);
         self.len - self.unspent_count
@@ -905,6 +878,7 @@ impl SpentBitset {
         assert!(self.unspent_count <= self.len);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn mark_spent(&mut self, out_num: crate::utxo_forest::OutNum) {
         let index = out_num.get();
         assert!(index < self.len);
@@ -925,6 +899,7 @@ impl SpentBitset {
         self.unspent_count -= 1;
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_block(
         &mut self,
         block: BlockOutRange,
@@ -962,6 +937,7 @@ impl SpentBitset {
         assert!(self.unspent_count <= self.len);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn disconnect_block(
         &mut self,
         block: BlockOutRange,
@@ -979,6 +955,7 @@ impl SpentBitset {
         removed_unspent
     }
 
+    #[cfg(any(test, fuzzing))]
     fn truncate(&mut self, new_len: u64) -> u64 {
         assert!(new_len <= self.len);
         let mut removed_unspent: u64 = 0;
@@ -1069,7 +1046,6 @@ impl SpentBitset {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError> {
     let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
     if height > height_max {
@@ -1080,15 +1056,12 @@ pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError
     Ok(())
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hintsfile {
     blocks: Vec<EliasFano>,
 }
 
-#[cfg(any(test, fuzzing))]
 impl Hintsfile {
-    #[cfg(test)]
     pub fn new(blocks: Vec<EliasFano>) -> Result<Hintsfile, HintsfileError> {
         check_hintsfile_height(blocks.len())?;
         Ok(Hintsfile { blocks })
@@ -1171,6 +1144,141 @@ impl Hintsfile {
         }
         assert_eq!(blocks.len(), height_count);
         Ok(Hintsfile { blocks })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HintsfileWriteError {
+    Io(std::io::Error),
+    RangeMismatch,
+}
+
+impl From<std::io::Error> for HintsfileWriteError {
+    fn from(error: std::io::Error) -> HintsfileWriteError {
+        HintsfileWriteError::Io(error)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HintsfileWriteSummary<W> {
+    pub(crate) writer: W,
+    pub(crate) bytes_written: u64,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) unspent_outputs: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct HintsfileFileWriter<W: std::io::Write> {
+    writer: std::io::BufWriter<W>,
+    sha256: bitcoin_hashes::sha256::HashEngine,
+    stop_height: u32,
+    blocks_written: u32,
+    expected_first: u64,
+    total_unspent: u64,
+    bytes_written: u64,
+    unspent_offsets: Vec<u64>,
+    record_buf: Vec<u8>,
+}
+
+impl<W: std::io::Write> HintsfileFileWriter<W> {
+    pub(crate) fn new(
+        writer: W,
+        stop_height: u32,
+    ) -> Result<HintsfileFileWriter<W>, HintsfileWriteError> {
+        assert!(stop_height <= HINTSFILE_HEIGHT_MAX);
+        let mut header = Vec::with_capacity(HINTSFILE_HEADER_SIZE);
+        HINTSFILE_MAGIC.encode(&mut header);
+        HINTSFILE_VERSION.encode(&mut header);
+        stop_height.encode(&mut header);
+        assert_eq!(header.len(), HINTSFILE_HEADER_SIZE);
+        let mut stream = HintsfileFileWriter {
+            writer: std::io::BufWriter::with_capacity(HINTSFILE_WRITE_BUFFER_BYTES, writer),
+            sha256: bitcoin_hashes::sha256::Hash::engine(),
+            stop_height,
+            blocks_written: 0,
+            expected_first: 0,
+            total_unspent: 0,
+            bytes_written: 0,
+            unspent_offsets: Vec::new(),
+            record_buf: Vec::new(),
+        };
+        stream.write_bytes(&header)?;
+        assert_eq!(
+            stream.bytes_written,
+            u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+        );
+        Ok(stream)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        self.writer.write_all(bytes)?;
+        self.sha256.input(bytes);
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(u64::try_from(bytes.len()).expect("usize fits in u64"))
+            .expect("hintsfile byte count fits in u64");
+        Ok(())
+    }
+
+    pub(crate) fn push_block(
+        &mut self,
+        bitset: &SpentBitset,
+        block: BlockOutRange,
+    ) -> Result<(), HintsfileWriteError> {
+        if self.blocks_written >= self.stop_height {
+            return Err(HintsfileWriteError::RangeMismatch);
+        }
+        if block.first_out_num() != self.expected_first {
+            return Err(HintsfileWriteError::RangeMismatch);
+        }
+        let next_first = block.end_out_num();
+        if next_first > bitset.len() {
+            return Err(HintsfileWriteError::RangeMismatch);
+        }
+        self.unspent_offsets.clear();
+        bitset.unspent_offsets_in_block(block, &mut self.unspent_offsets);
+        assert!(self.unspent_offsets.len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        let record = EliasFano::from_sorted(&self.unspent_offsets)
+            .expect("block unspent offsets are sorted and bounded");
+        self.record_buf.clear();
+        record.encode(&mut self.record_buf);
+        assert!(self.record_buf.len() <= HINTSFILE_BLOCK_RECORD_BYTES_MAX);
+        let record_len = self.record_buf.len();
+        let bytes = std::mem::take(&mut self.record_buf);
+        let write_result = self.write_bytes(&bytes);
+        self.record_buf = bytes;
+        write_result?;
+        assert_eq!(self.record_buf.len(), record_len);
+        self.expected_first = next_first;
+        self.total_unspent += u64::try_from(record.len()).expect("usize fits in u64");
+        self.blocks_written += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        bitset: &SpentBitset,
+    ) -> Result<HintsfileWriteSummary<W>, HintsfileWriteError> {
+        use std::io::Write;
+        if self.blocks_written != self.stop_height
+            || self.expected_first != bitset.len()
+            || self.total_unspent != bitset.unspent_count()
+        {
+            return Err(HintsfileWriteError::RangeMismatch);
+        }
+        self.writer.flush()?;
+        let writer = self
+            .writer
+            .into_inner()
+            .map_err(|error| error.into_error())?;
+        let sha256 = bitcoin_hashes::sha256::Hash::from_engine(self.sha256).to_byte_array();
+        Ok(HintsfileWriteSummary {
+            writer,
+            bytes_written: self.bytes_written,
+            sha256,
+            unspent_outputs: self.total_unspent,
+        })
     }
 }
 
@@ -4077,6 +4185,80 @@ mod tests {
             Err(super::SnapshotIoError::Snapshot(
                 super::SnapshotError::CoinCountMismatch
             ))
+        ));
+    }
+
+    #[test]
+    fn hintsfile_file_writer_streams_identical_bytes_and_rejects_mismatched_ranges() {
+        let nz = |value: u32| std::num::NonZeroU32::new(value).unwrap();
+        let range = |first: u64, count: u32| super::BlockOutRange::new(first, nz(count)).unwrap();
+        let out_num = |value: u64| crate::utxo_forest::OutNum::new(value).unwrap();
+
+        let empty_bitset = super::SpentBitset::all_spent(0);
+        let empty_writer = super::HintsfileFileWriter::new(Vec::new(), 0).unwrap();
+        let empty_summary = empty_writer.finish(&empty_bitset).unwrap();
+        assert_eq!(empty_summary.bytes_written, 9);
+        assert_eq!(empty_summary.unspent_outputs, 0);
+        assert_eq!(empty_summary.writer.len(), 9);
+        assert_eq!(
+            empty_summary.sha256,
+            bitcoin_hashes::sha256::Hash::hash(&empty_summary.writer).to_byte_array()
+        );
+        let decoded_empty = super::Hintsfile::decode(&empty_summary.writer).unwrap();
+        assert_eq!(decoded_empty.stop_height(), 0);
+
+        let ranges = [
+            range(0, 3),
+            range(3, 1),
+            range(4, 5),
+            range(9, 2),
+            range(11, 100),
+        ];
+        let total_outputs = ranges.last().unwrap().end_out_num();
+        let mut bitset = super::SpentBitset::all_spent(total_outputs);
+        for index in [0u64, 2, 4, 7, 8, 11, 50, 99, 110] {
+            bitset.mark_unspent(out_num(index));
+        }
+
+        let expected_hints = super::Hintsfile::from_spent_bitset(&bitset, &ranges).unwrap();
+        let mut expected_bytes = Vec::new();
+        expected_hints.encode(&mut expected_bytes);
+
+        let mut writer = super::HintsfileFileWriter::new(Vec::new(), ranges.len() as u32).unwrap();
+        for &block in &ranges {
+            writer.push_block(&bitset, block).unwrap();
+        }
+        let summary = writer.finish(&bitset).unwrap();
+        assert_eq!(summary.writer, expected_bytes);
+        assert_eq!(summary.bytes_written, expected_bytes.len() as u64);
+        assert_eq!(summary.unspent_outputs, bitset.unspent_count());
+        assert_eq!(
+            summary.sha256,
+            bitcoin_hashes::sha256::Hash::hash(&expected_bytes).to_byte_array()
+        );
+        assert_eq!(
+            super::Hintsfile::decode(&summary.writer),
+            Ok(expected_hints)
+        );
+
+        let mut gap_writer = super::HintsfileFileWriter::new(Vec::new(), 1).unwrap();
+        assert!(matches!(
+            gap_writer.push_block(&bitset, range(1, 2)),
+            Err(super::HintsfileWriteError::RangeMismatch)
+        ));
+
+        let mut short_writer = super::HintsfileFileWriter::new(Vec::new(), 2).unwrap();
+        short_writer.push_block(&bitset, ranges[0]).unwrap();
+        assert!(matches!(
+            short_writer.finish(&bitset),
+            Err(super::HintsfileWriteError::RangeMismatch)
+        ));
+
+        let mut extra_writer = super::HintsfileFileWriter::new(Vec::new(), 1).unwrap();
+        extra_writer.push_block(&bitset, ranges[0]).unwrap();
+        assert!(matches!(
+            extra_writer.push_block(&bitset, ranges[1]),
+            Err(super::HintsfileWriteError::RangeMismatch)
         ));
     }
 }

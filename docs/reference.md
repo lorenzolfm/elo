@@ -819,7 +819,7 @@ body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
 and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
 with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 4,096 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
-[wait request](#waiting-for-blocks) (`wait*`) waits, [`gettxoutsetinfo`, `dumptxoutset`, or `loadtxoutset`](#unspent-outputs) runs, or
+[wait request](#waiting-for-blocks) (`wait*`) waits, [`gettxoutsetinfo`, `dumptxoutset`, `dumpswiftsynchints`, or `loadtxoutset`](#unspent-outputs) runs, or
 `getblocktemplate` waits on `longpollid`. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
@@ -835,6 +835,7 @@ progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
+| `Blockchain` | `dumpswiftsynchints "path"` | Writes SwiftSync hints for the connected tip to a new file inside --datadir; never overwrites existing files. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `dumptxoutset "path" ( "type" options )` | Writes the serialized UTXO set to a new file inside --datadir for use with loadtxoutset; never overwrites existing files. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
 | `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |
@@ -970,7 +971,7 @@ A reorganization is also a change of the best block: the reply comes when the ne
 more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
 in the best chain, while Bitcoin Core returns only while that block is the tip.
 
-At most 16 requests wait at a time — covering `wait*` (`waitfornewblock`, `waitforblock`, `waitforblockheight`), `gettxoutsetinfo`, `dumptxoutset`, `loadtxoutset`, and `getblocktemplate` with `longpollid` — apart from the 32 connections that serve other requests. One more
+At most 16 requests wait at a time — covering `wait*` (`waitfornewblock`, `waitforblock`, `waitforblockheight`), `gettxoutsetinfo`, `dumptxoutset`, `dumpswiftsynchints`, `loadtxoutset`, and `getblocktemplate` with `longpollid` — apart from the 32 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.
@@ -1003,6 +1004,46 @@ absolute paths must lie inside `--datadir`. Both reject `..` path traversal, sym
 paths escaping `--datadir`), directories, trailing `/`, empty paths, and NUL bytes. Like
 `gettxoutsetinfo`, both use one of the 16 slots in the [wait pool](#waiting-for-blocks), are exempt
 from the 30 s exchange timeout, and are not available in a batch (returning error `-32600`).
+
+`dumpswiftsynchints` writes a SwiftSync hints file for the connected tip to a new file inside
+`--datadir`, following the same path confinement, symlink rejection, atomic `0600` temporary file
+and non-overwriting install, `--datadir` requirement, [wait pool](#waiting-for-blocks) slot,
+timeout exemption, and batch exclusion (`-32600`) rules as `dumptxoutset`. It scans a stable view of
+the UTXO set and block metadata without holding up block connection, builds the spentness bitset on
+demand without per-block tracking while the node runs, and streams each block record directly to
+disk. Memory is bounded by the spentness bitset (sparse 4 KiB pages of 32,768 bits each, at most
+one bit per output ever created for pages containing unspent outputs) plus a fixed streaming
+scratch budget of at most 2 MiB (64 KiB write buffer, one 4 KiB `block_meta` sector, and one
+block's unspent offsets and encoded Elias-Fano record). If compaction or a reorganization modifies
+the underlying files during the scan, elo retries once and returns error `-32603` on a second
+conflict. Snapshot-backed chains loaded via `loadtxoutset` are refused with error `-1` while
+background validation is incomplete (or when per-block output ranges from genesis are unavailable).
+
+`dumpswiftsynchints` returns a JSON object with `path` (canonical output path), `height` (connected
+tip height), `blockhash` (tip block hash in display byte order), `unspent_outputs` (count of
+unspent outputs marked in the file), `bytes_written` (total file size in bytes), and `sha256`
+(SHA-256 digest of the file in forward lowercase hex, matching `sha256sum`).
+
+The SwiftSync hints file format (version `0`) has a 9-byte header followed by `stop_height`
+consecutive per-block records with no trailing bytes:
+
+- `magic`: 4 ASCII bytes `UTXO` (`55 54 58 4f`).
+- `version`: 1 byte (`u8`), currently `0`.
+- `stop_height`: 4 bytes (`u32` little-endian), `0..=2,000,000`, equal to the connected tip height
+  (`0` for genesis only, which has 0 block records and a 9-byte file).
+- `blocks[1..=stop_height]`: one Elias-Fano record per block in ascending height order. Each record
+  encodes the sorted 0-based indices of outputs created in that block (across all transactions in
+  block order, including coinbase and unspendable outputs) that remain unspent at `stop_height`:
+  - `count`: Bitcoin `CompactSize` (`0..=131,072`). When `count == 0`, the record is a single `0x00`
+    byte.
+  - When `count > 0`: `max_value` (`CompactSize`), followed by `low_bits` and `high_bits` packed
+    LSB-first with zero trailing padding bits. With
+    `low_width = 0` when `(max_value + 1) / count <= 1` and
+    `min(floor(log2((max_value + 1) / count)), 63)` otherwise, `low_bits` stores `count * low_width`
+    bits (`ceil(count * low_width / 8)` bytes) of `value & ((1 << low_width) - 1)` for each entry,
+    and `high_bits` stores `count + (max_value >> low_width)` bits
+    (`ceil((count + (max_value >> low_width)) / 8)` bytes) with bit `index + (value >> low_width)`
+    set to `1` for each entry `0 <= index < count`.
 
 ### Peer control
 

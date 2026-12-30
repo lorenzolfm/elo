@@ -3270,3 +3270,154 @@ fn utreexo_bridge_l3_v2_and_v1_sync_oversized_partial_reorg_service_bits_and_mis
     drop(from5_conn);
     elo_from5.stop();
 }
+
+#[test]
+fn dumpswiftsynchints_standalone_spends_reorg_and_determinism() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let datadir = TempDir::new("swiftsync-hints");
+    let elo = Elo::start(&datadir, &[]);
+
+    let first_block = elo.generate(1, WITNESS_TRUE).remove(0);
+    let second_block = elo.generate(1, WITNESS_TRUE).remove(0);
+    elo.generate(99, ADDRESSES[0].0);
+
+    let cb1 = elo.transaction_id(&first_block, 0);
+    let cb2 = elo.transaction_id(&second_block, 0);
+
+    let v1 = reversed(&format!("{:016x}", 4_000_000_000u64));
+    let v2 = reversed(&format!("{:016x}", 900_000_000u64));
+    let v0 = reversed(&format!("{:016x}", 0u64));
+    let parent_hex = format!(
+        "02000000000101{}0000000000ffffffff03{v1}0151{v0}066a04deadbeef{v2}015101015100000000",
+        reversed(&cb1)
+    );
+    let parent_decoded = elo.result("decoderawtransaction", &format!(r#"["{parent_hex}"]"#));
+    let parent_txid = String::from(text(&parent_decoded, "txid"));
+    let child_hex = format!(
+        "0200000001{}0000000000ffffffff02{v0}066a04cafebabe{}015100000000",
+        reversed(&parent_txid),
+        reversed(&format!("{:016x}", 3_900_000_000u64))
+    );
+    elo.result(
+        "generateblock",
+        &format!(r#"["raw(51)",["{parent_hex}","{child_hex}"]]"#),
+    );
+
+    let spend_cb2 = spend(&cb2, 4_900_000_000, "51");
+    elo.result("generateblock", &format!(r#"["raw(51)",["{spend_cb2}"]]"#));
+
+    let tip = String::from(text(&elo.result("getbestblockhash", "[]"), "result"));
+    let hints_a = datadir.0.join("hints-a.bin");
+    let hints_b = datadir.0.join("hints-b.bin");
+    let reply_a = elo.result(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, hints_a.to_str().unwrap()),
+    );
+    let reply_b = elo.result(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, hints_b.to_str().unwrap()),
+    );
+    let bytes_a = std::fs::read(&hints_a).unwrap();
+    let bytes_b = std::fs::read(&hints_b).unwrap();
+    assert_eq!(bytes_a, bytes_b);
+    let mode = std::fs::metadata(&hints_a).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let sha256_hex: String = bitcoin_hashes::sha256::Hash::hash(&bytes_a)
+        .to_byte_array()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(reply_a.contains("\"height\":103,"), "{reply_a}");
+    assert!(
+        reply_a.contains(&format!("\"blockhash\":\"{tip}\"")),
+        "{reply_a}"
+    );
+    assert!(
+        reply_a.contains(&format!("\"bytes_written\":{}", bytes_a.len())),
+        "{reply_a}"
+    );
+    assert!(
+        reply_a.contains(&format!("\"sha256\":\"{sha256_hex}\"")),
+        "{reply_a}"
+    );
+    assert!(
+        reply_b.contains(&format!("\"sha256\":\"{sha256_hex}\"")),
+        "{reply_b}"
+    );
+
+    let decoded = elo::swiftsync::Hintsfile::decode(&bytes_a).unwrap();
+    assert_eq!(decoded.stop_height(), 103);
+    let nz = |height: u32| std::num::NonZeroU32::new(height).unwrap();
+    let offsets =
+        |height: u32| -> Vec<u64> { decoded.block_hints(nz(height)).unwrap().iter().collect() };
+    assert_eq!(offsets(1), Vec::<u64>::new());
+    assert_eq!(offsets(2), Vec::<u64>::new());
+    for h in 3..=101u32 {
+        assert_eq!(offsets(h), vec![0]);
+    }
+    assert_eq!(offsets(102), vec![0, 4, 6]);
+    assert_eq!(offsets(103), vec![0, 2]);
+    let expected_unspent: u64 = (1..=103u32)
+        .map(|h| decoded.block_hints(nz(h)).unwrap().len() as u64)
+        .sum();
+    assert!(
+        reply_a.contains(&format!("\"unspent_outputs\":{expected_unspent}")),
+        "{reply_a}"
+    );
+
+    let overwrite = elo.call(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, hints_a.to_str().unwrap()),
+    );
+    assert!(overwrite.contains("\"code\":-8"), "{overwrite}");
+
+    let batch = elo.post(&format!(
+        r#"[{{"jsonrpc":"2.0","id":1,"method":"dumpswiftsynchints","params":["{}"]}}]"#,
+        datadir.0.join("batch.bin").to_str().unwrap()
+    ));
+    assert!(batch.contains("\"code\":-32600"), "{batch}");
+
+    let fork_dir = TempDir::new("swiftsync-hints-fork");
+    let fork_node = Elo::start(&fork_dir, &[]);
+    for height in 1..=101 {
+        let hash_reply = elo.result("getblockhash", &format!("[{height}]"));
+        let hash = String::from(text(&hash_reply, "result"));
+        let hex = elo.block_hex(&hash);
+        assert!(
+            fork_node
+                .result("submitblock", &format!(r#"["{hex}"]"#))
+                .contains("\"result\":null")
+        );
+    }
+    let fork_hashes = fork_node.generate(3, ADDRESSES[1].0);
+    for (index, hash) in fork_hashes.iter().enumerate() {
+        let hex = fork_node.block_hex(hash);
+        let reply = elo.result("submitblock", &format!(r#"["{hex}"]"#));
+        if index + 1 < fork_hashes.len() {
+            assert!(reply.contains("\"result\":\"inconclusive\""), "{reply}");
+        } else {
+            assert!(reply.contains("\"result\":null"), "{reply}");
+        }
+    }
+    assert!(elo.result("getblockcount", "[]").contains("\"result\":104"));
+
+    let reorg_hints = datadir.0.join("reorg.bin");
+    let fresh_hints = fork_dir.0.join("fresh.bin");
+    elo.result(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, reorg_hints.to_str().unwrap()),
+    );
+    fork_node.result(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, fresh_hints.to_str().unwrap()),
+    );
+    assert_eq!(
+        std::fs::read(&reorg_hints).unwrap(),
+        std::fs::read(&fresh_hints).unwrap()
+    );
+
+    fork_node.stop();
+    elo.stop();
+}
