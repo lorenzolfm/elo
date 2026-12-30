@@ -55,6 +55,16 @@ Options:
       Keep Utreexo block inclusion proofs only from <height> onward (0..=4294967295).
       Default: 0 (store proofs from block 1). Requires --utreexobridge.
       Lowering the height on an existing bridge requires a rebuild.
+  --serve-bspent
+      Serve per-block spent coins (getbspent/bspent) from undo records when listening.
+      Default: off. Requires --datadir. Mutually exclusive with --no-serve-bspent.
+  --no-serve-bspent
+      Disable serving per-block spent coins (overrides config).
+      Mutually exclusive with --serve-bspent.
+  --swiftsync <hintsfile>
+      Sync an empty data directory to the hintsfile height using SwiftSync from
+      peers serving blocks and spent coins, then continue with normal sync.
+      Requires --datadir. Refused on a non-empty data directory or wrong network.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -259,7 +269,7 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, electrumindex, utreexobridge,
-utreexoproofsfrom, nursery-bytes, prune,
+utreexoproofsfrom, serve-bspent, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
 rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock, zmqpubrawtx,
@@ -352,6 +362,8 @@ struct StorageOptions {
     txindex: bool,
     electrumindex: bool,
     utreexobridge: Option<UtreexoBridgeOptions>,
+    serve_bspent: bool,
+    swiftsync: Option<std::path::PathBuf>,
     nursery_bytes: std::num::NonZeroUsize,
     prune: elo::chain::PruneMode,
 }
@@ -554,6 +566,23 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(listeners) => listeners,
         Err(reason) => return exit(&reason),
     };
+    let swiftsync_stop_height = if let Some(hints_path) = options
+        .storage
+        .as_ref()
+        .and_then(|storage| storage.swiftsync.as_deref())
+    {
+        if options.peers.is_standalone() {
+            return exit(
+                &"swiftsync requires a peer that serves blocks and spent coins (use --peer or --connect)",
+            );
+        }
+        match elo::swiftsync::validate_hintsfile_for_network(hints_path, options.network) {
+            Ok(stop_height) => Some(stop_height),
+            Err(reason) => return exit(&reason),
+        }
+    } else {
+        None
+    };
     let (chain_owner, chain) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
@@ -613,6 +642,7 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let outcome = run_opened(
         &options,
+        swiftsync_stop_height,
         asmap,
         chain,
         bound_listeners,
@@ -781,8 +811,13 @@ impl std::fmt::Display for RunFailure {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup handoff keeps parsed options, swiftsync target, asmap, chain handle, bound listeners, signal state, and startup timestamps explicit"
+)]
 async fn run_opened(
     options: &Options,
+    swiftsync_stop_height: Option<u32>,
     asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
     chain: elo::chain::ChainHandle,
     bound_listeners: BoundListeners<'_>,
@@ -791,6 +826,17 @@ async fn run_opened(
     times: StartupTimes,
 ) -> Result<Stopped, RunFailure> {
     assert!(times.open_started >= times.started);
+    if swiftsync_stop_height.is_some() {
+        match chain.check_swiftsync_empty().await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(RunFailure::Startup(format!("swiftsync: {error}")));
+            }
+            Err(_) => {
+                return Err(RunFailure::Startup(String::from("chain owner closed")));
+            }
+        }
+    }
     if options.peers.is_standalone() {
         assert!(bound_listeners.rpc.is_some() || bound_listeners.p2p.is_some());
         chain
@@ -974,6 +1020,13 @@ async fn run_opened(
             .is_some_and(|storage| storage.blockfilterindex)
         {
             services = services.with(elo::net::ServiceFlags::COMPACT_FILTERS);
+        }
+        if options
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.serve_bspent && !storage.prune.is_enabled())
+        {
+            services = services.with(elo::net::ServiceFlags::BSPENT);
         }
         if options.transport != elo::net::Transport::V1Only {
             services = services.with(elo::net::ServiceFlags::P2P_V2);
@@ -1236,6 +1289,10 @@ async fn run_opened(
         }
     };
     let snapshot = chain.snapshot();
+    let serve_bspent = options
+        .storage
+        .as_ref()
+        .is_some_and(|storage| storage.serve_bspent);
     let mut node = elo::node::Node::new_with_handle(
         chain,
         peer_manager,
@@ -1252,7 +1309,20 @@ async fn run_opened(
     .with_submissions(submissions)
     .with_peer_commands(peer_commands)
     .with_local_services(local_services)
+    .with_serve_bspent(serve_bspent)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
+    if let Some(stop_height) = swiftsync_stop_height {
+        let hints_path = options
+            .storage
+            .as_ref()
+            .and_then(|storage| storage.swiftsync.clone())
+            .expect("swiftsync stop height requires hints path");
+        node = node.with_swiftsync(elo::node::SwiftSyncRunConfig::new(
+            hints_path,
+            stop_height,
+            options.network.magic(),
+        ));
+    }
     if let Some(bound) = p2p_listener {
         node = node.with_p2p_listener(bound.tcp.listener);
     }
@@ -2479,6 +2549,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrumindex = None;
     let mut utreexobridge = None;
     let mut utreexoproofsfrom: Option<u32> = None;
+    let mut serve_bspent = None;
+    let mut swiftsync: Option<std::path::PathBuf> = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut prune: Option<elo::chain::PruneMode> = None;
     let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
@@ -2622,6 +2694,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--utreexoproofsfrom", inline, args, &mut index)?;
                         utreexoproofsfrom = Some(parse_utreexo_proofs_from(value)?);
+                    }
+                    b"--serve-bspent" | b"--no-serve-bspent" => {
+                        serve_bspent = Some(parse_switch(
+                            name,
+                            inline,
+                            serve_bspent,
+                            ["--serve-bspent", "--no-serve-bspent"],
+                        )?);
+                    }
+                    b"--swiftsync" => {
+                        if swiftsync.is_some() {
+                            return Err(ParseError::DuplicateFlag("--swiftsync"));
+                        }
+                        let value = take_value("--swiftsync", inline, args, &mut index)?;
+                        swiftsync = Some(parse_path("swiftsync", value)?);
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -3098,6 +3185,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let utreexobridge_cli_disabled = utreexobridge == Some(false);
     let mut utreexobridge = utreexobridge.map(|enabled| (enabled, OptionSource::Cli));
     let mut utreexoproofsfrom = utreexoproofsfrom.map(|height| (height, OptionSource::Cli));
+    let mut serve_bspent = serve_bspent.map(|enabled| (enabled, OptionSource::Cli));
+    let swiftsync = swiftsync.map(|path| (path, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut prune = prune.map(|mode| (mode, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
@@ -3171,6 +3260,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         utreexoproofsfrom = utreexoproofsfrom.or_else(|| {
             section
                 .utreexoproofsfrom
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        serve_bspent = serve_bspent.or_else(|| {
+            section
+                .serve_bspent
                 .map(|entry| (entry.value, source(entry.line)))
         });
         nursery_bytes = nursery_bytes.or_else(|| {
@@ -3278,6 +3372,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
     let utreexobridge = utreexobridge.and_then(|(enabled, source)| enabled.then_some(source));
+    let serve_bspent = serve_bspent.and_then(|(enabled, source)| enabled.then_some(source));
     let utreexoproofsfrom = match (utreexobridge, utreexoproofsfrom) {
         (Some(_), Some((height, _))) => Some(height),
         (Some(_), None) => Some(0),
@@ -3325,6 +3420,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 electrumindex: electrumindex.is_some(),
                 utreexobridge: utreexoproofsfrom
                     .map(|proofs_from| UtreexoBridgeOptions { proofs_from }),
+                serve_bspent: serve_bspent.is_some(),
+                swiftsync: swiftsync.map(|(path, _)| path),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
                 prune: prune_mode,
@@ -3350,6 +3447,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         if let Some(source) = utreexobridge {
             return Err(
                 source.setting_error(elo::config::SettingError::RequiresDatadir("utreexobridge"))
+            );
+        }
+        if let Some(source) = serve_bspent {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresDatadir("serve-bspent"))
+            );
+        }
+        if let Some((_, source)) = swiftsync {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresDatadir("swiftsync"))
             );
         }
         if let Some((_, source)) = nursery_bytes {
@@ -4049,6 +4156,8 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -4106,6 +4215,8 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -4615,6 +4726,8 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5437,6 +5550,8 @@ mod tests {
                 txindex: true,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -5459,6 +5574,8 @@ mod tests {
                 txindex: true,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6240,6 +6357,8 @@ no-asmap = false
                 txindex: true,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6354,6 +6473,8 @@ no-asmap = true
                 txindex: true,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6775,6 +6896,8 @@ no-asmap = true
                 txindex: false,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })
@@ -6862,6 +6985,8 @@ no-asmap = true
                 txindex: false,
                 electrumindex: false,
                 utreexobridge: None,
+                serve_bspent: false,
+                swiftsync: None,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 prune: elo::chain::PruneMode::Disabled,
             })

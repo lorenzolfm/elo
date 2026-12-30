@@ -64,6 +64,7 @@ mod sim;
 mod storage;
 pub mod submission;
 pub mod swiftsync;
+mod swiftsync_download;
 mod swiftsync_ingest;
 mod transaction;
 mod transport;

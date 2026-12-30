@@ -227,6 +227,13 @@ impl From<crate::storage::StorageError> for RunSortError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwiftSyncAbsorbBlame {
+    BlockPeer,
+    SpentPeer,
+    Fatal,
+}
+
 #[derive(Debug)]
 pub struct SwiftSyncIngestError {
     pub(crate) kind: SwiftSyncIngestErrorKind,
@@ -236,6 +243,54 @@ impl SwiftSyncIngestError {
     #[cfg(test)]
     pub(crate) fn kind(&self) -> &SwiftSyncIngestErrorKind {
         &self.kind
+    }
+
+    pub(crate) fn is_storage_error(&self) -> bool {
+        matches!(
+            self.kind,
+            SwiftSyncIngestErrorKind::Storage(_)
+                | SwiftSyncIngestErrorKind::BlockCheck {
+                    error: crate::swiftsync::SwiftSyncBlockError::Consensus(
+                        crate::utxo::ConnectError::Storage(_)
+                    ),
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn absorb_blame(&self) -> SwiftSyncAbsorbBlame {
+        match &self.kind {
+            SwiftSyncIngestErrorKind::InvalidBlock { .. } => SwiftSyncAbsorbBlame::BlockPeer,
+            SwiftSyncIngestErrorKind::SpentCoinNotInBlock { .. } => SwiftSyncAbsorbBlame::SpentPeer,
+            SwiftSyncIngestErrorKind::BlockCheck { error, .. } => match error {
+                crate::swiftsync::SwiftSyncBlockError::SameBlockOutOfOrderSpend
+                | crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::MissingInputs
+                    | crate::utxo::ConnectError::DuplicateTxId,
+                ) => SwiftSyncAbsorbBlame::BlockPeer,
+                crate::swiftsync::SwiftSyncBlockError::MissingSpentCoin
+                | crate::swiftsync::SwiftSyncBlockError::ExtraSpentCoins { .. }
+                | crate::swiftsync::SwiftSyncBlockError::SpentCoinHeightNotBelowBlock { .. }
+                | crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::PrematureCoinbaseSpend
+                    | crate::utxo::ConnectError::InputsBelowOutputs
+                    | crate::utxo::ConnectError::NonFinalSequence
+                    | crate::utxo::ConnectError::SigOpsTooMany
+                    | crate::utxo::ConnectError::CoinbaseAmount
+                    | crate::utxo::ConnectError::Script(_),
+                ) => SwiftSyncAbsorbBlame::SpentPeer,
+                crate::swiftsync::SwiftSyncBlockError::BlockHeightTooLarge(_)
+                | crate::swiftsync::SwiftSyncBlockError::DuplicateHintIndex(_)
+                | crate::swiftsync::SwiftSyncBlockError::HintIndexOutOfRange { .. }
+                | crate::swiftsync::SwiftSyncBlockError::HintedUnspendableOutput { .. }
+                | crate::swiftsync::SwiftSyncBlockError::HintedOutputSpentInBlock { .. }
+                | crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::OutNumOverflow
+                    | crate::utxo::ConnectError::Storage(_),
+                ) => SwiftSyncAbsorbBlame::Fatal,
+            },
+            _ => SwiftSyncAbsorbBlame::Fatal,
+        }
     }
 }
 
@@ -1927,8 +1982,16 @@ impl SwiftSyncRunSession {
         Ok(())
     }
 
+    pub(crate) fn next_height(&self) -> usize {
+        self.next_height
+    }
+
+    pub(crate) fn target_height(&self) -> usize {
+        self.target_height
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn absorb_block(
+    pub(crate) fn absorb_block_retaining_on_err(
         &mut self,
         store: &mut crate::storage::HeaderStore,
         block: &crate::block::CheckedBlock,
@@ -1937,52 +2000,75 @@ impl SwiftSyncRunSession {
         hints: &crate::swiftsync::EliasFano,
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
-    ) -> Result<(), SwiftSyncIngestError> {
+    ) -> Result<
+        (),
+        (
+            SwiftSyncIngestError,
+            Vec<u8>,
+            Vec<crate::swiftsync::SpentCoin>,
+        ),
+    > {
         let height = block.position().height().get();
         assert_eq!(height, self.next_height);
         assert!(height <= self.target_height);
 
-        let checked = self
-            .accumulator
-            .check_block(
-                block,
-                &spent_coins,
-                hints,
-                ancestor_median_time_past,
-                script_pool,
-            )
-            .map_err(|error| SwiftSyncIngestErrorKind::BlockCheck { height, error })?;
+        let (checked, block_delta) = match self.accumulator.check_block_delta(
+            block,
+            &spent_coins,
+            hints,
+            ancestor_median_time_past,
+            script_pool,
+        ) {
+            Ok(ok) => ok,
+            Err(error) => {
+                return Err((
+                    SwiftSyncIngestErrorKind::BlockCheck { height, error }.into(),
+                    raw_block,
+                    spent_coins,
+                ));
+            }
+        };
 
         let first_out_num = self.next_out_num;
         let out_count = block.outputs_count();
-        let next_out_num = first_out_num
+        let Some(next_out_num) = first_out_num
             .checked_add(u64::from(out_count))
-            .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
-        if next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX {
-            return Err(SwiftSyncIngestErrorKind::OutNumOverflow.into());
-        }
+            .filter(|&v| v <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        else {
+            return Err((
+                SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                raw_block,
+                spent_coins,
+            ));
+        };
 
         let (hinted_coins, external_spend_outpoints) = checked.into_ingest_parts();
         assert_eq!(external_spend_outpoints.len(), spent_coins.len());
 
-        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
-        for (outpoint, spent_coin) in external_spend_outpoints.into_iter().zip(spent_coins) {
+        let mut spent_out_nums: Vec<crate::utxo_forest::OutNum> =
+            Vec::with_capacity(spent_coins.len());
+        for (outpoint, spent_coin) in external_spend_outpoints.iter().zip(spent_coins.iter()) {
             let coin_height = spent_coin.height();
             if !self.out_num_cache.entries.contains_key(&coin_height)
                 && !self.pending_stage.is_empty()
+                && let Err(error) = self.flush_staged_batch(store)
             {
-                self.flush_staged_batch(store)?;
+                return Err((error, raw_block, spent_coins));
             }
-            let out_num = self.out_num_cache.resolve_spent_out_num(
+            let out_num = match self.out_num_cache.resolve_spent_out_num(
                 store,
                 &self.block_first_out_nums,
                 height,
                 coin_height,
-                outpoint,
-            )?;
+                *outpoint,
+            ) {
+                Ok(out_num) => out_num,
+                Err(error) => return Err((error, raw_block, spent_coins)),
+            };
             assert!(out_num.get() < first_out_num);
-            spent_undo.push((outpoint, spent_coin.into_forest_coin(out_num)));
+            spent_out_nums.push(out_num);
         }
+        assert_eq!(spent_out_nums.len(), spent_coins.len());
 
         let mut overwritten_undo: crate::undo::UndoCoins = Vec::new();
         if let Some(prior_height) = crate::chainparams::bip30_repeat_prior_height(block.position())
@@ -1997,11 +2083,16 @@ impl SwiftSyncRunSession {
                 if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
                     let outpoint =
                         crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
-                    let raw_out_num = prior_first_out_num
+                    let Some(out_num) = prior_first_out_num
                         .checked_add(u64::from(vout))
-                        .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
-                    let out_num = crate::utxo_forest::OutNum::new(raw_out_num)
-                        .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
+                        .and_then(crate::utxo_forest::OutNum::new)
+                    else {
+                        return Err((
+                            SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                            raw_block,
+                            spent_coins,
+                        ));
+                    };
                     assert!(out_num.get() < first_out_num);
                     overwritten_undo.push((
                         outpoint,
@@ -2016,16 +2107,36 @@ impl SwiftSyncRunSession {
             }
         }
         overwritten_undo.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+
+        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
+        for ((outpoint, spent_coin), out_num) in external_spend_outpoints
+            .into_iter()
+            .zip(spent_coins)
+            .zip(spent_out_nums)
+        {
+            spent_undo.push((outpoint, spent_coin.into_forest_coin(out_num)));
+        }
         let raw_undo =
             crate::undo::encode_undo(block.position().hash(), &spent_undo, &overwritten_undo);
 
+        self.accumulator.merge(&block_delta);
+
         for hinted in hinted_coins {
-            let (outpoint, coin) = hinted
-                .into_forest_entry(first_out_num)
-                .map_err(|_| SwiftSyncIngestErrorKind::OutNumOverflow)?;
+            let (outpoint, coin) = match hinted.into_forest_entry(first_out_num) {
+                Ok(entry) => entry,
+                Err(_) => {
+                    return Err((
+                        SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                        raw_block,
+                        Vec::new(),
+                    ));
+                }
+            };
             assert!(coin.out_num().get() >= first_out_num);
             assert!(coin.out_num().get() < next_out_num);
-            self.run_sorter.push(store.storage_mut(), outpoint, coin)?;
+            if let Err(error) = self.run_sorter.push(store.storage_mut(), outpoint, coin) {
+                return Err((error.into(), raw_block, Vec::new()));
+            }
         }
 
         let height_u32 = std::num::NonZeroU32::try_from(block.position().height())
@@ -2049,10 +2160,35 @@ impl SwiftSyncRunSession {
             out_count,
         });
         self.pending_stage_bytes = self.pending_stage_bytes.saturating_add(record_bytes);
-        if self.pending_stage_bytes >= STAGE_BATCH_BYTES_MAX {
-            self.flush_staged_batch(store)?;
+        if self.pending_stage_bytes >= STAGE_BATCH_BYTES_MAX
+            && let Err(error) = self.flush_staged_batch(store)
+        {
+            return Err((error, Vec::new(), Vec::new()));
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn absorb_block(
+        &mut self,
+        store: &mut crate::storage::HeaderStore,
+        block: &crate::block::CheckedBlock,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: &crate::swiftsync::EliasFano,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<(), SwiftSyncIngestError> {
+        self.absorb_block_retaining_on_err(
+            store,
+            block,
+            raw_block,
+            spent_coins,
+            hints,
+            ancestor_median_time_past,
+            script_pool,
+        )
+        .map_err(|(error, _, _)| error)
     }
 
     pub(crate) fn finish_and_ingest(
@@ -3622,5 +3758,83 @@ mod tests {
             crate::storage::SECTOR_SIZE as u64
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absorb_blame_distinguishes_block_peer_spent_peer_and_fatal_errors() {
+        let block_err = |kind: SwiftSyncIngestErrorKind| SwiftSyncIngestError::from(kind);
+
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::InvalidBlock { height: 1 }).absorb_blame(),
+            SwiftSyncAbsorbBlame::BlockPeer
+        );
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::SameBlockOutOfOrderSpend,
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::BlockPeer
+        );
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::MissingInputs
+                ),
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::BlockPeer
+        );
+
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::MissingSpentCoin,
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::SpentPeer
+        );
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::InputsBelowOutputs
+                ),
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::SpentPeer
+        );
+
+        let storage_err = block_err(SwiftSyncIngestErrorKind::BlockCheck {
+            height: 2,
+            error: crate::swiftsync::SwiftSyncBlockError::Consensus(
+                crate::utxo::ConnectError::Storage(crate::storage::StorageError::needs_recovery()),
+            ),
+        });
+        assert_eq!(storage_err.absorb_blame(), SwiftSyncAbsorbBlame::Fatal);
+        assert!(storage_err.is_storage_error());
+
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::Consensus(
+                    crate::utxo::ConnectError::OutNumOverflow
+                ),
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::Fatal
+        );
+        assert_eq!(
+            block_err(SwiftSyncIngestErrorKind::BlockCheck {
+                height: 2,
+                error: crate::swiftsync::SwiftSyncBlockError::HintIndexOutOfRange {
+                    index: 9,
+                    outputs_count: 1,
+                },
+            })
+            .absorb_blame(),
+            SwiftSyncAbsorbBlame::Fatal
+        );
     }
 }

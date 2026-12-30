@@ -5702,6 +5702,7 @@ fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::js
                 11 => String::from("P2P_V2"),
                 12 => String::from("UTREEXO"),
                 13 => String::from("UTREEXO_ARCHIVE"),
+                24 => String::from("BSPENT"),
                 _ => format!("UNKNOWN[2^{bit}]"),
             };
             names.push(crate::json::Value::String(name));

@@ -757,6 +757,7 @@ impl UtxoScan {
 
     pub(crate) fn dump_swiftsync_hints(
         self,
+        network: crate::chainparams::Network,
         block_ranges: BlockOutRangeSource,
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
@@ -805,8 +806,12 @@ impl UtxoScan {
         }
 
         let (file, guard) = create_temp_output_file(dest_path).map_err(DumpHintsError::Io)?;
-        let mut writer = crate::swiftsync::HintsfileFileWriter::new(file, stop_height)
-            .map_err(DumpHintsError::Io)?;
+        let mut writer = crate::swiftsync::HintsfileFileWriter::new_for_network(
+            file,
+            network.magic(),
+            stop_height,
+        )
+        .map_err(DumpHintsError::Io)?;
         let range_result = block_ranges.try_for_each_range(|block_range| {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(DumpHintsError::Interrupted);

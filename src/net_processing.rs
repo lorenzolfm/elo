@@ -244,6 +244,9 @@ pub enum PeerError {
     BlockTxn(crate::protocol::BlockTxnError),
     BlockFilter(crate::protocol::BlockFilterError),
     GetUtreexoProof(crate::protocol::GetUtreexoProofError),
+    GetBlockSpent(crate::protocol::GetBlockSpentError),
+    BlockSpent(crate::protocol::BlockSpentError),
+    InvalidSpentCoins,
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
     ChainSyncTimeout,
@@ -306,6 +309,11 @@ impl std::fmt::Display for PeerError {
             PeerError::BlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockFilter(error) => write!(f, "{error}"),
             PeerError::GetUtreexoProof(error) => write!(f, "{error}"),
+            PeerError::GetBlockSpent(error) => write!(f, "{error}"),
+            PeerError::BlockSpent(error) => write!(f, "{error}"),
+            PeerError::InvalidSpentCoins => {
+                write!(f, "spent coins failed block verification")
+            }
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
@@ -581,6 +589,8 @@ pub(crate) enum PeerOutbound {
     CmpctBlock(Box<crate::protocol::CmpctBlock>),
     NotFound(crate::protocol::NotFound),
     UProof(crate::net::QueuedUProof),
+    GetBlockSpent(crate::protocol::GetBlockSpent),
+    BlockSpent(crate::net::QueuedBspent),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     BlockTxn(crate::protocol::BlockTxn),
     CFilter(crate::protocol::CFilter),
@@ -2382,6 +2392,10 @@ impl SyncedState {
 
     pub(crate) fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
         self.send_headers.take_compact_reply(hash)
+    }
+
+    pub(crate) fn take_block_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.take_reply(hash)
     }
 
     pub(crate) fn receive_block_header<'m>(

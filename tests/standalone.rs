@@ -3780,3 +3780,360 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
     assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
     no_index.stop();
 }
+
+fn wait_for_block_count(elo: &Elo, expected: usize) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let count_json = elo.result("getblockcount", "[]");
+        if count_json.contains(&format!("\"result\":{expected},"))
+            || count_json.contains(&format!("\"result\":{expected}}}"))
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for block count {expected}, last reply: {count_json}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn run_elo_expect_failure(datadir: &TempDir, args: &[&str], network: &str) -> (i32, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir.0)
+        .args(args)
+        .arg(network)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected elo to fail, stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code().unwrap_or(-1), combined)
+}
+
+#[test]
+fn swiftsync_two_nodes_end_to_end_continuation_refusals_and_wrong_hints() {
+    let server_dir = TempDir::new("swiftsync-e2e-server");
+    let server = Elo::start(
+        &server_dir,
+        &["--listen", "--bind", "127.0.0.1:0", "--serve-bspent"],
+    );
+    let server_p2p = server.p2p.unwrap().to_string();
+
+    let b1_hash = server.generate(1, WITNESS_TRUE).remove(0);
+    let b2_hash = server.generate(1, WITNESS_TRUE).remove(0);
+    let b3_hash = server.generate(1, WITNESS_TRUE).remove(0);
+    server.generate(98, ADDRESSES[0].0);
+
+    let cb1 = server.transaction_id(&b1_hash, 0);
+    let spend1 = spend(&cb1, 4_999_990_000, "51");
+    server.result("generateblock", &format!(r#"["raw(51)",["{spend1}"]]"#));
+
+    let cb2 = server.transaction_id(&b2_hash, 0);
+    let spend2 = spend(&cb2, 4_900_000_000, "51");
+    server.result("generateblock", &format!(r#"["raw(51)",["{spend2}"]]"#));
+
+    let hints_path = server_dir.0.join("hints-103.bin");
+    let dump_reply = server.result(
+        "dumpswiftsynchints",
+        &format!(r#"["{}"]"#, hints_path.to_str().unwrap()),
+    );
+    assert!(dump_reply.contains("\"height\":103,"), "{dump_reply}");
+
+    let cb3 = server.transaction_id(&b3_hash, 0);
+    let spend3 = spend(&cb3, 4_800_000_000, "51");
+    server.result("generateblock", &format!(r#"["raw(51)",["{spend3}"]]"#));
+    server.result("generateblock", r#"["raw(51)",[]]"#);
+
+    let expected_tip = String::from(text(&server.result("getbestblockhash", "[]"), "result"));
+    let server_utxo = server.result("gettxoutsetinfo", "[]");
+    let expected_hash_serialized = String::from(text(&server_utxo, "hash_serialized_3"));
+
+    let normal_dir = TempDir::new("swiftsync-e2e-normal");
+    let normal_node = Elo::start(&normal_dir, &["--connect", &server_p2p]);
+    wait_for_block_count(&normal_node, 105);
+    let normal_tip = String::from(text(
+        &normal_node.result("getbestblockhash", "[]"),
+        "result",
+    ));
+    let normal_utxo = normal_node.result("gettxoutsetinfo", "[]");
+    let normal_hash_serialized = String::from(text(&normal_utxo, "hash_serialized_3"));
+    assert_eq!(normal_tip, expected_tip);
+    assert_eq!(normal_hash_serialized, expected_hash_serialized);
+    normal_node.stop();
+
+    let swift_dir = TempDir::new("swiftsync-e2e-client");
+    let swift_node = Elo::start(
+        &swift_dir,
+        &[
+            "--connect",
+            &server_p2p,
+            "--swiftsync",
+            hints_path.to_str().unwrap(),
+        ],
+    );
+    wait_for_block_count(&swift_node, 105);
+    let swift_tip = String::from(text(&swift_node.result("getbestblockhash", "[]"), "result"));
+    let swift_utxo = swift_node.result("gettxoutsetinfo", "[]");
+    let swift_hash_serialized = String::from(text(&swift_utxo, "hash_serialized_3"));
+    assert_eq!(swift_tip, normal_tip);
+    assert_eq!(swift_hash_serialized, normal_hash_serialized);
+    let swift_logs = swift_node.stop();
+    assert!(
+        swift_logs
+            .iter()
+            .any(|line| line.contains("event=swiftsync_complete height=103 ")),
+        "expected swiftsync_complete log in {swift_logs:?}"
+    );
+
+    let (nonempty_code, nonempty_out) = run_elo_expect_failure(
+        &swift_dir,
+        &[
+            "--connect",
+            &server_p2p,
+            "--swiftsync",
+            hints_path.to_str().unwrap(),
+        ],
+        "regtest",
+    );
+    assert_ne!(nonempty_code, 0);
+    assert!(
+        nonempty_out.contains("empty coin store") || nonempty_out.contains("height 105"),
+        "{nonempty_out}"
+    );
+
+    let wrong_net_dir = TempDir::new("swiftsync-e2e-wrong-net");
+    let (wrong_net_code, wrong_net_out) = run_elo_expect_failure(
+        &wrong_net_dir,
+        &[
+            "--connect",
+            &server_p2p,
+            "--swiftsync",
+            hints_path.to_str().unwrap(),
+        ],
+        "testnet4",
+    );
+    assert_ne!(wrong_net_code, 0);
+    assert!(wrong_net_out.contains("another network"), "{wrong_net_out}");
+
+    let raw_hints = std::fs::read(&hints_path).unwrap();
+    let decoded_hints = elo::swiftsync::Hintsfile::decode(&raw_hints).unwrap();
+    let nz = |h: u32| std::num::NonZeroU32::new(h).unwrap();
+    let mut bad_records = Vec::with_capacity(103);
+    for h in 1..=103u32 {
+        let mut record = decoded_hints.block_hints(nz(h)).unwrap().clone();
+        if h == 5 {
+            record = elo::swiftsync::EliasFano::empty();
+        }
+        bad_records.push(record);
+    }
+    let bad_hints = elo::swiftsync::Hintsfile::new_for_network(
+        elo::chainparams::Network::Regtest.magic(),
+        bad_records,
+    )
+    .unwrap();
+    let mut bad_bytes = Vec::new();
+    bad_hints.encode(&mut bad_bytes);
+    let bad_hints_path = server_dir.0.join("bad-hints-103.bin");
+    std::fs::write(&bad_hints_path, &bad_bytes).unwrap();
+
+    let bad_dir = TempDir::new("swiftsync-e2e-bad-hints");
+    let (bad_code, bad_out) = run_elo_expect_failure(
+        &bad_dir,
+        &[
+            "--connect",
+            &server_p2p,
+            "--swiftsync",
+            bad_hints_path.to_str().unwrap(),
+        ],
+        "regtest",
+    );
+    assert_ne!(bad_code, 0);
+    assert!(
+        bad_out.contains("nonzero") && bad_out.contains("no coins were accepted"),
+        "{bad_out}"
+    );
+
+    let fresh_after_bad_dir = TempDir::new("swiftsync-e2e-fresh-normal");
+    let fresh_node = Elo::start(&fresh_after_bad_dir, &["--connect", &server_p2p]);
+    wait_for_block_count(&fresh_node, 105);
+    assert_eq!(
+        text(&fresh_node.result("getbestblockhash", "[]"), "result"),
+        expected_tip
+    );
+    fresh_node.stop();
+
+    server.stop();
+
+    let no_bspent_server_dir = TempDir::new("swiftsync-e2e-no-bspent");
+    let no_bspent_server = Elo::start(
+        &no_bspent_server_dir,
+        &["--listen", "--bind", "127.0.0.1:0"],
+    );
+    let no_bspent_p2p = no_bspent_server.p2p.unwrap().to_string();
+    no_bspent_server.result("generateblock", r#"["raw(51)",[]]"#);
+
+    let missing_peer_dir = TempDir::new("swiftsync-e2e-missing-peer");
+    let (missing_code, missing_out) = run_elo_expect_failure(
+        &missing_peer_dir,
+        &[
+            "--connect",
+            &no_bspent_p2p,
+            "--swiftsync",
+            hints_path.to_str().unwrap(),
+        ],
+        "regtest",
+    );
+    assert_ne!(missing_code, 0);
+    assert!(
+        missing_out.contains("spent coins") && missing_out.contains("not falling back"),
+        "{missing_out}"
+    );
+    no_bspent_server.stop();
+}
+
+#[test]
+fn bspent_pruned_block_refused_with_notfound_distinct_from_stall() {
+    let dir = TempDir::new("swiftsync-pruned-bspent");
+    let node = Elo::start(
+        &dir,
+        &[
+            "--listen",
+            "--bind",
+            "127.0.0.1:0",
+            "--serve-bspent",
+            "--prune",
+            "1",
+        ],
+    );
+    let p2p_addr = node.p2p.unwrap();
+    for _ in 0..305 {
+        node.result("generateblock", r#"["raw(51)",[]]"#);
+    }
+    let h1 = String::from(text(&node.result("getblockhash", "[1]"), "result"));
+    let h305 = String::from(text(&node.result("getblockhash", "[305]"), "result"));
+
+    let _ = node.result("pruneblockchain", "[10]");
+
+    let decode_hash = |hex: &str| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[31 - i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    };
+    let send_v1 = |stream: &mut std::net::TcpStream, cmd: &str, payload: &[u8]| {
+        let mut header = [0u8; 24];
+        header[..4].copy_from_slice(&elo::chainparams::Network::Regtest.magic());
+        header[4..4 + cmd.len()].copy_from_slice(cmd.as_bytes());
+        header[16..20].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(payload);
+        header[20..24].copy_from_slice(&checksum.as_byte_array()[..4]);
+        stream.write_all(&header).unwrap();
+        stream.write_all(payload).unwrap();
+    };
+    let recv_v1 = |stream: &mut std::net::TcpStream| -> (String, Vec<u8>) {
+        let mut header = [0u8; 24];
+        stream.read_exact(&mut header).unwrap();
+        let cmd_end = header[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+        let cmd = String::from_utf8(header[4..4 + cmd_end].to_vec()).unwrap();
+        let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        (cmd, payload)
+    };
+
+    let mut stream = std::net::TcpStream::connect(p2p_addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut ver = Vec::new();
+    70016_i32.to_le_bytes().iter().for_each(|&b| ver.push(b));
+    0_u64.to_le_bytes().iter().for_each(|&b| ver.push(b));
+    1_700_000_000_i64
+        .to_le_bytes()
+        .iter()
+        .for_each(|&b| ver.push(b));
+    ver.extend_from_slice(&[0u8; 26]);
+    ver.extend_from_slice(&[0u8; 26]);
+    99_999_u64.to_le_bytes().iter().for_each(|&b| ver.push(b));
+    ver.push(0);
+    0_i32.to_le_bytes().iter().for_each(|&b| ver.push(b));
+    ver.push(0);
+    send_v1(&mut stream, "version", &ver);
+
+    let mut got_verack = false;
+    let mut got_version = false;
+    while !(got_verack && got_version) {
+        let (cmd, _payload) = recv_v1(&mut stream);
+        if cmd == "version" {
+            got_version = true;
+            send_v1(&mut stream, "verack", &[]);
+        } else if cmd == "verack" {
+            got_verack = true;
+        }
+    }
+
+    let hash_305 = decode_hash(&h305);
+    let mut req_305 = Vec::with_capacity(33);
+    req_305.push(1);
+    req_305.extend_from_slice(&hash_305);
+    send_v1(&mut stream, "getbspent", &req_305);
+    loop {
+        let (cmd, payload) = recv_v1(&mut stream);
+        if cmd == "bspent" {
+            assert_eq!(payload[0], 1);
+            assert_eq!(&payload[1..33], &hash_305);
+            break;
+        }
+    }
+
+    let unknown_hash = [0xee; 32];
+    let mut req_unknown = Vec::with_capacity(33);
+    req_unknown.push(1);
+    req_unknown.extend_from_slice(&unknown_hash);
+    send_v1(&mut stream, "getbspent", &req_unknown);
+    loop {
+        let (cmd, payload) = recv_v1(&mut stream);
+        if cmd == "notfound" {
+            assert_eq!(payload[0], 1);
+            assert_eq!(
+                u32::from_le_bytes(payload[1..5].try_into().unwrap()),
+                0x0200_0002
+            );
+            assert_eq!(&payload[5..37], &unknown_hash);
+            break;
+        }
+    }
+
+    let hash_1 = decode_hash(&h1);
+    let mut req_1 = Vec::with_capacity(33);
+    req_1.push(1);
+    req_1.extend_from_slice(&hash_1);
+    send_v1(&mut stream, "getbspent", &req_1);
+    loop {
+        let (cmd, payload) = recv_v1(&mut stream);
+        if cmd == "notfound" {
+            assert_eq!(payload[0], 1);
+            assert_eq!(
+                u32::from_le_bytes(payload[1..5].try_into().unwrap()),
+                0x0200_0002
+            );
+            assert_eq!(&payload[5..37], &hash_1);
+            break;
+        }
+        if cmd == "bspent" {
+            assert_eq!(&payload[1..33], &hash_1);
+            break;
+        }
+    }
+
+    node.stop();
+}
