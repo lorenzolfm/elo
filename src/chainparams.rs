@@ -248,7 +248,7 @@ const ASSUMEUTXO_MAINNET: [AssumeUtxoData; 1] = [AssumeUtxoData {
         b"0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
     ),
     hash_serialized_3: hash_from_display_hex(
-        b"51c8d11d8b5c1de51543c579736e786aa2736206d1e11e627568029ce092cf62",
+        b"a2a5521b1b5ab65f67818e5e8eccabb7171a517f9e2382208f77687310768f96",
     ),
     chain_tx_count: 991_032_194,
 }];
@@ -256,7 +256,7 @@ const ASSUMEUTXO_MAINNET: [AssumeUtxoData; 1] = [AssumeUtxoData {
 const ASSUMEUTXO_SIGNET: [AssumeUtxoData; 1] = [AssumeUtxoData {
     height: 160_000,
     block_hash: hash_from_display_hex(
-        b"000000d1a0e224fa4679d2fb2187ba55431c284fa1b74cbc8cfda866fd4d2c09",
+        b"0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c",
     ),
     hash_serialized_3: hash_from_display_hex(
         b"fe0a44309b74d6b5883d246cb419c6221bcccf0b308c9b59b7d70783dbdf928a",
@@ -1679,5 +1679,46 @@ mod tests {
         assert_ne!(per_network[0], per_network[1]);
         assert_ne!(per_network[0], per_network[2]);
         assert_ne!(per_network[1], per_network[2]);
+    }
+
+    #[test]
+    fn assumeutxo_mainnet_and_signet_parameters_match_bitcoin_core() {
+        let mainnet = super::Network::Mainnet
+            .assumeutxo_for_height(840_000)
+            .expect("mainnet height 840_000 assumeutxo parameters");
+        assert_eq!(
+            *mainnet,
+            super::AssumeUtxoData {
+                height: 840_000,
+                block_hash: crate::fixtures::hash_from_display_hex(
+                    "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+                )
+                .to_byte_array(),
+                hash_serialized_3: crate::fixtures::hash_from_display_hex(
+                    "a2a5521b1b5ab65f67818e5e8eccabb7171a517f9e2382208f77687310768f96",
+                )
+                .to_byte_array(),
+                chain_tx_count: 991_032_194,
+            }
+        );
+
+        let signet = super::Network::Signet
+            .assumeutxo_for_height(160_000)
+            .expect("signet height 160_000 assumeutxo parameters");
+        assert_eq!(
+            *signet,
+            super::AssumeUtxoData {
+                height: 160_000,
+                block_hash: crate::fixtures::hash_from_display_hex(
+                    "0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c",
+                )
+                .to_byte_array(),
+                hash_serialized_3: crate::fixtures::hash_from_display_hex(
+                    "fe0a44309b74d6b5883d246cb419c6221bcccf0b308c9b59b7d70783dbdf928a",
+                )
+                .to_byte_array(),
+                chain_tx_count: 2_289_496,
+            }
+        );
     }
 }
