@@ -175,8 +175,17 @@ const ERROR_RESPONSE_OVERSIZED_MESSAGE: &str = "error response exceeds maximum s
 
 const UNKNOWN_METHOD_NAME_BYTES_MAX: usize = 64;
 
-const ERROR_ENVELOPE_OVERHEAD_BYTES: usize =
-    r#"{"jsonrpc":"2.0","error":{"code":,"message":""},"id":null}"#.len();
+const ERROR_ENVELOPE_PREFIX: &str = r#"{"jsonrpc":"2.0","error":{"code":"#;
+const ERROR_ENVELOPE_MESSAGE_KEY: &str = r#","message":"#;
+const ERROR_ENVELOPE_ID_KEY: &str = r#"},"id":"#;
+const ERROR_ENVELOPE_SUFFIX: &str = "}";
+
+const ERROR_ENVELOPE_OVERHEAD_BYTES: usize = ERROR_ENVELOPE_PREFIX.len()
+    + ERROR_ENVELOPE_MESSAGE_KEY.len()
+    + 2
+    + ERROR_ENVELOPE_ID_KEY.len()
+    + 4
+    + ERROR_ENVELOPE_SUFFIX.len();
 
 const I64_DECIMAL_BYTES_MAX: usize = "-9223372036854775808".len();
 
@@ -194,8 +203,13 @@ const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX >= 1);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MIN >= STATIC_ERROR_ENVELOPE_BYTES_MAX);
+const _: () = assert!(
+    ERROR_ENVELOPE_OVERHEAD_BYTES
+        == r#"{"jsonrpc":"2.0","error":{"code":,"message":""},"id":null}"#.len()
+);
+const _: () = assert!(BATCH_REQUESTS_MAX < usize::MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= RESPONSE_BYTES_MIN);
-const _: () = assert!(UNKNOWN_METHOD_NAME_BYTES_MAX >= 1);
+const _: () = assert!(UNKNOWN_METHOD_NAME_BYTES_MAX >= 4);
 const _: () = {
     let bytes = ERROR_RESPONSE_OVERSIZED_MESSAGE.as_bytes();
     let mut index = 0;
@@ -885,11 +899,9 @@ async fn process_buffered_lines(
         }
         if line.len() > REQUEST_LINE_BYTES_MAX {
             let error = error_response(
-                &Value::Null,
+                RequestId::Null,
                 ERR_INVALID_REQUEST,
-                &format!(
-                    "request line exceeds maximum length (max {REQUEST_LINE_BYTES_MAX} bytes)"
-                ),
+                &request_line_length_exceeded_message(),
                 server.response_bytes_max,
             );
             let close = match write_line(stream, &error).await {
@@ -914,9 +926,9 @@ async fn process_buffered_lines(
     };
     if incomplete_len > REQUEST_LINE_BYTES_MAX {
         let error = error_response(
-            &Value::Null,
+            RequestId::Null,
             ERR_INVALID_REQUEST,
-            &format!("request line exceeds maximum length (max {REQUEST_LINE_BYTES_MAX} bytes)"),
+            &request_line_length_exceeded_message(),
             server.response_bytes_max,
         );
         let close = match write_line(stream, &error).await {
@@ -1145,7 +1157,50 @@ impl RpcError {
     }
 }
 
-static NULL_VALUE: Value = Value::Null;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestId<'a> {
+    Null,
+    Number(&'a crate::json::Number),
+    String(&'a str),
+}
+
+impl<'a> RequestId<'a> {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Null => Some(Self::Null),
+            Value::Number(number) => Some(Self::Number(number)),
+            Value::String(text) => Some(Self::String(text.as_str())),
+            Value::Bool(_) | Value::Array(_) | Value::HexArray(_) | Value::Object(_) => None,
+        }
+    }
+
+    fn from_request_value(value: &'a Value) -> Self {
+        let Value::Object(fields) = value else {
+            return Self::Null;
+        };
+        find_field(fields, "id")
+            .and_then(Self::from_value)
+            .unwrap_or(Self::Null)
+    }
+
+    fn encoded_len(self) -> usize {
+        let len = match self {
+            Self::Null => "null".len(),
+            Self::Number(number) => number.as_str().len(),
+            Self::String(text) => crate::json::escaped_string_len(text),
+        };
+        assert!(len >= 1);
+        len
+    }
+
+    fn write_to(self, out: &mut crate::json::Writer) -> std::fmt::Result {
+        match self {
+            Self::Null => out.write_str("null"),
+            Self::Number(number) => out.write_str(number.as_str()),
+            Self::String(text) => crate::json::write_escaped_string(text, out),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct TransactionPackage(Vec<crate::transaction::Transaction>);
@@ -1217,37 +1272,39 @@ enum Request {
     MempoolGetInfo,
 }
 
-fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> {
+fn parse_request(value: &Value) -> Result<(RequestId<'_>, Request), (RequestId<'_>, RpcError)> {
     let Value::Object(fields) = value else {
         return Err((
-            Value::Null,
+            RequestId::Null,
             RpcError::new(ERR_INVALID_REQUEST, "request must be a JSON object"),
         ));
     };
-    let id = find_field(fields, "id").unwrap_or(&NULL_VALUE);
-    if !matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
-        return Err((
-            Value::Null,
-            RpcError::new(ERR_INVALID_REQUEST, "id must be a string, number, or null"),
-        ));
-    }
+    let id = match find_field(fields, "id") {
+        None => RequestId::Null,
+        Some(raw_id) => match RequestId::from_value(raw_id) {
+            Some(id) => id,
+            None => {
+                return Err((
+                    RequestId::Null,
+                    RpcError::new(ERR_INVALID_REQUEST, "id must be a string, number, or null"),
+                ));
+            }
+        },
+    };
     if let Some(version) = find_field(fields, "jsonrpc")
         && version.as_str() != Some("2.0")
     {
         return Err((
-            id.clone(),
+            id,
             RpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\""),
         ));
     }
     let Some(method_value) = find_field(fields, "method") else {
-        return Err((
-            id.clone(),
-            RpcError::new(ERR_INVALID_REQUEST, "missing method"),
-        ));
+        return Err((id, RpcError::new(ERR_INVALID_REQUEST, "missing method")));
     };
     let Some(method) = method_value.as_str() else {
         return Err((
-            id.clone(),
+            id,
             RpcError::new(ERR_INVALID_REQUEST, "method must be a string"),
         ));
     };
@@ -1256,14 +1313,14 @@ fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> 
         Some(Value::Array(items)) => items.as_slice(),
         Some(_) => {
             return Err((
-                id.clone(),
+                id,
                 RpcError::new(ERR_INVALID_PARAMS, "params must be an array"),
             ));
         }
     };
     match parse_method_request(method, params) {
         Ok(request) => Ok((id, request)),
-        Err(error) => Err((id.clone(), error)),
+        Err(error) => Err((id, error)),
     }
 }
 
@@ -1402,10 +1459,16 @@ const _: () = {
 
 fn unknown_method_message(method: &str) -> String {
     if method.len() <= UNKNOWN_METHOD_NAME_BYTES_MAX {
-        return format!("unknown method: {method}");
+        let message = format!("unknown method: {method}");
+        assert!(!message.is_empty());
+        return message;
     }
     let end = method.floor_char_boundary(UNKNOWN_METHOD_NAME_BYTES_MAX);
-    format!("unknown method: {}...", &method[..end])
+    assert!(end > 0);
+    assert!(end <= UNKNOWN_METHOD_NAME_BYTES_MAX);
+    let message = format!("unknown method: {}...", &method[..end]);
+    assert!(message.ends_with("..."));
+    message
 }
 
 fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcError> {
@@ -1608,20 +1671,192 @@ fn find_field<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value>
         .map(|(_, value)| value)
 }
 
-fn request_id(value: &Value) -> &Value {
-    let Value::Object(fields) = value else {
-        return &NULL_VALUE;
-    };
-    let id = find_field(fields, "id").unwrap_or(&NULL_VALUE);
-    if matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
-        id
-    } else {
-        &NULL_VALUE
-    }
+fn request_line_length_exceeded_message() -> String {
+    format!("request line exceeds maximum length (max {REQUEST_LINE_BYTES_MAX} bytes)")
 }
 
 fn response_size_exceeded_message(bytes_max: usize) -> String {
-    format!("response exceeds maximum size (max {bytes_max} bytes)")
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    let message = format!("response exceeds maximum size (max {bytes_max} bytes)");
+    assert!(!message.is_empty());
+    message
+}
+
+fn i64_decimal_len(value: i64) -> usize {
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = 1usize;
+    while magnitude >= 10 {
+        magnitude /= 10;
+        digits += 1;
+    }
+    let len = digits + usize::from(value < 0);
+    assert!(len >= 1);
+    assert!(len <= I64_DECIMAL_BYTES_MAX);
+    len
+}
+
+fn error_envelope_len(id: RequestId<'_>, code: i64, message: &str) -> Option<usize> {
+    ERROR_ENVELOPE_PREFIX
+        .len()
+        .checked_add(i64_decimal_len(code))?
+        .checked_add(ERROR_ENVELOPE_MESSAGE_KEY.len())?
+        .checked_add(crate::json::escaped_string_len(message))?
+        .checked_add(ERROR_ENVELOPE_ID_KEY.len())?
+        .checked_add(id.encoded_len())?
+        .checked_add(ERROR_ENVELOPE_SUFFIX.len())
+}
+
+fn error_response_len(id: RequestId<'_>, code: i64, message: &str, bytes_max: usize) -> usize {
+    assert!(bytes_max >= RESPONSE_BYTES_MIN);
+    let len = [
+        error_envelope_len(id, code, message),
+        error_envelope_len(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE),
+        error_envelope_len(RequestId::Null, code, message),
+        error_envelope_len(RequestId::Null, code, ERROR_RESPONSE_OVERSIZED_MESSAGE),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&candidate| candidate <= bytes_max)
+    .expect("static null-id error response fits in minimum response budget");
+    assert!(len > 0);
+    assert!(len <= bytes_max);
+    len
+}
+
+fn plan_batch_fallback_lens(
+    items: &[Value],
+    overflow_message: &str,
+    response_bytes_max: usize,
+) -> Option<(Vec<usize>, usize)> {
+    assert!(!items.is_empty());
+    assert!(items.len() <= BATCH_REQUESTS_MAX);
+    assert!(response_bytes_max >= RESPONSE_BYTES_MIN);
+    let framing_bytes = items.len() + 1;
+    let mut fallback_lens = Vec::with_capacity(items.len());
+    let mut total_fallback_bytes = 0usize;
+    for item in items {
+        let fallback_len = error_response_len(
+            RequestId::from_request_value(item),
+            ERR_ELECTRUM,
+            overflow_message,
+            response_bytes_max,
+        );
+        total_fallback_bytes = total_fallback_bytes.checked_add(fallback_len)?;
+        let minimum_bytes = framing_bytes.checked_add(total_fallback_bytes)?;
+        if minimum_bytes > response_bytes_max {
+            return None;
+        }
+        fallback_lens.push(fallback_len);
+    }
+    assert_eq!(fallback_lens.len(), items.len());
+    assert!(framing_bytes + total_fallback_bytes <= response_bytes_max);
+    Some((fallback_lens, total_fallback_bytes))
+}
+
+#[derive(Clone, Copy)]
+enum ResponseBudget<'a> {
+    Single {
+        bytes_max: usize,
+    },
+    BatchItem {
+        bytes_max: usize,
+        fallback_len: usize,
+        overflow_message: &'a str,
+        response_bytes_max: usize,
+    },
+}
+
+impl<'a> ResponseBudget<'a> {
+    fn single(bytes_max: usize) -> Self {
+        assert!(bytes_max >= RESPONSE_BYTES_MIN);
+        Self::Single { bytes_max }
+    }
+
+    fn batch_item(
+        bytes_max: usize,
+        fallback_len: usize,
+        overflow_message: &'a str,
+        response_bytes_max: usize,
+    ) -> Self {
+        assert!(response_bytes_max >= RESPONSE_BYTES_MIN);
+        assert!(bytes_max <= response_bytes_max);
+        assert!(fallback_len > 0);
+        assert!(bytes_max >= fallback_len);
+        Self::BatchItem {
+            bytes_max,
+            fallback_len,
+            overflow_message,
+            response_bytes_max,
+        }
+    }
+
+    fn bytes_max(self) -> usize {
+        match self {
+            Self::Single { bytes_max } | Self::BatchItem { bytes_max, .. } => bytes_max,
+        }
+    }
+
+    fn encode_oversized(self, id: RequestId<'_>) -> String {
+        let encoded = match self {
+            Self::Single { bytes_max } => error_response(
+                id,
+                ERR_ELECTRUM,
+                &response_size_exceeded_message(bytes_max),
+                bytes_max,
+            ),
+            Self::BatchItem {
+                bytes_max,
+                fallback_len,
+                overflow_message,
+                response_bytes_max,
+            } => {
+                let fallback =
+                    error_response(id, ERR_ELECTRUM, overflow_message, response_bytes_max);
+                assert_eq!(fallback.len(), fallback_len);
+                assert!(fallback.len() <= bytes_max);
+                fallback
+            }
+        };
+        assert!(!encoded.is_empty());
+        assert!(encoded.len() <= self.bytes_max());
+        encoded
+    }
+
+    fn encode_error(self, id: RequestId<'_>, code: i64, message: &str) -> String {
+        let encoded = match self {
+            Self::Single { bytes_max } => error_response(id, code, message, bytes_max),
+            Self::BatchItem {
+                bytes_max,
+                fallback_len,
+                overflow_message,
+                response_bytes_max,
+            } => {
+                assert!(bytes_max >= fallback_len);
+                encode_error_envelope(id, code, message, bytes_max)
+                    .or_else(|_| {
+                        encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, bytes_max)
+                    })
+                    .or_else(|_| encode_error_envelope(RequestId::Null, code, message, bytes_max))
+                    .or_else(|_| {
+                        encode_error_envelope(
+                            RequestId::Null,
+                            code,
+                            ERROR_RESPONSE_OVERSIZED_MESSAGE,
+                            bytes_max,
+                        )
+                    })
+                    .unwrap_or_else(|_| {
+                        let fallback =
+                            error_response(id, ERR_ELECTRUM, overflow_message, response_bytes_max);
+                        assert_eq!(fallback.len(), fallback_len);
+                        fallback
+                    })
+            }
+        };
+        assert!(!encoded.is_empty());
+        assert!(encoded.len() <= self.bytes_max());
+        encoded
+    }
 }
 
 enum ExecuteError {
@@ -1646,7 +1881,7 @@ async fn handle_request_line(
         Ok(value) => value,
         Err(_) => {
             return error_response(
-                &Value::Null,
+                RequestId::Null,
                 ERR_PARSE,
                 "parse error",
                 server.response_bytes_max,
@@ -1657,7 +1892,7 @@ async fn handle_request_line(
         Value::Array(items) => {
             if items.is_empty() {
                 return error_response(
-                    &Value::Null,
+                    RequestId::Null,
                     ERR_INVALID_REQUEST,
                     "empty batch",
                     server.response_bytes_max,
@@ -1665,65 +1900,59 @@ async fn handle_request_line(
             }
             if items.len() > BATCH_REQUESTS_MAX {
                 return error_response(
-                    &Value::Null,
+                    RequestId::Null,
                     ERR_INVALID_REQUEST,
                     &format!("batch exceeds maximum length (max {BATCH_REQUESTS_MAX} requests)"),
                     server.response_bytes_max,
                 );
             }
+            assert!(items.len() <= BATCH_REQUESTS_MAX);
             let overflow_message = response_size_exceeded_message(server.response_bytes_max);
-            let mut fallbacks = Vec::with_capacity(items.len());
-            let mut remaining_fallback_bytes = 0usize;
-            for item in items {
-                let fallback = error_response(
-                    request_id(item),
-                    ERR_ELECTRUM,
-                    &overflow_message,
-                    server.response_bytes_max,
-                );
-                remaining_fallback_bytes = remaining_fallback_bytes.saturating_add(fallback.len());
-                fallbacks.push(fallback);
-            }
-            let minimum_bytes = items
-                .len()
-                .saturating_add(1)
-                .saturating_add(remaining_fallback_bytes);
-            if minimum_bytes > server.response_bytes_max {
+            let Some((fallback_lens, mut remaining_fallback_bytes)) =
+                plan_batch_fallback_lens(items, &overflow_message, server.response_bytes_max)
+            else {
                 return error_response(
-                    &Value::Null,
+                    RequestId::Null,
                     ERR_ELECTRUM,
                     &overflow_message,
                     server.response_bytes_max,
                 );
-            }
+            };
             let mut out = crate::json::Writer::new(server.response_bytes_max);
             out.write_str("[")
                 .expect("batch opening bracket fits in pre-checked budget");
             let mut written_bytes = 1usize;
-            for (index, (item, fallback)) in items.iter().zip(fallbacks.iter()).enumerate() {
+            for (index, (item, fallback_len)) in items.iter().zip(fallback_lens).enumerate() {
                 if index > 0 {
                     out.write_str(",")
                         .expect("batch separator fits in pre-checked budget");
                     written_bytes += 1;
                 }
-                remaining_fallback_bytes -= fallback.len();
-                let reserved_after = (items.len() - index) + remaining_fallback_bytes;
-                assert!(written_bytes + reserved_after <= server.response_bytes_max);
-                let item_budget = server.response_bytes_max - written_bytes - reserved_after;
-                assert!(item_budget >= fallback.len());
-                let encoded =
-                    dispatch_single(server, state, deltas_rx, item, item_budget, Some(fallback))
-                        .await;
+                assert!(remaining_fallback_bytes >= fallback_len);
+                remaining_fallback_bytes -= fallback_len;
+                let reserved_after_bytes = (items.len() - index) + remaining_fallback_bytes;
+                assert!(written_bytes + reserved_after_bytes <= server.response_bytes_max);
+                let item_budget = server.response_bytes_max - written_bytes - reserved_after_bytes;
+                let budget = ResponseBudget::batch_item(
+                    item_budget,
+                    fallback_len,
+                    &overflow_message,
+                    server.response_bytes_max,
+                );
+                let encoded = dispatch_single(server, state, deltas_rx, item, budget).await;
                 assert!(encoded.len() <= item_budget);
                 out.write_str(&encoded)
                     .expect("batch item fits in reserved budget");
                 written_bytes += encoded.len();
             }
+            assert_eq!(remaining_fallback_bytes, 0);
             out.write_str("]")
                 .expect("batch closing bracket fits in pre-checked budget");
             written_bytes += 1;
-            assert!(written_bytes <= server.response_bytes_max);
-            out.into_string()
+            let encoded = out.into_string();
+            assert_eq!(encoded.len(), written_bytes);
+            assert!(encoded.len() <= server.response_bytes_max);
+            encoded
         }
         _ => {
             dispatch_single(
@@ -1731,8 +1960,7 @@ async fn handle_request_line(
                 state,
                 deltas_rx,
                 &parsed,
-                server.response_bytes_max,
-                None,
+                ResponseBudget::single(server.response_bytes_max),
             )
             .await
         }
@@ -1744,90 +1972,40 @@ async fn dispatch_single(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     value: &Value,
-    item_budget: usize,
-    overflow_fallback: Option<&str>,
+    budget: ResponseBudget<'_>,
 ) -> String {
+    let expected_id = RequestId::from_request_value(value);
     let (id, request) = match parse_request(value) {
         Ok(parsed) => parsed,
         Err((id, error)) => {
-            return encode_error_for_budget(
-                &id,
-                error.code,
-                &error.message,
-                item_budget,
-                overflow_fallback,
-            );
+            assert_eq!(id, expected_id);
+            let encoded = budget.encode_error(id, error.code, &error.message);
+            assert!(!encoded.is_empty());
+            assert!(encoded.len() <= budget.bytes_max());
+            return encoded;
         }
     };
-    match execute_request(server, state, deltas_rx, id, item_budget, request).await {
-        Ok(encoded) => encoded,
-        Err(ExecuteError::Rpc(error)) => encode_error_for_budget(
-            id,
-            error.code,
-            &error.message,
-            item_budget,
-            overflow_fallback,
-        ),
-        Err(ExecuteError::ResponseOversized) => match overflow_fallback {
-            Some(fallback) => String::from(fallback),
-            None => error_response(
-                id,
-                ERR_ELECTRUM,
-                &response_size_exceeded_message(server.response_bytes_max),
-                server.response_bytes_max,
-            ),
-        },
-    }
+    assert_eq!(id, expected_id);
+    let encoded =
+        match execute_request(server, state, deltas_rx, id, budget.bytes_max(), request).await {
+            Ok(encoded) => encoded,
+            Err(ExecuteError::Rpc(error)) => budget.encode_error(id, error.code, &error.message),
+            Err(ExecuteError::ResponseOversized) => budget.encode_oversized(id),
+        };
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= budget.bytes_max());
+    encoded
 }
 
 fn encode_result_envelope(
-    id: &Value,
+    id: RequestId<'_>,
     result: &Value,
     bytes_max: usize,
 ) -> Result<String, std::fmt::Error> {
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
-    let envelope = Value::Object(vec![
-        (String::from("jsonrpc"), Value::String(String::from("2.0"))),
-        (String::from("result"), result.clone()),
-        (String::from("id"), id.clone()),
-    ]);
-    crate::json::Encoded::from_value(&envelope, bytes_max).map(crate::json::Encoded::into_string)
-}
-
-#[cfg(any(test, fuzzing))]
-fn encode_result_response(id: &Value, result: &Value, bytes_max: usize) -> String {
-    assert!(bytes_max >= RESPONSE_BYTES_MIN);
-    match encode_result_envelope(id, result, bytes_max) {
-        Ok(encoded) => encoded,
-        Err(_) => error_response(
-            id,
-            ERR_ELECTRUM,
-            &response_size_exceeded_message(bytes_max),
-            bytes_max,
-        ),
-    }
-}
-
-fn encode_error_envelope(
-    id: &Value,
-    code: i64,
-    message: &str,
-    bytes_max: usize,
-) -> Result<String, std::fmt::Error> {
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
     let mut out = crate::json::Writer::new(bytes_max);
-    write!(
-        out,
-        r#"{{"jsonrpc":"2.0","error":{{"code":{code},"message":"#
-    )?;
-    Value::String(String::from(message)).write_to(&mut out)?;
-    out.write_str(r#"},"id":"#)?;
+    out.write_str(r#"{"jsonrpc":"2.0","result":"#)?;
+    result.write_to(&mut out)?;
+    out.write_str(r#","id":"#)?;
     id.write_to(&mut out)?;
     out.write_str("}")?;
     let encoded = out.into_string();
@@ -1836,46 +2014,43 @@ fn encode_error_envelope(
     Ok(encoded)
 }
 
-fn encode_error_for_budget(
-    id: &Value,
-    code: i64,
-    message: &str,
-    item_budget: usize,
-    overflow_fallback: Option<&str>,
-) -> String {
-    let Some(fallback) = overflow_fallback else {
-        return error_response(id, code, message, item_budget);
-    };
-    assert!(item_budget >= fallback.len());
-    let encoded = encode_error_envelope(id, code, message, item_budget)
-        .or_else(|_| encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, item_budget))
-        .or_else(|_| encode_error_envelope(&Value::Null, code, message, item_budget))
-        .or_else(|_| {
-            encode_error_envelope(
-                &Value::Null,
-                code,
-                ERROR_RESPONSE_OVERSIZED_MESSAGE,
-                item_budget,
-            )
-        })
-        .unwrap_or_else(|_| String::from(fallback));
-    assert!(!encoded.is_empty());
-    assert!(encoded.len() <= item_budget);
-    encoded
+#[cfg(any(test, fuzzing))]
+fn encode_result_response(id: RequestId<'_>, result: &Value, bytes_max: usize) -> String {
+    let budget = ResponseBudget::single(bytes_max);
+    match encode_result_envelope(id, result, budget.bytes_max()) {
+        Ok(encoded) => encoded,
+        Err(_) => budget.encode_oversized(id),
+    }
 }
 
-fn error_response(id: &Value, code: i64, message: &str, bytes_max: usize) -> String {
+fn encode_error_envelope(
+    id: RequestId<'_>,
+    code: i64,
+    message: &str,
+    bytes_max: usize,
+) -> Result<String, std::fmt::Error> {
+    let mut out = crate::json::Writer::new(bytes_max);
+    out.write_str(ERROR_ENVELOPE_PREFIX)?;
+    write!(out, "{code}")?;
+    out.write_str(ERROR_ENVELOPE_MESSAGE_KEY)?;
+    crate::json::write_escaped_string(message, &mut out)?;
+    out.write_str(ERROR_ENVELOPE_ID_KEY)?;
+    id.write_to(&mut out)?;
+    out.write_str(ERROR_ENVELOPE_SUFFIX)?;
+    let encoded = out.into_string();
+    assert!(!encoded.is_empty());
+    assert!(encoded.len() <= bytes_max);
+    Ok(encoded)
+}
+
+fn error_response(id: RequestId<'_>, code: i64, message: &str, bytes_max: usize) -> String {
     assert!(bytes_max >= RESPONSE_BYTES_MIN);
-    assert!(matches!(
-        id,
-        Value::Null | Value::Number(_) | Value::String(_)
-    ));
     let encoded = encode_error_envelope(id, code, message, bytes_max)
         .or_else(|_| encode_error_envelope(id, code, ERROR_RESPONSE_OVERSIZED_MESSAGE, bytes_max))
-        .or_else(|_| encode_error_envelope(&Value::Null, code, message, bytes_max))
+        .or_else(|_| encode_error_envelope(RequestId::Null, code, message, bytes_max))
         .or_else(|_| {
             encode_error_envelope(
-                &Value::Null,
+                RequestId::Null,
                 code,
                 ERROR_RESPONSE_OVERSIZED_MESSAGE,
                 bytes_max,
@@ -1891,7 +2066,7 @@ async fn execute_request(
     server: &Server,
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    id: &Value,
+    id: RequestId<'_>,
     item_budget: usize,
     request: Request,
 ) -> Result<String, ExecuteError> {
@@ -1971,7 +2146,7 @@ async fn execute_request(
             merkle,
         } => handle_transaction_id_from_pos(server, height, tx_pos, merkle).await?,
         Request::TransactionBroadcast(transaction) => {
-            handle_transaction_broadcast(server, transaction).await?
+            return handle_transaction_broadcast(server, transaction, id, item_budget).await;
         }
         Request::TransactionBroadcastPackage { package, verbose } => {
             handle_transaction_broadcast_package(server, package, verbose).await?
@@ -1981,7 +2156,10 @@ async fn execute_request(
         Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await?,
         Request::MempoolGetInfo => handle_mempool_get_info(server).await?,
     };
-    encode_result_envelope(id, &result, item_budget).map_err(|_| ExecuteError::ResponseOversized)
+    let encoded = encode_result_envelope(id, &result, item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 fn check_params_range(params: &[Value], min: usize, max: usize) -> Result<(), RpcError> {
@@ -2056,9 +2234,10 @@ fn handle_scripthash_unsubscribe(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
-    id: &Value,
+    id: RequestId<'_>,
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     let removed = state.script_subscriptions.contains_key(&script_hash);
     let encoded = encode_result_envelope(id, &Value::Bool(removed), item_budget)
         .map_err(|_| ExecuteError::ResponseOversized)?;
@@ -2070,6 +2249,8 @@ fn handle_scripthash_unsubscribe(
         state.last_electrum_state = None;
         state.dirty_scripts.clear();
     }
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+    assert!(encoded.len() <= item_budget);
     Ok(encoded)
 }
 
@@ -2124,7 +2305,7 @@ fn header_notification_value(height: usize, header: &crate::block::BlockHeader) 
 async fn handle_headers_subscribe(
     server: &Server,
     state: &mut ConnectionState,
-    id: &Value,
+    id: RequestId<'_>,
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
     let (tip_height, header) = server
@@ -2137,6 +2318,8 @@ async fn handle_headers_subscribe(
         .map_err(|_| ExecuteError::ResponseOversized)?;
     let tip_hash = header.hash();
     state.header_subscription = Some((tip_height, tip_hash));
+    assert_eq!(state.header_subscription, Some((tip_height, tip_hash)));
+    assert!(encoded.len() <= item_budget);
     Ok(encoded)
 }
 
@@ -2669,7 +2852,7 @@ async fn handle_scripthash_subscribe(
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
-    id: &Value,
+    id: RequestId<'_>,
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
@@ -2853,8 +3036,13 @@ async fn handle_transaction_id_from_pos(
 async fn handle_transaction_broadcast(
     server: &Server,
     transaction: Box<crate::transaction::Transaction>,
-) -> Result<Value, RpcError> {
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
     let txid = transaction.txid();
+    let result = Value::String(crate::chain::hash_display(txid).to_string());
+    let encoded = encode_result_envelope(id, &result, item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
     let now = (server.clock)();
     let _sent = server
         .chain
@@ -2862,7 +3050,8 @@ async fn handle_transaction_broadcast(
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
         .map_err(map_send_error)?;
-    Ok(Value::String(crate::chain::hash_display(txid).to_string()))
+    assert!(encoded.len() <= item_budget);
+    Ok(encoded)
 }
 
 async fn handle_transaction_broadcast_package(
@@ -3063,13 +3252,22 @@ pub mod fuzz {
                 continue;
             }
             let Ok(parsed) = crate::json::parse(line) else {
-                let encoded =
-                    error_response(&Value::Null, ERR_PARSE, "parse error", RESPONSE_BYTES_MAX);
+                let encoded = error_response(
+                    RequestId::Null,
+                    ERR_PARSE,
+                    "parse error",
+                    RESPONSE_BYTES_MAX,
+                );
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
                 continue;
             };
             match &parsed {
                 Value::Array(items) => {
+                    if !items.is_empty() && items.len() <= BATCH_REQUESTS_MAX {
+                        for response_bytes_max in [RESPONSE_BYTES_MIN, 256, RESPONSE_BYTES_MAX] {
+                            fuzz_batch_budgets(items, response_bytes_max);
+                        }
+                    }
                     for item in items.iter().take(BATCH_REQUESTS_MAX) {
                         fuzz_request(item);
                     }
@@ -3084,6 +3282,43 @@ pub mod fuzz {
             entries.push((fee, vsize));
         }
         let _ = build_fee_histogram(&entries);
+    }
+
+    fn fuzz_batch_budgets(items: &[Value], response_bytes_max: usize) {
+        let overflow_message = response_size_exceeded_message(response_bytes_max);
+        let Some((fallback_lens, mut remaining_fallback_bytes)) =
+            plan_batch_fallback_lens(items, &overflow_message, response_bytes_max)
+        else {
+            return;
+        };
+        let mut written_bytes = 1usize;
+        for (index, (item, fallback_len)) in items.iter().zip(fallback_lens).enumerate() {
+            if index > 0 {
+                written_bytes += 1;
+            }
+            assert!(remaining_fallback_bytes >= fallback_len);
+            remaining_fallback_bytes -= fallback_len;
+            let reserved_after_bytes = (items.len() - index) + remaining_fallback_bytes;
+            assert!(written_bytes + reserved_after_bytes <= response_bytes_max);
+            let item_budget = response_bytes_max - written_bytes - reserved_after_bytes;
+            let budget = ResponseBudget::batch_item(
+                item_budget,
+                fallback_len,
+                &overflow_message,
+                response_bytes_max,
+            );
+            let encoded = match parse_request(item) {
+                Ok((id, _)) => encode_result_envelope(id, &Value::Null, budget.bytes_max())
+                    .unwrap_or_else(|_| budget.encode_oversized(id)),
+                Err((id, error)) => budget.encode_error(id, error.code, &error.message),
+            };
+            assert!(!encoded.is_empty());
+            assert!(encoded.len() <= item_budget);
+            written_bytes += encoded.len();
+        }
+        assert_eq!(remaining_fallback_bytes, 0);
+        written_bytes += 1;
+        assert!(written_bytes <= response_bytes_max);
     }
 
     fn fuzz_request(value: &Value) {
@@ -3124,7 +3359,11 @@ pub mod fuzz {
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
             }
             Err((id, error)) => {
-                let encoded = error_response(&id, error.code, &error.message, RESPONSE_BYTES_MAX);
+                let encoded = error_response(id, error.code, &error.message, RESPONSE_BYTES_MAX);
+                assert_eq!(
+                    encoded.len(),
+                    error_response_len(id, error.code, &error.message, RESPONSE_BYTES_MAX)
+                );
                 assert!(encoded.len() <= RESPONSE_BYTES_MAX);
             }
         }
@@ -3478,7 +3717,12 @@ mod tests {
     #[test]
     fn error_response_bounds_oversized_ids() {
         let huge_id = Value::String("x".repeat(512));
-        let encoded = error_response(&huge_id, ERR_INVALID_REQUEST, "too big", 256);
+        let huge_req_id = RequestId::from_value(&huge_id).unwrap();
+        let encoded = error_response(huge_req_id, ERR_INVALID_REQUEST, "too big", 256);
+        assert_eq!(
+            encoded.len(),
+            error_response_len(huge_req_id, ERR_INVALID_REQUEST, "too big", 256)
+        );
         assert!(encoded.len() <= 256, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
         assert!(field(&parsed, "id").is_null());
@@ -3495,11 +3739,22 @@ mod tests {
     #[test]
     fn error_response_bounds_oversized_messages() {
         let huge_message = "m".repeat(512);
+        let one_value = Value::integer(1);
+        let one_id = RequestId::from_value(&one_value).unwrap();
         let encoded = error_response(
-            &Value::integer(1),
+            one_id,
             ERR_METHOD_NOT_FOUND,
             &huge_message,
             RESPONSE_BYTES_MIN,
+        );
+        assert_eq!(
+            encoded.len(),
+            error_response_len(
+                one_id,
+                ERR_METHOD_NOT_FOUND,
+                &huge_message,
+                RESPONSE_BYTES_MIN
+            )
         );
         assert!(encoded.len() <= RESPONSE_BYTES_MIN, "len={}", encoded.len());
         let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
@@ -3514,10 +3769,19 @@ mod tests {
         );
 
         let null_id_oversized = error_response(
-            &Value::Null,
+            RequestId::Null,
             ERR_METHOD_NOT_FOUND,
             &huge_message,
             RESPONSE_BYTES_MIN,
+        );
+        assert_eq!(
+            null_id_oversized.len(),
+            error_response_len(
+                RequestId::Null,
+                ERR_METHOD_NOT_FOUND,
+                &huge_message,
+                RESPONSE_BYTES_MIN
+            )
         );
         assert!(
             null_id_oversized.len() <= RESPONSE_BYTES_MIN,
@@ -3536,8 +3800,13 @@ mod tests {
         );
 
         let medium_id = Value::String("i".repeat(50));
+        let medium_req_id = RequestId::from_value(&medium_id).unwrap();
         let medium_message = "m".repeat(60);
-        let borderline = error_response(&medium_id, ERR_METHOD_NOT_FOUND, &medium_message, 160);
+        let borderline = error_response(medium_req_id, ERR_METHOD_NOT_FOUND, &medium_message, 160);
+        assert_eq!(
+            borderline.len(),
+            error_response_len(medium_req_id, ERR_METHOD_NOT_FOUND, &medium_message, 160)
+        );
         assert!(borderline.len() <= 160, "len={}", borderline.len());
         let parsed_borderline = crate::json::parse(borderline.as_bytes()).unwrap();
         assert_eq!(field(&parsed_borderline, "id"), &medium_id);
@@ -3551,7 +3820,13 @@ mod tests {
         );
 
         let huge_id = Value::String("x".repeat(512));
-        let both_oversized = error_response(&huge_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN);
+        let huge_req_id = RequestId::from_value(&huge_id).unwrap();
+        let both_oversized =
+            error_response(huge_req_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN);
+        assert_eq!(
+            both_oversized.len(),
+            error_response_len(huge_req_id, i64::MIN, &huge_message, RESPONSE_BYTES_MIN)
+        );
         assert_eq!(both_oversized.len(), STATIC_ERROR_ENVELOPE_BYTES_MAX);
         assert!(
             both_oversized.len() <= RESPONSE_BYTES_MIN,
@@ -4854,7 +5129,7 @@ mod tests {
                 &mut state,
                 &mut deltas_rx,
                 sh_a_hash,
-                &Value::Null,
+                RequestId::Null,
                 server.response_bytes_max,
             )
             .await
@@ -6222,8 +6497,12 @@ mod tests {
 
     #[test]
     fn oversized_request_line_and_single_response_report_exact_limits() {
-        let single_overflow =
-            encode_result_response(&Value::unsigned(7), &Value::String("x".repeat(200)), 128);
+        let seven_value = Value::unsigned(7);
+        let single_overflow = encode_result_response(
+            RequestId::from_value(&seven_value).unwrap(),
+            &Value::String("x".repeat(200)),
+            128,
+        );
         assert!(single_overflow.len() <= 128);
         let parsed_single = crate::json::parse(single_overflow.as_bytes()).unwrap();
         assert_eq!(field(&parsed_single, "id").as_i64(), Some(7));
@@ -6286,6 +6565,188 @@ mod tests {
                 .await
                 .expect("server shutdown timed out")
                 .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn error_response_len_matches_encoded_bytes_across_ids_codes_and_escapes() {
+        let id_values = [
+            Value::Null,
+            Value::integer(0),
+            Value::integer(-1),
+            Value::integer(i64::MIN),
+            Value::unsigned(u64::MAX),
+            Value::String(String::new()),
+            Value::String(String::from("abc\"\\\n\r\t\x00\x1f\x7f🚀")),
+            Value::String("\x7f".repeat(40)),
+            Value::String("z".repeat(400)),
+        ];
+        let codes = [
+            ERR_PARSE,
+            ERR_INVALID_REQUEST,
+            ERR_METHOD_NOT_FOUND,
+            ERR_INVALID_PARAMS,
+            ERR_INTERNAL,
+            ERR_ELECTRUM,
+            0,
+            i64::MIN,
+            i64::MAX,
+        ];
+        let messages = [
+            "",
+            "short",
+            "line\n\"quote\"\\slash\x00\x7f🚀",
+            &response_size_exceeded_message(RESPONSE_BYTES_MIN),
+            &response_size_exceeded_message(RESPONSE_BYTES_MAX),
+            &"m".repeat(300),
+        ];
+        let caps = [RESPONSE_BYTES_MIN, 160, 256, 512, RESPONSE_BYTES_MAX];
+
+        for id_value in &id_values {
+            let id = RequestId::from_value(id_value).unwrap();
+            for &code in &codes {
+                for &message in &messages {
+                    for &cap in &caps {
+                        let encoded = error_response(id, code, message, cap);
+                        let predicted = error_response_len(id, code, message, cap);
+                        assert_eq!(
+                            predicted,
+                            encoded.len(),
+                            "id={id:?} code={code} cap={cap} encoded={encoded}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_broadcast_oversized_reply_does_not_admit_transaction_to_mempool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+
+            let witness_script = vec![0x51];
+            let script_hash = bitcoin_hashes::sha256::Hash::hash(&witness_script);
+            let mut p2wsh = Vec::with_capacity(34);
+            p2wsh.extend_from_slice(&[0x00, 0x20]);
+            p2wsh.extend_from_slice(script_hash.as_byte_array());
+
+            let mut prev = crate::chainparams::Network::Regtest.genesis();
+            let mut first_coinbase_txid = None;
+            for height in 1..=101 {
+                let (block, raw) = mine_regtest_coinbase_block(prev, height, p2wsh.clone(), 0);
+                if height == 1 {
+                    first_coinbase_txid = Some(block.transactions.as_ref().unwrap().first.txid());
+                }
+                prev = block.header;
+                handle
+                    .submit_block(raw, u64::from(block.header.time))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let spend = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: first_coinbase_txid.unwrap(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::decode(&mut &[0x01, 0x01, 0x51][..])
+                        .unwrap(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 4_999_990_000,
+                    script_pubkey: p2wsh,
+                }],
+                0,
+            )
+            .unwrap();
+            let spend_txid = spend.txid();
+            let mut raw_spend = Vec::new();
+            spend.encode(&mut raw_spend);
+            let spend_hex = hex_lower(&raw_spend);
+
+            let long_id = "b".repeat(260);
+            let batch = format!(
+                r#"[{{"id":1,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.transaction.broadcast","params":["{spend_hex}"]}}]"#
+            );
+            let server_tight = Server::new(handle.clone(), test_clock).with_limits(16, 16, 350);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let encoded = handle_request_line(
+                &server_tight,
+                &mut state,
+                &mut deltas_rx,
+                batch.as_bytes(),
+            )
+            .await;
+            assert!(encoded.len() <= 350, "len={}", encoded.len());
+            let parsed = crate::json::parse(encoded.as_bytes()).unwrap();
+            let Value::Array(ref replies) = parsed else {
+                panic!("expected batch array reply");
+            };
+            assert_eq!(replies.len(), 2);
+            assert_eq!(field(&replies[0], "id").as_i64(), Some(1));
+            assert_eq!(field(field(&replies[0], "result"), "height").as_i64(), Some(101));
+            assert_eq!(
+                field(field(&replies[1], "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&replies[1], "error"), "message").as_str(),
+                Some("response exceeds maximum size (max 350 bytes)")
+            );
+            assert!(
+                handle
+                    .raw_mempool_transaction(spend_txid)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let server_full = Server::new(handle.clone(), test_clock);
+            let single = format!(
+                r#"{{"id":2,"method":"blockchain.transaction.broadcast","params":["{spend_hex}"]}}"#
+            );
+            let ok_encoded = handle_request_line(
+                &server_full,
+                &mut state,
+                &mut deltas_rx,
+                single.as_bytes(),
+            )
+            .await;
+            let ok_parsed = crate::json::parse(ok_encoded.as_bytes()).unwrap();
+            assert_eq!(
+                field(&ok_parsed, "result").as_str(),
+                Some(crate::chain::hash_display(spend_txid).to_string().as_str())
+            );
+            assert!(
+                handle
+                    .raw_mempool_transaction(spend_txid)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
             owner.shutdown_without_flush().await.unwrap();
         });
     }
