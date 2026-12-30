@@ -70,13 +70,10 @@ mod tx_relay;
 mod txgraph;
 mod txindex;
 mod undo;
-#[cfg(any(test, fuzzing))]
 mod utreexo;
-#[cfg(any(test, fuzzing))]
 mod utreexo_bridge;
 #[cfg(test)]
 mod utreexo_client;
-#[cfg(any(test, fuzzing))]
 mod utreexo_forest;
 mod utxo;
 mod utxo_forest;

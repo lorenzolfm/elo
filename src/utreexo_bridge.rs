@@ -44,6 +44,13 @@ pub(crate) struct BlockProof {
     leaf_data: Vec<crate::protocol::CompactLeafData>,
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge proof storage and serving in follow-up slices of #123"
+    )
+)]
 impl BlockProof {
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,
@@ -106,6 +113,7 @@ impl BlockProof {
         &self.leaf_data
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn selected_encoded_size(
         &self,
         request: &crate::protocol::GetUtreexoProof,
@@ -160,6 +168,7 @@ impl BlockProof {
         self.selected_encoded_size(&crate::protocol::GetUtreexoProof::all(self.block_hash))
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn select(
         &self,
         request: &crate::protocol::GetUtreexoProof,
@@ -515,6 +524,7 @@ where
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssemblyError {
     BlockHashMismatch,
@@ -530,6 +540,7 @@ pub(crate) enum AssemblyError {
     InvalidProof(BridgeError),
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -575,8 +586,10 @@ impl std::fmt::Display for AssemblyError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for AssemblyError {}
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 pub(crate) struct PartialProofAssembler {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -585,6 +598,7 @@ pub(crate) struct PartialProofAssembler {
     leaf_data: Vec<Option<crate::protocol::CompactLeafData>>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl PartialProofAssembler {
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,
