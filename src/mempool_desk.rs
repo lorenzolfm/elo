@@ -287,6 +287,10 @@ impl MempoolDesk {
             .reset_to_chain(chain, &mut self.mempool, clock)
     }
 
+    pub(crate) fn has_unsettled_reorg(&self) -> bool {
+        self.follower.has_unsettled_reorg()
+    }
+
     pub(crate) fn block_template(
         &mut self,
         height: usize,

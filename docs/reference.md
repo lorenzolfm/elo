@@ -1332,8 +1332,10 @@ indexes as they were.
 `getblocktemplate` implements BIP 22, BIP 23, BIP 9, and BIP 145 block template assembly. Callers
 must pass `{"rules": ["segwit"]}` when SegWit is active, and `{"rules": ["segwit", "signet"]}` on
 signet, where the template also has the rule `!signet` and `signet_challenge`, the block challenge in
-hex. On non-regtest networks, it returns error
-`-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
+hex. On non-regtest networks, it returns error `-9` when no peers are connected and error `-10`
+during initial block download. On all networks (including regtest), it also returns error `-10`
+while a chain reorganization is unsettled and waiting for new branch blocks to connect. With
+`longpollid`
 set to the value returned by a previous template, the request uses one of the 16 slots in the
 [wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
 timeout) until a new tip connects or the mempool changes. A `getblocktemplate` template request
