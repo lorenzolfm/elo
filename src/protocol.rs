@@ -24,6 +24,14 @@ pub(crate) const INV_TYPE_UTREEXO_FLAG: u32 = 1 << 24;
 
 pub(crate) const INV_TYPE_UTREEXO_BLOCK: u32 = 0x0100_0002;
 
+pub(crate) const INV_TYPE_BSPENT_FLAG: u32 = 1 << 25;
+
+pub(crate) const INV_TYPE_BSPENT: u32 = 0x0200_0002;
+
+pub(crate) const BSPENT_VERSION: u8 = 1;
+
+pub(crate) const GETBSPENT_PAYLOAD_BYTES: usize = 1 + 32;
+
 pub(crate) const GETUPROOF_MASK_TARGETS: u8 = 0x01;
 
 pub(crate) const GETUPROOF_MASK_PROOF_HASHES: u8 = 0x02;
@@ -40,6 +48,8 @@ const _: () = assert!(INV_TYPE_CMPCT_BLOCK == 4);
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
 const _: () = assert!(INV_TYPE_WITNESS_TX == INV_TYPE_TX | (1 << 30));
 const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
+const _: () = assert!(INV_TYPE_BSPENT == INV_TYPE_BLOCK | INV_TYPE_BSPENT_FLAG);
+const _: () = assert!(GETBSPENT_PAYLOAD_BYTES == 33);
 const _: () = assert!(
     GETUPROOF_MASK_ALL
         == GETUPROOF_MASK_TARGETS | GETUPROOF_MASK_PROOF_HASHES | GETUPROOF_MASK_LEAF_DATA
@@ -105,6 +115,8 @@ message_types! {
     CFCHECKPT = "cfcheckpt",
     GETUPROOF = "getuproof",
     UPROOF = "uproof",
+    GETBSPENT = "getbspent",
+    BSPENT = "bspent",
 }
 
 pub(crate) const SENDTXRCNCL: MessageType = MessageType::from_name("sendtxrcncl");
@@ -173,6 +185,7 @@ impl ServiceFlags {
     pub const P2P_V2: Self = Self(1 << 11);
     pub const UTREEXO: Self = Self(1 << 12);
     pub const UTREEXO_ARCHIVE: Self = Self(1 << 13);
+    pub const BSPENT: Self = Self(1 << 24);
     pub(crate) const ALL_BITS: Self = Self(u64::MAX);
 
     pub const fn bits(self) -> u64 {
@@ -188,9 +201,12 @@ impl ServiceFlags {
         self.0 & required.0 == required.0
     }
 
-    #[cfg(test)]
     pub(crate) const fn is_all_bits(self) -> bool {
         self.0 == Self::ALL_BITS.0
+    }
+
+    pub(crate) const fn is_plausible_swiftsync(self) -> bool {
+        !self.is_all_bits() && self.has(Self::NETWORK_WITNESS) && self.has(Self::BSPENT)
     }
 
     #[cfg(test)]
@@ -855,6 +871,10 @@ impl InvItem {
             INV_TYPE_TX | INV_TYPE_WTX | INV_TYPE_WITNESS_TX
         )
     }
+
+    pub(crate) const fn is_block_spent(self) -> bool {
+        self.inv_type == INV_TYPE_BSPENT
+    }
 }
 
 pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, InvError> {
@@ -895,6 +915,15 @@ impl NotFound {
         Self {
             items: vec![InvItem {
                 inv_type: INV_TYPE_UTREEXO_BLOCK,
+                hash: block_hash,
+            }],
+        }
+    }
+
+    pub(crate) fn block_spent(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            items: vec![InvItem {
+                inv_type: INV_TYPE_BSPENT,
                 hash: block_hash,
             }],
         }
@@ -2802,6 +2831,278 @@ impl UtreexoProofMessage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GetBlockSpentError {
+    Payload(crate::serialize::Error),
+    UnsupportedVersion(u8),
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for GetBlockSpentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GetBlockSpentError::Payload(error) => write!(f, "getbspent payload: {error}"),
+            GetBlockSpentError::UnsupportedVersion(version) => {
+                write!(f, "getbspent unsupported version {version}")
+            }
+            GetBlockSpentError::TrailingBytes(remaining) => {
+                write!(f, "getbspent payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GetBlockSpentError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GetBlockSpent {
+    version: u8,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+}
+
+impl GetBlockSpent {
+    pub(crate) fn new(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            version: BSPENT_VERSION,
+            block_hash,
+        }
+    }
+
+    pub(crate) fn block_hash(self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        assert_eq!(self.version, BSPENT_VERSION);
+        self.version.encode(out);
+        self.block_hash.encode(out);
+        assert_eq!(out.len() - start, GETBSPENT_PAYLOAD_BYTES);
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(GETBSPENT_PAYLOAD_BYTES);
+        self.encode(&mut out);
+        out
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, GetBlockSpentError> {
+        let mut input = bytes;
+        let version = u8::decode(&mut input).map_err(GetBlockSpentError::Payload)?;
+        if version != BSPENT_VERSION {
+            return Err(GetBlockSpentError::UnsupportedVersion(version));
+        }
+        let block_hash = bitcoin_hashes::sha256d::Hash::decode(&mut input)
+            .map_err(GetBlockSpentError::Payload)?;
+        if !input.is_empty() {
+            return Err(GetBlockSpentError::TrailingBytes(input.len()));
+        }
+        Ok(Self {
+            version,
+            block_hash,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSpentError {
+    Payload(crate::serialize::Error),
+    TooLarge(usize),
+    UnsupportedVersion(u8),
+    TooManyCoins { count: usize, max: usize },
+    CoinCodeOverflow(u64),
+    ZeroHeight,
+    HeightTooLarge(u32),
+    InvalidAmount,
+    InvalidScript,
+    UnspendableScript,
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for BlockSpentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlockSpentError::Payload(error) => write!(f, "bspent payload: {error}"),
+            BlockSpentError::TooLarge(len) => {
+                write!(
+                    f,
+                    "bspent payload of {len} bytes exceeds {}",
+                    crate::transport::PAYLOAD_LENGTH_MAX
+                )
+            }
+            BlockSpentError::UnsupportedVersion(version) => {
+                write!(f, "bspent unsupported version {version}")
+            }
+            BlockSpentError::TooManyCoins { count, max } => {
+                write!(f, "bspent has {count} coins, more than {max}")
+            }
+            BlockSpentError::CoinCodeOverflow(code) => {
+                write!(f, "bspent coin code {code} exceeds u32::MAX")
+            }
+            BlockSpentError::ZeroHeight => write!(f, "bspent coin height is zero"),
+            BlockSpentError::HeightTooLarge(height) => {
+                write!(
+                    f,
+                    "bspent coin height {height} exceeds {}",
+                    crate::undo::COIN_HEIGHT_MAX
+                )
+            }
+            BlockSpentError::InvalidAmount => write!(f, "bspent coin amount is invalid"),
+            BlockSpentError::InvalidScript => write!(f, "bspent coin script encoding is invalid"),
+            BlockSpentError::UnspendableScript => write!(f, "bspent coin script is unspendable"),
+            BlockSpentError::TrailingBytes(remaining) => {
+                write!(f, "bspent payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BlockSpentError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockSpent {
+    version: u8,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    spent_coins: Vec<crate::swiftsync::SpentCoin>,
+}
+
+impl BlockSpent {
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+    ) -> Self {
+        assert!(spent_coins.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        Self {
+            version: BSPENT_VERSION,
+            block_hash,
+            spent_coins,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        bitcoin_hashes::sha256d::Hash,
+        Vec<crate::swiftsync::SpentCoin>,
+    ) {
+        (self.block_hash, self.spent_coins)
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        assert_eq!(self.version, BSPENT_VERSION);
+        assert!(self.spent_coins.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        self.version.encode(out);
+        self.block_hash.encode(out);
+        crate::serialize::write_compact_size(out, self.spent_coins.len());
+        for coin in &self.spent_coins {
+            let height = coin.height().get();
+            assert!(height <= crate::undo::COIN_HEIGHT_MAX);
+            let code = (height << 1) | u32::from(coin.is_coinbase());
+            crate::coin_compression::encode_varint(out, u64::from(code));
+            let amount = u64::try_from(coin.output().value().satoshis())
+                .expect("spendable coin amount is non-negative");
+            crate::coin_compression::encode_varint(
+                out,
+                crate::coin_compression::compress_amount(amount)
+                    .expect("spendable coin amount is in money range"),
+            );
+            crate::coin_compression::compress_script(coin.output().script_pubkey().as_slice(), out)
+                .expect("spendable script fits size limit");
+        }
+    }
+
+    pub(crate) fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        (out.len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize).then_some(out)
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockSpentError> {
+        if bytes.len() > crate::transport::PAYLOAD_LENGTH_MAX as usize {
+            return Err(BlockSpentError::TooLarge(bytes.len()));
+        }
+        let mut input = bytes;
+        let version = u8::decode(&mut input).map_err(BlockSpentError::Payload)?;
+        if version != BSPENT_VERSION {
+            return Err(BlockSpentError::UnsupportedVersion(version));
+        }
+        let block_hash =
+            bitcoin_hashes::sha256d::Hash::decode(&mut input).map_err(BlockSpentError::Payload)?;
+        let count =
+            crate::serialize::read_compact_size(&mut input).map_err(BlockSpentError::Payload)?;
+        let max_count = crate::transaction::TX_INPUTS_COUNT_MAX;
+        if count > max_count {
+            return Err(BlockSpentError::TooManyCoins {
+                count,
+                max: max_count,
+            });
+        }
+        let mut spent_coins = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let code_u64 =
+                crate::coin_compression::decode_varint(&mut input).map_err(
+                    |error| match error {
+                        crate::coin_compression::CompressionError::UnexpectedEnd => {
+                            BlockSpentError::Payload(crate::serialize::Error::UnexpectedEnd)
+                        }
+                        _ => BlockSpentError::CoinCodeOverflow(u64::MAX),
+                    },
+                )?;
+            let code =
+                u32::try_from(code_u64).map_err(|_| BlockSpentError::CoinCodeOverflow(code_u64))?;
+            let height = code >> 1;
+            let is_coinbase = (code & 1) == 1;
+            let compressed_amount = crate::coin_compression::decode_varint(&mut input).map_err(
+                |error| match error {
+                    crate::coin_compression::CompressionError::UnexpectedEnd => {
+                        BlockSpentError::Payload(crate::serialize::Error::UnexpectedEnd)
+                    }
+                    _ => BlockSpentError::InvalidAmount,
+                },
+            )?;
+            let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)
+                .map_err(|_| BlockSpentError::InvalidAmount)?;
+            let amount_i64 = i64::try_from(amount_u64).expect("decompressed amount fits in i64");
+            let script = crate::coin_compression::decompress_script(&mut input).map_err(
+                |error| match error {
+                    crate::coin_compression::CompressionError::UnexpectedEnd => {
+                        BlockSpentError::Payload(crate::serialize::Error::UnexpectedEnd)
+                    }
+                    _ => BlockSpentError::InvalidScript,
+                },
+            )?;
+            let coin =
+                crate::swiftsync::SpentCoin::from_raw(amount_i64, script, height, is_coinbase)
+                    .map_err(|error| match error {
+                        crate::swiftsync::SpentCoinError::ZeroHeight => BlockSpentError::ZeroHeight,
+                        crate::swiftsync::SpentCoinError::HeightTooLarge(h) => {
+                            BlockSpentError::HeightTooLarge(h)
+                        }
+                        crate::swiftsync::SpentCoinError::InvalidAmount(_) => {
+                            BlockSpentError::InvalidAmount
+                        }
+                        crate::swiftsync::SpentCoinError::ScriptTooLarge(_) => {
+                            BlockSpentError::InvalidScript
+                        }
+                        crate::swiftsync::SpentCoinError::UnspendableScript => {
+                            BlockSpentError::UnspendableScript
+                        }
+                    })?;
+            spent_coins.push(coin);
+        }
+        if !input.is_empty() {
+            return Err(BlockSpentError::TrailingBytes(input.len()));
+        }
+        assert_eq!(spent_coins.len(), count);
+        Ok(Self {
+            version,
+            block_hash,
+            spent_coins,
+        })
+    }
+}
+
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
@@ -4267,5 +4568,96 @@ mod tests {
                 crate::p2p_bounds::CFCHECKPT_COUNT_MAX + 1
             ))
         );
+    }
+
+    #[test]
+    fn getbspent_bspent_notfound_and_service_flags_round_trip_and_reject_malformed() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x3c; 32]);
+        let req = super::GetBlockSpent::new(hash);
+        let req_bytes = req.to_bytes();
+        assert_eq!(req_bytes.len(), super::GETBSPENT_PAYLOAD_BYTES);
+        assert_eq!(req_bytes[0], super::BSPENT_VERSION);
+        assert_eq!(super::GetBlockSpent::from_bytes(&req_bytes), Ok(req));
+        assert_eq!(req.block_hash(), hash);
+
+        let mut bad_ver = req_bytes.clone();
+        bad_ver[0] = 2;
+        assert_eq!(
+            super::GetBlockSpent::from_bytes(&bad_ver),
+            Err(super::GetBlockSpentError::UnsupportedVersion(2))
+        );
+        let mut trailing = req_bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            super::GetBlockSpent::from_bytes(&trailing),
+            Err(super::GetBlockSpentError::TrailingBytes(1))
+        );
+        assert_eq!(
+            super::GetBlockSpent::from_bytes(&req_bytes[..req_bytes.len() - 1]),
+            Err(super::GetBlockSpentError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+
+        let coin_a =
+            crate::swiftsync::SpentCoin::from_raw(5_000_000_000, vec![0x51], 1, true).unwrap();
+        let coin_b = crate::swiftsync::SpentCoin::from_raw(
+            123_456,
+            vec![
+                0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                19, 20, 0x88, 0xac,
+            ],
+            42,
+            false,
+        )
+        .unwrap();
+        let reply = super::BlockSpent::new(hash, vec![coin_a, coin_b]);
+        let reply_bytes = reply.try_to_bytes().unwrap();
+        assert_eq!(super::BlockSpent::from_bytes(&reply_bytes), Ok(reply));
+
+        let mut bad_reply_ver = reply_bytes.clone();
+        bad_reply_ver[0] = 0;
+        assert_eq!(
+            super::BlockSpent::from_bytes(&bad_reply_ver),
+            Err(super::BlockSpentError::UnsupportedVersion(0))
+        );
+        let mut trailing_reply = reply_bytes.clone();
+        trailing_reply.push(0x99);
+        assert_eq!(
+            super::BlockSpent::from_bytes(&trailing_reply),
+            Err(super::BlockSpentError::TrailingBytes(1))
+        );
+        let mut too_many = Vec::new();
+        super::BSPENT_VERSION.encode(&mut too_many);
+        hash.encode(&mut too_many);
+        crate::serialize::write_compact_size(
+            &mut too_many,
+            crate::transaction::TX_INPUTS_COUNT_MAX + 1,
+        );
+        assert_eq!(
+            super::BlockSpent::from_bytes(&too_many),
+            Err(super::BlockSpentError::TooManyCoins {
+                count: crate::transaction::TX_INPUTS_COUNT_MAX + 1,
+                max: crate::transaction::TX_INPUTS_COUNT_MAX,
+            })
+        );
+
+        let nf = super::NotFound::block_spent(hash);
+        let mut nf_bytes = Vec::new();
+        nf.encode(&mut nf_bytes);
+        let nf_decoded = super::NotFound::from_bytes(&nf_bytes).unwrap();
+        assert_eq!(nf_decoded.items().len(), 1);
+        assert!(nf_decoded.items()[0].is_block_spent());
+        assert_eq!(nf_decoded.items()[0].hash, hash);
+
+        assert_eq!(super::ServiceFlags::BSPENT.bits(), 1 << 24);
+        assert!(
+            super::ServiceFlags::NETWORK_WITNESS
+                .with(super::ServiceFlags::BSPENT)
+                .is_plausible_swiftsync()
+        );
+        assert!(!super::ServiceFlags::NETWORK_WITNESS.is_plausible_swiftsync());
+        assert!(!super::ServiceFlags::BSPENT.is_plausible_swiftsync());
+        assert!(!super::ServiceFlags::ALL_BITS.is_plausible_swiftsync());
     }
 }

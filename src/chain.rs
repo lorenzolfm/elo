@@ -362,6 +362,7 @@ impl HintsScanVersion {
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct HintsScan {
+    network: crate::chainparams::Network,
     utxo: crate::utxo::UtxoScan,
     block_ranges: crate::utxo::BlockOutRangeSource,
 }
@@ -380,7 +381,7 @@ impl HintsScan {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::utxo::DumpSwiftSyncHintsInfo, crate::utxo::DumpHintsError> {
         self.utxo
-            .dump_swiftsync_hints(self.block_ranges, dest_path, stop)
+            .dump_swiftsync_hints(self.network, self.block_ranges, dest_path, stop)
     }
 }
 
@@ -1107,6 +1108,29 @@ pub(crate) struct ChainInner {
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
     zmq_sender: Option<crate::zmq::MessageSender>,
     connect_log: Option<Vec<LoggedBlock>>,
+    swiftsync_session: Option<ActiveSwiftSyncSession>,
+}
+
+struct ActiveSwiftSyncSession {
+    session: crate::swiftsync_ingest::SwiftSyncRunSession,
+    absorbed_hashes: Vec<bitcoin_hashes::sha256d::Hash>,
+}
+
+impl std::fmt::Debug for ActiveSwiftSyncSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveSwiftSyncSession")
+            .field("next_height", &self.session.next_height())
+            .field("target_height", &self.session.target_height())
+            .field("absorbed_hashes", &self.absorbed_hashes.len())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SwiftSyncAbsorbFailure {
+    pub(crate) error: crate::swiftsync_ingest::SwiftSyncIngestError,
+    pub(crate) raw_block: Vec<u8>,
+    pub(crate) spent_coins: Vec<crate::swiftsync::SpentCoin>,
 }
 
 #[derive(Debug, Default)]
@@ -3516,6 +3540,7 @@ impl ChainInner {
             snapshot_tx: None,
             zmq_sender: None,
             connect_log: None,
+            swiftsync_session: None,
         }
     }
 
@@ -5920,7 +5945,11 @@ impl ChainInner {
         };
         let utxo = self.utxo_scan(stop).map_err(HintsScanError::ReadUtxo)?;
         assert_eq!(block_ranges.stop_height(), connected);
-        Ok(HintsScan { utxo, block_ranges })
+        Ok(HintsScan {
+            network: self.network(),
+            utxo,
+            block_ranges,
+        })
     }
 
     pub(crate) fn hints_scan_version(&self) -> HintsScanVersion {
@@ -6309,6 +6338,318 @@ impl ChainInner {
             base_height: snapshot_height,
             path: path.to_path_buf(),
         })
+    }
+
+    pub(crate) fn is_swiftsync_active(&self) -> bool {
+        self.swiftsync_session.is_some()
+    }
+
+    pub(crate) fn check_swiftsync_empty(
+        &self,
+    ) -> Result<(), crate::swiftsync_ingest::SwiftSyncIngestError> {
+        use crate::swiftsync_ingest::SwiftSyncIngestErrorKind;
+        if self.is_commit_in_flight() || !matches!(self.utxo_io, UtxoIo::Idle) {
+            return Err(SwiftSyncIngestErrorKind::CommitInFlight.into());
+        }
+        if self.mode.is_snapshot_backed() {
+            return Err(SwiftSyncIngestErrorKind::SnapshotAlreadyActive.into());
+        }
+        self.ensure_healthy()?;
+        let StoreState::Persistent(store_locks) = &self.store else {
+            return Err(SwiftSyncIngestErrorKind::RequiresPersistentStore.into());
+        };
+        let store = lock_header_store(store_locks);
+        if self.utxo.height() != 0
+            || store.blocks_height() != 0
+            || store.staged_blocks_height() != 0
+            || self.utxo.coins_count() != 0
+            || self.utxo.next_out_num() != 0
+            || !self.utxo.nursery().is_empty()
+            || store.utxo_checkpoint().coins_count != 0
+            || store.utxo_checkpoint().grid.is_some()
+        {
+            return Err(SwiftSyncIngestErrorKind::ChainNotEmpty {
+                height: self
+                    .utxo
+                    .height()
+                    .max(store.blocks_height())
+                    .max(store.staged_blocks_height()),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn swiftsync_begin(
+        &mut self,
+        target_height: usize,
+        config: crate::swiftsync_ingest::SwiftSyncIngestConfig,
+    ) -> Result<(), crate::swiftsync_ingest::SwiftSyncIngestError> {
+        use crate::swiftsync_ingest::{SwiftSyncIngestErrorKind, SwiftSyncRunSession};
+        if !config.is_valid() {
+            return Err(SwiftSyncIngestErrorKind::InvalidConfig.into());
+        }
+        if self.swiftsync_session.is_some() {
+            self.swiftsync_abort();
+        }
+        self.check_swiftsync_empty()?;
+        if self.work < self.work_min {
+            return Err(SwiftSyncIngestErrorKind::InsufficientHeaderWork.into());
+        }
+        if target_height == 0 {
+            return Err(SwiftSyncIngestErrorKind::ZeroTargetHeight.into());
+        }
+        let header_height = self.below_tip.len();
+        if target_height > header_height {
+            return Err(SwiftSyncIngestErrorKind::MissingHeaders {
+                target_height,
+                header_height,
+            }
+            .into());
+        }
+        let StoreState::Persistent(store_locks) = &self.store else {
+            return Err(SwiftSyncIngestErrorKind::RequiresPersistentStore.into());
+        };
+        {
+            let mut store = lock_header_store(store_locks);
+            store.remove_swiftsync_runs()?;
+        }
+        let session = SwiftSyncRunSession::start(target_height, config)?;
+        self.swiftsync_session = Some(ActiveSwiftSyncSession {
+            session,
+            absorbed_hashes: Vec::with_capacity(target_height),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn swiftsync_absorb_block(
+        &mut self,
+        height: std::num::NonZeroUsize,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: &crate::swiftsync::EliasFano,
+    ) -> Result<(), SwiftSyncAbsorbFailure> {
+        use crate::swiftsync_ingest::SwiftSyncIngestErrorKind;
+        let StoreState::Persistent(store_locks) = &self.store else {
+            return Err(SwiftSyncAbsorbFailure {
+                error: SwiftSyncIngestErrorKind::RequiresPersistentStore.into(),
+                raw_block,
+                spent_coins,
+            });
+        };
+        let Some(active) = self.swiftsync_session.as_ref() else {
+            return Err(SwiftSyncAbsorbFailure {
+                error: SwiftSyncIngestErrorKind::InvalidConfig.into(),
+                raw_block,
+                spent_coins,
+            });
+        };
+        assert_eq!(height.get(), active.session.next_height());
+        assert!(height.get() <= active.session.target_height());
+        let header_height = self.below_tip.len();
+        if height.get() > header_height || self.header_at(height.get()).hash() != expected_hash {
+            return Err(SwiftSyncAbsorbFailure {
+                error: SwiftSyncIngestErrorKind::MissingHeaders {
+                    target_height: height.get(),
+                    header_height,
+                }
+                .into(),
+                raw_block,
+                spent_coins,
+            });
+        }
+        let position = self
+            .block_position(height)
+            .expect("validated height is in header chain");
+        assert_eq!(position.hash(), expected_hash);
+        let Some(checked_block) = crate::block::CheckedBlock::decode_raw(position, &raw_block)
+        else {
+            return Err(SwiftSyncAbsorbFailure {
+                error: SwiftSyncIngestErrorKind::InvalidBlock {
+                    height: height.get(),
+                }
+                .into(),
+                raw_block,
+                spent_coins,
+            });
+        };
+        let active = self
+            .swiftsync_session
+            .as_mut()
+            .expect("swiftsync session checked active");
+        let absorb_result = {
+            let mut store = lock_header_store(store_locks);
+            active.session.absorb_block_retaining_on_err(
+                &mut store,
+                &checked_block,
+                raw_block,
+                spent_coins,
+                hints,
+                |h| median_time_past_at(&self.below_tip, &self.tip, h),
+                &mut self.script_pool,
+            )
+        };
+        match absorb_result {
+            Ok(()) => {
+                active.absorbed_hashes.push(expected_hash);
+                assert_eq!(active.absorbed_hashes.len(), height.get());
+                Ok(())
+            }
+            Err((error, raw_block, spent_coins)) if error.is_spent_coin_blame() => {
+                Err(SwiftSyncAbsorbFailure {
+                    error,
+                    raw_block,
+                    spent_coins,
+                })
+            }
+            Err((error, raw_block, spent_coins)) => {
+                self.swiftsync_abort();
+                Err(SwiftSyncAbsorbFailure {
+                    error,
+                    raw_block,
+                    spent_coins,
+                })
+            }
+        }
+    }
+    pub(crate) fn swiftsync_finish(
+        &mut self,
+    ) -> Result<
+        crate::swiftsync_ingest::SwiftSyncIngestInfo,
+        crate::swiftsync_ingest::SwiftSyncIngestError,
+    > {
+        use crate::swiftsync_ingest::{SwiftSyncIngestErrorKind, SwiftSyncIngestInfo};
+        let Some(active) = self.swiftsync_session.take() else {
+            return Err(SwiftSyncIngestErrorKind::InvalidConfig.into());
+        };
+        let target_height = active.session.target_height();
+        assert_eq!(active.session.next_height(), target_height + 1);
+        assert_eq!(active.absorbed_hashes.len(), target_height);
+        if self.below_tip.len() < target_height {
+            self.swiftsync_cleanup_store();
+            return Err(SwiftSyncIngestErrorKind::MissingHeaders {
+                target_height,
+                header_height: self.below_tip.len(),
+            }
+            .into());
+        }
+        for (index, &hash) in active.absorbed_hashes.iter().enumerate() {
+            if self.header_at(index + 1).hash() != hash {
+                self.swiftsync_cleanup_store();
+                return Err(SwiftSyncIngestErrorKind::MissingHeaders {
+                    target_height,
+                    header_height: self.below_tip.len(),
+                }
+                .into());
+            }
+        }
+        let forest_config = self
+            .utxo
+            .forest()
+            .map(crate::utxo_forest::ExternalCoinForest::config)
+            .unwrap_or_else(|| {
+                crate::utxo_forest::ForestConfig::for_chain(DEFAULT_NURSERY_BYTES_BUDGET)
+            });
+        #[cfg(any(test, fuzzing))]
+        let track_spent_bitset = self.utxo.spent_bitset().is_some();
+
+        let mut connected_work = self.connected_work;
+        for height in 1..=target_height {
+            connected_work =
+                connected_work.saturating_add(self.stored_work(self.header_at(height)));
+        }
+
+        let StoreState::Persistent(store_locks) = &self.store else {
+            return Err(SwiftSyncIngestErrorKind::RequiresPersistentStore.into());
+        };
+        let outcome = {
+            let mut store = lock_header_store(store_locks);
+            let outcome = match active.session.finish_and_ingest(
+                &mut store,
+                UTXO_GRID_BLOCKS_MAX,
+                forest_config,
+                #[cfg(any(test, fuzzing))]
+                track_spent_bitset,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(error);
+                }
+            };
+            let prepared_blocks = match store.prepare_staged_blocks_for_commit() {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    store.cleanup_aborted_swiftsync();
+                    return Err(SwiftSyncIngestErrorKind::Storage(error).into());
+                }
+            };
+            let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+                coins_count: outcome.coins_count,
+                grid: Some(outcome.grid_checkpoint.clone()),
+            };
+            if let Err(error) =
+                store.commit_swiftsync_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
+            {
+                store.cleanup_aborted_swiftsync();
+                return Err(SwiftSyncIngestErrorKind::Storage(error).into());
+            }
+            assert_eq!(store.blocks_height(), target_height);
+            assert_eq!(store.staged_blocks_height(), target_height);
+            assert_eq!(store.next_out_num(), outcome.next_out_num);
+            outcome
+        };
+
+        let tip_hash = self.header_at(target_height).hash();
+        let prior_counters = self.utxo.forest_metrics().counters;
+        let mut new_utxo = crate::utxo::UtxoSet::from_forest(
+            self.network(),
+            target_height,
+            tip_hash,
+            outcome.coins_count,
+            outcome.next_out_num,
+            #[cfg(any(test, fuzzing))]
+            outcome.spent_bitset,
+            outcome.forest,
+        );
+        new_utxo.carry_over_counters(prior_counters);
+        self.utxo = new_utxo;
+        self.connected_work = connected_work;
+        for tx_count in outcome.block_tx_counts {
+            self.push_connected_tx_count(tx_count);
+        }
+        self.blocks_connected = self
+            .blocks_connected
+            .saturating_add(u64::try_from(target_height).expect("target height fits in u64"));
+        assert_eq!(self.connected_tx_counts.len(), target_height + 1);
+        assert_eq!(self.utxo.height(), target_height);
+        assert_eq!(self.utxo.best_block(), tip_hash);
+        assert!(self.utxo.nursery().is_empty());
+        self.publish_snapshot();
+
+        Ok(SwiftSyncIngestInfo {
+            height: target_height,
+            tip_hash,
+            coins_loaded: outcome.coins_count,
+            next_out_num: outcome.next_out_num,
+            runs_written: outcome.runs_written,
+            recovery_mode: outcome.recovery_mode,
+        })
+    }
+
+    pub(crate) fn swiftsync_abort(&mut self) {
+        self.swiftsync_session = None;
+        self.swiftsync_cleanup_store();
+    }
+
+    fn swiftsync_cleanup_store(&self) {
+        if let StoreState::Persistent(store_locks) = &self.store {
+            let mut store = lock_header_store(store_locks);
+            if store.blocks_height() == 0 {
+                store.cleanup_aborted_swiftsync();
+            }
+        }
     }
 
     pub(crate) fn swiftsync_from_local_files(
@@ -10340,6 +10681,7 @@ mod tests {
             snapshot_tx: None,
             zmq_sender: None,
             connect_log: None,
+            swiftsync_session: None,
         })
     }
 

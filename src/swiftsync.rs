@@ -12,7 +12,11 @@ pub const HINTSFILE_MAGIC: [u8; 4] = *b"UTXO";
 
 pub const HINTSFILE_VERSION: u8 = 0;
 
+pub const HINTSFILE_VERSION_NETWORK: u8 = 1;
+
 pub const HINTSFILE_HEADER_SIZE: usize = 9;
+
+pub const HINTSFILE_NETWORK_HEADER_SIZE: usize = 13;
 
 pub const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
 
@@ -37,6 +41,10 @@ const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
 const _: () = assert!(HINTSFILE_HEADER_SIZE == HINTSFILE_MAGIC.len() + 1 + size_of::<u32>());
+const _: () = assert!(
+    HINTSFILE_NETWORK_HEADER_SIZE
+        == HINTSFILE_MAGIC.len() + 1 + crate::chainparams::MAGIC_SIZE + size_of::<u32>()
+);
 const _: () = assert!(ELIAS_FANO_COUNT_MAX > crate::transaction::TX_OUTPUTS_COUNT_MAX);
 const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
@@ -1046,6 +1054,43 @@ impl SpentBitset {
     }
 }
 
+pub fn validate_hintsfile_for_network(
+    path: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> Result<u32, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("swiftsync hintsfile {}: {error}", path.display()))?;
+    let reader = HintsfileFileReader::open(std::io::BufReader::with_capacity(
+        HINTSFILE_WRITE_BUFFER_BYTES,
+        file,
+    ))
+    .map_err(|error| format!("swiftsync hintsfile {}: {error}", path.display()))?;
+    let expected_magic = network.magic();
+    match reader.network_magic() {
+        Some(magic) if magic == expected_magic => {}
+        Some(magic) => {
+            return Err(format!(
+                "swiftsync hintsfile {} is for another network (magic {magic:02x?}, expected {expected_magic:02x?})",
+                path.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "swiftsync hintsfile {} uses legacy version 0 without a network identifier; regenerate with dumpswiftsynchints",
+                path.display()
+            ));
+        }
+    }
+    let stop_height = reader.stop_height();
+    if stop_height == 0 {
+        return Err(format!(
+            "swiftsync hintsfile {} has stop height 0; target height must be at least 1",
+            path.display()
+        ));
+    }
+    Ok(stop_height)
+}
+
 pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError> {
     let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
     if height > height_max {
@@ -1058,13 +1103,28 @@ pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hintsfile {
+    network_magic: Option<[u8; 4]>,
     blocks: Vec<EliasFano>,
 }
 
 impl Hintsfile {
     pub fn new(blocks: Vec<EliasFano>) -> Result<Hintsfile, HintsfileError> {
         check_hintsfile_height(blocks.len())?;
-        Ok(Hintsfile { blocks })
+        Ok(Hintsfile {
+            network_magic: None,
+            blocks,
+        })
+    }
+
+    pub fn new_for_network(
+        network_magic: [u8; 4],
+        blocks: Vec<EliasFano>,
+    ) -> Result<Hintsfile, HintsfileError> {
+        check_hintsfile_height(blocks.len())?;
+        Ok(Hintsfile {
+            network_magic: Some(network_magic),
+            blocks,
+        })
     }
 
     pub fn from_spent_bitset(
@@ -1090,7 +1150,14 @@ impl Hintsfile {
         assert_eq!(expected_first, bitset.len());
         assert_eq!(total_unspent, bitset.unspent_count());
         assert_eq!(records.len(), blocks.len());
-        Ok(Hintsfile { blocks: records })
+        Ok(Hintsfile {
+            network_magic: None,
+            blocks: records,
+        })
+    }
+
+    pub fn network_magic(&self) -> Option<[u8; 4]> {
+        self.network_magic
     }
 
     pub fn stop_height(&self) -> u32 {
@@ -1107,9 +1174,19 @@ impl Hintsfile {
     pub fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
         HINTSFILE_MAGIC.encode(out);
-        HINTSFILE_VERSION.encode(out);
-        self.stop_height().encode(out);
-        assert_eq!(out.len() - start, HINTSFILE_HEADER_SIZE);
+        match self.network_magic {
+            None => {
+                HINTSFILE_VERSION.encode(out);
+                self.stop_height().encode(out);
+                assert_eq!(out.len() - start, HINTSFILE_HEADER_SIZE);
+            }
+            Some(magic) => {
+                HINTSFILE_VERSION_NETWORK.encode(out);
+                magic.encode(out);
+                self.stop_height().encode(out);
+                assert_eq!(out.len() - start, HINTSFILE_NETWORK_HEADER_SIZE);
+            }
+        }
         for block in &self.blocks {
             block.encode(out);
         }
@@ -1121,9 +1198,13 @@ impl Hintsfile {
             return Err(HintsfileError::InvalidMagic(magic));
         }
         let version = u8::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?;
-        if version != HINTSFILE_VERSION {
-            return Err(HintsfileError::UnsupportedVersion(version));
-        }
+        let network_magic = match version {
+            HINTSFILE_VERSION => None,
+            HINTSFILE_VERSION_NETWORK => {
+                Some(<[u8; 4]>::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?)
+            }
+            _ => return Err(HintsfileError::UnsupportedVersion(version)),
+        };
         let stop_height = u32::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?;
         if stop_height > HINTSFILE_HEIGHT_MAX {
             return Err(HintsfileError::HeightTooLarge(u64::from(stop_height)));
@@ -1143,7 +1224,10 @@ impl Hintsfile {
             return Err(HintsfileError::TrailingData);
         }
         assert_eq!(blocks.len(), height_count);
-        Ok(Hintsfile { blocks })
+        Ok(Hintsfile {
+            network_magic,
+            blocks,
+        })
     }
 }
 
@@ -1222,21 +1306,51 @@ pub(crate) struct HintsfileFileWriter<W: std::io::Write> {
 }
 
 impl<W: std::io::Write> HintsfileFileWriter<W> {
+    #[cfg(test)]
     pub(crate) fn new(
         writer: W,
         stop_height: u32,
     ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
+        Self::new_with_network(writer, None, stop_height)
+    }
+
+    pub(crate) fn new_for_network(
+        writer: W,
+        network_magic: [u8; 4],
+        stop_height: u32,
+    ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
+        Self::new_with_network(writer, Some(network_magic), stop_height)
+    }
+
+    fn new_with_network(
+        writer: W,
+        network_magic: Option<[u8; 4]>,
+        stop_height: u32,
+    ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
         assert!(stop_height <= HINTSFILE_HEIGHT_MAX);
-        let mut header = Vec::with_capacity(HINTSFILE_HEADER_SIZE);
+        let expected_header_size = if network_magic.is_some() {
+            HINTSFILE_NETWORK_HEADER_SIZE
+        } else {
+            HINTSFILE_HEADER_SIZE
+        };
+        let mut header = Vec::with_capacity(expected_header_size);
         HINTSFILE_MAGIC.encode(&mut header);
-        HINTSFILE_VERSION.encode(&mut header);
+        match network_magic {
+            None => {
+                HINTSFILE_VERSION.encode(&mut header);
+            }
+            Some(magic) => {
+                HINTSFILE_VERSION_NETWORK.encode(&mut header);
+                magic.encode(&mut header);
+            }
+        }
         stop_height.encode(&mut header);
-        assert_eq!(header.len(), HINTSFILE_HEADER_SIZE);
+        assert_eq!(header.len(), expected_header_size);
         let mut out = HashedWriter::new(writer);
         out.write_all(&header)?;
         assert_eq!(
             out.bytes_written,
-            u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+            u64::try_from(expected_header_size).expect("usize fits in u64")
         );
         Ok(HintsfileFileWriter {
             out,
@@ -1398,6 +1512,7 @@ fn read_compact_u64_hints<R: std::io::Read>(
 
 pub(crate) struct HintsfileFileReader<R: std::io::BufRead> {
     reader: R,
+    network_magic: Option<[u8; 4]>,
     stop_height: u32,
     blocks_read: u32,
     failed: bool,
@@ -1405,32 +1520,59 @@ pub(crate) struct HintsfileFileReader<R: std::io::BufRead> {
 
 impl<R: std::io::BufRead> HintsfileFileReader<R> {
     pub(crate) fn open(mut reader: R) -> Result<HintsfileFileReader<R>, HintsfileIoError> {
-        let mut header = [0u8; HINTSFILE_HEADER_SIZE];
-        read_exact_hints(&mut reader, &mut header)?;
-        let mut slice = header.as_slice();
+        let mut prefix = [0u8; 5];
+        read_exact_hints(&mut reader, &mut prefix)?;
+        let mut slice = prefix.as_slice();
         let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
         if magic != HINTSFILE_MAGIC {
             return Err(HintsfileError::InvalidMagic(magic).into());
         }
         let version = u8::decode(&mut slice).expect("fixed header has version");
-        if version != HINTSFILE_VERSION {
-            return Err(HintsfileError::UnsupportedVersion(version).into());
-        }
-        let stop_height = u32::decode(&mut slice).expect("fixed header has stop_height");
         assert!(slice.is_empty());
+        let network_magic = match version {
+            HINTSFILE_VERSION => None,
+            HINTSFILE_VERSION_NETWORK => {
+                let mut net = [0u8; 4];
+                read_exact_hints(&mut reader, &mut net)?;
+                Some(net)
+            }
+            _ => return Err(HintsfileError::UnsupportedVersion(version).into()),
+        };
+        let mut height_bytes = [0u8; 4];
+        read_exact_hints(&mut reader, &mut height_bytes)?;
+        let stop_height = u32::from_le_bytes(height_bytes);
         if stop_height > HINTSFILE_HEIGHT_MAX {
             return Err(HintsfileError::HeightTooLarge(u64::from(stop_height)).into());
         }
         Ok(HintsfileFileReader {
             reader,
+            network_magic,
             stop_height,
             blocks_read: 0,
             failed: false,
         })
     }
 
+    pub(crate) fn network_magic(&self) -> Option<[u8; 4]> {
+        self.network_magic
+    }
+
     pub(crate) fn stop_height(&self) -> u32 {
         self.stop_height
+    }
+
+    pub(crate) fn finish_eof(mut self) -> Result<(), HintsfileIoError> {
+        assert!(!self.failed);
+        assert_eq!(self.blocks_read, self.stop_height);
+        let remaining = self.reader.fill_buf().map_err(|error| {
+            self.failed = true;
+            HintsfileIoError::Io(error)
+        })?;
+        if !remaining.is_empty() {
+            self.failed = true;
+            return Err(HintsfileError::TrailingData.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn next_block_hints(&mut self) -> Result<Option<EliasFano>, HintsfileIoError> {
@@ -1723,7 +1865,6 @@ impl SpentCoin {
         )
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_forest_coin(
         coin: &crate::utxo_forest::ForestCoin,
     ) -> Result<SpentCoin, SpentCoinError> {
@@ -2260,6 +2401,7 @@ impl SwiftSyncAccumulator {
         assert_eq!(sub_limbs(self.limbs, other.limbs), before);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn check_block(
         &mut self,
         block: &crate::block::CheckedBlock,
@@ -2268,6 +2410,25 @@ impl SwiftSyncAccumulator {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<CheckedSwiftSyncBlock, SwiftSyncBlockError> {
+        let (checked, delta) = self.check_block_delta(
+            block,
+            spent_coins,
+            hints,
+            ancestor_median_time_past,
+            script_pool,
+        )?;
+        self.merge(&delta);
+        Ok(checked)
+    }
+
+    pub(crate) fn check_block_delta(
+        &self,
+        block: &crate::block::CheckedBlock,
+        spent_coins: &[SpentCoin],
+        hints: &EliasFano,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<(CheckedSwiftSyncBlock, SwiftSyncAccumulator), SwiftSyncBlockError> {
         let position = block.position();
         let height = position.height();
         assert_eq!(
@@ -2450,15 +2611,17 @@ impl SwiftSyncAccumulator {
                 }
             }
         }
-        self.merge(&block_acc);
         assert_eq!(external_spend_outpoints.len(), spent_coins.len());
 
-        Ok(CheckedSwiftSyncBlock {
-            position,
-            fees,
-            hinted_coins: builder.hinted_coins,
-            external_spend_outpoints,
-        })
+        Ok((
+            CheckedSwiftSyncBlock {
+                position,
+                fees,
+                hinted_coins: builder.hinted_coins,
+                external_spend_outpoints,
+            },
+            block_acc,
+        ))
     }
 }
 
@@ -3410,6 +3573,22 @@ pub(crate) mod fuzz {
         assert!(finished);
     }
 
+    fn check_bspent_messages(data: &[u8]) {
+        if let Ok(req) = crate::protocol::GetBlockSpent::from_bytes(data) {
+            assert_eq!(req.to_bytes(), data);
+        }
+        if let Ok(reply) = crate::protocol::BlockSpent::from_bytes(data) {
+            let mut reencoded = Vec::new();
+            reply.encode(&mut reencoded);
+            assert_eq!(reencoded, data);
+        }
+        if let Ok(not_found) = crate::protocol::NotFound::from_bytes(data) {
+            let mut reencoded = Vec::new();
+            crate::serialize::Encode::encode(&not_found, &mut reencoded);
+            assert_eq!(reencoded, data);
+        }
+    }
+
     pub fn swiftsync(data: &[u8]) {
         check_compact_size(data);
         crate::coin_compression::fuzz::check_varint(data);
@@ -3418,6 +3597,7 @@ pub(crate) mod fuzz {
         check_elias_fano(data);
         check_hintsfile(data);
         check_snapshot(data);
+        check_bspent_messages(data);
     }
 
     const CHECK_EXTRA_BLOCKS_MAX: usize = 16;
@@ -4652,10 +4832,10 @@ mod tests {
         );
 
         let mut bad_version = encoded.clone();
-        bad_version[4] = 1;
+        bad_version[4] = 2;
         assert_eq!(
             super::Hintsfile::decode(&bad_version),
-            Err(super::HintsfileError::UnsupportedVersion(1))
+            Err(super::HintsfileError::UnsupportedVersion(2))
         );
 
         let mut huge_height = b"UTXO\x00".to_vec();
@@ -8148,5 +8328,41 @@ mod tests {
         assert!(total_spends > 0);
         assert!(total_rejected > 0);
         assert!(total_mutations >= 3);
+    }
+
+    #[test]
+    fn hintsfile_v1_encodes_network_magic_and_rejects_wrong_network() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let testnet4 = crate::chainparams::Network::Testnet4;
+        let records = vec![super::EliasFano::from_sorted(&[0]).unwrap()];
+        let v1 = super::Hintsfile::new_for_network(regtest.magic(), records.clone()).unwrap();
+        let mut bytes = Vec::new();
+        v1.encode(&mut bytes);
+        assert_eq!(bytes[4], super::HINTSFILE_VERSION_NETWORK);
+        let decoded = super::Hintsfile::decode(&bytes).unwrap();
+        assert_eq!(decoded, v1);
+        assert_eq!(decoded.network_magic(), Some(regtest.magic()));
+
+        let dir = std::env::temp_dir().join(format!("elo-hints-v1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1_path = dir.join("v1.hints");
+        std::fs::write(&v1_path, &bytes).unwrap();
+        assert_eq!(
+            super::validate_hintsfile_for_network(&v1_path, regtest),
+            Ok(1)
+        );
+        let wrong_net = super::validate_hintsfile_for_network(&v1_path, testnet4).unwrap_err();
+        assert!(wrong_net.contains("another network"), "{wrong_net}");
+
+        let v0 = super::Hintsfile::new(records).unwrap();
+        let mut v0_bytes = Vec::new();
+        v0.encode(&mut v0_bytes);
+        let v0_path = dir.join("v0.hints");
+        std::fs::write(&v0_path, &v0_bytes).unwrap();
+        let v0_err = super::validate_hintsfile_for_network(&v0_path, regtest).unwrap_err();
+        assert!(v0_err.contains("version 0"), "{v0_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

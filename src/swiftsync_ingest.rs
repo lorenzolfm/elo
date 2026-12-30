@@ -237,6 +237,24 @@ impl SwiftSyncIngestError {
     pub(crate) fn kind(&self) -> &SwiftSyncIngestErrorKind {
         &self.kind
     }
+
+    pub(crate) fn is_invalid_block(&self) -> bool {
+        matches!(self.kind, SwiftSyncIngestErrorKind::InvalidBlock { .. })
+    }
+
+    pub(crate) fn is_spent_coin_blame(&self) -> bool {
+        match &self.kind {
+            SwiftSyncIngestErrorKind::SpentCoinNotInBlock { .. } => true,
+            SwiftSyncIngestErrorKind::BlockCheck { error, .. } => matches!(
+                error,
+                crate::swiftsync::SwiftSyncBlockError::MissingSpentCoin
+                    | crate::swiftsync::SwiftSyncBlockError::ExtraSpentCoins { .. }
+                    | crate::swiftsync::SwiftSyncBlockError::SpentCoinHeightNotBelowBlock { .. }
+                    | crate::swiftsync::SwiftSyncBlockError::Consensus(_)
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SwiftSyncIngestError {
@@ -1927,6 +1945,192 @@ impl SwiftSyncRunSession {
         Ok(())
     }
 
+    pub(crate) fn next_height(&self) -> usize {
+        self.next_height
+    }
+
+    pub(crate) fn target_height(&self) -> usize {
+        self.target_height
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn absorb_block_retaining_on_err(
+        &mut self,
+        store: &mut crate::storage::HeaderStore,
+        block: &crate::block::CheckedBlock,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: &crate::swiftsync::EliasFano,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<
+        (),
+        (
+            SwiftSyncIngestError,
+            Vec<u8>,
+            Vec<crate::swiftsync::SpentCoin>,
+        ),
+    > {
+        let height = block.position().height().get();
+        assert_eq!(height, self.next_height);
+        assert!(height <= self.target_height);
+
+        let (checked, block_delta) = match self.accumulator.check_block_delta(
+            block,
+            &spent_coins,
+            hints,
+            ancestor_median_time_past,
+            script_pool,
+        ) {
+            Ok(ok) => ok,
+            Err(error) => {
+                return Err((
+                    SwiftSyncIngestErrorKind::BlockCheck { height, error }.into(),
+                    raw_block,
+                    spent_coins,
+                ));
+            }
+        };
+
+        let first_out_num = self.next_out_num;
+        let out_count = block.outputs_count();
+        let Some(next_out_num) = first_out_num
+            .checked_add(u64::from(out_count))
+            .filter(|&v| v <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        else {
+            return Err((
+                SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                raw_block,
+                spent_coins,
+            ));
+        };
+
+        let (hinted_coins, external_spend_outpoints) = checked.into_ingest_parts();
+        assert_eq!(external_spend_outpoints.len(), spent_coins.len());
+
+        let mut spent_out_nums: Vec<crate::utxo_forest::OutNum> =
+            Vec::with_capacity(spent_coins.len());
+        for (outpoint, spent_coin) in external_spend_outpoints.iter().zip(spent_coins.iter()) {
+            let coin_height = spent_coin.height();
+            if !self.out_num_cache.entries.contains_key(&coin_height)
+                && !self.pending_stage.is_empty()
+                && let Err(error) = self.flush_staged_batch(store)
+            {
+                return Err((error, raw_block, spent_coins));
+            }
+            let out_num = match self.out_num_cache.resolve_spent_out_num(
+                store,
+                &self.block_first_out_nums,
+                height,
+                coin_height,
+                *outpoint,
+            ) {
+                Ok(out_num) => out_num,
+                Err(error) => return Err((error, raw_block, spent_coins)),
+            };
+            assert!(out_num.get() < first_out_num);
+            spent_out_nums.push(out_num);
+        }
+        assert_eq!(spent_out_nums.len(), spent_coins.len());
+
+        let mut overwritten_undo: crate::undo::UndoCoins = Vec::new();
+        if let Some(prior_height) = crate::chainparams::bip30_repeat_prior_height(block.position())
+        {
+            let prior_height_usize =
+                usize::try_from(prior_height.get()).expect("u32 fits in usize");
+            assert!(prior_height_usize >= 1);
+            assert!(prior_height_usize <= self.block_first_out_nums.len());
+            let prior_first_out_num = self.block_first_out_nums[prior_height_usize - 1];
+            let coinbase_txid = block.coinbase().txid();
+            for (vout, output) in (0u32..).zip(block.coinbase().outputs().iter()) {
+                if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
+                    let outpoint =
+                        crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
+                    let Some(out_num) = prior_first_out_num
+                        .checked_add(u64::from(vout))
+                        .and_then(crate::utxo_forest::OutNum::new)
+                    else {
+                        return Err((
+                            SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                            raw_block,
+                            spent_coins,
+                        ));
+                    };
+                    assert!(out_num.get() < first_out_num);
+                    overwritten_undo.push((
+                        outpoint,
+                        crate::utxo_forest::ForestCoin::from_output(
+                            spendable.clone(),
+                            prior_height,
+                            true,
+                            out_num,
+                        ),
+                    ));
+                }
+            }
+        }
+        overwritten_undo.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+
+        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
+        for ((outpoint, spent_coin), out_num) in external_spend_outpoints
+            .into_iter()
+            .zip(spent_coins)
+            .zip(spent_out_nums)
+        {
+            spent_undo.push((outpoint, spent_coin.into_forest_coin(out_num)));
+        }
+        let raw_undo =
+            crate::undo::encode_undo(block.position().hash(), &spent_undo, &overwritten_undo);
+
+        self.accumulator.merge(&block_delta);
+
+        for hinted in hinted_coins {
+            let (outpoint, coin) = match hinted.into_forest_entry(first_out_num) {
+                Ok(entry) => entry,
+                Err(_) => {
+                    return Err((
+                        SwiftSyncIngestErrorKind::OutNumOverflow.into(),
+                        raw_block,
+                        Vec::new(),
+                    ));
+                }
+            };
+            assert!(coin.out_num().get() >= first_out_num);
+            assert!(coin.out_num().get() < next_out_num);
+            if let Err(error) = self.run_sorter.push(store.storage_mut(), outpoint, coin) {
+                return Err((error.into(), raw_block, Vec::new()));
+            }
+        }
+
+        let height_u32 = std::num::NonZeroU32::try_from(block.position().height())
+            .expect("validated block height fits in NonZeroU32");
+        self.out_num_cache
+            .insert_checked_block(height_u32, first_out_num, block);
+        self.block_first_out_nums.push(first_out_num);
+        let tx_count_u32 = u32::try_from(block.transactions_count().get())
+            .expect("checked block transaction count fits in u32");
+        let tx_count_nz =
+            std::num::NonZeroU32::new(tx_count_u32).expect("checked block has coinbase");
+        self.block_tx_counts.push(tx_count_nz);
+        self.next_out_num = next_out_num;
+        self.next_height += 1;
+
+        let record_bytes = raw_block.len().saturating_add(raw_undo.len());
+        self.pending_stage.push(OwnedStagedRecord {
+            raw_block,
+            raw_undo,
+            tx_count: tx_count_u32,
+            out_count,
+        });
+        self.pending_stage_bytes = self.pending_stage_bytes.saturating_add(record_bytes);
+        if self.pending_stage_bytes >= STAGE_BATCH_BYTES_MAX
+            && let Err(error) = self.flush_staged_batch(store)
+        {
+            return Err((error, Vec::new(), Vec::new()));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn absorb_block(
         &mut self,
@@ -1942,9 +2146,9 @@ impl SwiftSyncRunSession {
         assert_eq!(height, self.next_height);
         assert!(height <= self.target_height);
 
-        let checked = self
+        let (checked, block_delta) = self
             .accumulator
-            .check_block(
+            .check_block_delta(
                 block,
                 &spent_coins,
                 hints,
@@ -1965,8 +2169,9 @@ impl SwiftSyncRunSession {
         let (hinted_coins, external_spend_outpoints) = checked.into_ingest_parts();
         assert_eq!(external_spend_outpoints.len(), spent_coins.len());
 
-        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
-        for (outpoint, spent_coin) in external_spend_outpoints.into_iter().zip(spent_coins) {
+        let mut spent_out_nums: Vec<crate::utxo_forest::OutNum> =
+            Vec::with_capacity(spent_coins.len());
+        for (outpoint, spent_coin) in external_spend_outpoints.iter().zip(spent_coins.iter()) {
             let coin_height = spent_coin.height();
             if !self.out_num_cache.entries.contains_key(&coin_height)
                 && !self.pending_stage.is_empty()
@@ -1978,9 +2183,19 @@ impl SwiftSyncRunSession {
                 &self.block_first_out_nums,
                 height,
                 coin_height,
-                outpoint,
+                *outpoint,
             )?;
             assert!(out_num.get() < first_out_num);
+            spent_out_nums.push(out_num);
+        }
+        assert_eq!(spent_out_nums.len(), spent_coins.len());
+
+        let mut spent_undo: crate::undo::UndoCoins = Vec::with_capacity(spent_coins.len());
+        for ((outpoint, spent_coin), out_num) in external_spend_outpoints
+            .into_iter()
+            .zip(spent_coins)
+            .zip(spent_out_nums)
+        {
             spent_undo.push((outpoint, spent_coin.into_forest_coin(out_num)));
         }
 
@@ -2018,6 +2233,8 @@ impl SwiftSyncRunSession {
         overwritten_undo.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         let raw_undo =
             crate::undo::encode_undo(block.position().hash(), &spent_undo, &overwritten_undo);
+
+        self.accumulator.merge(&block_delta);
 
         for hinted in hinted_coins {
             let (outpoint, coin) = hinted

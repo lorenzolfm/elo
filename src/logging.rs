@@ -285,6 +285,12 @@ pub enum Event<'a> {
         height: u32,
         reason: &'a dyn std::fmt::Display,
     },
+    SwiftSyncComplete {
+        height: usize,
+        hash: bitcoin_hashes::sha256d::Hash,
+        coins: u64,
+        elapsed: std::time::Duration,
+    },
     Prune(crate::chain::PruneEvent),
     MempoolWipe {
         evicted: u64,
@@ -400,6 +406,7 @@ impl Event<'_> {
             Event::UtreexoRebuild { .. } => "utreexo_rebuild",
             Event::UtreexoCheckpoint { .. } => "utreexo_checkpoint",
             Event::UtreexoStopped { .. } => "utreexo_stopped",
+            Event::SwiftSyncComplete { .. } => "swiftsync_complete",
             Event::Prune(_) => "prune",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -436,6 +443,7 @@ impl Event<'_> {
             | Event::Index { .. }
             | Event::UtreexoBridge { .. }
             | Event::UtreexoCheckpoint { .. }
+            | Event::SwiftSyncComplete { .. }
             | Event::Prune(_)
             | Event::MempoolReload(_)
             | Event::FeeEstimatesReload(_)
@@ -800,6 +808,17 @@ impl Event<'_> {
             Event::UtreexoStopped { height, reason } => {
                 line.field("height", height);
                 line.field("reason", reason);
+            }
+            Event::SwiftSyncComplete {
+                height,
+                hash,
+                coins,
+                elapsed,
+            } => {
+                line.field("height", height);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("coins", coins);
+                line.field("elapsed_ms", elapsed.as_millis());
             }
             Event::Prune(event) => {
                 line.field("mode", event.mode.name());

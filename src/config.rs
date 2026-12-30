@@ -297,6 +297,7 @@ pub struct Section {
     pub electrumindex: Option<Spanned<bool>>,
     pub utreexobridge: Option<Spanned<bool>>,
     pub utreexoproofsfrom: Option<Spanned<u32>>,
+    pub serve_bspent: Option<Spanned<bool>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
     pub prune: Option<Spanned<crate::storage::PruneMode>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
@@ -1261,6 +1262,7 @@ impl Config {
             electrumindex: specific.electrumindex.or(self.global.electrumindex),
             utreexobridge: specific.utreexobridge.or(self.global.utreexobridge),
             utreexoproofsfrom,
+            serve_bspent: specific.serve_bspent.or(self.global.serve_bspent),
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
             prune: specific.prune.or(self.global.prune),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
@@ -2000,6 +2002,10 @@ fn apply_key(
                 line,
             )
         }
+        "serve-bspent" => {
+            let flag = expect_bool("serve-bspent", value)?;
+            set_once(&mut section.serve_bspent, "serve-bspent", flag, line)
+        }
         "nursery-bytes" => {
             let bytes = expect_bytes("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", bytes, line)
@@ -2294,6 +2300,7 @@ pub(crate) mod fuzz {
             electrumindex,
             utreexobridge,
             utreexoproofsfrom,
+            serve_bspent,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2356,6 +2363,9 @@ pub(crate) mod fuzz {
         }
         if let Some(utreexoproofsfrom) = utreexoproofsfrom {
             assert!(utreexoproofsfrom.line.get() <= line_count);
+        }
+        if let Some(serve_bspent) = serve_bspent {
+            assert!(serve_bspent.line.get() <= line_count);
         }
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
@@ -2479,6 +2489,7 @@ pub(crate) mod fuzz {
             electrumindex,
             utreexobridge,
             utreexoproofsfrom,
+            serve_bspent,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2516,6 +2527,7 @@ pub(crate) mod fuzz {
         assert_eq!(value(electrumindex), value(&right.electrumindex));
         assert_eq!(value(utreexobridge), value(&right.utreexobridge));
         assert_eq!(value(utreexoproofsfrom), value(&right.utreexoproofsfrom));
+        assert_eq!(value(serve_bspent), value(&right.serve_bspent));
         assert_eq!(value(nursery_bytes), value(&right.nursery_bytes));
         assert_eq!(value(prune), value(&right.prune));
         assert_eq!(value(mempool_bytes), value(&right.mempool_bytes));
@@ -2693,6 +2705,7 @@ pub(crate) mod fuzz {
             electrumindex,
             utreexobridge,
             utreexoproofsfrom,
+            serve_bspent,
             nursery_bytes,
             prune,
             mempool_bytes,
@@ -2785,6 +2798,13 @@ pub(crate) mod fuzz {
             out.push_str("utreexoproofsfrom = ");
             out.push_str(&utreexoproofsfrom.value.to_string());
             out.push('\n');
+        }
+        if let Some(serve_bspent) = *serve_bspent {
+            out.push_str(if serve_bspent.value {
+                "serve-bspent = true\n"
+            } else {
+                "serve-bspent = false\n"
+            });
         }
         if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");

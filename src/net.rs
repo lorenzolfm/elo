@@ -3218,6 +3218,15 @@ impl PeerSocket {
                         std::borrow::Cow::Borrowed(queued.payload()),
                     )
                 }
+                crate::net_processing::PeerOutbound::GetBlockSpent(request) => {
+                    let mut payload = Vec::with_capacity(crate::protocol::GETBSPENT_PAYLOAD_BYTES);
+                    request.encode(&mut payload);
+                    (crate::protocol::GETBSPENT, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::BlockSpent(raw) => (
+                    crate::protocol::BSPENT,
+                    std::borrow::Cow::Borrowed(raw.as_slice()),
+                ),
                 crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
                     let mut payload = Vec::new();
                     get_block_txn.encode(&mut payload);
