@@ -18,6 +18,13 @@ pub(crate) enum CoinView {
     ChainAndMempool,
 }
 
+pub(crate) const MEMPOOL_COIN_HEIGHT: u32 = 0x7fff_ffff;
+
+pub(crate) const UNSPENT_BATCH_MAX: usize = 15;
+
+const _: () = assert!(MEMPOOL_COIN_HEIGHT == crate::undo::COIN_HEIGHT_MAX);
+const _: () = assert!(UNSPENT_BATCH_MAX == 15);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnspentStatus {
     Mempool,
@@ -28,12 +35,41 @@ pub(crate) enum UnspentStatus {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnspentCoinHeight {
+    Confirmed(std::num::NonZeroU32),
+    Mempool,
+}
+
+impl UnspentCoinHeight {
+    pub(crate) const fn wire_height(self) -> u32 {
+        match self {
+            UnspentCoinHeight::Confirmed(height) => height.get(),
+            UnspentCoinHeight::Mempool => MEMPOOL_COIN_HEIGHT,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspentOutput {
     pub(crate) best_block: Hash,
     pub(crate) status: UnspentStatus,
     pub(crate) value: crate::transaction::Amount,
     pub(crate) script_pubkey: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspentBatchCoin {
+    pub(crate) height: UnspentCoinHeight,
+    pub(crate) value: crate::transaction::Amount,
+    pub(crate) script_pubkey: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspentBatch {
+    pub(crate) chain_height: usize,
+    pub(crate) chain_tip_hash: Hash,
+    pub(crate) coins: Vec<Option<UnspentBatchCoin>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +115,9 @@ pub(crate) enum MempoolCommand {
     },
     Txids {
         reply: Reply<Result<Vec<Hash>, crate::mempool::Error>>,
+    },
+    TxidsWithSequence {
+        reply: Reply<Result<(Vec<Hash>, std::num::NonZeroU64), crate::mempool::Error>>,
     },
     Entry {
         txid: Hash,
@@ -137,6 +176,11 @@ pub(crate) enum MempoolCommand {
         outpoint: crate::transaction::NonNullOutPoint,
         view: CoinView,
         reply: Reply<Result<Option<UnspentOutput>, crate::chain::ReadUtxoError>>,
+    },
+    UnspentBatch {
+        outpoints: Vec<crate::transaction::OutPoint>,
+        view: CoinView,
+        reply: Reply<Result<UnspentBatch, crate::chain::ReadUtxoError>>,
     },
     Snapshot {
         reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
@@ -391,6 +435,14 @@ impl MempoolDesk {
             MempoolCommand::Txids { reply } => {
                 let _ = reply.send(self.mempool.txids_best_first());
             }
+            MempoolCommand::TxidsWithSequence { reply } => {
+                let sequence = self.mempool.sequence();
+                let _ = reply.send(
+                    self.mempool
+                        .txids_best_first()
+                        .map(|txids| (txids, sequence)),
+                );
+            }
             MempoolCommand::Entry { txid, reply } => {
                 let _ = reply.send(self.mempool.describe(txid));
             }
@@ -480,6 +532,13 @@ impl MempoolDesk {
                 reply,
             } => {
                 let _ = reply.send(self.unspent(outpoint, view, chain));
+            }
+            MempoolCommand::UnspentBatch {
+                outpoints,
+                view,
+                reply,
+            } => {
+                let _ = reply.send(self.unspent_batch(&outpoints, view, chain));
             }
             MempoolCommand::Snapshot { reply } => {
                 let _ = reply.send(self.mempool.snapshot_for_persist());
@@ -614,6 +673,63 @@ impl MempoolDesk {
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
         }))
+    }
+
+    fn unspent_batch(
+        &self,
+        outpoints: &[crate::transaction::OutPoint],
+        view: CoinView,
+        chain: &crate::chain::ChainInner,
+    ) -> Result<UnspentBatch, crate::chain::ReadUtxoError> {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= UNSPENT_BATCH_MAX);
+        let chain_height = chain.connected_height();
+        let chain_tip_hash = chain.header_hash_at(chain_height);
+        let mut coins = Vec::with_capacity(outpoints.len());
+        for &raw_outpoint in outpoints {
+            let Some(outpoint) = crate::transaction::NonNullOutPoint::new(raw_outpoint) else {
+                coins.push(None);
+                continue;
+            };
+            if view == CoinView::ChainAndMempool {
+                if self.mempool.is_spent(outpoint) {
+                    coins.push(None);
+                    continue;
+                }
+                if let Some(entry) = self.mempool.get(raw_outpoint.txid) {
+                    let outputs = entry.transaction.checked().outputs();
+                    let found = usize::try_from(raw_outpoint.vout)
+                        .ok()
+                        .and_then(|vout| outputs.iter().nth(vout))
+                        .map(|output| UnspentBatchCoin {
+                            height: UnspentCoinHeight::Mempool,
+                            value: output.value(),
+                            script_pubkey: output.script_pubkey().to_vec(),
+                        });
+                    coins.push(found);
+                    continue;
+                }
+            }
+            let found = chain.unspent_coin(outpoint)?.map(|coin| {
+                const { assert!(u32::BITS <= usize::BITS) };
+                let coin_height = coin.height();
+                let coin_height_usize =
+                    usize::try_from(coin_height.get()).expect("u32 fits in usize");
+                assert!(coin_height_usize <= chain_height);
+                UnspentBatchCoin {
+                    height: UnspentCoinHeight::Confirmed(coin_height),
+                    value: coin.value(),
+                    script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+                }
+            });
+            coins.push(found);
+        }
+        assert_eq!(coins.len(), outpoints.len());
+        Ok(UnspentBatch {
+            chain_height,
+            chain_tip_hash,
+            coins,
+        })
     }
 
     fn raw_with_coins(

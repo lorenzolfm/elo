@@ -420,7 +420,7 @@ fn hash_value(hash: Hash) -> crate::json::Value {
     crate::json::Value::String(crate::chain::hash_display(hash).to_string())
 }
 
-fn hashes_value(hashes: impl IntoIterator<Item = Hash>) -> crate::json::Value {
+pub(crate) fn hashes_value(hashes: impl IntoIterator<Item = Hash>) -> crate::json::Value {
     crate::json::Value::Array(hashes.into_iter().map(hash_value).collect())
 }
 
@@ -441,7 +441,7 @@ pub(super) fn rate_value(sat_per_kvb: u64) -> crate::json::Value {
     crate::json::Value::btc_amount(i64::try_from(sat_per_kvb).unwrap_or(i64::MAX))
 }
 
-fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
+pub(crate) fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
     super::object([
         ("vsize", count_value(entry.virtual_size)),
         ("weight", count_value(entry.weight)),
@@ -491,7 +491,7 @@ fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
     ])
 }
 
-fn info_json(info: crate::mempool::Info) -> crate::json::Value {
+pub(crate) fn info_json(info: crate::mempool::Info) -> crate::json::Value {
     let cluster_weight = usize::try_from(crate::txgraph::CLUSTER_WEIGHT_MAX).unwrap_or(0);
     super::object([
         ("loaded", crate::json::Value::Bool(true)),

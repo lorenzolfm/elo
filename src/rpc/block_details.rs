@@ -188,6 +188,99 @@ impl BlockWithSpent {
         Ok(())
     }
 
+    fn walk_spent_txouts(
+        self,
+        mut visit: impl FnMut(SpentTxoutsEvent<'_>),
+    ) -> Result<(), &'static str> {
+        let BlockWithSpent {
+            raw,
+            spent,
+            info,
+            network: _,
+        } = self;
+        let ScannedBlock {
+            fields: _,
+            first,
+            rest,
+            intra_block_spent,
+        } = scan_block(&raw, info)?;
+        assert!(first.hashed.transaction().coinbase_input().is_some());
+        let height = super::usize_to_u64(info.height);
+        let mut coins = spent_coins(spent);
+        insert_outputs(&mut coins, &first.hashed, height, true, &intra_block_spent);
+        let tx_count = rest
+            .len()
+            .checked_add(1)
+            .expect("block transaction count fits in usize");
+        visit(SpentTxoutsEvent::Start { tx_count });
+        for raw_transaction in rest {
+            let decoded = DecodedTransaction::from_identified(raw_transaction);
+            let inputs = decoded.hashed.transaction().inputs();
+            let mut tx_prevouts = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let coin = coins
+                    .remove(&input.previous_output)
+                    .ok_or("Undo data does not have a spent output")?;
+                assert!((0..=crate::transaction::MONEY_MAX).contains(&coin.value));
+                tx_prevouts.push(coin);
+            }
+            assert_eq!(tx_prevouts.len(), inputs.len());
+            visit(SpentTxoutsEvent::Transaction(&tx_prevouts));
+            insert_outputs(
+                &mut coins,
+                &decoded.hashed,
+                height,
+                false,
+                &intra_block_spent,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_spent_txouts_binary(self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        self.walk_spent_txouts(|event| match event {
+            SpentTxoutsEvent::Start { tx_count } => {
+                assert!(tx_count >= 1);
+                crate::serialize::write_compact_size(&mut out, tx_count);
+                crate::serialize::write_compact_size(&mut out, 0);
+            }
+            SpentTxoutsEvent::Transaction(prevouts) => {
+                crate::serialize::write_compact_size(&mut out, prevouts.len());
+                for coin in prevouts {
+                    out.extend_from_slice(&coin.value.to_le_bytes());
+                    crate::serialize::write_compact_size(&mut out, coin.script_pubkey.len());
+                    out.extend_from_slice(&coin.script_pubkey);
+                }
+            }
+        })?;
+        assert!(out.len() >= 2);
+        Ok(out)
+    }
+
+    pub(crate) fn into_spent_txouts_json(self) -> Result<String, &'static str> {
+        let network = self.network;
+        let mut out = crate::json::Writer::new(usize::MAX);
+        self.walk_spent_txouts(|event| match event {
+            SpentTxoutsEvent::Start { tx_count } => {
+                assert!(tx_count >= 1);
+                out.write_str("[[]").expect("unlimited JSON writer");
+            }
+            SpentTxoutsEvent::Transaction(prevouts) => {
+                out.write_str(",").expect("unlimited JSON writer");
+                let tx_prevouts = prevouts
+                    .iter()
+                    .map(|coin| prevout_json(coin, network))
+                    .collect();
+                Value::Array(tx_prevouts)
+                    .write_to(&mut out)
+                    .expect("unlimited JSON writer");
+            }
+        })?;
+        out.write_str("]").expect("unlimited JSON writer");
+        Ok(out.into_string())
+    }
+
     pub(super) fn transaction_json(
         self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -578,18 +671,9 @@ fn transaction_fields(
             fee += coin.value;
             match details {
                 TransactionDetails::Fee => {}
-                TransactionDetails::FeeAndPrevouts => fields.push(field(
-                    "prevout",
-                    Value::Object(vec![
-                        field("generated", Value::Bool(coin.generated)),
-                        field("height", Value::unsigned(coin.height)),
-                        field("value", Value::btc_amount(coin.value)),
-                        field(
-                            "scriptPubKey",
-                            crate::script_text::script_pubkey_json(&coin.script_pubkey, network),
-                        ),
-                    ]),
-                )),
+                TransactionDetails::FeeAndPrevouts => {
+                    fields.push(field("prevout", prevout_json(&coin, network)));
+                }
             }
         }
         fields.push(field(
@@ -624,6 +708,23 @@ fn transaction_fields(
 
 fn field(name: &str, value: Value) -> (String, Value) {
     (String::from(name), value)
+}
+
+enum SpentTxoutsEvent<'a> {
+    Start { tx_count: usize },
+    Transaction(&'a [SpentCoin]),
+}
+
+fn prevout_json(coin: &SpentCoin, network: crate::chainparams::Network) -> Value {
+    Value::Object(vec![
+        field("generated", Value::Bool(coin.generated)),
+        field("height", Value::unsigned(coin.height)),
+        field("value", Value::btc_amount(coin.value)),
+        field(
+            "scriptPubKey",
+            crate::script_text::script_pubkey_json(&coin.script_pubkey, network),
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -1578,5 +1679,80 @@ mod tests {
         );
         assert!(value.contains("\"fee\":0.00000500"));
         assert_eq!(value.matches("\"prevout\":").count(), parents_count * 2);
+    }
+
+    #[test]
+    fn spent_txouts_binary_and_json_include_coinbase_external_and_intra_block_spends() {
+        let block = Block::new();
+        let binary = block
+            .with_spent(block.spent.clone())
+            .into_spent_txouts_binary()
+            .unwrap();
+        let mut expected = Vec::new();
+        crate::serialize::write_compact_size(&mut expected, 3);
+        crate::serialize::write_compact_size(&mut expected, 0);
+        crate::serialize::write_compact_size(&mut expected, 1);
+        expected.extend_from_slice(&1_000i64.to_le_bytes());
+        expected.extend_from_slice(&[0x01, 0x52]);
+        crate::serialize::write_compact_size(&mut expected, 2);
+        expected.extend_from_slice(&300i64.to_le_bytes());
+        expected.extend_from_slice(&[0x01, 0x51]);
+        expected.extend_from_slice(&5_000_000_000i64.to_le_bytes());
+        expected.extend_from_slice(&[0x01, 0x51]);
+        assert_eq!(binary, expected);
+
+        let json = block
+            .with_spent(block.spent.clone())
+            .into_spent_txouts_json()
+            .unwrap();
+        assert!(json.starts_with("[[],[{"), "{json}");
+        assert!(
+            json.contains("\"generated\":false,\"height\":40,\"value\":0.00001000,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"generated\":false,\"height\":150,\"value\":0.00000300,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"generated\":true,\"height\":150,\"value\":50.00000000,"),
+            "{json}"
+        );
+        assert!(!json.contains("\"coinbase\":"), "{json}");
+
+        let header = NETWORK.genesis();
+        let genesis_raw = NETWORK.genesis_block_bytes();
+        let genesis_info = crate::chain::HeaderInfo {
+            header,
+            hash: header.hash(),
+            status: crate::chain::HeaderStatus::Connected {
+                confirmations: std::num::NonZeroU64::MIN,
+                tx_count: Some(std::num::NonZeroU32::MIN),
+                next_hash: None,
+            },
+            height: 0,
+            median_time: header.time,
+            target: [0xff; 32],
+            chain_work: crate::pow::Work::ZERO,
+            prev_hash: None,
+        };
+        let genesis_bin = super::BlockWithSpent {
+            raw: genesis_raw.clone(),
+            spent: Vec::new(),
+            info: genesis_info,
+            network: NETWORK,
+        }
+        .into_spent_txouts_binary()
+        .unwrap();
+        assert_eq!(genesis_bin, vec![0x01, 0x00]);
+        let genesis_json = super::BlockWithSpent {
+            raw: genesis_raw,
+            spent: Vec::new(),
+            info: genesis_info,
+            network: NETWORK,
+        }
+        .into_spent_txouts_json()
+        .unwrap();
+        assert_eq!(genesis_json, "[[]]");
     }
 }
