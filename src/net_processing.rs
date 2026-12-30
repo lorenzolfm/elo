@@ -2445,6 +2445,10 @@ impl SyncedState {
         matches!(self.sync, PostSyncState::Synced)
     }
 
+    pub(crate) fn has_losing_branch_tip(&self) -> bool {
+        self.branch_tip.is_some()
+    }
+
     pub(crate) fn has_sent_headers(&self) -> bool {
         self.send_headers.is_sent()
     }

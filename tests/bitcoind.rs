@@ -1870,8 +1870,6 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
         datadir.0.to_str().unwrap(),
         "--rpc",
         "127.0.0.1:0",
-        "--connect",
-        &bitcoind.peer.to_string(),
         "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
@@ -1905,7 +1903,7 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
     };
 
     let genesis = bitcoind.cli(&["getbestblockhash"]);
-    let _ = elo.tip_at(bitcoind.peer, 0, genesis.trim_end());
+    assert_eq!(elo_cli(&["getbestblockhash"]), genesis);
 
     let witness_true = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
     let generated = elo_cli(&["generatetoaddress", "101", witness_true]);
@@ -1994,6 +1992,7 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
 
     elo_cli(&["generatetoaddress", "2", witness_true]);
     bitcoind.cli(&["generatetodescriptor", "4", "raw(51)"]);
+    assert_eq!(elo_cli(&["addnode", &bitcoind.peer.to_string(), "add"]), "");
     let mined = bitcoind.cli(&["getbestblockhash"]);
     let _ = elo.tip_at(bitcoind.peer, 109, mined.trim_end());
     let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
@@ -2003,8 +2002,11 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
     }
     let next = elo_cli(&["generatetoaddress", "1", witness_true]);
     let next = next.split('"').nth(1).unwrap();
-    let hex = elo_cli(&["getblock", next, "0"]);
-    assert_eq!(bitcoind.cli(&["submitblock", hex.trim_end()]), "");
+    let relay_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    while bitcoind.cli(&["getbestblockhash"]).trim_end() != next {
+        assert!(std::time::Instant::now() < relay_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert_eq!(best(), next);
     let ends = elo.events("end");
     assert!(ends.is_empty(), "elo ended the connection: {ends:?}");

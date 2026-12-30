@@ -8070,7 +8070,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .has(crate::protocol::ServiceFlags::NETWORK_WITNESS)
                 && matches!(
                     &session.sync,
-                    PeerSync::Synced(state) if state.supports_compact_block_v2()
+                    PeerSync::Synced(state)
+                        if state.supports_compact_block_v2() && !state.has_losing_branch_tip()
                 )
         })
     }
@@ -8084,7 +8085,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 && matches!(
                     &session.sync,
                     PeerSync::Synced(state)
-                        if state.is_synced() && state.supports_compact_block_v2()
+                        if state.is_synced()
+                            && state.supports_compact_block_v2()
+                            && !state.has_losing_branch_tip()
                 )
         })
     }
@@ -27024,6 +27027,162 @@ mod tests {
                 chain.handle.snapshot().best_block_hash(),
                 blocks[1].header.hash()
             );
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn peer_on_losing_branch_is_not_promoted_and_is_demoted_from_high_bandwidth() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let genesis = network.genesis();
+            let now_secs = crate::net::clock();
+            let mut blocks = mine_regtest_chain(genesis, 1, 2, 281);
+            blocks[0].header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                time: u32::try_from(now_secs).unwrap(),
+                ..blocks[0].header
+            });
+            blocks[1].header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                prev: blocks[0].header.hash(),
+                time: u32::try_from(now_secs + 1).unwrap(),
+                ..blocks[1].header
+            });
+            for block in &blocks {
+                let submitted = chain
+                    .handle
+                    .submit_block(encode_block_payload(block), now_secs + 2)
+                    .await
+                    .unwrap();
+                assert!(submitted.is_ok(), "{submitted:?}");
+            }
+            let mut losing = mine_regtest_chain(blocks[0].header, 2, 1, 282)
+                .pop()
+                .unwrap();
+            losing.header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                prev: blocks[0].header.hash(),
+                time: u32::try_from(now_secs + 2).unwrap(),
+                ..losing.header
+            });
+            assert_ne!(losing.header.hash(), blocks[1].header.hash());
+
+            let addrman =
+                crate::addrman::AddrMan::new([28_u8; 32], network, LoopbackOctetGroup::distinct());
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 8,
+                    block_relay_slots: 2,
+                    manual_peers: Vec::new(),
+                    anchors: Vec::new(),
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(280),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            node.synced_connected_height = 2;
+
+            let mut low_bw = Vec::new();
+            crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut low_bw);
+            let mut losing_headers = Vec::new();
+            crate::protocol::Headers::new(vec![losing.header]).encode(&mut losing_headers);
+
+            let demoted_peer = crate::peer_manager::PeerId::new(1);
+            let mut demoted_rx = insert_synthetic_peer(
+                &mut node,
+                demoted_peer,
+                std::net::SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 8, 1), 18444)),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([1, 2], 0),
+                )),
+            );
+            node.handle_peer_message(
+                demoted_peer,
+                test_message(crate::protocol::SENDCMPCT, &low_bw),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(node.is_high_bandwidth_peer(demoted_peer));
+            while demoted_rx.try_recv().is_ok() {}
+
+            for _ in 0..2 {
+                node.handle_peer_message(
+                    demoted_peer,
+                    test_message(crate::protocol::HEADERS, &losing_headers),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(!node.is_high_bandwidth_peer(demoted_peer));
+            let mut saw_demote = false;
+            while let Ok(cmd) = demoted_rx.try_recv() {
+                if let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::SendCmpct(sc),
+                ) = cmd
+                    && sc == crate::protocol::SendCmpct::LOW_BANDWIDTH_V2
+                {
+                    saw_demote = true;
+                }
+            }
+            assert!(saw_demote);
+
+            let never_promoted = crate::peer_manager::PeerId::new(2);
+            let mut never_rx = insert_synthetic_peer(
+                &mut node,
+                never_promoted,
+                std::net::SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 8, 2), 18444)),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([2, 3], 0),
+                )),
+            );
+            for _ in 0..2 {
+                node.handle_peer_message(
+                    never_promoted,
+                    test_message(crate::protocol::HEADERS, &losing_headers),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            }
+            while never_rx.try_recv().is_ok() {}
+            node.handle_peer_message(
+                never_promoted,
+                test_message(crate::protocol::SENDCMPCT, &low_bw),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(!node.is_high_bandwidth_peer(never_promoted));
+            while let Ok(cmd) = never_rx.try_recv() {
+                if let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::SendCmpct(sc),
+                ) = cmd
+                {
+                    assert_ne!(sc, crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2);
+                }
+            }
             node.drain_background().await;
         });
     }
