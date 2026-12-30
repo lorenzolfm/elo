@@ -1811,7 +1811,7 @@ impl UtxoSet {
     }
 
     #[cfg(any(test, fuzzing))]
-    fn nursery_live_coins(&self) -> crate::undo::UndoCoins {
+    pub(crate) fn nursery_live_coins(&self) -> crate::undo::UndoCoins {
         self.nursery()
             .sorted_entries()
             .into_iter()
@@ -2159,13 +2159,6 @@ impl UtxoSet {
             }
         }
 
-        let enforce_bip68 = height >= self.network.csv_height();
-        let script_flags = crate::chainparams::script_flags(position);
-        let mut sigops_cost = coinbase
-            .legacy_sigop_count()
-            .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
-        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
-
         assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         let out_count = std::num::NonZeroU32::new(block.outputs_count())
             .expect("checked block has at least one output");
@@ -2188,8 +2181,7 @@ impl UtxoSet {
             &mut next_out_num,
         )?;
 
-        let mut fees = crate::transaction::Amount::ZERO;
-        let mut script_batch = session.begin_block(block.rest_shared(), script_flags);
+        let mut validation = BlockValidation::new(block, session);
         let mut spends = Vec::new();
         for (tx_index, transaction) in rest.iter().enumerate() {
             let resolved = transaction
@@ -2200,52 +2192,7 @@ impl UtxoSet {
                 })
                 .ok_or(ConnectError::MissingInputs)?;
 
-            let mut value_in = crate::transaction::Amount::ZERO;
-            for (_, coin) in resolved.pairs() {
-                const { assert!(usize::BITS >= u32::BITS) };
-                let coin_height = coin.height().get() as usize;
-                assert!(coin_height <= height.get());
-                if coin.is_coinbase() {
-                    let age_blocks = height.get() - coin_height;
-                    if age_blocks < COINBASE_MATURITY_BLOCKS {
-                        return Err(ConnectError::PrematureCoinbaseSpend);
-                    }
-                }
-                value_in = value_in
-                    .checked_add(coin.value())
-                    .ok_or(ConnectError::InputsBelowOutputs)?;
-            }
-
-            let transaction_fee = value_in
-                .checked_sub(transaction.value_out())
-                .ok_or(ConnectError::InputsBelowOutputs)?;
-            fees = fees
-                .checked_add(transaction_fee)
-                .ok_or(ConnectError::CoinbaseAmount)?;
-
-            if enforce_bip68 {
-                check_sequence_locks(
-                    &resolved,
-                    height,
-                    position.prev_median_time_past(),
-                    &ancestor_median_time_past,
-                )?;
-            }
-
-            sigops_cost = sigops_cost.saturating_add(
-                transaction
-                    .legacy_sigop_count()
-                    .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
-            );
-            for (input, coin) in resolved.pairs() {
-                sigops_cost = sigops_cost
-                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.script_pubkey()));
-            }
-            if sigops_cost > crate::block::SIGOPS_COST_MAX {
-                return Err(ConnectError::SigOpsTooMany);
-            }
-
-            script_batch.enqueue(tx_index, resolved, |coin| coin.output());
+            validation.check_transaction(tx_index, resolved, &ancestor_median_time_past)?;
 
             assert_eq!(spends.len(), transaction.inputs_count().get());
             for (outpoint, base_coin) in spends.drain(..) {
@@ -2264,14 +2211,7 @@ impl UtxoSet {
             first_out_num.get() + u64::from(out_count.get())
         );
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
-        let block_reward = block_subsidy(self.network, height)
-            .checked_add(fees)
-            .ok_or(ConnectError::CoinbaseAmount)?;
-        if coinbase.value_out() > block_reward {
-            return Err(ConnectError::CoinbaseAmount);
-        }
-        script_batch.submit();
+        let fees = validation.finish(coinbase)?;
 
         Ok(PreparedBlock {
             position,
@@ -2985,8 +2925,148 @@ pub(crate) fn block_subsidy(
     crate::transaction::Amount::from_satoshis(satoshis).expect("block subsidy fits in MONEY_MAX")
 }
 
-fn check_sequence_locks(
-    resolved: &crate::transaction::ResolvedInputs<'_, &crate::utxo_forest::ForestCoin>,
+pub(crate) trait CoinView {
+    fn output(&self) -> &crate::transaction::SpendableOutput;
+    fn height(&self) -> std::num::NonZeroU32;
+    fn is_coinbase(&self) -> bool;
+
+    fn value(&self) -> crate::transaction::Amount {
+        self.output().value()
+    }
+
+    fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
+        self.output().script_pubkey()
+    }
+}
+
+impl CoinView for crate::utxo_forest::ForestCoin {
+    fn output(&self) -> &crate::transaction::SpendableOutput {
+        crate::utxo_forest::ForestCoin::output(self)
+    }
+
+    fn height(&self) -> std::num::NonZeroU32 {
+        crate::utxo_forest::ForestCoin::height(self)
+    }
+
+    fn is_coinbase(&self) -> bool {
+        crate::utxo_forest::ForestCoin::is_coinbase(self)
+    }
+}
+
+pub(crate) struct BlockValidation<'session, 'pool> {
+    network: crate::chainparams::Network,
+    height: std::num::NonZeroUsize,
+    prev_median_time_past: u32,
+    enforce_bip68: bool,
+    sigops_cost: usize,
+    fees: crate::transaction::Amount,
+    script_batch: crate::script_pool::SessionBlockBatch<'session, 'pool>,
+}
+
+impl<'session, 'pool> BlockValidation<'session, 'pool> {
+    pub(crate) fn new(
+        block: &crate::block::CheckedBlock,
+        session: &'session mut crate::script_pool::ScriptSession<'pool>,
+    ) -> BlockValidation<'session, 'pool> {
+        let position = block.position();
+        let network = position.network();
+        let height = position.height();
+        let enforce_bip68 = height >= network.csv_height();
+        let script_flags = crate::chainparams::script_flags(position);
+        let sigops_cost = block
+            .coinbase()
+            .legacy_sigop_count()
+            .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
+        assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
+        let script_batch = session.begin_block(block.rest_shared(), script_flags);
+        BlockValidation {
+            network,
+            height,
+            prev_median_time_past: position.prev_median_time_past(),
+            enforce_bip68,
+            sigops_cost,
+            fees: crate::transaction::Amount::ZERO,
+            script_batch,
+        }
+    }
+
+    pub(crate) fn check_transaction<'tx, C: CoinView>(
+        &mut self,
+        tx_index: usize,
+        resolved: crate::transaction::ResolvedInputs<'tx, &'tx C>,
+        ancestor_median_time_past: &impl Fn(usize) -> u32,
+    ) -> Result<(), ConnectError> {
+        let transaction = resolved.transaction();
+        let mut value_in = crate::transaction::Amount::ZERO;
+        for (_, coin) in resolved.pairs() {
+            const { assert!(usize::BITS >= u32::BITS) };
+            let coin_height = coin.height().get() as usize;
+            assert!(coin_height <= self.height.get());
+            if coin.is_coinbase() {
+                let age_blocks = self.height.get() - coin_height;
+                if age_blocks < COINBASE_MATURITY_BLOCKS {
+                    return Err(ConnectError::PrematureCoinbaseSpend);
+                }
+            }
+            value_in = value_in
+                .checked_add(coin.value())
+                .ok_or(ConnectError::InputsBelowOutputs)?;
+        }
+
+        let transaction_fee = value_in
+            .checked_sub(transaction.value_out())
+            .ok_or(ConnectError::InputsBelowOutputs)?;
+        self.fees = self
+            .fees
+            .checked_add(transaction_fee)
+            .ok_or(ConnectError::CoinbaseAmount)?;
+
+        if self.enforce_bip68 {
+            check_sequence_locks(
+                &resolved,
+                self.height,
+                self.prev_median_time_past,
+                ancestor_median_time_past,
+            )?;
+        }
+
+        self.sigops_cost = self.sigops_cost.saturating_add(
+            transaction
+                .legacy_sigop_count()
+                .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
+        );
+        for (input, coin) in resolved.pairs() {
+            self.sigops_cost = self
+                .sigops_cost
+                .saturating_add(input.p2sh_and_witness_sigop_cost(coin.script_pubkey()));
+        }
+        if self.sigops_cost > crate::block::SIGOPS_COST_MAX {
+            return Err(ConnectError::SigOpsTooMany);
+        }
+
+        self.script_batch
+            .enqueue(tx_index, resolved, |coin| coin.output());
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self,
+        coinbase: &crate::transaction::CheckedCoinbase,
+    ) -> Result<crate::transaction::Amount, ConnectError> {
+        assert!(self.sigops_cost <= crate::block::SIGOPS_COST_MAX);
+        let block_reward = block_subsidy(self.network, self.height)
+            .checked_add(self.fees)
+            .ok_or(ConnectError::CoinbaseAmount)?;
+        if coinbase.value_out() > block_reward {
+            return Err(ConnectError::CoinbaseAmount);
+        }
+        self.script_batch.submit();
+        Ok(self.fees)
+    }
+}
+
+fn check_sequence_locks<C: CoinView>(
+    resolved: &crate::transaction::ResolvedInputs<'_, &C>,
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
@@ -3070,7 +3150,7 @@ pub(crate) mod fuzz {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ScriptKind {
+    pub(crate) enum ScriptKind {
         OpTrue,
         P2pkh,
         P2shMultisig,
@@ -3081,9 +3161,9 @@ pub(crate) mod fuzz {
     }
 
     impl ScriptKind {
-        const COUNT: usize = 7;
+        pub(crate) const COUNT: usize = 7;
 
-        const ALL: [ScriptKind; ScriptKind::COUNT] = [
+        pub(crate) const ALL: [ScriptKind; ScriptKind::COUNT] = [
             ScriptKind::OpTrue,
             ScriptKind::P2pkh,
             ScriptKind::P2shMultisig,
@@ -3107,7 +3187,7 @@ pub(crate) mod fuzz {
             index
         }
 
-        fn script_pubkey(self) -> Vec<u8> {
+        pub(crate) fn script_pubkey(self) -> Vec<u8> {
             let keys = keys();
             match self {
                 ScriptKind::OpTrue => vec![0x51],
@@ -3233,7 +3313,7 @@ pub(crate) mod fuzz {
             }
         }
 
-        fn script_pubkey(self) -> Vec<u8> {
+        pub(crate) fn script_pubkey(self) -> Vec<u8> {
             match self {
                 OutputScript::Spendable(kind) => kind.script_pubkey(),
                 OutputScript::OpReturn => vec![0x6a, 0x02, 0xaa, 0xbb],
@@ -3290,12 +3370,12 @@ pub(crate) mod fuzz {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct InputPlan {
-        outpoint: crate::transaction::NonNullOutPoint,
-        coin_value: crate::transaction::Amount,
-        script_kind: ScriptKind,
-        sequence: u32,
-        bad_script: bool,
+    pub(crate) struct InputPlan {
+        pub(crate) outpoint: crate::transaction::NonNullOutPoint,
+        pub(crate) coin_value: crate::transaction::Amount,
+        pub(crate) script_kind: ScriptKind,
+        pub(crate) sequence: u32,
+        pub(crate) bad_script: bool,
     }
 
     struct PlannedTx {
@@ -4418,7 +4498,7 @@ pub(crate) mod fuzz {
         Some(size)
     }
 
-    fn sign_input(
+    pub(crate) fn sign_input(
         version: u32,
         inputs: &[InputPlan],
         outputs: &[crate::transaction::TxOut],
@@ -4624,7 +4704,7 @@ pub(crate) mod fuzz {
         bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
     }
 
-    fn encode_witness(items: &[&[u8]]) -> crate::transaction::Witness {
+    pub(crate) fn encode_witness(items: &[&[u8]]) -> crate::transaction::Witness {
         let mut raw = Vec::new();
         crate::serialize::write_compact_size(&mut raw, items.len());
         for item in items {
@@ -4643,7 +4723,7 @@ pub(crate) mod fuzz {
         }
     }
 
-    fn median_time_past(headers: &[crate::block::BlockHeader]) -> u32 {
+    pub(crate) fn median_time_past(headers: &[crate::block::BlockHeader]) -> u32 {
         assert!(!headers.is_empty());
         let start = headers.len().saturating_sub(11);
         let mut times: Vec<u32> = headers[start..].iter().map(|header| header.time).collect();

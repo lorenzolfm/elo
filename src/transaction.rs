@@ -1853,21 +1853,29 @@ impl CheckedRegularTransaction {
             .filter(|&bytes| bytes > 0)
     }
 
-    pub(crate) fn resolve_inputs<C>(
+    pub(crate) fn try_resolve_inputs<C, E>(
         &self,
-        lookup: impl FnMut(NonNullOutPoint) -> Option<C>,
-    ) -> Option<ResolvedInputs<'_, C>> {
+        mut lookup: impl FnMut(NonNullOutPoint) -> Result<C, E>,
+    ) -> Result<ResolvedInputs<'_, C>, E> {
         let coins: Vec<C> = self
             .inputs()
             .map(RegularTxIn::previous_output)
-            .map(lookup)
-            .collect::<Option<Vec<C>>>()?;
+            .map(&mut lookup)
+            .collect::<Result<Vec<C>, E>>()?;
         assert_eq!(coins.len(), self.inputs_count().get());
         assert!(coins.len() <= TX_INPUTS_COUNT_MAX);
-        Some(ResolvedInputs {
+        Ok(ResolvedInputs {
             transaction: self,
             coins,
         })
+    }
+
+    pub(crate) fn resolve_inputs<C>(
+        &self,
+        mut lookup: impl FnMut(NonNullOutPoint) -> Option<C>,
+    ) -> Option<ResolvedInputs<'_, C>> {
+        self.try_resolve_inputs(|outpoint| lookup(outpoint).ok_or(()))
+            .ok()
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {

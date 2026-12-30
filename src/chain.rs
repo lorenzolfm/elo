@@ -14736,7 +14736,9 @@ mod tests {
             per_block_created.push(created);
             per_block_spent.push(spent);
         }
-        let mut acc = crate::swiftsync::SwiftSyncAccumulator::new([0x42; 32]);
+        let mut acc = crate::swiftsync::SwiftSyncAccumulator::new(
+            crate::swiftsync::SwiftSyncSalt::from_bytes([0x42; 32]),
+        );
         let mut hinted_live = std::collections::BTreeMap::new();
         for height_index in (0..all_main_blocks.len()).rev() {
             let hinted: std::collections::BTreeSet<u64> = main_hints
