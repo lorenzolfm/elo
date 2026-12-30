@@ -1597,6 +1597,11 @@ impl crate::mempool::Mempool {
         let txid = transaction.txid();
         let mut changes = self.change_set()?;
         check_and_stage(&mut changes, chain, transaction, entry_time, now, origin)?;
+        if origin == Origin::Reorg {
+            changes.commit_without_limit()?;
+            assert!(self.get(txid).is_some());
+            return Ok(());
+        }
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());

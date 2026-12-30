@@ -734,4 +734,36 @@ mod tests {
             (Vec::new(), [false, false], CoinsCheck::All)
         );
     }
+
+    #[test]
+    fn a_reorg_into_a_full_mempool_keeps_a_restored_cpfp_package() {
+        let mut node = Node::new();
+        let parent = pay(&[node.coin(0)], &[VALUE - 1_000]);
+        let child = pay(&[output(&parent, u32::MAX)], &[VALUE - 51_000]);
+        node.mine(vec![parent.clone(), child.clone()]);
+        let filler_a = pay(&[node.coin(1)], &[VALUE - 5_000]);
+        let filler_b = pay(&[node.coin(2)], &[VALUE - 5_000]);
+        node.accept(&filler_a);
+        node.accept(&filler_b);
+        let two_tx_bytes = node.mempool.watch_stats().borrow().bytes;
+        let bytes_max = std::num::NonZeroUsize::new(two_tx_bytes + two_tx_bytes / 4).unwrap();
+        node.mempool = crate::mempool::Mempool::new(bytes_max, 7);
+        node.accept(&filler_a);
+        node.accept(&filler_b);
+        let low = pay(&[node.coin(3)], &[VALUE - 1_000]);
+        assert_eq!(
+            node.mempool.accept(&mut node.chain, low, clock()),
+            Err(crate::mempool_accept::Error::Reject(
+                crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MempoolFull),
+            ))
+        );
+        let size_evictions_before = node.evictions().size;
+        node.replace_tip([Vec::new(), Vec::new()]);
+        assert!(node.has(&parent));
+        assert!(node.has(&child));
+        assert!(!node.has(&filler_a));
+        assert!(!node.has(&filler_b));
+        assert_eq!(node.evictions().size, size_evictions_before + 2);
+        assert_eq!(node.evictions().reorg, 0);
+    }
 }

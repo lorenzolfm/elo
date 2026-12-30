@@ -1996,6 +1996,15 @@ impl ChangeSet<'_> {
     }
 
     pub(crate) fn commit(mut self, now: u64) -> Result<(), Error> {
+        self.apply()?;
+        self.pool.limit(now)
+    }
+
+    pub(crate) fn commit_without_limit(mut self) -> Result<(), Error> {
+        self.apply()
+    }
+
+    fn apply(&mut self) -> Result<(), Error> {
         if self.is_oversized() {
             return Err(Error::Oversized);
         }
@@ -2019,7 +2028,7 @@ impl ChangeSet<'_> {
         }
         let evictions = &mut self.pool.evictions;
         evictions.replaced = evictions.replaced.saturating_add(replaced);
-        self.pool.limit(now)
+        Ok(())
     }
 }
 
