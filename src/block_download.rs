@@ -41,6 +41,14 @@ pub(crate) struct DownloadCandidate {
     pub(crate) supports_compact_block_v2: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualAssignError {
+    AlreadyDownloaded,
+    AlreadyInFlight,
+    OutOfWindow,
+    PeerInFlightFull,
+}
+
 #[derive(Debug)]
 pub(crate) struct AssignedRequest {
     pub(crate) peer: crate::p2p_bounds::PeerId,
@@ -942,6 +950,43 @@ impl BlockDownloader {
             allow_compact,
             now,
         )
+    }
+
+    pub(crate) fn assign_manual_block(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        connected_height: usize,
+        now: std::time::Instant,
+    ) -> Result<(), ManualAssignError> {
+        self.assert_invariants(connected_height);
+        let height = position.height().get();
+        if height <= connected_height {
+            return Err(ManualAssignError::AlreadyDownloaded);
+        }
+        let window_end = connected_height.saturating_add(crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        if height > window_end {
+            return Err(ManualAssignError::OutOfWindow);
+        }
+        if let Some(window) = &self.window {
+            assert_eq!(window.base_height.get(), connected_height + 1);
+            let offset = height - window.base_height.get();
+            match window.slots.get(offset) {
+                Some(WindowSlot::InFlight { .. } | WindowSlot::Validating { .. }) => {
+                    return Err(ManualAssignError::AlreadyInFlight);
+                }
+                Some(WindowSlot::Buffered { .. } | WindowSlot::Connecting { .. }) => {
+                    return Err(ManualAssignError::AlreadyDownloaded);
+                }
+                None | Some(WindowSlot::Unassigned) => {}
+            }
+        }
+        if self.peer_in_flight_count(peer) >= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX {
+            return Err(ManualAssignError::PeerInFlightFull);
+        }
+        self.mark_in_flight(connected_height, position, peer, now);
+        self.assert_invariants(connected_height);
+        Ok(())
     }
 
     #[expect(

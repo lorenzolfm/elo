@@ -535,6 +535,7 @@ impl FilterServeCounters {
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
+    synced_invalidation_epoch: std::cell::Cell<u64>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
@@ -769,6 +770,7 @@ impl Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
+            synced_invalidation_epoch: std::cell::Cell::new(progress.invalidation_epoch()),
             progress: std::cell::Cell::new(progress),
             snapshot,
             mempool: handle.watch_mempool(),
@@ -836,37 +838,54 @@ impl Metrics {
     }
 
     pub(crate) fn synced(&self) {
-        let tip = self.progress.get().tip();
-        assert!(tip.work() >= self.tip.get().work());
+        let progress = self.progress.get();
+        let tip = progress.tip();
+        let epoch = progress.invalidation_epoch();
+        let before_epoch = self.synced_invalidation_epoch.get();
+        assert!(epoch >= before_epoch);
+        if epoch == before_epoch {
+            assert!(tip.work() >= self.tip.get().work());
+        }
         self.tip.set(tip);
+        self.synced_invalidation_epoch.set(epoch);
     }
 
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
         progress.forest().assert_monotonic_since(before.forest());
-        let before_height = before.utxo().height();
-        let next_height = progress.utxo().height();
-        match next_height.cmp(&before_height) {
-            std::cmp::Ordering::Equal => {
-                assert_eq!(progress.utxo(), before.utxo());
-                assert_eq!(progress.blocks_connected(), before.blocks_connected());
+        assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
+        if progress.invalidation_epoch() > before.invalidation_epoch() {
+            assert!(progress.blocks_connected() >= before.blocks_connected());
+            if progress.tip().work() < self.tip.get().work() {
+                self.tip.set(progress.tip());
             }
-            std::cmp::Ordering::Less => {
-                assert!(progress.tip().work() > before.tip().work());
-                assert_ne!(progress.tip().hash(), before.tip().hash());
-                assert_eq!(progress.blocks_connected(), before.blocks_connected());
-            }
-            std::cmp::Ordering::Greater => {
-                let delta = next_height - before_height;
-                assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-                assert_eq!(progress.tip(), before.tip());
-                assert_eq!(progress.low_work_download(), before.low_work_download());
-                let delta = u64::try_from(delta).expect("usize fits in u64");
-                assert_eq!(
-                    before.blocks_connected().saturating_add(delta),
-                    progress.blocks_connected()
-                );
+            self.synced_invalidation_epoch
+                .set(progress.invalidation_epoch());
+        } else {
+            let before_height = before.utxo().height();
+            let next_height = progress.utxo().height();
+            match next_height.cmp(&before_height) {
+                std::cmp::Ordering::Equal => {
+                    assert_eq!(progress.utxo(), before.utxo());
+                    assert_eq!(progress.blocks_connected(), before.blocks_connected());
+                }
+                std::cmp::Ordering::Less => {
+                    assert!(progress.tip().work() >= before.tip().work());
+                    assert_ne!(progress.tip().hash(), before.tip().hash());
+                    assert_eq!(progress.blocks_connected(), before.blocks_connected());
+                }
+                std::cmp::Ordering::Greater => {
+                    let delta = next_height - before_height;
+                    assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+                    assert_eq!(progress.tip(), before.tip());
+                    assert_eq!(progress.low_work_download(), before.low_work_download());
+                    let delta = u64::try_from(delta).expect("usize fits in u64");
+                    assert_eq!(
+                        before.blocks_connected().saturating_add(delta),
+                        progress.blocks_connected()
+                    );
+                }
             }
         }
         self.progress.set(progress);
@@ -880,7 +899,10 @@ impl Metrics {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
         assert!(blocks_connected > 0);
-        assert!(progress.tip().work() >= before.tip().work());
+        assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
+        if progress.invalidation_epoch() == before.invalidation_epoch() {
+            assert!(progress.tip().work() >= before.tip().work());
+        }
         assert_eq!(
             before
                 .blocks_connected()
@@ -2927,6 +2949,55 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
         metrics.progress(chain.progress());
         metrics.synced();
         chain.set_height(0);
+        metrics.progress(chain.progress());
+        metrics.synced();
+    }
+
+    #[test]
+    fn metrics_progress_and_synced_allow_explicit_invalidation_and_equal_work_precious_reorg() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let block_1 = regtest_block(1, genesis, 1, 2);
+        let block_2 = regtest_block(2, block_1.header, 2, 1);
+        let block_2_alt = regtest_block(2, block_1.header, 3, 1);
+        let chain = crate::chain_owner::test_support::TestChain::at(0);
+        chain.extend(&[block_1.header, block_2.header]);
+        chain.connect_range(1, &[block_1.clone(), block_2.clone()]);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        let fork_height = runtime
+            .block_on(chain.handle.invalidate_block(block_2.header.hash()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fork_height, Some(1));
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        chain.extend(&[block_2_alt.header]);
+        metrics.progress(chain.progress());
+        chain.connect_range(2, &[block_2_alt]);
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        runtime
+            .block_on(chain.handle.reconsider_block(block_2.header.hash()))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(chain.handle.precious_block(block_2.header.hash()))
+            .unwrap();
+        let work_min = crate::pow::chain_work_min(network);
+        chain
+            .extend_on_locator(&[block_2.header], work_min)
+            .unwrap();
+        assert_eq!(chain.handle.snapshot().block_count(), 1);
+        assert_eq!(chain.handle.snapshot().tip().hash(), block_2.header.hash());
         metrics.progress(chain.progress());
         metrics.synced();
     }

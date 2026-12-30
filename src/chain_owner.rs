@@ -285,6 +285,28 @@ enum ChainCommand {
         height_or_timestamp: u64,
         reply: tokio::sync::oneshot::Sender<Result<u64, crate::chain::PruneBlockchainError>>,
     },
+    InvalidateBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply:
+            tokio::sync::oneshot::Sender<Result<Option<usize>, crate::chain::InvalidateBlockError>>,
+    },
+    ReconsiderBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::ReconsiderBlockError>>,
+    },
+    PreciousBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    VerifyChain {
+        check_level: crate::chain::VerifyChainLevel,
+        num_blocks: crate::chain::VerifyChainBlocks,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    NodeBlockPosition {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::BlockPosition>>,
+    },
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
@@ -680,16 +702,21 @@ impl ChainCommand {
             | ChainCommand::NodeWindowPositions { .. }
             | ChainCommand::NodeSyncingTick { .. }
             | ChainCommand::NodeSyncedTick { .. }
-            | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
+            | ChainCommand::ChainStates { .. }
+            | ChainCommand::NodeBlockPosition { .. } => CommandAccess::Anytime,
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
             | ChainCommand::HintsScan { .. }
+            | ChainCommand::VerifyChain { .. }
             | ChainCommand::MiningBase { .. }
             | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
             | ChainCommand::BlockTemplate { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
+            | ChainCommand::InvalidateBlock { .. }
+            | ChainCommand::ReconsiderBlock { .. }
+            | ChainCommand::PreciousBlock { .. }
             | ChainCommand::LoadTxOutSet { .. }
             | ChainCommand::ConnectBackgroundBlock { .. }
             | ChainCommand::RestartIfBelow { .. }
@@ -1305,6 +1332,51 @@ impl ChainHandle {
             reply,
         })
         .await
+    }
+
+    pub(crate) async fn invalidate_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<Option<usize>, crate::chain::InvalidateBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::InvalidateBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn reconsider_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<(), crate::chain::ReconsiderBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::ReconsiderBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn precious_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::PreciousBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn verify_chain(
+        &self,
+        check_level: crate::chain::VerifyChainLevel,
+        num_blocks: crate::chain::VerifyChainBlocks,
+    ) -> Result<bool, ChainCallError> {
+        self.call(|reply| ChainCommand::VerifyChain {
+            check_level,
+            num_blocks,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_block_position(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::BlockPosition>, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeBlockPosition { hash, reply })
+            .await
     }
 
     pub async fn filter_height(&self) -> Result<Option<usize>, ChainCallError> {
@@ -3392,6 +3464,32 @@ impl Owner {
                     Err(error) => Err(error),
                 };
                 let _ = reply.send(result);
+            }
+            ChainCommand::InvalidateBlock { hash, reply } => {
+                let result = inner.invalidate_block(hash);
+                let rewound = matches!(result, Ok(Some(_)));
+                let _ = reply.send(result);
+                if rewound {
+                    self.advance_utxo_jobs(Ok(()));
+                }
+            }
+            ChainCommand::ReconsiderBlock { hash, reply } => {
+                let result = inner.reconsider_block(hash);
+                let _ = reply.send(result);
+            }
+            ChainCommand::PreciousBlock { hash, reply } => {
+                inner.precious_block(hash);
+                let _ = reply.send(());
+            }
+            ChainCommand::VerifyChain {
+                check_level,
+                num_blocks,
+                reply,
+            } => {
+                let _ = reply.send(inner.verify_chain(check_level, num_blocks));
+            }
+            ChainCommand::NodeBlockPosition { hash, reply } => {
+                let _ = reply.send(inner.block_position_by_hash(hash));
             }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();

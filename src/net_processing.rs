@@ -1375,6 +1375,14 @@ impl SendHeadersState {
         matches!(self, Self::Sent { .. })
     }
 
+    fn has_pending_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        matches!(
+            self,
+            Self::Sent { pending_replies }
+                if pending_replies.iter().any(|entry| entry.hash == hash)
+        )
+    }
+
     fn record_request(&mut self, request: &crate::protocol::GetData) -> Result<(), PeerError> {
         assert!(request.count() >= 1);
         let Self::Sent { pending_replies } = self else {
@@ -1477,6 +1485,7 @@ pub(crate) struct Progress {
     utxo: crate::utxo::UtxoSummary,
     forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
+    invalidation_epoch: u64,
     blocks_in_flight: usize,
     peer_stall: Option<TrackedStall>,
 }
@@ -1507,6 +1516,7 @@ impl Progress {
             snapshot.utxo(),
             snapshot.forest(),
             snapshot.blocks_connected(),
+            snapshot.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1543,6 +1553,7 @@ impl Progress {
             chain.utxo_summary(),
             chain.forest_metrics(),
             chain.blocks_connected(),
+            chain.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1559,6 +1570,7 @@ impl Progress {
         utxo: crate::utxo::UtxoSummary,
         forest: crate::utxo::UtxoForestMetrics,
         blocks_connected: u64,
+        invalidation_epoch: u64,
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
@@ -1576,6 +1588,7 @@ impl Progress {
             utxo,
             forest,
             blocks_connected,
+            invalidation_epoch,
             blocks_in_flight,
             peer_stall,
         }
@@ -1603,6 +1616,10 @@ impl Progress {
 
     pub(crate) fn blocks_connected(self) -> u64 {
         self.blocks_connected
+    }
+
+    pub(crate) fn invalidation_epoch(self) -> u64 {
+        self.invalidation_epoch
     }
 
     pub(crate) fn blocks_in_flight(self) -> usize {
@@ -2373,6 +2390,10 @@ impl SyncedState {
 
     pub(crate) fn has_sent_headers(&self) -> bool {
         self.send_headers.is_sent()
+    }
+
+    pub(crate) fn has_pending_block_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.has_pending_reply(hash)
     }
 
     pub(crate) fn supports_compact_block_v2(&self) -> bool {

@@ -14,6 +14,18 @@ pub(crate) enum AddNodeError {
 pub(crate) struct NotFound;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GetBlockFromPeerError {
+    PeerNotFound,
+    PeerNotReady,
+    HeaderMissing,
+    AlreadyDownloaded,
+    AlreadyRequested,
+    OutOfWindow,
+    TooManyRequests,
+    SendFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddNodeMode {
     Keep,
     Once,
@@ -67,6 +79,11 @@ pub(crate) enum NodeAddressLimit {
 pub(crate) struct Reply<T>(tokio::sync::oneshot::Sender<T>);
 
 impl<T> Reply<T> {
+    #[cfg(test)]
+    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<T>) -> Reply<T> {
+        Reply(tx)
+    }
+
     pub(crate) fn send(self, value: T) {
         let _ = self.0.send(value);
     }
@@ -126,6 +143,15 @@ pub(crate) enum Command {
         reply: Reply<AddrManInfo>,
     },
     Ping {
+        reply: Reply<()>,
+    },
+    GetBlockFromPeer {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        peer_id: crate::peer_manager::PeerId,
+        reply: Reply<Result<(), GetBlockFromPeerError>>,
+    },
+    RewindPeers {
+        fork_height: usize,
         reply: Reply<()>,
     },
 }
