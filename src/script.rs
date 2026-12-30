@@ -289,7 +289,7 @@ const OP_BOOLOR: u8 = 0x9b;
 
 pub(crate) const OP_NUMEQUAL: u8 = 0x9c;
 
-pub(crate) const OP_NUMEQUALVERIFY: u8 = 0x9d;
+const OP_NUMEQUALVERIFY: u8 = 0x9d;
 
 const OP_NUMNOTEQUAL: u8 = 0x9e;
 
@@ -443,7 +443,7 @@ mod tapscript {
     }
 }
 
-pub(crate) use control_block::{ControlBlock, TapLeafVersion};
+pub(crate) use control_block::ControlBlock;
 
 mod control_block {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
