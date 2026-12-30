@@ -878,17 +878,17 @@ pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
 
+pub(crate) fn encode_block_inv(hash: bitcoin_hashes::sha256d::Hash, out: &mut Vec<u8>) {
+    crate::serialize::write_compact_size(out, 1);
+    INV_TYPE_BLOCK.encode(out);
+    hash.encode(out);
+}
+
 impl NotFound {
     pub(crate) fn new(items: Vec<InvItem>) -> Self {
         assert!(!items.is_empty());
         assert!(items.len() <= INV_COUNT_MAX);
         Self { items }
-    }
-
-    pub(crate) fn encode_block_inv(hash: bitcoin_hashes::sha256d::Hash, out: &mut Vec<u8>) {
-        crate::serialize::write_compact_size(out, 1);
-        INV_TYPE_BLOCK.encode(out);
-        hash.encode(out);
     }
 
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
@@ -2733,7 +2733,6 @@ impl UtreexoProofMessage {
         out
     }
 
-    #[cfg(any(test, fuzzing))]
     #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
         let block_hash =

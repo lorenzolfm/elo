@@ -18,6 +18,7 @@ const FILTER_SERVE_QUEUE_MAX: usize = 4;
 const FILTER_SERVE_CONCURRENCY_MAX: usize = 4;
 const UPROOF_IN_FLIGHT_PER_PEER_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 const UPROOF_SERVE_CONCURRENCY_MAX: usize = crate::utreexo_bridge::PROOF_CONCURRENT_READS_MAX;
+const UPROOF_BUDGET_RETRIES_MAX: usize = 2;
 const BLOCK_ANNOUNCE_HEADERS_MAX: usize = 8;
 
 const _: () = assert!(RECONNECT_WAIT_MIN.as_secs() > 0);
@@ -33,6 +34,7 @@ const _: () = assert!(FILTER_SERVE_CONCURRENCY_MAX >= 1);
 const _: () = assert!(UPROOF_IN_FLIGHT_PER_PEER_MAX >= 1);
 const _: () = assert!(UPROOF_IN_FLIGHT_PER_PEER_MAX <= crate::net::PEER_OUTBOX_CAPACITY);
 const _: () = assert!(UPROOF_SERVE_CONCURRENCY_MAX >= 1);
+const _: () = assert!(UPROOF_BUDGET_RETRIES_MAX >= 1);
 const _: () = assert!(BLOCK_ANNOUNCE_HEADERS_MAX >= 1);
 const _: () = assert!(BLOCK_ANNOUNCE_HEADERS_MAX <= crate::protocol::HEADERS_COUNT_MAX);
 const _: () = {
@@ -775,6 +777,7 @@ impl Drop for ProofInFlightPermit {
             .counter
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         assert!(prev >= 1);
+        assert!(prev <= UPROOF_IN_FLIGHT_PER_PEER_MAX);
     }
 }
 
@@ -845,10 +848,10 @@ impl crate::utreexo_bridge::ProofLookup for SingleHeightProofLookup {
     }
 }
 
-enum ServedProofReply {
-    Proof {
-        block_hash: bitcoin_hashes::sha256d::Hash,
-        payload: Vec<u8>,
+enum ProofReadStep {
+    Ready(crate::net::QueuedUProof),
+    NeedBudget {
+        bytes: usize,
     },
     NotFound {
         not_found: crate::protocol::NotFound,
@@ -856,12 +859,15 @@ enum ServedProofReply {
     },
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "proof serve worker needs queue receiver, peer metadata, chain handle, bridge handle, reader, outbox, read slots, send budget, and metrics counters"
-)]
-async fn run_proof_serve_worker(
-    mut rx: tokio::sync::mpsc::Receiver<ProofServeJob>,
+enum ServedProofReply {
+    Proof(crate::net::QueuedUProof),
+    NotFound {
+        not_found: crate::protocol::NotFound,
+        reason: crate::utreexo_bridge::UProofNotFoundReason,
+    },
+}
+
+struct ProofServeWorkerConfig {
     peer_id: crate::peer_manager::PeerId,
     transport: crate::metrics::PeerTransport,
     chain: crate::chain_owner::ChainHandle,
@@ -871,13 +877,120 @@ async fn run_proof_serve_worker(
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     send_budget: crate::net::ProofSendBudget,
     counters: std::sync::Arc<crate::metrics::UtreexoServeCounters>,
+}
+
+async fn read_and_budget_proof(
+    config: &ProofServeWorkerConfig,
+    wire: crate::transport::WireVersion,
+    request: &crate::protocol::GetUtreexoProof,
+    height: u32,
+) -> Option<ServedProofReply> {
+    let block_hash = request.block_hash();
+    let max_payload_len = wire.max_payload_len(crate::protocol::UPROOF);
+    let mut held_permit: Option<crate::net::ProofQueuedPermit> = None;
+
+    for attempt in 0..=UPROOF_BUDGET_RETRIES_MAX {
+        let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
+            .acquire_owned()
+            .await
+        else {
+            return None;
+        };
+        let reader = config.reader.clone();
+        let send_budget = config.send_budget.clone();
+        let peer_id = config.peer_id;
+        let request_clone = request.clone();
+        let permit_for_task = held_permit.take();
+        let step = tokio::task::spawn_blocking(move || {
+            let _slot = read_permit;
+            let lookup = SingleHeightProofLookup {
+                reader,
+                expected_hash: block_hash,
+                height,
+            };
+            match crate::utreexo_bridge::prepare_getuproof(&lookup, max_payload_len, &request_clone)
+            {
+                crate::utreexo_bridge::PreparedProof::Ready {
+                    proof,
+                    encoded_size,
+                } => {
+                    let permit = match permit_for_task {
+                        Some(mut permit) if encoded_size <= permit.bytes() => {
+                            permit.shrink(encoded_size);
+                            permit
+                        }
+                        Some(permit) => {
+                            drop(permit);
+                            match send_budget.try_acquire(peer_id, encoded_size) {
+                                Some(permit) => permit,
+                                None => {
+                                    drop(proof);
+                                    return ProofReadStep::NeedBudget {
+                                        bytes: encoded_size,
+                                    };
+                                }
+                            }
+                        }
+                        None => match send_budget.try_acquire(peer_id, encoded_size) {
+                            Some(permit) => permit,
+                            None => {
+                                drop(proof);
+                                return ProofReadStep::NeedBudget {
+                                    bytes: encoded_size,
+                                };
+                            }
+                        },
+                    };
+                    let reply = proof.select(&request_clone);
+                    let payload = reply.to_bytes();
+                    assert_eq!(payload.len(), encoded_size);
+                    assert!(payload.len() <= max_payload_len);
+                    ProofReadStep::Ready(crate::net::QueuedUProof::new(wire, payload, permit))
+                }
+                crate::utreexo_bridge::PreparedProof::NotFound(not_found, reason) => {
+                    drop(permit_for_task);
+                    ProofReadStep::NotFound { not_found, reason }
+                }
+            }
+        })
+        .await
+        .expect("proof read task panicked");
+
+        match step {
+            ProofReadStep::Ready(queued) => return Some(ServedProofReply::Proof(queued)),
+            ProofReadStep::NotFound { not_found, reason } => {
+                return Some(ServedProofReply::NotFound { not_found, reason });
+            }
+            ProofReadStep::NeedBudget { bytes } => {
+                assert!(bytes >= crate::utreexo_bridge::PROOF_RAW_SIZE_MIN as usize);
+                assert!(bytes <= max_payload_len);
+                if attempt == UPROOF_BUDGET_RETRIES_MAX {
+                    return Some(ServedProofReply::NotFound {
+                        not_found: crate::protocol::NotFound::utreexo_proof(block_hash),
+                        reason: crate::utreexo_bridge::UProofNotFoundReason::Busy,
+                    });
+                }
+                let permit = config
+                    .send_budget
+                    .acquire_unless_closed(config.peer_id, bytes, &config.peer_tx)
+                    .await?;
+                held_permit = Some(permit);
+            }
+        }
+    }
+    unreachable!("bounded retry loop always returns")
+}
+
+async fn run_proof_serve_worker(
+    mut rx: tokio::sync::mpsc::Receiver<ProofServeJob>,
+    config: ProofServeWorkerConfig,
 ) {
-    let wire = match transport {
+    let wire = match config.transport {
         crate::metrics::PeerTransport::V1 => crate::transport::WireVersion::V1,
         crate::metrics::PeerTransport::V2 => crate::transport::WireVersion::V2,
     };
     while let Some(job) = rx.recv().await {
-        if peer_tx.is_closed() {
+        if config.peer_tx.is_closed() {
             return;
         }
         let ProofServeJob {
@@ -885,7 +998,7 @@ async fn run_proof_serve_worker(
             _permit: _in_flight_permit,
         } = job;
         let block_hash = request.block_hash();
-        let reply = if bridge.snapshot().status
+        let reply = if config.bridge.snapshot().status
             != crate::utreexo_bridge::UtreexoBridgeStatus::Running
         {
             ServedProofReply::NotFound {
@@ -893,7 +1006,7 @@ async fn run_proof_serve_worker(
                 reason: crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
             }
         } else {
-            let active_height = match chain.active_block_height(block_hash).await {
+            let active_height = match config.chain.active_block_height(block_hash).await {
                 Ok(height) => height,
                 Err(crate::chain_owner::ChainCallError::Closed) => return,
             };
@@ -903,54 +1016,20 @@ async fn run_proof_serve_worker(
                     reason: crate::utreexo_bridge::UProofNotFoundReason::UnknownBlock,
                 },
                 Some(height) => {
-                    let Ok(read_permit) = std::sync::Arc::clone(&read_slots).acquire_owned().await
+                    let Some(reply) = read_and_budget_proof(&config, wire, &request, height).await
                     else {
                         return;
                     };
-                    let reader = reader.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _slot = read_permit;
-                        let lookup = SingleHeightProofLookup {
-                            reader,
-                            expected_hash: block_hash,
-                            height,
-                        };
-                        match crate::utreexo_bridge::serve_getuproof(&lookup, wire, &request) {
-                            crate::utreexo_bridge::BridgeReply::Proof(proof) => {
-                                let payload = proof.to_bytes();
-                                assert!(
-                                    payload.len() <= wire.max_payload_len(crate::protocol::UPROOF)
-                                );
-                                ServedProofReply::Proof {
-                                    block_hash,
-                                    payload,
-                                }
-                            }
-                            crate::utreexo_bridge::BridgeReply::NotFound(not_found, reason) => {
-                                ServedProofReply::NotFound { not_found, reason }
-                            }
-                        }
-                    })
-                    .await
-                    .expect("proof read task panicked")
+                    reply
                 }
             }
         };
 
         match reply {
-            ServedProofReply::Proof {
-                block_hash,
-                payload,
-            } => {
-                let payload_len = payload.len();
-                let Some(bytes_permit) = send_budget
-                    .acquire_unless_closed(peer_id, payload_len, &peer_tx)
-                    .await
-                else {
-                    return;
-                };
-                let queued = crate::net::QueuedUProof::new(block_hash, payload, bytes_permit);
-                if peer_tx
+            ServedProofReply::Proof(queued) => {
+                let payload_len = queued.payload().len();
+                if config
+                    .peer_tx
                     .send(crate::net::OwnerToConn::Send(
                         crate::net_processing::PeerOutbound::UProof(queued),
                     ))
@@ -959,10 +1038,11 @@ async fn run_proof_serve_worker(
                 {
                     return;
                 }
-                counters.record_served(transport, payload_len);
+                config.counters.record_served(config.transport, payload_len);
             }
             ServedProofReply::NotFound { not_found, reason } => {
-                if peer_tx
+                if config
+                    .peer_tx
                     .send(crate::net::OwnerToConn::Send(
                         crate::net_processing::PeerOutbound::NotFound(not_found),
                     ))
@@ -971,7 +1051,7 @@ async fn run_proof_serve_worker(
                 {
                     return;
                 }
-                counters.record_notfound(transport, reason);
+                config.counters.record_notfound(config.transport, reason);
             }
         }
     }
@@ -1110,6 +1190,12 @@ async fn run_filter_serve_worker(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AnnouncedBlock {
+    height: std::num::NonZeroU32,
+    hash: bitcoin_hashes::sha256d::Hash,
+}
+
 struct SessionMeta {
     destination: crate::net::Destination,
     address: crate::net::RemoteAddr,
@@ -1123,7 +1209,7 @@ struct SessionMeta {
     proof_worker: Option<ProofServeWorker>,
     prefers_headers: bool,
     is_utreexo_peer: bool,
-    last_announced_block: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
+    last_announced_block: Option<AnnouncedBlock>,
     sync_throttle: crate::net::SyncProgressThrottle,
     traffic: crate::net::ConnTraffic,
     wake: Option<tokio::time::Instant>,
@@ -1492,12 +1578,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.local_services.with(utreexo)
     }
 
-    fn current_announced_bridge_tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
+    fn announced_bridge_tip_for(
+        &self,
+        snap: &crate::utreexo_bridge::UtreexoBridgeSnapshot,
+    ) -> Option<AnnouncedBlock> {
+        self.p2p_listener.as_ref()?;
         let bridge = self.utreexo_bridge.as_ref()?;
-        let snap = bridge.snapshot();
-        if snap.status != crate::utreexo_bridge::UtreexoBridgeStatus::Running || snap.height == 0 {
+        let reader = bridge.proof_reader()?;
+        if snap.status != crate::utreexo_bridge::UtreexoBridgeStatus::Running {
             return None;
         }
+        let height = std::num::NonZeroU32::new(snap.height)?;
         let chain_snapshot = self.chain.snapshot();
         if !chain_snapshot.has_minimum_work() {
             return None;
@@ -1506,17 +1597,29 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if connected_height != chain_snapshot.tip().height() {
             return None;
         }
-        if usize::try_from(snap.height) != Ok(connected_height) {
+        if usize::try_from(height.get()) != Ok(connected_height) {
             return None;
         }
         if snap.block_hash != chain_snapshot.best_block_hash() {
             return None;
         }
-        let proof_ready = snap.height < snap.first_proof_height.get()
+        if reader.committed_tip() != Some((height.get(), snap.block_hash)) {
+            return None;
+        }
+        let proof_ready = height.get() < snap.first_proof_height.get()
             || snap
                 .proofs
-                .is_some_and(|stats| stats.tip_height.get() == snap.height);
-        proof_ready.then_some((snap.height, snap.block_hash))
+                .is_some_and(|stats| stats.tip_height.get() == height.get());
+        proof_ready.then_some(AnnouncedBlock {
+            height,
+            hash: snap.block_hash,
+        })
+    }
+
+    fn current_announced_bridge_tip(&self) -> Option<AnnouncedBlock> {
+        let bridge = self.utreexo_bridge.as_ref()?;
+        let snap = bridge.snapshot();
+        self.announced_bridge_tip_for(&snap)
     }
 
     pub fn with_signet_seed_nodes(mut self, seeds: Vec<crate::net::SeedNode>) -> Self {
@@ -2886,6 +2989,27 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    async fn send_uproof_notfound(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        transport: crate::metrics::PeerTransport,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        reason: crate::utreexo_bridge::UProofNotFoundReason,
+        counters: &crate::metrics::UtreexoServeCounters,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let not_found = crate::protocol::NotFound::utreexo_proof(block_hash);
+        if let Err(error) = self.send_to_peer(
+            peer_id,
+            crate::net_processing::PeerOutbound::NotFound(not_found),
+        ) {
+            self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+            return self.recover_after_peer_drop(on_log).await;
+        }
+        counters.record_notfound(transport, reason);
+        Ok(())
+    }
+
     async fn handle_getuproof(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
@@ -2902,6 +3026,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 );
                 self.record_run_misbehavior(peer_id, &run_error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
+                assert!(!self.connected.contains_key(&peer_id));
                 return self.recover_after_peer_drop(on_log).await;
             }
         };
@@ -2912,25 +3037,27 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let transport = session.meta.transport;
         let counters = self.metrics.utreexo_serve_counters();
 
-        let bridge_and_reader = self.utreexo_bridge.as_ref().and_then(|bridge| {
-            let running =
-                bridge.snapshot().status == crate::utreexo_bridge::UtreexoBridgeStatus::Running;
-            running.then(|| bridge.proof_reader().map(|reader| (bridge.clone(), reader)))?
-        });
+        let bridge_and_reader = self
+            .p2p_listener
+            .is_some()
+            .then_some(self.utreexo_bridge.as_ref())
+            .flatten()
+            .and_then(|bridge| {
+                let running =
+                    bridge.snapshot().status == crate::utreexo_bridge::UtreexoBridgeStatus::Running;
+                running.then(|| bridge.proof_reader().map(|reader| (bridge.clone(), reader)))?
+            });
         let Some((bridge, reader)) = bridge_and_reader else {
-            let not_found = crate::protocol::NotFound::utreexo_proof(request.block_hash());
-            if let Err(error) = self.send_to_peer(
-                peer_id,
-                crate::net_processing::PeerOutbound::NotFound(not_found),
-            ) {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                return self.recover_after_peer_drop(on_log).await;
-            }
-            counters.record_notfound(
-                transport,
-                crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
-            );
-            return Ok(());
+            return self
+                .send_uproof_notfound(
+                    peer_id,
+                    transport,
+                    request.block_hash(),
+                    crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
+                    &counters,
+                    on_log,
+                )
+                .await;
         };
 
         let Some(session) = self.connected.get_mut(&peer_id) else {
@@ -2947,18 +3074,18 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if session.meta.proof_worker.is_none() {
             let (tx, rx) = tokio::sync::mpsc::channel(UPROOF_IN_FLIGHT_PER_PEER_MAX);
             let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let handle = tokio::spawn(run_proof_serve_worker(
-                rx,
+            let config = ProofServeWorkerConfig {
                 peer_id,
                 transport,
-                self.chain.clone(),
+                chain: self.chain.clone(),
                 bridge,
                 reader,
-                session.meta.tx.clone(),
-                std::sync::Arc::clone(&self.proof_read_slots),
-                self.proof_send_budget.clone(),
-                std::sync::Arc::clone(&counters),
-            ));
+                peer_tx: session.meta.tx.clone(),
+                read_slots: std::sync::Arc::clone(&self.proof_read_slots),
+                send_budget: self.proof_send_budget.clone(),
+                counters: std::sync::Arc::clone(&counters),
+            };
+            let handle = tokio::spawn(run_proof_serve_worker(rx, config));
             session.meta.proof_worker = Some(ProofServeWorker {
                 tx,
                 in_flight,
@@ -2971,40 +3098,38 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .as_ref()
             .expect("proof worker initialized");
         let Some(permit) = worker.try_acquire_in_flight() else {
-            let not_found = crate::protocol::NotFound::utreexo_proof(request.block_hash());
-            if let Err(error) = self.send_to_peer(
-                peer_id,
-                crate::net_processing::PeerOutbound::NotFound(not_found),
-            ) {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                return self.recover_after_peer_drop(on_log).await;
-            }
-            counters.record_notfound(transport, crate::utreexo_bridge::UProofNotFoundReason::Busy);
-            return Ok(());
+            return self
+                .send_uproof_notfound(
+                    peer_id,
+                    transport,
+                    request.block_hash(),
+                    crate::utreexo_bridge::UProofNotFoundReason::Busy,
+                    &counters,
+                    on_log,
+                )
+                .await;
         };
         match worker.tx.try_send(ProofServeJob {
             request,
             _permit: permit,
         }) {
             Ok(()) => Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(job)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                unreachable!("in-flight permit bounds proof worker channel occupancy")
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(job)) => {
                 let block_hash = job.request.block_hash();
                 drop(job);
-                let not_found = crate::protocol::NotFound::utreexo_proof(block_hash);
-                if let Err(error) = self.send_to_peer(
-                    peer_id,
-                    crate::net_processing::PeerOutbound::NotFound(not_found),
-                ) {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                    return self.recover_after_peer_drop(on_log).await;
-                }
-                counters
-                    .record_notfound(transport, crate::utreexo_bridge::UProofNotFoundReason::Busy);
-                Ok(())
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 session.meta.proof_worker = None;
-                Ok(())
+                self.send_uproof_notfound(
+                    peer_id,
+                    transport,
+                    block_hash,
+                    crate::utreexo_bridge::UProofNotFoundReason::Unavailable,
+                    &counters,
+                    on_log,
+                )
+                .await
             }
         }
     }
@@ -3016,8 +3141,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let Some(watch) = self.bridge_watch.as_mut() else {
             return Ok(());
         };
-        let _ = watch.borrow_and_update();
-        let Some((bridge_height, bridge_hash)) = self.current_announced_bridge_tip() else {
+        let bridge_snap = watch.borrow_and_update().clone();
+        let Some(announced) = self.announced_bridge_tip_for(&bridge_snap) else {
             return Ok(());
         };
         let peers_to_announce: Vec<_> = self
@@ -3025,7 +3150,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .iter()
             .filter_map(|(&peer_id, session)| {
                 (session.meta.role == crate::peer_manager::PeerRole::Inbound
-                    && session.meta.last_announced_block != Some((bridge_height, bridge_hash)))
+                    && session.meta.last_announced_block != Some(announced))
                 .then_some((
                     peer_id,
                     session.meta.prefers_headers,
@@ -3033,32 +3158,48 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 ))
             })
             .collect();
+        assert!(peers_to_announce.len() <= crate::peer_manager::PEERS_COUNT_MAX);
+        let mut cached_extensions: std::collections::BTreeMap<
+            AnnouncedBlock,
+            Option<Vec<crate::block::BlockHeader>>,
+        > = std::collections::BTreeMap::new();
         let mut any_dropped = false;
         for (peer_id, prefers_headers, prev_announced) in peers_to_announce {
             let outbound = if prefers_headers
-                && let Some((prev_h, prev_hash)) = prev_announced
-                && prev_h < bridge_height
-                && usize::try_from(bridge_height - prev_h)
+                && let Some(prev) = prev_announced
+                && prev.height < announced.height
+                && usize::try_from(announced.height.get() - prev.height.get())
                     .is_ok_and(|delta| delta <= BLOCK_ANNOUNCE_HEADERS_MAX)
             {
-                let headers = self
-                    .chain
-                    .headers_for_locator(vec![prev_hash], bridge_hash, BLOCK_ANNOUNCE_HEADERS_MAX)
-                    .await
-                    .map_err(|_| chain_closed_stop())?;
-                if headers.first().is_some_and(|first| first.prev == prev_hash)
-                    && headers
-                        .last()
-                        .is_some_and(|last| last.hash() == bridge_hash)
-                {
-                    crate::net_processing::PeerOutbound::Headers(crate::protocol::Headers::new(
-                        headers,
-                    ))
-                } else {
-                    crate::net_processing::PeerOutbound::BlockInv(bridge_hash)
+                let extension = match cached_extensions.get(&prev) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let headers = self
+                            .chain
+                            .headers_for_locator(
+                                vec![prev.hash],
+                                announced.hash,
+                                BLOCK_ANNOUNCE_HEADERS_MAX,
+                            )
+                            .await
+                            .map_err(|_| chain_closed_stop())?;
+                        let valid = headers.first().is_some_and(|first| first.prev == prev.hash)
+                            && headers
+                                .last()
+                                .is_some_and(|last| last.hash() == announced.hash);
+                        let computed = valid.then_some(headers);
+                        cached_extensions.insert(prev, computed.clone());
+                        computed
+                    }
+                };
+                match extension {
+                    Some(headers) => crate::net_processing::PeerOutbound::Headers(
+                        crate::protocol::Headers::new(headers),
+                    ),
+                    None => crate::net_processing::PeerOutbound::BlockInv(announced.hash),
                 }
             } else {
-                crate::net_processing::PeerOutbound::BlockInv(bridge_hash)
+                crate::net_processing::PeerOutbound::BlockInv(announced.hash)
             };
             if !self.connected.contains_key(&peer_id) {
                 continue;
@@ -3067,7 +3208,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                 any_dropped = true;
             } else if let Some(session) = self.connected.get_mut(&peer_id) {
-                session.meta.last_announced_block = Some((bridge_height, bridge_hash));
+                session.meta.last_announced_block = Some(announced);
             }
         }
         if any_dropped {
@@ -4333,42 +4474,57 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .is_some_and(|session| session.meta.is_utreexo_peer);
             if is_utreexo_peer
                 && !headers.is_empty()
+                && self.p2p_listener.is_some()
                 && let Some(bridge) = &self.utreexo_bridge
+                && bridge.snapshot().status == crate::utreexo_bridge::UtreexoBridgeStatus::Running
+                && let Some(reader) = bridge.proof_reader()
             {
-                let snap = bridge.snapshot();
-                if snap.status == crate::utreexo_bridge::UtreexoBridgeStatus::Running {
-                    let first_height = self
-                        .chain
-                        .active_block_height(headers[0].hash())
-                        .await
-                        .map_err(|_| chain_closed_stop())?;
-                    match first_height {
-                        Some(first_h) if snap.height >= first_h && first_h > 0 => {
-                            let max_len =
-                                usize::try_from(snap.height - first_h + 1).unwrap_or(usize::MAX);
-                            if headers.len() >= max_len {
-                                headers.truncate(max_len);
-                                if headers.last().map(crate::block::BlockHeader::hash)
-                                    != Some(snap.block_hash)
-                                {
-                                    headers.clear();
+                match reader.committed_tip() {
+                    Some((committed_height, committed_hash)) if committed_height > 0 => {
+                        let committed_active = self
+                            .chain
+                            .active_block_height(committed_hash)
+                            .await
+                            .map_err(|_| chain_closed_stop())?;
+                        if committed_active != Some(committed_height) {
+                            headers.clear();
+                        } else {
+                            let first_height = self
+                                .chain
+                                .active_block_height(headers[0].hash())
+                                .await
+                                .map_err(|_| chain_closed_stop())?;
+                            match first_height {
+                                Some(first_h) if committed_height >= first_h && first_h > 0 => {
+                                    let max_len =
+                                        usize::try_from(u64::from(committed_height - first_h) + 1)
+                                            .unwrap_or(usize::MAX);
+                                    if headers.len() >= max_len {
+                                        headers.truncate(max_len);
+                                        if headers.last().map(crate::block::BlockHeader::hash)
+                                            != Some(committed_hash)
+                                        {
+                                            headers.clear();
+                                        }
+                                    }
                                 }
+                                _ => headers.clear(),
                             }
                         }
-                        _ => headers.clear(),
                     }
+                    _ => headers.clear(),
                 }
             }
             if !self.connected.contains_key(&peer_id) {
                 return Ok(());
             }
             if let Some(last_hash) = headers.last().map(crate::block::BlockHeader::hash)
-                && let Some((bridge_h, bridge_hash)) = self.current_announced_bridge_tip()
-                && last_hash == bridge_hash
+                && let Some(announced) = self.current_announced_bridge_tip()
+                && last_hash == announced.hash
                 && let Some(session) = self.connected.get_mut(&peer_id)
                 && session.meta.role == crate::peer_manager::PeerRole::Inbound
             {
-                session.meta.last_announced_block = Some((bridge_h, bridge_hash));
+                session.meta.last_announced_block = Some(announced);
             }
             if let Err(error) = self.send_to_peer(
                 peer_id,
@@ -20478,6 +20634,32 @@ mod tests {
                 assert_eq!(inv_items.len(), 1);
                 assert_eq!(inv_items[0].hash, block_hashes[5]);
 
+                let catchup_inv = loop {
+                    let msg =
+                        read_framed_message_async(&mut catchup_stream, &mut catchup_framing).await;
+                    if msg.msg_type() == crate::protocol::INV {
+                        break msg;
+                    }
+                };
+                let mut catchup_inv_in = catchup_inv.payload();
+                let catchup_inv_items =
+                    crate::protocol::decode_getdata_items(&mut catchup_inv_in).unwrap();
+                assert_eq!(catchup_inv_items.len(), 1);
+                assert_eq!(catchup_inv_items[0].hash, block_hashes[4]);
+
+                let catchup_headers = loop {
+                    let msg =
+                        read_framed_message_async(&mut catchup_stream, &mut catchup_framing).await;
+                    if msg.msg_type() == crate::protocol::HEADERS {
+                        break msg;
+                    }
+                };
+                let mut hdr_in = catchup_headers.payload();
+                let announced_headers =
+                    crate::protocol::Headers::decode(&mut hdr_in).unwrap();
+                assert_eq!(announced_headers.as_slice().len(), 1);
+                assert_eq!(announced_headers.as_slice()[0].hash(), block_hashes[5]);
+
                 let req6 = crate::protocol::GetUtreexoProof::all(block_hashes[5]);
                 let frame = v2_framing.encode(crate::protocol::GETUPROOF, &req6.to_bytes());
                 v2_stream.write_all(&frame).await.unwrap();
@@ -20600,6 +20782,200 @@ mod tests {
                     && scraped.contains("elo_peer_misbehavior_total 1\n"),
                 "{scraped}"
             );
+
+            bridge_task.abort();
+            node.drain_background().await;
+            drop(node);
+            chain_owner.shutdown_without_flush().await.unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn utreexo_bridge_requires_listener_and_budgets_contended_proof_reads() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("elo-uproof-gate-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let chain = crate::chain::Chain::open(
+                network,
+                &dir,
+                crate::net::clock(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let (chain_owner, chain_handle) =
+                crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+
+            let genesis = network.genesis();
+            let blocks = mine_regtest_chain(genesis, 1, 2, 950);
+            for block in &blocks {
+                let mut raw = Vec::new();
+                block.header.encode(&mut raw);
+                let txs = block.transactions.as_ref().unwrap();
+                crate::serialize::write_compact_u64(&mut raw, (1 + txs.rest.len()) as u64);
+                txs.first.encode(&mut raw);
+                for tx in &txs.rest {
+                    tx.encode(&mut raw);
+                }
+                let submitted = chain_handle
+                    .submit_block(raw, crate::net::clock())
+                    .await
+                    .unwrap();
+                assert!(submitted.is_ok(), "{submitted:?}");
+            }
+
+            let (mut bridge_runner, bridge_handle) =
+                crate::utreexo_bridge::UtreexoBridgeRunner::open(
+                    chain_handle.clone(),
+                    dir.clone(),
+                    0,
+                )
+                .await
+                .unwrap();
+            let bridge_task = tokio::spawn(async move {
+                let _ = bridge_runner.run(|_| Ok(())).await;
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while bridge_handle.snapshot().height < 2 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            let addrman =
+                crate::addrman::AddrMan::new([5_u8; 32], network, LoopbackOctetGroup::distinct());
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 1,
+                    block_relay_slots: 0,
+                    manual_peers: Vec::new(),
+                    anchors: Vec::new(),
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&chain_handle)
+                .with_utreexo_bridge(bridge_handle.clone());
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = super::Node::new_with_handle(
+                chain_handle.clone(),
+                peer_manager,
+                DetRng(88),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V2FallbackV1,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap()
+            .with_utreexo_bridge(bridge_handle.clone());
+
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let work_min = crate::pow::chain_work_min(network);
+            let synced = make_synced_on_handle(
+                &node.chain,
+                work_min,
+                crate::headerssync::Salt::new([1, 2], 0),
+                crate::net::clock(),
+                std::time::Instant::now(),
+            )
+            .await;
+            let mut rx = insert_synthetic_peer(
+                &mut node,
+                peer_id,
+                "127.0.0.1:18444".parse().unwrap(),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(synced),
+            );
+            let tx = node.connected[&peer_id].meta.tx.clone();
+            node.connected.get_mut(&peer_id).unwrap().meta.transport =
+                crate::metrics::PeerTransport::V2;
+            node.connected
+                .get_mut(&peer_id)
+                .unwrap()
+                .meta
+                .is_utreexo_peer = true;
+
+            let block_hash = blocks[1].header.hash();
+            let req = crate::protocol::GetUtreexoProof::all(block_hash);
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            node.handle_getuproof(peer_id, &req.to_bytes(), &mut on_log)
+                .await
+                .unwrap();
+            let outbound = rx.try_recv().expect("notfound queued immediately");
+            assert!(matches!(
+                outbound,
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::NotFound(nf))
+                    if nf == crate::protocol::NotFound::utreexo_proof(block_hash)
+            ));
+            assert!(node.connected[&peer_id].meta.proof_worker.is_none());
+
+            let budget = crate::net::ProofSendBudget::new();
+            let mut blockers = Vec::new();
+            let slots = crate::net::UPROOF_QUEUED_BYTES_GLOBAL_MAX
+                / crate::net::UPROOF_QUEUED_BYTES_PER_PEER_MAX;
+            for idx in 0..slots {
+                let blocker_peer = crate::peer_manager::PeerId::new(100 + idx as u64);
+                let (btx, _brx) = tokio::sync::mpsc::channel(1);
+                let permit = budget
+                    .acquire_unless_closed(
+                        blocker_peer,
+                        crate::net::UPROOF_QUEUED_BYTES_PER_PEER_MAX,
+                        &btx,
+                    )
+                    .await
+                    .unwrap();
+                blockers.push((permit, _brx));
+            }
+            let config = super::ProofServeWorkerConfig {
+                peer_id,
+                transport: crate::metrics::PeerTransport::V2,
+                chain: chain_handle.clone(),
+                bridge: bridge_handle.clone(),
+                reader: bridge_handle.proof_reader().unwrap(),
+                peer_tx: tx.clone(),
+                read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    super::UPROOF_SERVE_CONCURRENCY_MAX,
+                )),
+                send_budget: budget.clone(),
+                counters: metrics.utreexo_serve_counters(),
+            };
+            let task = tokio::spawn(async move {
+                super::read_and_budget_proof(&config, crate::transport::WireVersion::V2, &req, 2)
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(!task.is_finished());
+            assert_eq!(budget.peer_queued_bytes(peer_id), 0);
+
+            drop(blockers);
+            let reply = task
+                .await
+                .unwrap()
+                .expect("proof served after budget freed");
+            let super::ServedProofReply::Proof(queued) = reply else {
+                panic!("expected proof reply after budget release");
+            };
+            assert_eq!(queued.wire(), crate::transport::WireVersion::V2);
+            assert_eq!(budget.peer_queued_bytes(peer_id), queued.payload().len());
+            drop(queued);
+            assert_eq!(budget.peer_queued_bytes(peer_id), 0);
+            assert_eq!(budget.global_queued_bytes(), 0);
 
             bridge_task.abort();
             node.drain_background().await;

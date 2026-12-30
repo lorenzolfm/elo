@@ -1217,7 +1217,6 @@ impl PeerFraming {
         Self::V2(transport)
     }
 
-    #[cfg(test)]
     pub(crate) fn wire_version(&self) -> WireVersion {
         match self {
             Self::V1 { .. } => WireVersion::V1,
@@ -1259,6 +1258,7 @@ impl PeerFraming {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_encode(
         &mut self,
         msg_type: crate::protocol::MessageType,

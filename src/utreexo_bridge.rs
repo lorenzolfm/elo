@@ -975,6 +975,19 @@ impl UProofNotFoundReason {
     }
 }
 
+const _: () = {
+    let mut index = 0;
+    while index < UProofNotFoundReason::ALL.len() {
+        assert!(UProofNotFoundReason::ALL[index].index() == index);
+        index += 1;
+    }
+};
+
+enum MetaLookupOutcome {
+    Found(ProofMeta),
+    NotFound(UProofNotFoundReason),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofLookupOutcome {
     Found(std::sync::Arc<BlockProof>),
@@ -1193,26 +1206,39 @@ impl UtreexoProofReader {
         }
     }
 
+    pub(crate) fn committed_tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
+        self.view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forest_tip
+    }
+
     fn lookup_meta_under_guard(
         storage: &dyn crate::storage::UtreexoProofRead,
         view: &CommittedProofView,
         height: u32,
-    ) -> Result<Result<ProofMeta, UProofNotFoundReason>, ProofLookupError> {
+    ) -> Result<MetaLookupOutcome, ProofLookupError> {
         if height == 0 {
-            return Ok(Err(UProofNotFoundReason::UnknownBlock));
+            return Ok(MetaLookupOutcome::NotFound(
+                UProofNotFoundReason::UnknownBlock,
+            ));
         }
         let Some((tip_height, _)) = view.forest_tip else {
-            return Ok(Err(UProofNotFoundReason::AboveTip));
+            return Ok(MetaLookupOutcome::NotFound(UProofNotFoundReason::AboveTip));
         };
         if height > tip_height {
-            return Ok(Err(UProofNotFoundReason::AboveTip));
+            return Ok(MetaLookupOutcome::NotFound(UProofNotFoundReason::AboveTip));
         }
         let first_height = view.proofs.first_height().get();
         if height < first_height {
-            return Ok(Err(UProofNotFoundReason::BelowFirstHeight));
+            return Ok(MetaLookupOutcome::NotFound(
+                UProofNotFoundReason::BelowFirstHeight,
+            ));
         }
         let Some(cursor) = &view.proofs.cursor else {
-            return Ok(Err(UProofNotFoundReason::BelowFirstHeight));
+            return Err(ProofLookupError::corrupt(
+                ProofCorruptReason::MissingProofState,
+            ));
         };
         let slot = height - first_height;
         assert!(slot < cursor.proof_count.get());
@@ -1222,7 +1248,7 @@ impl UtreexoProofReader {
         let full_sectors = cursor.full_meta_sectors();
         if sector_index == full_sectors {
             let meta = cursor.meta_tail[row_index];
-            return Ok(Ok(meta));
+            return Ok(MetaLookupOutcome::Found(meta));
         }
         assert!(sector_index < full_sectors);
         let mut sector = crate::storage::Sector::ZERO;
@@ -1236,7 +1262,7 @@ impl UtreexoProofReader {
         let Some(decoded) = decode_proof_meta_sector(u64::from(sector_index), &sector) else {
             return Err(ProofLookupError::corrupt(ProofCorruptReason::MetaSector));
         };
-        Ok(Ok(decoded.rows[row_index]))
+        Ok(MetaLookupOutcome::Found(decoded.rows[row_index]))
     }
 
     fn read_verified_raw_under_guard(
@@ -1309,7 +1335,7 @@ impl UtreexoProofReader {
             if height > tip_height {
                 return Ok(ProofLookupOutcome::NotFound(UProofNotFoundReason::AboveTip));
             }
-            if height < view.proofs.first_height().get() || view.proofs.cursor.is_none() {
+            if height < view.proofs.first_height().get() {
                 return Ok(ProofLookupOutcome::NotFound(
                     UProofNotFoundReason::BelowFirstHeight,
                 ));
@@ -1329,8 +1355,10 @@ impl UtreexoProofReader {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let meta = match Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)? {
-                Ok(meta) => meta,
-                Err(reason) => return Ok(ProofLookupOutcome::NotFound(reason)),
+                MetaLookupOutcome::Found(meta) => meta,
+                MetaLookupOutcome::NotFound(reason) => {
+                    return Ok(ProofLookupOutcome::NotFound(reason));
+                }
             };
             if meta.block_hash != *expected_hash.as_byte_array() {
                 return Ok(ProofLookupOutcome::NotFound(
@@ -1376,7 +1404,9 @@ impl UtreexoProofReader {
             .view
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(meta) = Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)? else {
+        let MetaLookupOutcome::Found(meta) =
+            Self::lookup_meta_under_guard(self.storage.as_ref(), &view, height)?
+        else {
             return Ok(None);
         };
         if meta.block_hash != *expected_hash.as_byte_array() {
@@ -1543,6 +1573,7 @@ impl ProofLookup for ProofStore {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeReply {
     Proof(crate::protocol::UtreexoProofMessage),
@@ -1570,6 +1601,50 @@ impl BridgeReply {
     }
 }
 
+pub(crate) enum PreparedProof {
+    Ready {
+        proof: std::sync::Arc<BlockProof>,
+        encoded_size: usize,
+    },
+    NotFound(crate::protocol::NotFound, UProofNotFoundReason),
+}
+
+pub(crate) fn prepare_getuproof(
+    store: &impl ProofLookup,
+    max_payload_len: usize,
+    request: &crate::protocol::GetUtreexoProof,
+) -> PreparedProof {
+    let proof = match store.lookup_proof_outcome(&request.block_hash()) {
+        Ok(ProofLookupOutcome::Found(proof)) => proof,
+        Ok(ProofLookupOutcome::NotFound(reason)) => {
+            return PreparedProof::NotFound(
+                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+                reason,
+            );
+        }
+        Err(_) => {
+            return PreparedProof::NotFound(
+                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+                UProofNotFoundReason::Unavailable,
+            );
+        }
+    };
+    assert_eq!(proof.block_hash(), request.block_hash());
+    let encoded_size = proof.selected_encoded_size(request);
+    assert!(encoded_size >= PROOF_RAW_SIZE_MIN as usize);
+    if encoded_size > max_payload_len {
+        return PreparedProof::NotFound(
+            crate::protocol::NotFound::utreexo_proof(request.block_hash()),
+            UProofNotFoundReason::TooLarge,
+        );
+    }
+    PreparedProof::Ready {
+        proof,
+        encoded_size,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn serve_getuproof(
     store: &impl ProofLookup,
     wire: crate::transport::WireVersion,
@@ -1582,38 +1657,24 @@ pub(crate) fn serve_getuproof(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn serve_getuproof_with_limit(
     store: &impl ProofLookup,
     max_payload_len: usize,
     request: &crate::protocol::GetUtreexoProof,
 ) -> BridgeReply {
-    let proof = match store.lookup_proof_outcome(&request.block_hash()) {
-        Ok(ProofLookupOutcome::Found(proof)) => proof,
-        Ok(ProofLookupOutcome::NotFound(reason)) => {
-            return BridgeReply::NotFound(
-                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
-                reason,
-            );
+    match prepare_getuproof(store, max_payload_len, request) {
+        PreparedProof::Ready {
+            proof,
+            encoded_size,
+        } => {
+            let reply = proof.select(request);
+            assert_eq!(reply.encoded_size(), encoded_size);
+            assert!(reply.encoded_size() <= max_payload_len);
+            BridgeReply::Proof(reply)
         }
-        Err(_) => {
-            return BridgeReply::NotFound(
-                crate::protocol::NotFound::utreexo_proof(request.block_hash()),
-                UProofNotFoundReason::Unavailable,
-            );
-        }
-    };
-    assert_eq!(proof.block_hash(), request.block_hash());
-    let encoded_size = proof.selected_encoded_size(request);
-    if encoded_size > max_payload_len {
-        return BridgeReply::NotFound(
-            crate::protocol::NotFound::utreexo_proof(request.block_hash()),
-            UProofNotFoundReason::TooLarge,
-        );
+        PreparedProof::NotFound(not_found, reason) => BridgeReply::NotFound(not_found, reason),
     }
-    let reply = proof.select(request);
-    assert_eq!(reply.encoded_size(), encoded_size);
-    assert!(reply.encoded_size() <= max_payload_len);
-    BridgeReply::Proof(reply)
 }
 
 #[cfg(any(test, fuzzing))]
@@ -2280,6 +2341,9 @@ impl UtreexoBridgeHandle {
         let Some(bridge) = bridge else {
             return crate::protocol::ServiceFlags::NONE;
         };
+        let Some(reader) = bridge.proof_reader.as_ref() else {
+            return crate::protocol::ServiceFlags::NONE;
+        };
         let snap = bridge.snapshot();
         if snap.status != UtreexoBridgeStatus::Running {
             return crate::protocol::ServiceFlags::NONE;
@@ -2296,6 +2360,9 @@ impl UtreexoBridgeHandle {
             return crate::protocol::ServiceFlags::NONE;
         }
         if snap.block_hash != chain_snapshot.best_block_hash() {
+            return crate::protocol::ServiceFlags::NONE;
+        }
+        if snap.height > 0 && reader.committed_tip() != Some((snap.height, snap.block_hash)) {
             return crate::protocol::ServiceFlags::NONE;
         }
         let mut flags = crate::protocol::ServiceFlags::UTREEXO;

@@ -177,10 +177,20 @@ struct PeerTraffic {
 }
 
 impl PeerTraffic {
-    fn record_send(&mut self, wire_length: usize, now: u64) {
+    fn record_send(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        wire_length: usize,
+        now: u64,
+    ) {
         const { assert!(usize::BITS <= u64::BITS) };
         assert!(wire_length > 0);
-        assert!(wire_length <= crate::transport::V2_UPROOF_WIRE_LEN_MAX);
+        let max_length = if msg_type == crate::protocol::UPROOF {
+            crate::transport::V2_UPROOF_WIRE_LEN_MAX
+        } else {
+            crate::transport::WIRE_MESSAGE_LEN_MAX
+        };
+        assert!(wire_length <= max_length);
         self.bytes_sent = self.bytes_sent.saturating_add(wire_length as u64);
         self.last_send = now;
     }
@@ -2408,11 +2418,12 @@ impl ProofSendBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn try_acquire(
+    pub(crate) fn try_acquire(
         &self,
         peer_id: crate::peer_manager::PeerId,
         bytes: usize,
     ) -> Option<ProofQueuedPermit> {
+        assert!(bytes > 0);
         assert!(bytes <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
         let mut state = self.lock_state();
         let peer_used = state.peer_bytes.get(&peer_id).copied().unwrap_or(0);
@@ -2425,6 +2436,7 @@ impl ProofSendBudget {
         }
         state.global_bytes = next_global;
         state.peer_bytes.insert(peer_id, next_peer);
+        assert!(state.global_bytes <= UPROOF_QUEUED_BYTES_GLOBAL_MAX);
         Some(ProofQueuedPermit {
             budget: self.clone(),
             peer_id,
@@ -2438,6 +2450,7 @@ impl ProofSendBudget {
         bytes: usize,
         peer_tx: &tokio::sync::mpsc::Sender<OwnerToConn>,
     ) -> Option<ProofQueuedPermit> {
+        assert!(bytes > 0);
         assert!(bytes <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
         loop {
             if peer_tx.is_closed() {
@@ -2486,8 +2499,37 @@ pub(crate) struct ProofQueuedPermit {
     bytes: usize,
 }
 
+impl ProofQueuedPermit {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn shrink(&mut self, new_bytes: usize) {
+        assert!(new_bytes > 0);
+        assert!(new_bytes <= self.bytes);
+        let release = self.bytes - new_bytes;
+        if release == 0 {
+            return;
+        }
+        let mut state = self.budget.lock_state();
+        assert!(state.global_bytes >= release);
+        state.global_bytes -= release;
+        let entry = state
+            .peer_bytes
+            .get_mut(&self.peer_id)
+            .expect("peer queued proof bytes tracked");
+        assert!(*entry >= release);
+        *entry -= release;
+        assert!(*entry >= new_bytes);
+        self.bytes = new_bytes;
+        drop(state);
+        self.budget.inner.notify.notify_waiters();
+    }
+}
+
 impl Drop for ProofQueuedPermit {
     fn drop(&mut self) {
+        assert!(self.bytes > 0);
         let mut state = self.budget.lock_state();
         assert!(state.global_bytes >= self.bytes);
         state.global_bytes -= self.bytes;
@@ -2506,7 +2548,7 @@ impl Drop for ProofQueuedPermit {
 }
 
 pub(crate) struct QueuedUProof {
-    block_hash: bitcoin_hashes::sha256d::Hash,
+    wire: crate::transport::WireVersion,
     payload: Vec<u8>,
     _permit: ProofQueuedPermit,
 }
@@ -2514,7 +2556,7 @@ pub(crate) struct QueuedUProof {
 impl std::fmt::Debug for QueuedUProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueuedUProof")
-            .field("block_hash", &self.block_hash)
+            .field("wire", &self.wire)
             .field("payload_len", &self.payload.len())
             .finish()
     }
@@ -2522,20 +2564,22 @@ impl std::fmt::Debug for QueuedUProof {
 
 impl QueuedUProof {
     pub(crate) fn new(
-        block_hash: bitcoin_hashes::sha256d::Hash,
+        wire: crate::transport::WireVersion,
         payload: Vec<u8>,
         permit: ProofQueuedPermit,
     ) -> Self {
+        assert!(payload.len() >= crate::utreexo_bridge::PROOF_RAW_SIZE_MIN as usize);
+        assert!(payload.len() <= wire.max_payload_len(crate::protocol::UPROOF));
         assert_eq!(payload.len(), permit.bytes);
         Self {
-            block_hash,
+            wire,
             payload,
             _permit: permit,
         }
     }
 
-    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.block_hash
+    pub(crate) fn wire(&self) -> crate::transport::WireVersion {
+        self.wire
     }
 
     pub(crate) fn payload(&self) -> &[u8] {
@@ -3050,7 +3094,7 @@ impl PeerSocket {
         let frame = self.framing.encode(msg_type, payload);
         let wire_length = frame.len();
         self.stream.get_mut().write_all(&frame).await?;
-        self.traffic.record_send(wire_length, clock());
+        self.traffic.record_send(msg_type, wire_length, clock());
         Ok(wire_length)
     }
 
@@ -3142,7 +3186,7 @@ impl PeerSocket {
                 }
                 crate::net_processing::PeerOutbound::BlockInv(hash) => {
                     let mut payload = Vec::new();
-                    crate::protocol::NotFound::encode_block_inv(*hash, &mut payload);
+                    crate::protocol::encode_block_inv(*hash, &mut payload);
                     (crate::protocol::INV, std::borrow::Cow::Owned(payload))
                 }
                 crate::net_processing::PeerOutbound::GetData(get_data) => {
@@ -3168,25 +3212,11 @@ impl PeerSocket {
                     (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
                 }
                 crate::net_processing::PeerOutbound::UProof(queued) => {
-                    if let Some(frame) = self
-                        .framing
-                        .try_encode(crate::protocol::UPROOF, queued.payload())
-                    {
-                        let wire_length = frame.len();
-                        let write = self.stream.get_mut().write_all(&frame);
-                        return match tokio::time::timeout(SEND_TIMEOUT, write).await {
-                            Ok(Ok(())) => {
-                                self.traffic.record_send(wire_length, clock());
-                                Ok((crate::protocol::UPROOF, wire_length))
-                            }
-                            Ok(Err(error)) => Err(RunError::Io(error)),
-                            Err(_elapsed) => Err(RunError::SendTimeout),
-                        };
-                    }
-                    let mut payload = Vec::new();
-                    crate::protocol::NotFound::utreexo_proof(queued.block_hash())
-                        .encode(&mut payload);
-                    (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
+                    assert_eq!(self.framing.wire_version(), queued.wire());
+                    (
+                        crate::protocol::UPROOF,
+                        std::borrow::Cow::Borrowed(queued.payload()),
+                    )
                 }
                 crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
                     let mut payload = Vec::new();
@@ -5961,8 +5991,8 @@ mod tests {
     #[test]
     fn peer_traffic_and_connection_stats_track_bytes_timestamps_and_relay() {
         let mut traffic = super::PeerTraffic::default();
-        traffic.record_send(120, 1_700_000_001);
-        traffic.record_send(80, 1_700_000_002);
+        traffic.record_send(crate::protocol::PING, 120, 1_700_000_001);
+        traffic.record_send(crate::protocol::PING, 80, 1_700_000_002);
         assert_eq!(traffic.bytes_sent, 200);
         assert_eq!(traffic.last_send, 1_700_000_002);
         assert_eq!(traffic.bytes_recv, 0);
@@ -8310,8 +8340,12 @@ mod tests {
             assert!(!waiter.is_finished());
 
             drop(p1);
-            let p3 = waiter.await.unwrap().expect("waiter unblocked after drop");
+            let mut p3 = waiter.await.unwrap().expect("waiter unblocked after drop");
             assert_eq!(budget.peer_queued_bytes(peer_a), half + 1024);
+            p3.shrink(512);
+            assert_eq!(p3.bytes(), 512);
+            assert_eq!(budget.peer_queued_bytes(peer_a), half + 512);
+            assert_eq!(budget.global_queued_bytes(), half + 512);
             drop(p2);
             drop(p3);
             assert_eq!(budget.peer_queued_bytes(peer_a), 0);

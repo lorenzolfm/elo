@@ -437,19 +437,21 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
 );
 
 fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
-    let _ = counter.try_update(
+    let updated = counter.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
         |current| Some(current.saturating_add(delta)),
     );
+    assert!(updated.is_ok());
 }
 
 #[derive(Debug)]
 pub(crate) struct UtreexoServeCounters {
-    proofs_served: [std::sync::atomic::AtomicU64; 2],
-    bytes_served: [std::sync::atomic::AtomicU64; 2],
-    notfound:
-        [[std::sync::atomic::AtomicU64; crate::utreexo_bridge::UProofNotFoundReason::ALL.len()]; 2],
+    proofs_served: [std::sync::atomic::AtomicU64; PeerTransport::ALL.len()],
+    bytes_served: [std::sync::atomic::AtomicU64; PeerTransport::ALL.len()],
+    notfound: [[std::sync::atomic::AtomicU64;
+        crate::utreexo_bridge::UProofNotFoundReason::ALL.len()];
+        PeerTransport::ALL.len()],
 }
 
 impl Default for UtreexoServeCounters {
@@ -466,6 +468,12 @@ impl Default for UtreexoServeCounters {
 
 impl UtreexoServeCounters {
     pub(crate) fn record_served(&self, transport: PeerTransport, payload_bytes: usize) {
+        let max_payload = match transport {
+            PeerTransport::V1 => crate::transport::PAYLOAD_LENGTH_MAX as usize,
+            PeerTransport::V2 => crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX,
+        };
+        assert!(payload_bytes >= crate::utreexo_bridge::PROOF_RAW_SIZE_MIN as usize);
+        assert!(payload_bytes <= max_payload);
         let idx = transport.index();
         atomic_saturating_add(&self.proofs_served[idx], 1);
         let bytes = u64::try_from(payload_bytes).expect("payload bytes fit in u64");
@@ -550,6 +558,14 @@ impl PeerTransport {
         }
     }
 }
+
+const _: () = {
+    let mut index = 0;
+    while index < PeerTransport::ALL.len() {
+        assert!(PeerTransport::ALL[index].index() == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PeerPoolSnapshot {
