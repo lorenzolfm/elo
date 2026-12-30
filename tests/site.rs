@@ -2760,10 +2760,20 @@ fn check_live_html_zones(html: &str) -> Result<(), String> {
     }
 
     let blocks = extract_tag_inner(html, "<section id=\"blocks\"", "</section>")?;
-    if !blocks.contains("<div class=\"steps\">") {
+    let (blocks_tag, blocks_body) = blocks
+        .split_once('>')
+        .ok_or("site/index.html #blocks has unclosed <section>")?;
+    let blocks_classes = extract_html_attr(blocks_tag, "class").unwrap_or("");
+    if !blocks_classes
+        .split_ascii_whitespace()
+        .any(|class| class == "right")
+    {
+        return Err("site/index.html #blocks must carry the 'right' class".to_owned());
+    }
+    if !blocks_body.contains("<div class=\"steps\">") {
         return Err("site/index.html #blocks is missing .steps".to_owned());
     }
-    if !blocks.contains("<div class=\"tally\">") {
+    if !blocks_body.contains("<div class=\"tally\">") {
         return Err("site/index.html #blocks is missing .tally".to_owned());
     }
 
@@ -2936,12 +2946,37 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_js_positive_const(js: &str, name: &str) -> Result<f64, String> {
+    assert!(!js.is_empty());
+    assert!(!name.is_empty());
+    let prefix = format!("const {name} =");
+    let (_, after) = js
+        .split_once(&prefix)
+        .ok_or_else(|| format!("site/app.js is missing {name} constant"))?;
+    let (raw_value, _) = after
+        .split_once(';')
+        .ok_or_else(|| format!("site/app.js {name} constant is missing ';'"))?;
+    let value: f64 = raw_value.trim().parse().map_err(|_| {
+        format!(
+            "site/app.js {name} must be a number, got '{}'",
+            raw_value.trim()
+        )
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "site/app.js {name} must be finite and positive, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
 fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
     assert!(!js.is_empty());
 
-    if !js.contains("const BLOCKS_GAP =") {
-        return Err("site/app.js is missing BLOCKS_GAP constant".to_owned());
-    }
+    let blocks_gap = parse_js_positive_const(js, "BLOCKS_GAP")?;
+    let blocks_r_min = parse_js_positive_const(js, "BLOCKS_R_MIN")?;
+    assert!(blocks_gap > 0.0);
+    assert!(blocks_r_min > 0.0);
 
     let wide_blocks = js_section_between(
         js,
@@ -2950,27 +2985,59 @@ fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
         "wide.blocks",
         "wide.broken",
     )?;
+    let key_count = wide_blocks.matches("{ at:").count();
+    if key_count == 0 {
+        return Err("site/app.js wide.blocks has no keyframes".to_owned());
+    }
     let flag_count = wide_blocks.matches("clearRight: 1").count();
-    if flag_count != 3 {
+    if flag_count != key_count {
         return Err(format!(
-            "site/app.js wide.blocks expected 3 'clearRight: 1' keys, got {flag_count}"
+            "site/app.js wide.blocks expected all {key_count} keys to carry 'clearRight: 1', got {flag_count}"
         ));
     }
 
     let helper_body = js_section_between(
         js,
         "\nconst blocksTextLeft =",
-        "\nconst measure =",
+        "\nconst blocksMaxRadius =",
         "blocksTextLeft()",
-        "measure()",
+        "blocksMaxRadius()",
     )?;
     for needle in [
         "\"#blocks .steps > *, #blocks .tally\"",
+        "if (!elements.length) return null;",
         "getBoundingClientRect().left",
+        "Number.isFinite(left)",
     ] {
         if !helper_body.contains(needle) {
             return Err(format!(
                 "site/app.js blocksTextLeft() is missing '{needle}'"
+            ));
+        }
+    }
+
+    let radius_body = js_section_between(
+        js,
+        "\nconst blocksMaxRadius =",
+        "\nconst measure =",
+        "blocksMaxRadius()",
+        "measure()",
+    )?;
+    for needle in [
+        "Math.cos(roll)",
+        "Math.cos(tilt)",
+        "cosRoll <= 0 || cosTilt <= 0 || canvasHeight <= 0",
+        "Math.tan(roll)",
+        "Math.tan(tilt)",
+        "BLOCKS_GAP",
+        "CAMERA * cosRoll",
+        "radialAvail <= 0 || scaleW <= 0",
+        "Math.hypot((CAMERA * scaleW) / cosRoll + radialAvail * tanRoll * tanTilt, radialAvail / cosTilt)",
+        "LINK_REACH",
+    ] {
+        if !radius_body.contains(needle) {
+            return Err(format!(
+                "site/app.js blocksMaxRadius() is missing '{needle}'"
             ));
         }
     }
@@ -2983,22 +3050,27 @@ fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
         "around()",
     )?;
     for needle in [
-        "blocksTextLeft()",
-        "if (key.clearRight && !portrait)",
-        "BLOCKS_GAP",
-        "Math.tan(roll)",
-        "Math.tan(tilt)",
-        "Math.cos(roll)",
-        "Math.hypot(CAMERA, availH)",
-        "LINK_REACH",
-        "STATUS_R_MIN",
-        "key.r = Math.min(key.r, Math.max(STATUS_R_MIN, maxBlockR))",
+        "const textLeft = portrait ? null : blocksTextLeft();",
+        "if (key.clearRight && textLeft !== null)",
+        "blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell)",
+        "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
     ] {
         if !measure_body.contains(needle) {
             return Err(format!(
                 "site/app.js measure() blocks clearance clamp is missing '{needle}'"
             ));
         }
+    }
+
+    let begin_body = js_section_between(
+        js,
+        "\nconst begin =",
+        "\nstillness.addEventListener(",
+        "begin()",
+        "stillness listener",
+    )?;
+    if !begin_body.contains("#blocks .tally") {
+        return Err("site/app.js begin() must observe #blocks .tally in ResizeObserver".to_owned());
     }
 
     Ok(())
@@ -3295,7 +3367,7 @@ fn check_live_stage_focusability(html: &str, css: &str, js: &str) -> Result<(), 
         "stillness listener",
     )?;
     if !begin_body.contains(
-        "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
+        "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
     ) {
         return Err(
             "site/app.js begin() must observe all .stage containers in ResizeObserver".to_owned(),
@@ -3907,6 +3979,18 @@ fn site_live_contrast_layout_detects_drift() {
     for (from, to) in [
         ("<div class=\"built\">", "<div>"),
         ("<div class=\"unbuilt\">", "<div>"),
+        (
+            "<section id=\"blocks\" class=\"pin long right\"",
+            "<section id=\"blocks\" class=\"pin long\"",
+        ),
+        (
+            "<section id=\"blocks\" class=\"pin long right\" data-field=\"blue\" data-heights=\"0:210000 0.26:210000 0.36:481824 0.62:481824 0.72:709632 1:709632\">\n  <div class=\"stage\">\n    <div class=\"steps\">",
+            "<section id=\"blocks\" class=\"pin long right\" data-field=\"blue\" data-heights=\"0:210000 0.26:210000 0.36:481824 0.62:481824 0.72:709632 1:709632\">\n  <div class=\"stage\">\n    <div>",
+        ),
+        (
+            "<div class=\"tally\">\n      <p class=\"mark\"><span data-step=\"0\">First halving</span>",
+            "<div>\n      <p class=\"mark\"><span data-step=\"0\">First halving</span>",
+        ),
         ("<dl class=\"steps\">", "<dl>"),
         ("<div class=\"inside\">", "<div>"),
         ("<footer>", "<div class=\"foot\">"),
@@ -4407,8 +4491,8 @@ fn site_live_stage_focusability_detects_drift() {
         ("syncStage(stage)", ""),
         ("if (stage) syncStage(stage);", ""),
         (
-            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps\")",
-            "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps\")",
+            "document.querySelectorAll(\".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
+            "document.querySelectorAll(\"#status .stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally\")",
         ),
         ("target.closest?.(\".live .steps > *\")", "null"),
         ("!step.contains(document.activeElement)", "false"),
@@ -4450,22 +4534,45 @@ fn site_live_blocks_chain_clearance_detects_drift() {
 
     for (from, to) in [
         ("const BLOCKS_GAP = 16;", ""),
+        ("const BLOCKS_GAP = 16;", "const BLOCKS_GAP = 0;"),
+        ("const BLOCKS_GAP = 16;", "const BLOCKS_GAP = -4;"),
+        ("const BLOCKS_R_MIN = 0.022;", ""),
+        ("const BLOCKS_R_MIN = 0.022;", "const BLOCKS_R_MIN = 0;"),
         ("pull: 52, clearRight: 1", "pull: 52"),
         ("pull: 62, clearRight: 1", "pull: 62"),
         ("pull: 73, clearRight: 1", "pull: 73"),
         (
+            "    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73, clearRight: 1 },",
+            "    { at: 0.8, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73, clearRight: 1 },\n    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73 },",
+        ),
+        (
             "\"#blocks .steps > *, #blocks .tally\"",
             "\"#blocks .steps > *\"",
         ),
+        ("if (!elements.length) return null;", ""),
         ("getBoundingClientRect().left", "offsetLeft"),
-        ("if (key.clearRight && !portrait)", "if (false)"),
+        ("Number.isFinite(left)", "true"),
+        ("cosRoll <= 0 || cosTilt <= 0 || canvasHeight <= 0", "false"),
         ("Math.tan(roll)", "0"),
         ("Math.tan(tilt)", "0"),
-        ("/ Math.cos(roll)", "/ 1"),
-        ("Math.hypot(CAMERA, availH)", "CAMERA"),
+        ("CAMERA * cosRoll", "cosRoll"),
+        ("radialAvail <= 0 || scaleW <= 0", "radialAvail <= 0"),
         (
-            "key.r = Math.min(key.r, Math.max(STATUS_R_MIN, maxBlockR))",
+            "Math.hypot((CAMERA * scaleW) / cosRoll + radialAvail * tanRoll * tanTilt, radialAvail / cosTilt)",
+            "CAMERA",
+        ),
+        (
+            "const textLeft = portrait ? null : blocksTextLeft();",
+            "const textLeft = portrait ? 0 : blocksTextLeft();",
+        ),
+        ("if (key.clearRight && textLeft !== null)", "if (false)"),
+        (
+            "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
             "key.r = key.r",
+        ),
+        (
+            ".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally",
+            ".stage, #status .built, #status .unbuilt, #limits .steps",
         ),
     ] {
         let drifted = mutated(&js, from, to);

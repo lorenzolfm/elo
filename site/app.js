@@ -23,6 +23,7 @@ const STATUS_GAP = 12;
 const STATUS_R_MIN = 0.022;
 const STATUS_PARK_MARGIN = 0.25;
 const BLOCKS_GAP = 16;
+const BLOCKS_R_MIN = 0.022;
 const KEYLINE_PORTRAIT = 2.4;
 const KEYLINE_WIDE = 4;
 const FOCUS_GAP = 40;
@@ -530,8 +531,35 @@ const statusBand = () => {
   };
 };
 
-const blocksTextLeft = () =>
-  Math.min(...[...document.querySelectorAll("#blocks .steps > *, #blocks .tally")].map((element) => element.getBoundingClientRect().left));
+const blocksTextLeft = () => {
+  const elements = [...document.querySelectorAll("#blocks .steps > *, #blocks .tally")];
+  if (!elements.length) return null;
+  const left = Math.min(...elements.map((element) => element.getBoundingClientRect().left));
+  return Number.isFinite(left) ? left : null;
+};
+
+const blocksMaxRadius = (key, textLeft, width, canvasHeight, swell) => {
+  const roll = key.roll * RADIANS;
+  const tilt = key.tilt * RADIANS;
+  const cosRoll = Math.cos(roll);
+  const cosTilt = Math.cos(tilt);
+  if (cosRoll <= 0 || cosTilt <= 0 || canvasHeight <= 0) return 0;
+  const tanRoll = Math.tan(roll);
+  const tanTilt = Math.tan(tilt);
+  const availX = (textLeft - BLOCKS_GAP - ((key.x + 1) / 2) * width) / canvasHeight;
+  let radiusMax = Infinity;
+  for (const y of [-0.5 - key.y / 2, 0.5 - key.y / 2]) {
+    const radialAvail = availX + y * tanRoll;
+    const scaleW = 1 - (y * tanTilt) / (CAMERA * cosRoll);
+    if (radialAvail <= 0 || scaleW <= 0) return 0;
+    const denom = Math.hypot((CAMERA * scaleW) / cosRoll + radialAvail * tanRoll * tanTilt, radialAvail / cosTilt);
+    const reach = (radialAvail * CAMERA) / denom;
+    const swellView = swell / Math.min(scaleW, 1);
+    const radius = reach > swellView ? (reach - swellView) / LINK_REACH : 0;
+    radiusMax = Math.min(radiusMax, radius);
+  }
+  return radiusMax;
+};
 
 const measure = () => {
   const height = innerHeight;
@@ -553,18 +581,12 @@ const measure = () => {
   const availFrac = availHalf > 0 ? availHalf / canvasHeight : 0;
   const maxReach = availFrac > 0 ? (availFrac * CAMERA) / Math.hypot(CAMERA, availFrac) : 0;
   const maxStatusR = maxReach > swell ? (maxReach - swell) / LINK_REACH : 0;
-  const textLeft = portrait ? 0 : blocksTextLeft();
+  const textLeft = portrait ? null : blocksTextLeft();
   for (const key of keys) {
     if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
-    if (key.clearRight && !portrait) {
-      const roll = Math.abs(key.roll) * RADIANS;
-      const tilt = Math.abs(key.tilt) * RADIANS;
-      const availH = (textLeft - BLOCKS_GAP - ((key.x + 1) / 2) * innerWidth) / canvasHeight;
-      const radialAvail = availH - 0.5 * Math.tan(roll);
-      const wMin = CAMERA / (1 + (0.5 * Math.tan(tilt)) / Math.cos(roll));
-      const maxBlockReach = radialAvail > 0 ? (radialAvail * wMin) / Math.hypot(CAMERA, availH) : 0;
-      const maxBlockR = maxBlockReach > swell ? (maxBlockReach - swell) / LINK_REACH : 0;
-      key.r = Math.min(key.r, Math.max(STATUS_R_MIN, maxBlockR));
+    if (key.clearRight && textLeft !== null) {
+      const maxBlockR = blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell);
+      key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR));
     }
     if (key.between) {
       if (!band.overflows && maxStatusR >= STATUS_R_MIN) {
@@ -933,7 +955,7 @@ const begin = () => {
   document.fonts.ready.then(remeasure);
   if (typeof ResizeObserver === "function") {
     observer = new ResizeObserver(remeasure);
-    document.querySelectorAll(".stage, #status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
+    document.querySelectorAll(".stage, #status .built, #status .unbuilt, #limits .steps, #blocks .tally").forEach((element) => observer.observe(element));
   }
   canvas.addEventListener("webglcontextlost", goStill);
 };
