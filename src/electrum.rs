@@ -204,8 +204,8 @@ impl FailureLogThrottle {
 fn record_accept_error<E>(
     throttle: &mut FailureLogThrottle,
     metrics: &crate::metrics::Metrics,
-    on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     now: tokio::time::Instant,
+    on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
     metrics.electrum_failed(Failure::Accept);
     if throttle.should_emit(now) {
@@ -342,13 +342,7 @@ impl Server {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunnerState {
-    Running,
-    Aborted,
-}
-
-pub struct Runner {
+struct ActiveRunner {
     server: Server,
     listener: tokio::net::TcpListener,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -357,86 +351,9 @@ pub struct Runner {
     accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
     is_saturated: bool,
-    state: RunnerState,
 }
 
-impl Runner {
-    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        Self {
-            server,
-            listener,
-            shutdown_tx,
-            shutdown_rx,
-            active: tokio::task::JoinSet::new(),
-            accept_wait: None,
-            accept_failure_throttle: FailureLogThrottle::default(),
-            is_saturated: false,
-            state: RunnerState::Running,
-        }
-    }
-
-    pub async fn run<E>(
-        &mut self,
-        metrics: &crate::metrics::Metrics,
-        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-    ) -> Result<std::convert::Infallible, E> {
-        assert_eq!(self.state, RunnerState::Running);
-        metrics.set_electrum_connections(self.active.len());
-        std::future::poll_fn(
-            |context| match self.poll_step(context, metrics, &mut on_log) {
-                Ok(()) => std::task::Poll::Pending,
-                Err(error) => {
-                    self.active.abort_all();
-                    self.state = RunnerState::Aborted;
-                    std::task::Poll::Ready(Err(error))
-                }
-            },
-        )
-        .await
-    }
-
-    pub async fn drain(mut self, metrics: &crate::metrics::Metrics) {
-        if self.state == RunnerState::Aborted {
-            abort_and_join_all(&mut self.active).await;
-            metrics.set_electrum_connections(0);
-            return;
-        }
-        let sent = self.shutdown_tx.send(true);
-        assert!(sent.is_ok());
-        let active = &mut self.active;
-        let is_saturated = &mut self.is_saturated;
-        let drain = async {
-            while let Some(joined) = active.join_next().await {
-                handle_joined(joined, active.len(), is_saturated, metrics);
-            }
-        };
-        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
-            abort_and_join_all(active).await;
-        }
-        assert!(self.active.is_empty());
-        metrics.set_electrum_connections(0);
-    }
-
-    #[cfg(test)]
-    async fn serve_until_shutdown<E>(
-        mut self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-        metrics: &crate::metrics::Metrics,
-        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let outcome = race_shutdown(&mut shutdown, self.run(metrics, on_log)).await;
-        self.drain(metrics).await;
-        match outcome {
-            None => Ok(()),
-            Some(Ok(never)) => match never {},
-            Some(Err(error)) => Err(error),
-        }
-    }
-
+impl ActiveRunner {
     fn reap_completed(&mut self, metrics: &crate::metrics::Metrics) {
         let mut reaped = 0usize;
         while let Some(joined) = self.active.try_join_next() {
@@ -452,8 +369,10 @@ impl Runner {
         metrics: &crate::metrics::Metrics,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        assert_eq!(self.state, RunnerState::Running);
         assert!(self.active.len() <= CONNECTIONS_MAX);
+        if self.is_saturated {
+            assert_eq!(self.active.len(), CONNECTIONS_MAX);
+        }
         for _ in 0..EVENTS_PER_POLL_MAX {
             self.reap_completed(metrics);
             if !self.active.is_empty()
@@ -476,8 +395,8 @@ impl Runner {
                     record_accept_error(
                         &mut self.accept_failure_throttle,
                         metrics,
-                        on_log,
                         tokio::time::Instant::now(),
+                        on_log,
                     )?;
                     self.accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
                     continue;
@@ -485,6 +404,7 @@ impl Runner {
                 std::task::Poll::Ready(Ok((stream, _peer))) => {
                     self.reap_completed(metrics);
                     if self.active.len() < CONNECTIONS_MAX {
+                        assert!(!self.is_saturated);
                         let server = self.server.clone();
                         let conn_shutdown = self.shutdown_rx.clone();
                         self.active
@@ -507,6 +427,120 @@ impl Runner {
         }
         context.waker().wake_by_ref();
         Ok(())
+    }
+}
+
+enum RunnerState {
+    Active(Box<ActiveRunner>),
+    Aborted(tokio::task::JoinSet<ConnectionClose>),
+}
+
+pub struct Runner {
+    state: RunnerState,
+}
+
+impl Runner {
+    fn new(server: Server, listener: tokio::net::TcpListener) -> Self {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        Self {
+            state: RunnerState::Active(Box::new(ActiveRunner {
+                server,
+                listener,
+                shutdown_tx,
+                shutdown_rx,
+                active: tokio::task::JoinSet::new(),
+                accept_wait: None,
+                accept_failure_throttle: FailureLogThrottle::default(),
+                is_saturated: false,
+            })),
+        }
+    }
+
+    pub async fn run<E>(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<std::convert::Infallible, E> {
+        let RunnerState::Active(active_runner) = &self.state else {
+            panic!("electrum runner cannot run after aborting");
+        };
+        assert!(active_runner.active.len() <= CONNECTIONS_MAX);
+        metrics.set_electrum_connections(active_runner.active.len());
+        std::future::poll_fn(|context| match &mut self.state {
+            RunnerState::Active(active_runner) => {
+                match active_runner.poll_step(context, metrics, &mut on_log) {
+                    Ok(()) => std::task::Poll::Pending,
+                    Err(error) => {
+                        let mut active = std::mem::take(&mut active_runner.active);
+                        active.abort_all();
+                        self.state = RunnerState::Aborted(active);
+                        std::task::Poll::Ready(Err(error))
+                    }
+                }
+            }
+            RunnerState::Aborted(_) => panic!("electrum runner polled after aborting"),
+        })
+        .await
+    }
+
+    pub async fn drain(self, metrics: &crate::metrics::Metrics) {
+        match self.state {
+            RunnerState::Aborted(mut active) => {
+                assert!(active.len() <= CONNECTIONS_MAX);
+                abort_and_join_all(&mut active).await;
+                metrics.set_electrum_connections(0);
+            }
+            RunnerState::Active(active_runner) => {
+                let ActiveRunner {
+                    listener,
+                    shutdown_tx,
+                    shutdown_rx,
+                    mut active,
+                    mut is_saturated,
+                    ..
+                } = *active_runner;
+                assert!(active.len() <= CONNECTIONS_MAX);
+                if is_saturated {
+                    assert_eq!(active.len(), CONNECTIONS_MAX);
+                }
+                drop(listener);
+                let sent = shutdown_tx.send(true);
+                assert!(sent.is_ok());
+                drop(shutdown_rx);
+                let drain = async {
+                    let mut drained = 0usize;
+                    while let Some(joined) = active.join_next().await {
+                        drained += 1;
+                        assert!(drained <= CONNECTIONS_MAX);
+                        handle_joined(joined, active.len(), &mut is_saturated, metrics);
+                    }
+                };
+                if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+                    .await
+                    .is_err()
+                {
+                    abort_and_join_all(&mut active).await;
+                }
+                assert!(active.is_empty());
+                metrics.set_electrum_connections(0);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn serve_until_shutdown<E>(
+        mut self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        metrics: &crate::metrics::Metrics,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let outcome = race_shutdown(&mut shutdown, self.run(metrics, on_log)).await;
+        self.drain(metrics).await;
+        match outcome {
+            None => Ok(()),
+            Some(Ok(never)) => match never {},
+            Some(Err(error)) => Err(error),
+        }
     }
 }
 
@@ -4625,19 +4659,19 @@ mod tests {
             let mut throttle = FailureLogThrottle::default();
             let start = tokio::time::Instant::now();
 
-            record_accept_error(&mut throttle, &metrics, &mut on_log, start).unwrap();
+            record_accept_error(&mut throttle, &metrics, start, &mut on_log).unwrap();
             record_accept_error(
                 &mut throttle,
                 &metrics,
-                &mut on_log,
                 start + std::time::Duration::from_secs(4),
+                &mut on_log,
             )
             .unwrap();
             record_accept_error(
                 &mut throttle,
                 &metrics,
-                &mut on_log,
                 start + FAILURE_LOG_INTERVAL,
+                &mut on_log,
             )
             .unwrap();
 
@@ -5005,7 +5039,10 @@ mod tests {
                         .await;
                 assert!(first_poll.is_pending());
             }
-            let accepted_after_one_poll = runner.active.len();
+            let accepted_after_one_poll = match &runner.state {
+                RunnerState::Active(active_runner) => active_runner.active.len(),
+                RunnerState::Aborted(_) => panic!("expected active runner after first poll"),
+            };
             assert!(accepted_after_one_poll <= EVENTS_PER_POLL_MAX);
             assert!(accepted_after_one_poll > 0);
 
@@ -5022,7 +5059,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-            assert_eq!(runner.state, RunnerState::Aborted);
+            assert!(matches!(runner.state, RunnerState::Aborted(_)));
+            let connect_after_abort = tokio::net::TcpStream::connect(bound).await.unwrap_err();
+            assert_eq!(
+                connect_after_abort.kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
 
             runner.drain(&metrics).await;
             let text = metrics.text();
