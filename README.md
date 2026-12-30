@@ -145,4 +145,5 @@ parity tests:
 - [Container images & attestations](docs/reference.md#image)
 - [Fuzzing](docs/reference.md#fuzz)
 - [Mutation testing](docs/reference.md#mutants)
+- [Sync benchmark](docs/reference.md#sync-benchmark)
 - [Reproducibility](docs/reference.md#reproducibility)

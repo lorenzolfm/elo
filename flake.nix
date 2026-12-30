@@ -70,6 +70,7 @@
           html = ["*.html" "*.svg"];
           css = ["*.css"];
           javascript = ["*.js"];
+          python = ["*.py"];
           dockerfile = ["Dockerfile"];
         };
         commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./docs/reference.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*" "./tests/fixtures/format5/*" "./site/fonts/*.woff2" "./site/fonts/*-OFL.txt" "./site/share.jpg" "./site/stills/*.webp"];
@@ -141,8 +142,8 @@
                 esac
               done
             }
-            test "$(unread ./a.rs ./a/.envrc ./Cargo.lock ./fuzz/corpus/a/b ./a.py ./a/Cargo.lock)" \
-              = "$(printf '%s\n' ./a.py ./a/Cargo.lock)"
+            test "$(unread ./a.rs ./a/.envrc ./Cargo.lock ./fuzz/corpus/a/b ./a.rb ./a/Cargo.lock)" \
+              = "$(printf '%s\n' ./a.rb ./a/Cargo.lock)"
             if (( $# > 0 )); then
               tree=("$@")
             elif test "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true; then
@@ -242,8 +243,18 @@
           elo-lint
           ;
 
+        inherit
+          (import ./ci/sync-bench.nix {
+            inherit bitcoinCli bitcoind elo pkgs;
+            smokeSrc = sources.elo-sync-bench-smoke;
+            src = sources.sync-bench;
+          })
+          elo-sync-bench-smoke
+          sync-bench
+          ;
+
         prGates = {
-          inherit elo-lint;
+          inherit elo-lint elo-sync-bench-smoke;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
             // linkDependencies
@@ -928,15 +939,22 @@
           alone
           // prGates
           // {
-            inherit elo elo-fuzz elo-fuzz-image elo-image elo-mutants-image;
+            inherit elo elo-fuzz elo-fuzz-image elo-image elo-mutants-image sync-bench;
             default = elo;
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {deploy = deployOf elo-image;};
 
-        apps.default = {
-          type = "app";
-          program = "${pkgs.lib.getExe elo}";
-          meta.description = "A Bitcoin node daemon";
+        apps = {
+          default = {
+            type = "app";
+            program = "${pkgs.lib.getExe elo}";
+            meta.description = "A Bitcoin node daemon";
+          };
+          sync-bench = {
+            type = "app";
+            program = "${pkgs.lib.getExe sync-bench}";
+            meta.description = "Benchmark elo and bitcoind syncing from one local peer";
+          };
         };
 
         devShells.default = craneLibDev.devShell {

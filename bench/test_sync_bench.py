@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import sync_bench
+
+
+SAMPLE_HASH_A = "a" * 64
+SAMPLE_HASH_B = "b" * 64
+
+
+class ParsingTests(unittest.TestCase):
+    def test_parse_memory_limit(self) -> None:
+        self.assertIsNone(sync_bench.parse_memory_limit("none"))
+        self.assertIsNone(sync_bench.parse_memory_limit("NONE"))
+        self.assertEqual(sync_bench.parse_memory_limit("1048576"), 1048576)
+        self.assertEqual(sync_bench.parse_memory_limit("512M"), 512 * 1024**2)
+        self.assertEqual(sync_bench.parse_memory_limit("512MiB"), 512 * 1024**2)
+        self.assertEqual(sync_bench.parse_memory_limit("512MB"), 512 * 1000**2)
+        self.assertEqual(sync_bench.parse_memory_limit("2G"), 2 * 1024**3)
+        self.assertEqual(sync_bench.parse_memory_limit("2GiB"), 2 * 1024**3)
+        self.assertEqual(sync_bench.parse_memory_limit("2GB"), 2 * 1000**3)
+        self.assertEqual(sync_bench.parse_memory_limit("2048K"), 2048 * 1024)
+        for bad in ("", "0", "1024", "-1G", "2X", "abc"):
+            with self.assertRaises(sync_bench.UsageError):
+                sync_bench.parse_memory_limit(bad)
+
+    def test_parse_prune(self) -> None:
+        self.assertEqual(sync_bench.parse_prune("0"), 0)
+        self.assertEqual(sync_bench.parse_prune("550"), 550)
+        self.assertEqual(sync_bench.parse_prune("2048"), 2048)
+        for bad in ("1", "549", "-1", "abc"):
+            with self.assertRaises(sync_bench.UsageError):
+                sync_bench.parse_prune(bad)
+
+    def test_parse_height_and_runs(self) -> None:
+        self.assertEqual(sync_bench.parse_height("1"), 1)
+        self.assertEqual(sync_bench.parse_height("850000"), 850000)
+        for bad in ("0", "-1", "2147483648", "abc"):
+            with self.assertRaises(sync_bench.UsageError):
+                sync_bench.parse_height(bad)
+        self.assertEqual(sync_bench.parse_runs("1"), 1)
+        self.assertEqual(sync_bench.parse_runs("5"), 5)
+        for bad in ("0", "-2", "x"):
+            with self.assertRaises(sync_bench.UsageError):
+                sync_bench.parse_runs(bad)
+
+    def test_parse_script_threads(self) -> None:
+        self.assertEqual(sync_bench.parse_script_threads("1", "both"), 1)
+        self.assertEqual(sync_bench.parse_script_threads("15", "both"), 15)
+        self.assertEqual(sync_bench.parse_script_threads("64", "elo"), 64)
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_script_threads("16", "both")
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_script_threads("16", "bitcoind")
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_script_threads("65", "elo")
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_script_threads("0", "elo")
+
+    def test_normalize_peer(self) -> None:
+        self.assertEqual(sync_bench.normalize_peer("127.0.0.1", "mainnet"), "127.0.0.1:8333")
+        self.assertEqual(sync_bench.normalize_peer("127.0.0.1", "regtest"), "127.0.0.1:18444")
+        self.assertEqual(sync_bench.normalize_peer("127.0.0.1:9999", "signet"), "127.0.0.1:9999")
+        self.assertEqual(sync_bench.normalize_peer("::1", "testnet4"), "[::1]:48333")
+        self.assertEqual(sync_bench.normalize_peer("[::1]:18444", "regtest"), "[::1]:18444")
+        for bad in ("", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:abc", "[::1", "a b"):
+            with self.assertRaises(sync_bench.UsageError):
+                sync_bench.normalize_peer(bad, "regtest")
+
+    def test_parse_assumevalid_and_expected_hash(self) -> None:
+        self.assertEqual(sync_bench.parse_assumevalid("0"), "0")
+        self.assertEqual(sync_bench.parse_assumevalid("default"), "default")
+        self.assertEqual(sync_bench.parse_assumevalid(SAMPLE_HASH_A.upper()), SAMPLE_HASH_A)
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_assumevalid("1")
+        self.assertEqual(sync_bench.parse_expected_hash(SAMPLE_HASH_B.upper()), SAMPLE_HASH_B)
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.parse_expected_hash("deadbeef")
+
+    def test_parse_versions(self) -> None:
+        self.assertEqual(sync_bench.parse_elo_version("elo 0.1.0\n"), "0.1.0")
+        self.assertEqual(
+            sync_bench.parse_bitcoind_version(
+                "Bitcoin Core daemon version v31.1.0 bitcoind\nCopyright (C)\n"
+            ),
+            "v31.1.0",
+        )
+
+
+class ProcAndLogTests(unittest.TestCase):
+    def test_parse_proc_io(self) -> None:
+        sample = (
+            "rchar: 999999\n"
+            "wchar: 888888\n"
+            "syscr: 12\n"
+            "syscw: 34\n"
+            "read_bytes: 4096\n"
+            "write_bytes: 16384\n"
+            "cancelled_write_bytes: 0\n"
+        )
+        self.assertEqual(sync_bench.parse_proc_io(sample), (4096, 16384))
+        with self.assertRaises(sync_bench.BenchError):
+            sync_bench.parse_proc_io("rchar: 10\n")
+
+    def test_parse_proc_status_vmhwm(self) -> None:
+        sample = "Name:\telo\nVmPeak:\t  123456 kB\nVmHWM:\t   40960 kB\n"
+        self.assertEqual(sync_bench.parse_proc_status_vmhwm(sample), 40960 * 1024)
+        with self.assertRaises(sync_bench.BenchError):
+            sync_bench.parse_proc_status_vmhwm("Name:\telo\n")
+
+    def test_detect_bitcoind_signatures_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "debug.log"
+            log_path.write_text(
+                "2026-01-01T00:00:00Z Enabling script verification at block #1 (abc): assumevalid=0 (always verify).\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(sync_bench.detect_bitcoind_signatures_skipped(log_path, "0"))
+
+            log_path.write_text(
+                "2026-01-01T00:00:00Z Disabling script verification at block #1 (abc).\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(sync_bench.detect_bitcoind_signatures_skipped(log_path, "default"))
+            self.assertTrue(
+                sync_bench.detect_bitcoind_signatures_skipped(log_path, SAMPLE_HASH_A)
+            )
+            with self.assertRaises(sync_bench.BenchError):
+                sync_bench.detect_bitcoind_signatures_skipped(log_path, "0")
+
+    def test_directory_size_deduplicates_hardlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "a.bin"
+            b = root / "b.bin"
+            a.write_bytes(b"x" * 1000)
+            os.link(a, b)
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "c.bin").write_bytes(b"y" * 250)
+            self.assertEqual(sync_bench.directory_size_bytes(root), 1250)
+
+    def test_peer_chain_too_short(self) -> None:
+        elo_peers = [{"version": 70016, "startingheight": 27, "inflight": []}]
+        btc_peers = [
+            {
+                "version": 70016,
+                "synced_headers": 27,
+                "synced_blocks": 27,
+                "inflight": [],
+            }
+        ]
+        chain = {"blocks": 27, "headers": 27}
+        self.assertEqual(sync_bench.peer_chain_too_short(elo_peers, chain, 27, 40), 27)
+        self.assertEqual(sync_bench.peer_chain_too_short(btc_peers, chain, 27, 40), 27)
+        self.assertIsNone(sync_bench.peer_chain_too_short(btc_peers, {"blocks": 27, "headers": 50}, 27, 40))
+        self.assertIsNone(
+            sync_bench.peer_chain_too_short(
+                [{"version": 70016, "synced_headers": -1, "synced_blocks": -1, "inflight": []}],
+                {"blocks": 0, "headers": 0},
+                0,
+                40,
+            )
+        )
+        self.assertIsNone(
+            sync_bench.peer_chain_too_short(
+                [{"version": 70016, "synced_headers": 27, "synced_blocks": 27, "inflight": [28]}],
+                chain,
+                27,
+                40,
+            )
+        )
+
+
+class CgroupTests(unittest.TestCase):
+    def test_parse_cgroup_v2_and_memory_max(self) -> None:
+        self.assertEqual(
+            sync_bench.parse_cgroup_v2_path("0::/user.slice/user-1000.slice/elo.scope\n"),
+            "/user.slice/user-1000.slice/elo.scope",
+        )
+        self.assertIsNone(sync_bench.parse_cgroup_v2_path("1:name=systemd:/foo\n"))
+        self.assertIsNone(sync_bench.parse_memory_max("max\n"))
+        self.assertEqual(sync_bench.parse_memory_max("2147483648\n"), 2147483648)
+        self.assertEqual(
+            sync_bench.parse_memory_events_oom_kill("low 0\nhigh 1\noom 2\noom_kill 3\n"), 3
+        )
+
+    def test_direct_cgroup_rejects_plain_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            with self.assertRaises(sync_bench.BenchError):
+                sync_bench.probe_direct_cgroup(parent, 2 * 1024**2)
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_direct_cgroup_handle_with_simulated_cgroupfs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            real_mkdir = Path.mkdir
+
+            def fake_cgroup_mkdir(
+                path_self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+            ) -> None:
+                real_mkdir(path_self, mode=mode, parents=parents, exist_ok=exist_ok)
+                (path_self / "memory.max").write_text("max\n", encoding="utf-8")
+                (path_self / "memory.swap.max").write_text("max\n", encoding="utf-8")
+                (path_self / "cgroup.procs").write_text("", encoding="utf-8")
+
+            with mock.patch.object(Path, "mkdir", fake_cgroup_mkdir):
+                handle = sync_bench.DirectCgroupHandle(parent, "child-run", 4 * 1024**2)
+                handle.create()
+                self.assertEqual(
+                    (handle.path / "memory.max").read_text(encoding="utf-8").strip(),
+                    str(4 * 1024**2),
+                )
+                self.assertEqual(
+                    (handle.path / "memory.swap.max").read_text(encoding="utf-8").strip(),
+                    "0",
+                )
+                handle.attach_current_process()
+                self.assertEqual(
+                    (handle.path / "cgroup.procs").read_text(encoding="utf-8").strip(),
+                    str(os.getpid()),
+                )
+                for child_file in handle.path.iterdir():
+                    child_file.unlink()
+                handle.cleanup()
+                self.assertFalse(handle.path.exists())
+
+    def test_resolve_cgroup_backend_fails_loudly_when_unavailable(self) -> None:
+        with (
+            mock.patch.object(
+                sync_bench, "probe_systemd_run", return_value=(False, "no bus")
+            ),
+            mock.patch.object(
+                sync_bench, "auto_detect_writable_cgroup_dir", return_value=None
+            ),
+        ):
+            with self.assertRaises(sync_bench.BenchError):
+                sync_bench.resolve_cgroup_backend(512 * 1024**2, None)
+
+        with self.assertRaises(sync_bench.UsageError):
+            sync_bench.resolve_cgroup_backend(None, Path("/tmp"))
+
+
+class CommandAndExecutionTests(unittest.TestCase):
+    def test_command_builders_pass_matching_limits(self) -> None:
+        config = sync_bench.parse_config(
+            [
+                "--network",
+                "signet",
+                "--height",
+                "500",
+                "--peer",
+                "127.0.0.1:38333",
+                "--prune",
+                "550",
+                "--script-threads",
+                "4",
+                "--assumevalid",
+                "0",
+            ]
+        )
+        elo_cmd = sync_bench.build_elo_command(
+            Path("/bin/elo"), Path("/tmp/d"), Path("/tmp/c"), 19001, config
+        )
+        self.assertIn("--prune=550", elo_cmd)
+        self.assertIn("--script-threads=4", elo_cmd)
+        self.assertIn("--connect=127.0.0.1:38333", elo_cmd)
+        self.assertIn("--no-listen", elo_cmd)
+        self.assertIn("--no-conf", elo_cmd)
+        self.assertEqual(elo_cmd[-1], "signet")
+
+        btc_cmd = sync_bench.build_bitcoind_command(
+            Path("/bin/bitcoind"),
+            Path("/tmp/d"),
+            Path("/tmp/c"),
+            Path("/tmp/debug.log"),
+            19002,
+            config,
+        )
+        self.assertIn("-signet", btc_cmd)
+        self.assertIn("-prune=550", btc_cmd)
+        self.assertIn("-par=4", btc_cmd)
+        self.assertIn("-assumevalid=0", btc_cmd)
+        self.assertIn("-connect=127.0.0.1:38333", btc_cmd)
+        self.assertIn("-disablewallet", btc_cmd)
+        self.assertIn("-noconf", btc_cmd)
+
+    def test_execute_benchmark_fails_on_cross_node_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_elo = Path(tmp) / "elo"
+            fake_btc = Path(tmp) / "bitcoind"
+            fake_elo.write_text("", encoding="utf-8")
+            fake_btc.write_text("", encoding="utf-8")
+            fake_elo.chmod(0o755)
+            fake_btc.chmod(0o755)
+
+            config = sync_bench.parse_config(
+                [
+                    "--network",
+                    "regtest",
+                    "--height",
+                    "10",
+                    "--peer",
+                    "127.0.0.1:18444",
+                    "--node",
+                    "both",
+                    "--runs",
+                    "1",
+                    "--script-threads",
+                    "2",
+                    "--elo",
+                    str(fake_elo),
+                    "--bitcoind",
+                    str(fake_btc),
+                ]
+            )
+
+            def fake_run_single(
+                run_index: int,
+                run_seq: int,
+                node: str,
+                binary: Path,
+                version: str,
+                config: sync_bench.BenchConfig,
+                cgroup: sync_bench.CgroupBackend,
+            ) -> sync_bench.RunResult:
+                block_hash = SAMPLE_HASH_A if node == "elo" else SAMPLE_HASH_B
+                return sync_bench.RunResult(
+                    run=run_index,
+                    node=node,
+                    version=version,
+                    network=config.network,
+                    height=config.height,
+                    block_hash=block_hash,
+                    seconds=0.1,
+                    peak_rss_bytes=1024 * 1024,
+                    read_bytes=0,
+                    write_bytes=4096,
+                    datadir_bytes=8192,
+                    signatures_skipped=False,
+                    peer=config.peer,
+                    prune_mib=config.prune_mib,
+                    memory_limit_bytes=config.memory_limit_bytes,
+                    cgroup=cgroup.mode,
+                    script_threads=config.script_threads,
+                    assumevalid=None if node == "elo" else config.assumevalid,
+                )
+
+            out = io.StringIO()
+            with (
+                mock.patch.object(sync_bench, "detect_version", return_value="1.0.0"),
+                mock.patch.object(sync_bench, "run_single", side_effect=fake_run_single),
+            ):
+                with self.assertRaises(sync_bench.BenchError) as ctx:
+                    sync_bench.execute_benchmark(config, output_stream=out)
+            self.assertIn("block hash mismatch", str(ctx.exception))
+            lines = out.getvalue().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            first = json.loads(lines[0])
+            self.assertEqual(first["node"], "elo")
+            self.assertEqual(first["block_hash"], SAMPLE_HASH_A)
+
+
+if __name__ == "__main__":
+    unittest.main()

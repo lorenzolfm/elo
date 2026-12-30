@@ -1,6 +1,6 @@
 # elo Reference
 
-Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, and reproducibility reference for [elo](../README.md).
+Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, sync benchmarking, and reproducibility reference for [elo](../README.md).
 
 ## Protocol
 
@@ -1291,6 +1291,7 @@ nix build --no-link .#elo-fmt        # rustfmt gate, alone
 nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate, alone
 nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
+nix build --no-link .#elo-sync-bench-smoke  # sync benchmark regtest smoke test
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
@@ -1442,6 +1443,100 @@ caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeo
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
 `impl` function named `new`. Check changes there by hand.
+
+## Sync benchmark
+
+`sync-bench` measures initial block sync against a single local `bitcoind` peer over a fixed chain,
+using the `elo` and `bitcoind` binaries pinned by the flake. For each run it creates a fresh data
+directory, starts the node with `--connect` / `-connect` to that peer, waits until the target height
+connects, verifies the block hash at that height, shuts the node down cleanly so in-memory caches
+flush to disk, and prints one JSON object per line to stdout.
+
+```sh
+nix run .#sync-bench -- \
+  --network signet \
+  --height 200000 \
+  --peer 127.0.0.1:38333 \
+  --prune 0 \
+  --memory-limit 4G \
+  --script-threads 4 \
+  --node both \
+  --runs 3
+```
+
+To compare two `elo` builds against the same local peer, pass `--node elo` and override `--elo`:
+
+```sh
+nix run .#sync-bench -- --network signet --height 200000 --peer 127.0.0.1:38333 \
+  --memory-limit 4G --script-threads 4 --node elo --elo ./result/bin/elo
+```
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--network <mainnet\|testnet4\|signet\|regtest>` | *(required)* | Network to sync on. |
+| `--height <count>` | *(required)* | Fixed target block height (`1..=2147483647`). |
+| `--peer <host[:port]>` | *(required)* | Address of the single local `bitcoind` peer (`[ipv6]:port` for IPv6; omitted port uses the network default). |
+| `--prune <MiB>` | `0` | Prune target in MiB (`0` disables pruning; `>= 550` enables automatic pruning on both nodes). |
+| `--memory-limit <size\|none>` | `none` | Cgroup v2 memory limit applied equally to both nodes (for example `512M`, `2G`, `4GiB`, or `none`). When set, `sync-bench` enforces `memory.max` (and sets `memory.swap.max=0` when available) via `systemd-run --scope` or a writable cgroup v2 directory, and fails if the kernel does not enforce the limit. |
+| `--node <both\|elo\|bitcoind>` | `both` | Which node(s) to benchmark. `both` alternates `elo` then `bitcoind` in each run. |
+| `--runs <count>` | `1` | Number of fresh runs per selected node. |
+| `--script-threads <count>` | `CPUs - 1` clamped to `1..=15` | Script verification threads passed as `--script-threads` to `elo` and `-par` to `bitcoind` (`1..=15` when `bitcoind` runs, `1..=64` for `--node elo`). |
+| `--assumevalid <0\|default\|<hex>>` | `0` | Value passed to `bitcoind -assumevalid`. Defaults to `0` so `bitcoind` verifies every signature, matching `elo`. |
+| `--expected-hash <hex>` | *(none)* | Expected 64-hex block hash at `--height`. Fails on mismatch. Even when omitted, every run must end on the same block hash at `--height` or the script fails. |
+| `--timeout <seconds>` | `0` | Overall timeout per run in seconds (`0` disables). |
+| `--stall-timeout <seconds>` | `300` | Fail if block height does not advance for this many seconds (`0` disables). |
+| `--work-dir <path>` | system temp dir | Parent directory for per-run temporary data directories. |
+| `--keep-datadir` | off | Keep per-run data directories after measuring `datadir_bytes`. |
+| `--elo <path>` | flake `elo` | Override the `elo` binary path. |
+| `--bitcoind <path>` | flake `bitcoind` | Override the `bitcoind` binary path. |
+| `--cgroup-dir <path>` | *(auto)* | Writable cgroup v2 directory with the `memory` controller enabled for per-run child cgroups. |
+
+A node that exits early, stalls below `--height`, or ends on a different block hash at `--height`
+makes `sync-bench` exit non-zero.
+
+### Output fields
+
+Each completed run prints one JSON line with:
+
+| Field | Meaning |
+| --- | --- |
+| `run` | 1-based run number. |
+| `node`, `version` | Node name (`elo` or `bitcoind`) and binary version. |
+| `network`, `height`, `block_hash` | Network, target height, and 64-hex block hash at `height`. |
+| `seconds` | Monotonic wall-clock seconds from process launch until `height` connects. |
+| `peak_rss_bytes` | Peak resident memory of the node process in bytes (`max` of `/proc/<pid>/status` `VmHWM` and `wait4` `ru_maxrss`). |
+| `read_bytes`, `write_bytes` | Bytes read from and written to the backing storage device by the process (`/proc/<pid>/io` `read_bytes` and `write_bytes`, sampled through clean shutdown). |
+| `datadir_bytes` | Total size in bytes of the node's data directory after clean shutdown (logs and RPC cookies live outside the data directory). |
+| `signatures_skipped` | Whether script verification was skipped (`false` for `elo`; checked from `bitcoind`'s `debug.log` for `bitcoind`). |
+| `settings` | `peer`, `prune_mib`, `memory_limit_bytes`, `cgroup`, `script_threads`, and `assumevalid`. |
+
+### What makes a comparison unfair
+
+- **Skipped signatures (`-assumevalid`):** `elo` verifies every script and signature of every block.
+  `bitcoind` skips script verification up to its built-in `assumevalid` block by default on
+  `mainnet`, `testnet4`, and `signet`. Comparing `elo` against a `bitcoind` run with
+  `signatures_skipped: true` measures different work; keep the default `--assumevalid 0`.
+- **Unbounded memory or swap:** `bitcoind` defaults to a 1024 MiB `-dbcache`, while `elo` defaults
+  to a 64 MiB nursery and leans more on the OS page cache. Without a shared cgroup `--memory-limit`
+  (and `memory.swap.max=0`), both process heap and page cache are unconstrained and one node can
+  absorb far more RAM than the other. Set `--memory-limit` so both nodes share the same RAM ceiling
+  for heap and page cache combined.
+- **Mismatched page-cache warmth:** On the first run, the local peer's block files may be cold on
+  disk; by the second run, the peer's blocks are warm in the host page cache. Alternate nodes across
+  multiple `--runs`, keep the peer warm beforehand (or drop host caches between runs), and put
+  `--work-dir` on the same filesystem and device for both nodes.
+- **Different prune targets or script threads:** Pruning changes write amplification, compaction,
+  and final `datadir_bytes`, while `elo` defaults to up to 64 script threads and `bitcoind` caps
+  `-par` at 15. Keep `--prune` and `--script-threads` identical across compared runs.
+- **Extra indexes, wallet, or peer bottlenecks:** `sync-bench` passes `-disablewallet` to `bitcoind`
+  and leaves optional indexes off on both nodes. Make sure the local peer serves blocks faster than
+  the node under test validates them (avoid saturating one slow disk with both the peer and
+  `--work-dir`), and do not run competing CPU or disk workloads during the benchmark.
+- **Empty or tiny chains:** Short regtest chains with coinbase-only blocks exercise header sync,
+  framing, and startup overhead rather than script verification and UTXO churn. Use a realistic
+  `mainnet`, `testnet4`, or `signet` height when comparing sync performance.
 
 ## Reproducibility
 

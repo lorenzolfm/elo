@@ -4,10 +4,10 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 
 ## Guardrails & Conventions
 
-- **No comments**: No comments are allowed in tracked source or config files (including `.rs`, `.nix`, `.yaml`, `.yml`, `.sh`, `.toml`, `.html`, `.svg`, `.css`, `.js`, and `Dockerfile`), nor `# shellcheck disable=...` directives or Rust doc attributes. `elo-comments` enforces this via `ast-grep` rules in `.config/ast-grep/comments/rules/`. Every tracked file must match `commentGlobs` or `commentFree` in `flake.nix`, or `elo-comments` fails. `commentGlobs` entries match file names only (ast-grep `languageGlobs` ignore directories), so an entry with a `/` fails evaluation. Standalone bash scripts (including `.githooks/pre-commit`) must not have a `#!` shebang because `no-bash-comments.yml` forbids `#!` outside Nix indented strings.
+- **No comments**: No comments are allowed in tracked source or config files (including `.rs`, `.nix`, `.yaml`, `.yml`, `.sh`, `.toml`, `.html`, `.svg`, `.css`, `.js`, `.py`, and `Dockerfile`), nor `# shellcheck disable=...` directives or Rust doc attributes. `elo-comments` enforces this via `ast-grep` rules in `.config/ast-grep/comments/rules/`. Every tracked file must match `commentGlobs` or `commentFree` in `flake.nix`, or `elo-comments` fails. `commentGlobs` entries match file names only (ast-grep `languageGlobs` ignore directories), so an entry with a `/` fails evaluation. Standalone bash scripts (including `.githooks/pre-commit`) must not have a `#!` shebang because `no-bash-comments.yml` forbids `#!` outside Nix indented strings.
 - **CI workflow and git hook linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`, and shell scripts under `.githooks/`, `ci/*.sh`, and `fuzz/*.sh` are checked with `shellcheck --norc --shell=bash` (with `--exclude=SC2329` for `fuzz/garimpo-job-run.sh`, matching `flake.nix`).
 - **Zero new flake inputs**: Keep `flake.nix` inputs limited to `nixpkgs`, `flake-parts`, `rust-overlay`, and `crane`.
-- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-garimpo-run`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
+- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-garimpo-run`, `elo-clippy`, `elo-test`, `elo-sync-bench-smoke`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
 - **One lint check**: `elo-lint` runs `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt` and `elo-garimpo` side by side and names each one that fails. Each is also a package, to run it alone. Put a new check that only reads text in `ci/lint.nix`.
 - **Checks read only what they need**: `ci/files.nix` lists the files that each check reads. Add each new file to the checks that read it, or to `readElsewhere`; the checks fail to evaluate until you do. Do not put the commit in a check: only the `deploy` package and the published images carry it.
 - **Dependencies stay in the cache**: garimpo caches a check's output and what it refers to, so `elo-clippy` and `elo-test` link the dependencies they compiled with (`linkDependencies` in `flake.nix`). Without the link, each worker compiles them again.
@@ -80,6 +80,7 @@ nix build --no-link --print-build-logs .#elo-garimpo
 nix build --no-link --print-build-logs .#elo-garimpo-run
 nix build --no-link --print-build-logs .#elo-clippy
 nix build --no-link --print-build-logs .#elo-test
+nix build --no-link --print-build-logs .#elo-sync-bench-smoke
 nix build --no-link --print-build-logs .#elo-fuzz
 nix build --no-link --print-build-logs .#elo-fuzz-image.check
 nix build --no-link --print-build-logs .#elo-mutants-image.check
