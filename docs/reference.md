@@ -919,7 +919,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
-| `Rawtransactions` | `utxoupdatepsbt "psbt" ( descriptors )` | Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Confirmed legacy inputs use the mempool, --txindex, or stored blocks on unpruned nodes; pruned nodes require --txindex. |
+| `Rawtransactions` | `utxoupdatepsbt "psbt" ( descriptors )` | Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
