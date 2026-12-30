@@ -931,6 +931,17 @@ struct RpcRequests {
 type AddrmanSaveHandle =
     tokio::task::JoinHandle<Result<crate::addrman::SavedGeneration, std::io::Error>>;
 
+#[derive(Clone, Copy, Debug)]
+enum InitialSyncTracker {
+    Waiting,
+    Syncing {
+        started_at: tokio::time::Instant,
+        start_blocks_connected: u64,
+        start_forest: crate::utxo::UtxoForestMetrics,
+    },
+    Logged,
+}
+
 pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> {
     chain: crate::chain_owner::ChainHandle,
     synced_connected_height: usize,
@@ -957,6 +968,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     #[cfg(test)]
     mempool_file_bytes_max: Option<usize>,
     initial_sync_peer: Option<crate::peer_manager::PeerId>,
+    initial_sync_tracker: InitialSyncTracker,
     transport: crate::net::Transport,
     proxy: crate::net::ProxyConfig,
     work_min: crate::pow::Work,
@@ -1083,6 +1095,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             #[cfg(test)]
             mempool_file_bytes_max: None,
             initial_sync_peer: None,
+            initial_sync_tracker: InitialSyncTracker::Waiting,
             transport,
             proxy,
             work_min,
@@ -3341,6 +3354,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             Some(crate::chain_owner::CompactionState::Idle) => {
                 let was_running = std::mem::replace(&mut self.compaction.is_running, false);
                 if was_running && self.in_flight_connect.is_none() {
+                    self.maybe_log_initial_sync(on_log)?;
                     self.resume_chain_work(false, on_log).await?;
                 }
                 Ok(())
@@ -3535,6 +3549,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_manager_secs,
                     on_log,
                 )?;
+                self.maybe_log_initial_sync(on_log)?;
                 if let Some(next_batch) = next_batch {
                     self.start_connect_batch(next_batch).await?;
                 }
@@ -3576,6 +3591,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_manager_secs,
                     on_log,
                 )?;
+                self.maybe_log_initial_sync(on_log)?;
                 let run_error = crate::net::RunError::from(
                     crate::net_processing::PeerError::BlockConnect(error),
                 );
@@ -4412,6 +4428,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             tip: &tip,
                         })
                         .map_err(RunStop::Stdout)?;
+                        self.observe_initial_sync_tip(tip, true);
                         tip_advanced = true;
                         should_schedule = true;
                     }
@@ -4428,6 +4445,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 tip: &tip,
                             })
                             .map_err(RunStop::Stdout)?;
+                            self.observe_initial_sync_tip(tip, false);
                             tip_advanced = true;
                         }
                         should_schedule = true;
@@ -4788,6 +4806,66 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
         }
         Ok(())
+    }
+
+    fn observe_initial_sync_tip(&mut self, tip: crate::chain::Tip, is_initial_synced: bool) {
+        if !matches!(self.initial_sync_tracker, InitialSyncTracker::Waiting) {
+            return;
+        }
+        if tip.work() < self.work_min {
+            return;
+        }
+        self.sync_connected_height_from_chain();
+        if self.synced_connected_height < tip.height() {
+            let snapshot = self.chain.snapshot();
+            self.initial_sync_tracker = InitialSyncTracker::Syncing {
+                started_at: tokio::time::Instant::now(),
+                start_blocks_connected: snapshot.blocks_connected(),
+                start_forest: snapshot.forest(),
+            };
+        } else if is_initial_synced {
+            self.initial_sync_tracker = InitialSyncTracker::Logged;
+        }
+    }
+
+    fn maybe_log_initial_sync(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let InitialSyncTracker::Syncing {
+            started_at,
+            start_blocks_connected,
+            start_forest,
+        } = self.initial_sync_tracker
+        else {
+            return Ok(());
+        };
+        if self.in_flight_connect.is_some() || self.compaction.is_running {
+            return Ok(());
+        }
+        let tip = self.tip();
+        if tip.work() < self.work_min {
+            return Ok(());
+        }
+        let snapshot = self.chain.snapshot();
+        if self.synced_connected_height < tip.height() || snapshot.block_count() < tip.height() {
+            return Ok(());
+        }
+        let blocks = snapshot
+            .blocks_connected()
+            .saturating_sub(start_blocks_connected);
+        self.initial_sync_tracker = InitialSyncTracker::Logged;
+        if blocks == 0 {
+            return Ok(());
+        }
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(started_at);
+        let totals = snapshot.forest().saturating_sub(start_forest);
+        on_log(&crate::logging::Event::InitialSync {
+            blocks,
+            elapsed,
+            totals,
+        })
+        .map_err(RunStop::Stdout)
     }
 
     fn sync_connected_height_from_chain(&mut self) {
@@ -14276,10 +14354,22 @@ mod tests {
     async fn step_handle_node_until<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>(
         node: &mut super::Node<'_, G, R>,
         deadline: tokio::time::Instant,
+        done: impl FnMut(&super::Node<'_, G, R>) -> bool,
+    ) {
+        let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+        step_handle_node_until_with_log(node, deadline, done, &mut on_log).await;
+    }
+
+    async fn step_handle_node_until_with_log<
+        G: crate::netgroup::GroupMapper,
+        R: crate::addrman::AddrRng,
+    >(
+        node: &mut super::Node<'_, G, R>,
+        deadline: tokio::time::Instant,
         mut done: impl FnMut(&super::Node<'_, G, R>) -> bool,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) {
         node.ensure_decode_pool().unwrap();
-        let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
         while !done(node) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -14308,31 +14398,27 @@ mod tests {
             .await;
             match event {
                 super::OwnerLoopEvent::Inbox(msg) => {
-                    node.handle_conn_event(*msg, &mut on_log).await.unwrap();
+                    node.handle_conn_event(*msg, on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::BlockSubmitted(_)
                 | super::OwnerLoopEvent::PeerCommand(_) => unreachable!(),
                 super::OwnerLoopEvent::Relay(event) => {
-                    node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    node.handle_relay_event(*event, on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::Timer => {
-                    node.handle_timers(&mut on_log).await.unwrap();
+                    node.handle_timers(on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::AddrmanSaved(res) => {
-                    node.handle_addrman_saved(res, &mut on_log).unwrap();
+                    node.handle_addrman_saved(res, on_log).unwrap();
                 }
                 super::OwnerLoopEvent::CompactionChanged(state) => {
-                    node.handle_compaction_state(state, &mut on_log)
-                        .await
-                        .unwrap();
+                    node.handle_compaction_state(state, on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::BlocksConnected(res) => {
-                    node.handle_connect_outcome(res, &mut on_log).await.unwrap();
+                    node.handle_connect_outcome(res, on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::BlockDecoded(outcome) => {
-                    node.handle_decode_outcome(*outcome, &mut on_log)
-                        .await
-                        .unwrap();
+                    node.handle_decode_outcome(*outcome, on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::InboundAccepted(_) => {}
             }
@@ -15434,22 +15520,39 @@ mod tests {
                 }
             });
 
-            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let mut initial_sync_logs: Vec<(u64, crate::utxo::UtxoForestMetrics)> = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                if let crate::logging::Event::InitialSync { blocks, totals, .. } = event {
+                    initial_sync_logs.push((*blocks, *totals));
+                }
+                Ok(())
+            };
             assert_eq!(
                 handle_node.drive_dials(&mut on_log).unwrap(),
                 super::DriveDialsOutcome::NoDrop
             );
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-            step_handle_node_until(&mut handle_node, deadline, |n| {
-                n.synced_connected_height == 120
-            })
+            step_handle_node_until_with_log(
+                &mut handle_node,
+                deadline,
+                |n| n.synced_connected_height == 120 && !n.compaction.is_running,
+                &mut on_log,
+            )
             .await;
 
             let forest = handle.snapshot().forest();
+            assert!(forest.prefetches_total > 0, "{forest:?}");
+            assert_eq!(forest.block_connects_total, 120, "{forest:?}");
+            assert!(forest.script_waits_total > 0, "{forest:?}");
             assert!(forest.flushes_total > 0, "{forest:?}");
             assert!(forest.flush_bytes_total > 0, "{forest:?}");
+            assert!(forest.compactions_total > 0, "{forest:?}");
             assert!(forest.compaction_bytes_total > 0, "{forest:?}");
+            assert!(forest.checkpoints_total > 0, "{forest:?}");
+            assert_eq!(initial_sync_logs.len(), 1, "{initial_sync_logs:?}");
+            assert_eq!(initial_sync_logs[0].0, 120);
+            assert_eq!(initial_sync_logs[0].1, forest);
 
             handle_node.shutdown(None).await.unwrap();
             peer_task.await.unwrap();

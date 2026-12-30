@@ -38,6 +38,10 @@ impl BootstrapWarning {
 
 const FIELDS_COUNT_MAX: usize = 12;
 
+const NUMERIC_FIELDS_COUNT_MAX: usize = 24;
+
+const NUMERIC_VALUE_LENGTH_MAX: usize = 20;
+
 const KEY_LENGTH_MAX: usize = 18;
 
 const ESCAPE_LENGTH_MAX: usize = 6;
@@ -45,11 +49,16 @@ const ESCAPE_LENGTH_MAX: usize = 6;
 const FIELD_LENGTH_MAX: usize =
     1 + KEY_LENGTH_MAX + 1 + 2 + ESCAPE_LENGTH_MAX * VALUE_LENGTH_MAX + CUT_MARK.len();
 
+const NUMERIC_FIELD_LENGTH_MAX: usize = 1 + KEY_LENGTH_MAX + 1 + NUMERIC_VALUE_LENGTH_MAX;
+
 const PREFIX_LENGTH_MAX: usize = 40;
 
 const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
 
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
+const _: () = assert!(
+    PREFIX_LENGTH_MAX + (NUMERIC_FIELDS_COUNT_MAX - 2) * NUMERIC_FIELD_LENGTH_MAX < LINE_LENGTH_MAX
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -163,6 +172,11 @@ pub enum Event<'a> {
     Block {
         peer: Option<crate::net::RemoteAddrRef<'a>>,
         block: &'a crate::utxo::ConnectedBlock,
+    },
+    InitialSync {
+        blocks: u64,
+        elapsed: std::time::Duration,
+        totals: crate::utxo::UtxoForestMetrics,
     },
     Stall {
         peer: crate::net::RemoteAddrRef<'a>,
@@ -337,6 +351,7 @@ impl Event<'_> {
             Event::Tip { .. } => "tip",
             Event::Reorg { .. } => "reorg",
             Event::Block { .. } => "block",
+            Event::InitialSync { .. } => "initial_sync",
             Event::Stall { .. } => "stall",
             Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
@@ -385,6 +400,7 @@ impl Event<'_> {
             | Event::Sync { .. }
             | Event::Tip { .. }
             | Event::Block { .. }
+            | Event::InitialSync { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
             | Event::Zmq { .. }
@@ -426,7 +442,10 @@ impl Event<'_> {
     }
 
     fn line(&self) -> String {
-        let mut line = Line::new(self.level(), self.name());
+        let mut line = match self {
+            Event::InitialSync { .. } => Line::new_numeric(self.level(), self.name()),
+            _ => Line::new(self.level(), self.name()),
+        };
         match *self {
             Event::Start {
                 version,
@@ -572,6 +591,32 @@ impl Event<'_> {
                 line.field("height", block.height());
                 line.field("hash", block.hash_display());
                 line.field("transactions", block.transactions_count());
+            }
+            Event::InitialSync {
+                blocks,
+                elapsed,
+                totals,
+            } => {
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                let block_connect_ms = totals.block_connect_nanos_total / 1_000_000;
+                let false_positives = totals.forest_filter_false_positives_total;
+                line.field("blocks", blocks);
+                line.field("elapsed_ms", elapsed_ms);
+                line.field("prefetches", totals.prefetches_total);
+                line.field("prefetch_ms", totals.prefetch_nanos_total / 1_000_000);
+                line.field("block_connects", totals.block_connects_total);
+                line.field("block_connect_ms", block_connect_ms);
+                line.field("script_waits", totals.script_waits_total);
+                line.field("script_wait_ms", totals.script_wait_nanos_total / 1_000_000);
+                line.field("flushes", totals.flushes_total);
+                line.field("flush_ms", totals.flush_nanos_total / 1_000_000);
+                line.field("compactions", totals.compactions_total);
+                line.field("compaction_ms", totals.compaction_nanos_total / 1_000_000);
+                line.field("checkpoints", totals.checkpoints_total);
+                line.field("checkpoint_ms", totals.checkpoint_nanos_total / 1_000_000);
+                line.field("forest_lookups", totals.forest_lookups_total);
+                line.field("forest_grid_reads", totals.forest_grid_reads_total);
+                line.field("false_positives", false_positives);
             }
             Event::Stall { peer, stall } => {
                 assert!(stall.elapsed() >= stall.kind().warn_after());
@@ -914,16 +959,32 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineBudget {
+    Standard,
+    Numeric,
+}
+
 struct Line {
     text: String,
     fields_count: usize,
+    budget: LineBudget,
 }
 
 impl Line {
     fn new(level: Level, event: &'static str) -> Self {
+        Self::with_budget(level, event, LineBudget::Standard)
+    }
+
+    fn new_numeric(level: Level, event: &'static str) -> Self {
+        Self::with_budget(level, event, LineBudget::Numeric)
+    }
+
+    fn with_budget(level: Level, event: &'static str, budget: LineBudget) -> Self {
         let mut line = Self {
             text: String::new(),
             fields_count: 0,
+            budget,
         };
         line.field("level", level.name());
         line.field("event", event);
@@ -932,8 +993,12 @@ impl Line {
     }
 
     fn field(&mut self, key: &'static str, value: impl std::fmt::Display) {
+        let fields_count_max = match self.budget {
+            LineBudget::Standard => FIELDS_COUNT_MAX,
+            LineBudget::Numeric => NUMERIC_FIELDS_COUNT_MAX,
+        };
         assert!(
-            self.fields_count < FIELDS_COUNT_MAX,
+            self.fields_count < fields_count_max,
             "{key}: too many fields"
         );
         assert!(!key.is_empty());
@@ -946,6 +1011,7 @@ impl Line {
         if self.fields_count > 0 {
             self.text.push(' ');
         }
+        let is_prefix = self.fields_count < 2;
         self.fields_count += 1;
         self.text.push_str(key);
         self.text.push('=');
@@ -957,6 +1023,17 @@ impl Line {
             text: mut value_text,
             cut,
         } = capped;
+        if self.budget == LineBudget::Numeric && !is_prefix {
+            assert!(!cut, "{key}: numeric value truncated");
+            assert!(
+                value_text.len() <= NUMERIC_VALUE_LENGTH_MAX,
+                "{key}: numeric value too long"
+            );
+            assert!(
+                !value_text.is_empty() && value_text.bytes().all(|byte| byte.is_ascii_digit()),
+                "{key}: non-numeric value {value_text:?}"
+            );
+        }
         if cut {
             value_text.push_str(CUT_MARK);
         }
@@ -2341,6 +2418,65 @@ mod tests {
                 u64::MAX
             )
         );
+        assert!(max.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn initial_sync_event_formats_all_fields_within_line_bounds() {
+        let summary = line(super::Event::InitialSync {
+            blocks: 120,
+            elapsed: std::time::Duration::from_millis(4_321),
+            totals: crate::utxo::UtxoForestMetrics {
+                nursery_bytes: 0,
+                prefetches_total: 12,
+                prefetch_nanos_total: 55_000_000,
+                block_connects_total: 120,
+                block_connect_nanos_total: 234_000_000,
+                script_waits_total: 12,
+                script_wait_nanos_total: 78_000_000,
+                flushes_total: 5,
+                flush_bytes_total: 4096,
+                flush_nanos_total: 91_000_000,
+                compactions_total: 2,
+                compaction_bytes_total: 8192,
+                compaction_nanos_total: 102_000_000,
+                checkpoints_total: 5,
+                checkpoint_nanos_total: 310_000_000,
+                forest_lookups_total: 45,
+                forest_grid_reads_total: 18,
+                forest_filter_false_positives_total: 1,
+            },
+        });
+        assert_eq!(
+            summary,
+            "level=info event=initial_sync blocks=120 elapsed_ms=4321 prefetches=12 prefetch_ms=55 block_connects=120 block_connect_ms=234 script_waits=12 script_wait_ms=78 flushes=5 flush_ms=91 compactions=2 compaction_ms=102 checkpoints=5 checkpoint_ms=310 forest_lookups=45 forest_grid_reads=18 false_positives=1\n"
+        );
+        assert!(summary.len() <= super::LINE_LENGTH_MAX);
+
+        let max = line(super::Event::InitialSync {
+            blocks: u64::MAX,
+            elapsed: std::time::Duration::MAX,
+            totals: crate::utxo::UtxoForestMetrics {
+                nursery_bytes: usize::MAX,
+                prefetches_total: u64::MAX,
+                prefetch_nanos_total: u64::MAX,
+                block_connects_total: u64::MAX,
+                block_connect_nanos_total: u64::MAX,
+                script_waits_total: u64::MAX,
+                script_wait_nanos_total: u64::MAX,
+                flushes_total: u64::MAX,
+                flush_bytes_total: u64::MAX,
+                flush_nanos_total: u64::MAX,
+                compactions_total: u64::MAX,
+                compaction_bytes_total: u64::MAX,
+                compaction_nanos_total: u64::MAX,
+                checkpoints_total: u64::MAX,
+                checkpoint_nanos_total: u64::MAX,
+                forest_lookups_total: u64::MAX,
+                forest_grid_reads_total: u64::MAX,
+                forest_filter_false_positives_total: u64::MAX,
+            },
+        });
         assert!(max.len() <= super::LINE_LENGTH_MAX);
     }
 }

@@ -4679,9 +4679,17 @@ pub(crate) struct FlushReport {
     pub(crate) table_id: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForestLookupStats {
+    pub(crate) lookups: u64,
+    pub(crate) grid_reads: u64,
+    pub(crate) filter_false_positives: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompactionReport {
     pub(crate) compacted: bool,
+    pub(crate) steps: u64,
     pub(crate) source_level: usize,
     pub(crate) dest_level: usize,
     pub(crate) input_tables: usize,
@@ -4900,6 +4908,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         let Some(source_level) = self.needs_compaction() else {
             return Ok(CompactionReport {
                 compacted: false,
+                steps: 0,
                 source_level: 0,
                 dest_level: 0,
                 input_tables: 0,
@@ -4913,6 +4922,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         let Some((source_range, dest_range)) = self.plan_compaction(source_level) else {
             return Ok(CompactionReport {
                 compacted: false,
+                steps: 0,
                 source_level,
                 dest_level,
                 input_tables: 0,
@@ -5138,6 +5148,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
 
         Ok(CompactionReport {
             compacted: true,
+            steps: 1,
             source_level,
             dest_level,
             input_tables: input_tables_count,
@@ -5272,6 +5283,7 @@ pub(crate) enum PrefetchSource<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefetchedCoins {
     entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, Option<ForestCoin>>,
+    stats: ForestLookupStats,
 }
 
 impl PrefetchedCoins {
@@ -5280,6 +5292,10 @@ impl PrefetchedCoins {
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<Option<&ForestCoin>> {
         self.entries.get(&outpoint).map(Option::as_ref)
+    }
+
+    pub(crate) fn stats(&self) -> ForestLookupStats {
+        self.stats
     }
 
     #[cfg(test)]
@@ -5349,9 +5365,14 @@ struct PrefetchGroupError {
     error: ForestError,
 }
 
+struct PrefetchGroupSuccess {
+    resolved: Vec<(usize, Option<ForestCoin>)>,
+    filter_false_positives: u64,
+}
+
 struct PrefetchGroupResult {
     step_rank: usize,
-    outcome: Result<Vec<(usize, Option<ForestCoin>)>, PrefetchGroupError>,
+    outcome: Result<PrefetchGroupSuccess, PrefetchGroupError>,
 }
 
 #[derive(Default)]
@@ -5514,16 +5535,27 @@ fn execute_prefetch_group<G: GridBlockReader>(
     ) {
         Ok(lookups) => {
             assert_eq!(lookups.len(), targets.len());
-            Ok(group
+            let mut filter_false_positives = 0u64;
+            let resolved = group
                 .candidates
                 .iter()
                 .zip(lookups)
                 .filter_map(|(candidate, lookup)| match lookup {
                     OwnedTableLookup::Coin(coin) => Some((candidate.candidate_index, Some(coin))),
                     OwnedTableLookup::Tombstone => Some((candidate.candidate_index, None)),
-                    OwnedTableLookup::Miss => None,
+                    OwnedTableLookup::Miss => {
+                        filter_false_positives = filter_false_positives.saturating_add(1);
+                        None
+                    }
                 })
-                .collect())
+                .collect();
+            assert!(
+                filter_false_positives <= u64::try_from(targets.len()).expect("usize fits in u64")
+            );
+            Ok(PrefetchGroupSuccess {
+                resolved,
+                filter_false_positives,
+            })
         }
         Err(error) => Err(PrefetchGroupError {
             candidate_indices: group
@@ -5906,14 +5938,21 @@ fn prefetch_groups_from_reader<G: GridReader + Sync>(
 fn merge_manifest_prefetch_results(
     nursery_misses: &[crate::transaction::NonNullOutPoint],
     mut group_results: Vec<PrefetchGroupResult>,
+    grid_reads: u64,
 ) -> Result<PrefetchedCoins, ForestError> {
     group_results.sort_unstable_by_key(|result| result.step_rank);
 
     let mut outcomes: Vec<Option<Result<Option<ForestCoin>, ForestError>>> =
         vec![None; nursery_misses.len()];
+    let mut filter_false_positives = 0u64;
     for result in group_results {
         match result.outcome {
-            Ok(resolved) => {
+            Ok(PrefetchGroupSuccess {
+                resolved,
+                filter_false_positives: group_false_positives,
+            }) => {
+                filter_false_positives =
+                    filter_false_positives.saturating_add(group_false_positives);
                 for (candidate_index, coin) in resolved {
                     outcomes[candidate_index].get_or_insert(Ok(coin));
                 }
@@ -5935,7 +5974,15 @@ fn merge_manifest_prefetch_results(
         let previous = entries.insert(outpoint, coin);
         assert!(previous.is_none());
     }
-    Ok(PrefetchedCoins { entries })
+    let lookups = u64::try_from(nursery_misses.len()).expect("usize fits in u64");
+    Ok(PrefetchedCoins {
+        entries,
+        stats: ForestLookupStats {
+            lookups,
+            grid_reads,
+            filter_false_positives,
+        },
+    })
 }
 
 fn prefetch_manifest_grouped(
@@ -5944,10 +5991,11 @@ fn prefetch_manifest_grouped(
     execute_groups: impl FnOnce(Vec<PrefetchBlockGroup>) -> Vec<PrefetchGroupResult>,
 ) -> Result<PrefetchedCoins, ForestError> {
     let (groups, mut group_results) = build_manifest_prefetch_groups(manifest, nursery_misses);
+    let grid_reads = u64::try_from(groups.len()).expect("usize fits in u64");
     if !groups.is_empty() {
         group_results.extend(execute_groups(groups));
     }
-    merge_manifest_prefetch_results(nursery_misses, group_results)
+    merge_manifest_prefetch_results(nursery_misses, group_results, grid_reads)
 }
 
 fn execute_prefetch_groups_on_grid<G: GridReader + Sync>(
@@ -8458,6 +8506,7 @@ impl ForestWriter {
                 release_addresses,
                 report: CompactionReport {
                     compacted: true,
+                    steps: u64::try_from(steps_completed).expect("usize fits in u64"),
                     source_level: first_source_level,
                     dest_level: last_dest_level,
                     input_tables: total_input_tables,
@@ -20690,5 +20739,101 @@ mod tests {
             source_data_reads,
             max_reads_per_source_block,
         );
+    }
+
+    #[test]
+    fn prefetch_stats_count_lookups_grid_reads_and_filter_false_positives() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let config = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 64 * 1024,
+            l0_tables_max: 4,
+            l1_bytes_max: 16 * 1024 * 1024,
+            level_size_multiplier: 10,
+            target_table_bytes: 2 * 1024 * 1024,
+            compaction_bytes_max: 32 * 1024 * 1024,
+        };
+        let mut forest =
+            super::ExternalCoinForest::new_empty(crate::storage::FileId::UtxoGrid, 256, config)
+                .unwrap();
+        let mut present = Vec::new();
+        for idx in 1..=40u32 {
+            let op = make_outpoint(100, idx * 10_000);
+            present.push(op);
+            let coin = make_coin(
+                1_000 + i64::from(idx),
+                vec![0x51; 22],
+                idx,
+                false,
+                u64::from(idx),
+            );
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created: vec![(op, coin)],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        }
+        let prep = forest
+            .prepare_flush_all(&mut storage, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep);
+
+        let hit_batch = forest
+            .prefetch(&storage, &[present[0], present[1], present[2]], 2)
+            .unwrap();
+        assert_eq!(
+            hit_batch.stats(),
+            super::ForestLookupStats {
+                lookups: 3,
+                grid_reads: 1,
+                filter_false_positives: 0,
+            }
+        );
+
+        let false_positive = (0..100_000u32)
+            .map(|i| make_outpoint(100, 10_001 + i * 2))
+            .find(|&op| {
+                op > present[0] && op < *present.last().unwrap() && forest.might_exist_on_disk(op)
+            })
+            .expect("binary fuse filter has a false positive within 100,000 odd keys");
+        let fp_batch = forest.prefetch(&storage, &[false_positive], 1).unwrap();
+        assert_eq!(fp_batch.get(false_positive), Some(None));
+        assert_eq!(
+            fp_batch.stats(),
+            super::ForestLookupStats {
+                lookups: 1,
+                grid_reads: 1,
+                filter_false_positives: 1,
+            }
+        );
+
+        for round in 0..5u32 {
+            let op = make_outpoint(200 + u64::from(round), 0);
+            let coin = make_coin(
+                2_000,
+                vec![0x51; 22],
+                100 + round,
+                false,
+                100 + u64::from(round),
+            );
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created: vec![(op, coin)],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+        let compact_prep = forest
+            .prepare_compact_batch(&mut storage, 16)
+            .unwrap()
+            .unwrap();
+        let report = forest.finish_compact_step(compact_prep);
+        assert!(report.compacted);
+        assert_eq!(report.steps, 1);
     }
 }

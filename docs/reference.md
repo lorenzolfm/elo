@@ -504,6 +504,7 @@ level=info event=stop signal=SIGTERM
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `reorg` | `warn` | `peer` `fork_height` `old_height` `new_height` `disconnected` `old_hash` `new_hash`: elo left its header chain above `fork_height` for a branch with more work (no `peer` for a block from RPC). `disconnected` is the number of blocks that left the UTXO set, and is 0 when only headers changed. One line for each reorg, before the `tip` and `block` lines of the new branch |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a block passed all checks and connected to the UTXO set (no `peer` for a block from RPC), at most one line each 5 s while behind the header tip and every block at the tip |
+| `initial_sync` | `info` | `blocks` `elapsed_ms` `prefetches` `prefetch_ms` `block_connects` `block_connect_ms` `script_waits` `script_wait_ms` `flushes` `flush_ms` `compactions` `compaction_ms` `checkpoints` `checkpoint_ms` `forest_lookups` `forest_grid_reads` `false_positives`: emitted once when initial block sync first reaches the header tip, summarizing connected blocks, elapsed milliseconds, and the UTXO storage operation totals |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
@@ -571,9 +572,23 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
-| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
-| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
-| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
+| `elo_utxo_prefetches_total` | counter | The block-batch prefetches executed against the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_prefetch_seconds_total` | counter | The total seconds spent prefetching block batches from the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_block_connects_total` | counter | The block connects executed against the UTXO set, excluding prefetch and script waits |
+| `elo_utxo_block_connect_seconds_total` | counter | The total seconds spent connecting blocks to the UTXO set, excluding prefetch and script waits |
+| `elo_utxo_script_waits_total` | counter | The waits for block script verification batches to finish |
+| `elo_utxo_script_wait_seconds_total` | counter | The total seconds spent waiting for block script verification batches to finish |
+| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest (0 without `--datadir`) |
+| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes (0 without `--datadir`) |
+| `elo_utxo_flush_seconds_total` | counter | The total seconds spent writing UTXO nursery flushes to the Coin Forest (0 without `--datadir`) |
+| `elo_utxo_compactions_total` | counter | The UTXO Coin Forest compaction steps completed (0 without `--datadir`) |
+| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions (0 without `--datadir`) |
+| `elo_utxo_compaction_seconds_total` | counter | The total seconds spent compacting the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_checkpoints_total` | counter | The UTXO storage checkpoints committed to disk (0 without `--datadir`) |
+| `elo_utxo_checkpoint_seconds_total` | counter | The total seconds spent committing UTXO storage checkpoints, from the first write to the last sync (0 without `--datadir`) |
+| `elo_utxo_forest_lookups_total` | counter | The coins looked up in the UTXO Coin Forest (0 without `--datadir`) |
+| `elo_utxo_forest_grid_reads_total` | counter | The UTXO grid blocks read for Coin Forest coin lookups (0 without `--datadir`) |
+| `elo_utxo_forest_filter_false_positives_total` | counter | The Coin Forest table lookups that a filter let through but the table did not hold (0 without `--datadir`) |
 | `elo_mempool_transactions` | gauge | The unconfirmed transactions in the mempool |
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |

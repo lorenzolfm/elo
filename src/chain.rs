@@ -1366,20 +1366,28 @@ pub(crate) struct UtxoJob {
 struct PreparedCheckpoint {
     blocks: crate::storage::PreparedBlocksCommit,
     forest: Option<crate::utxo_forest::PreparedForestFlush>,
+    flush_elapsed: std::time::Duration,
+    checkpoint_started: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct PreparedSnapshotCheckpoint {
+    forest: Option<crate::utxo_forest::PreparedForestFlush>,
+    flush_elapsed: std::time::Duration,
+    checkpoint_started: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct PreparedCompactionWork {
+    prepared: crate::utxo_forest::PreparedForestCompaction,
+    started: std::time::Instant,
 }
 
 #[derive(Debug)]
 enum UtxoWorkResult {
     Checkpoint(Result<Box<PreparedCheckpoint>, crate::storage::StorageError>),
-    SnapshotCheckpoint(
-        Result<Option<Box<crate::utxo_forest::PreparedForestFlush>>, crate::storage::StorageError>,
-    ),
-    Compaction(
-        Result<
-            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
-            crate::storage::StorageError,
-        >,
-    ),
+    SnapshotCheckpoint(Result<Box<PreparedSnapshotCheckpoint>, crate::storage::StorageError>),
+    Compaction(Result<Option<Box<PreparedCompactionWork>>, crate::storage::StorageError>),
 }
 
 #[must_use]
@@ -1398,30 +1406,53 @@ impl UtxoJob {
         } = self;
         let result = match work {
             UtxoWork::Checkpoint { blocks, forest } => {
+                let checkpoint_started = std::time::Instant::now();
                 UtxoWorkResult::Checkpoint(storage.with(|storage| {
                     let blocks =
                         crate::storage::HeaderStore::write_staged_blocks(*blocks, storage)?;
+                    let flush_started = std::time::Instant::now();
                     let forest = forest
                         .write(storage)
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                    let flush_elapsed = flush_started.elapsed();
                     let (blocks, forest) = blocks.and(forest).sync(storage)?;
-                    Ok(Box::new(PreparedCheckpoint { blocks, forest }))
+                    Ok(Box::new(PreparedCheckpoint {
+                        blocks,
+                        forest,
+                        flush_elapsed,
+                        checkpoint_started,
+                    }))
                 }))
             }
             UtxoWork::SnapshotCheckpoint { forest } => {
+                let checkpoint_started = std::time::Instant::now();
                 UtxoWorkResult::SnapshotCheckpoint(storage.with(|storage| {
+                    let flush_started = std::time::Instant::now();
                     let written = forest
                         .write(storage)
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
-                    Ok(written.sync(storage)?.map(Box::new))
+                    let flush_elapsed = flush_started.elapsed();
+                    let forest = written.sync(storage)?;
+                    Ok(Box::new(PreparedSnapshotCheckpoint {
+                        forest,
+                        flush_elapsed,
+                        checkpoint_started,
+                    }))
                 }))
             }
-            UtxoWork::Compaction(forest) => UtxoWorkResult::Compaction(
-                storage
-                    .with(|storage| forest.run(storage))
-                    .map(|prepared| prepared.map(Box::new))
-                    .map_err(crate::utxo_forest::ForestError::to_storage_error),
-            ),
+            UtxoWork::Compaction(forest) => {
+                let started = std::time::Instant::now();
+                UtxoWorkResult::Compaction(
+                    storage
+                        .with(|storage| forest.run(storage))
+                        .map(|prepared| {
+                            prepared.map(|prepared| {
+                                Box::new(PreparedCompactionWork { prepared, started })
+                            })
+                        })
+                        .map_err(crate::utxo_forest::ForestError::to_storage_error),
+                )
+            }
         };
         CompletedUtxoJob { chain_id, result }
     }
@@ -1478,6 +1509,7 @@ enum ReorgAction {
     },
     FlushBelowCommitted {
         prepared_flush: Option<Box<crate::utxo_forest::PreparedForestFlush>>,
+        flush_elapsed: std::time::Duration,
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
@@ -2693,6 +2725,7 @@ fn flush_and_compact_migration_forest(
     last_grid_checkpoint: &mut Option<crate::grid::GridCheckpoint>,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
 ) -> Result<(), crate::storage::OpenError> {
+    let flush_started = std::time::Instant::now();
     let flush_result = {
         let forest = utxo
             .forest_mut()
@@ -2705,10 +2738,12 @@ fn flush_and_compact_migration_forest(
             forest.finish_flush(flush)
         })
     };
+    let flush_elapsed = flush_started.elapsed();
     if let Some((flushes, flush_bytes)) = flush_result {
-        utxo.record_flush(flushes, flush_bytes);
+        utxo.record_flush(flushes, flush_bytes, flush_elapsed);
     }
-    let output_bytes = {
+    let compaction_started = std::time::Instant::now();
+    let compaction_report = {
         let forest = utxo
             .forest_mut()
             .expect("migration utxo set is backed by external coin forest");
@@ -2717,11 +2752,12 @@ fn flush_and_compact_migration_forest(
             .map_err(forest_open_error)?;
         prepared.map(|batch| {
             *last_grid_checkpoint = Some(batch.grid_checkpoint().clone());
-            forest.finish_compact_step(batch).output_bytes
+            forest.finish_compact_step(batch)
         })
     };
-    if let Some(output_bytes) = output_bytes {
-        utxo.record_compaction(output_bytes);
+    let compaction_elapsed = compaction_started.elapsed();
+    if let Some(report) = compaction_report {
+        utxo.record_compaction(report.steps, report.output_bytes, compaction_elapsed);
     }
     assert!(utxo.nursery().is_empty());
     assert!(last_grid_checkpoint.is_some());
@@ -4862,6 +4898,7 @@ impl ChainInner {
                                     &step.decoded.overwritten,
                                 );
                             }
+                            let flush_started = std::time::Instant::now();
                             let prepared_flush = if let (Some(mut store), Some(forest)) =
                                 (self.store.lock_if_persistent(), self.utxo.forest_mut())
                             {
@@ -4879,6 +4916,7 @@ impl ChainInner {
                                 assert!(self.utxo.forest().is_some());
                                 None
                             };
+                            let flush_elapsed = flush_started.elapsed();
                             let new_utxo = crate::storage::UtxoCheckpoint {
                                 coins_count: new_coins_count,
                                 grid: prepared_flush
@@ -4893,6 +4931,7 @@ impl ChainInner {
                             (
                                 ReorgAction::FlushBelowCommitted {
                                     prepared_flush: prepared_flush.map(Box::new),
+                                    flush_elapsed,
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
@@ -5175,6 +5214,7 @@ impl ChainInner {
                     }
                     ReorgAction::FlushBelowCommitted {
                         prepared_flush,
+                        flush_elapsed,
                         new_coins_count,
                         new_next_out_num,
                         disconnected_work,
@@ -5185,7 +5225,7 @@ impl ChainInner {
                             && let Some(forest) = self.utxo.forest_mut()
                         {
                             let (flushes, flush_bytes) = forest.finish_flush(*flush);
-                            self.utxo.record_flush(flushes, flush_bytes);
+                            self.utxo.record_flush(flushes, flush_bytes, flush_elapsed);
                         } else {
                             self.utxo.clear_forest_nursery();
                         }
@@ -5842,6 +5882,7 @@ impl ChainInner {
                     });
                 }
                 let mut bg_grid_checkpoint = store.utxo_checkpoint().grid.clone();
+                let flush_started = std::time::Instant::now();
                 let prepared_bg_flush = if let Some(bg_forest) = self.utxo.forest_mut()
                     && !bg_forest.nursery().is_empty()
                 {
@@ -5861,6 +5902,7 @@ impl ChainInner {
                 } else {
                     None
                 };
+                let flush_elapsed = flush_started.elapsed();
                 let bg_checkpoint = crate::storage::UtxoCheckpoint {
                     coins_count: self.utxo.coins_count(),
                     grid: bg_grid_checkpoint,
@@ -5902,7 +5944,7 @@ impl ChainInner {
                     && let Some(bg_forest) = self.utxo.forest_mut()
                 {
                     let (flushes, flush_bytes) = bg_forest.finish_flush(prepared);
-                    self.utxo.record_flush(flushes, flush_bytes);
+                    self.utxo.record_flush(flushes, flush_bytes, flush_elapsed);
                 }
                 (
                     target_slot,
@@ -5961,6 +6003,9 @@ impl ChainInner {
             StoreState::CommitInFlight => return Err(LoadSnapshotError::CommitInFlight),
         };
 
+        let prior_metrics = self.utxo.forest_metrics();
+        let mut new_utxo = new_utxo;
+        new_utxo.carry_over_metrics(prior_metrics);
         let old_utxo = std::mem::replace(&mut self.utxo, new_utxo);
         self.connected_work = connected_work;
         self.connected_tx_total = expected.chain_tx_count;
@@ -6094,6 +6139,7 @@ impl ChainInner {
                 .assumeutxo()
                 .pending()
                 .and_then(|pending| pending.bg_utxo.grid.clone());
+            let flush_started = std::time::Instant::now();
             let prepared_flush = if let Some(forest) = bg.utxo.forest_mut()
                 && !forest.nursery().is_empty()
             {
@@ -6107,6 +6153,7 @@ impl ChainInner {
             } else {
                 None
             };
+            let flush_elapsed = flush_started.elapsed();
             let snapshot_height_u64 =
                 u64::try_from(bg.snapshot_height.get()).expect("usize fits in u64");
             let snapshot_height_nz = std::num::NonZeroU64::new(snapshot_height_u64)
@@ -6137,7 +6184,7 @@ impl ChainInner {
                 && let Some(forest) = bg.utxo.forest_mut()
             {
                 let (flushes, flush_bytes) = forest.finish_flush(prepared);
-                bg.utxo.record_flush(flushes, flush_bytes);
+                bg.utxo.record_flush(flushes, flush_bytes, flush_elapsed);
             }
             bg.dirty_blocks = 0;
         }
@@ -6610,10 +6657,7 @@ impl ChainInner {
 
     fn commit_snapshot_checkpoint(
         &mut self,
-        prepared: Result<
-            Option<Box<crate::utxo_forest::PreparedForestFlush>>,
-            crate::storage::StorageError,
-        >,
+        prepared: Result<Box<PreparedSnapshotCheckpoint>, crate::storage::StorageError>,
     ) -> Result<(), crate::storage::StorageError> {
         let StoreState::Persistent(store) = &self.store else {
             unreachable!("a checkpoint runs with a persistent store");
@@ -6629,8 +6673,12 @@ impl ChainInner {
             .utxo
             .forest_mut()
             .expect("persistent store has a forest");
-        let prepared_forest = match prepared {
-            Ok(prepared) => prepared,
+        let PreparedSnapshotCheckpoint {
+            forest: prepared_forest,
+            flush_elapsed,
+            checkpoint_started,
+        } = match prepared {
+            Ok(prepared) => *prepared,
             Err(error) => {
                 forest.cancel_checkpoint();
                 return Err(error);
@@ -6650,12 +6698,14 @@ impl ChainInner {
             forest.mark_needs_recovery();
             return Err(error);
         }
+        let checkpoint_elapsed = checkpoint_started.elapsed();
         if let Some(flush) = prepared_forest {
-            let (flushes, flush_bytes) = forest.finish_flush(*flush);
-            self.utxo.record_flush(flushes, flush_bytes);
+            let (flushes, flush_bytes) = forest.finish_flush(flush);
+            self.utxo.record_flush(flushes, flush_bytes, flush_elapsed);
         } else {
             forest.cancel_checkpoint();
         }
+        self.utxo.record_checkpoint(checkpoint_elapsed);
         assert!(self.utxo.nursery().is_empty());
         Ok(())
     }
@@ -6675,6 +6725,8 @@ impl ChainInner {
         let PreparedCheckpoint {
             blocks,
             forest: prepared_forest,
+            flush_elapsed,
+            checkpoint_started,
         } = match prepared {
             Ok(prepared) => *prepared,
             Err(error) => {
@@ -6694,12 +6746,14 @@ impl ChainInner {
             forest.mark_needs_recovery();
             return Err(error);
         }
+        let checkpoint_elapsed = checkpoint_started.elapsed();
         if let Some(flush) = prepared_forest {
             let (flushes, flush_bytes) = forest.finish_flush(flush);
-            self.utxo.record_flush(flushes, flush_bytes);
+            self.utxo.record_flush(flushes, flush_bytes, flush_elapsed);
         } else {
             forest.cancel_checkpoint();
         }
+        self.utxo.record_checkpoint(checkpoint_elapsed);
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
         Ok(())
@@ -6781,10 +6835,7 @@ impl ChainInner {
 
     fn commit_compaction(
         &mut self,
-        prepared: Result<
-            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
-            crate::storage::StorageError,
-        >,
+        prepared: Result<Option<Box<PreparedCompactionWork>>, crate::storage::StorageError>,
     ) -> Result<(), crate::storage::StorageError> {
         let StoreState::Persistent(store) = &self.store else {
             unreachable!("a compaction runs with a persistent store");
@@ -6793,8 +6844,8 @@ impl ChainInner {
             .utxo
             .forest_mut()
             .expect("persistent store has a forest");
-        let prepared = match prepared {
-            Ok(Some(prepared)) => prepared,
+        let PreparedCompactionWork { prepared, started } = match prepared {
+            Ok(Some(prepared)) => *prepared,
             Ok(None) => {
                 forest.cancel_checkpoint();
                 return Ok(());
@@ -6816,8 +6867,10 @@ impl ChainInner {
             forest.mark_needs_recovery();
             return Err(error);
         }
-        let report = forest.finish_compact_step(*prepared);
-        self.utxo.record_compaction(report.output_bytes);
+        let compaction_elapsed = started.elapsed();
+        let report = forest.finish_compact_step(prepared);
+        self.utxo
+            .record_compaction(report.steps, report.output_bytes, compaction_elapsed);
         self.publish_snapshot();
         Ok(())
     }
@@ -7211,7 +7264,7 @@ impl ChainInner {
 
         let headers_above = self.swap_headers_above(fork_height, headers);
         let result = self
-            .connect_batch_in_memory(first, rest, false)
+            .connect_batch_in_memory(first, rest, false, false)
             .map(|batch| {
                 self.rollback_batch(batch.rollbacks);
                 batch
@@ -7259,7 +7312,7 @@ impl ChainInner {
 
         let headers_above = self.swap_proposal_header_above(connected_before, header);
         let result = self
-            .connect_batch_in_memory(block, &[], false)
+            .connect_batch_in_memory(block, &[], false, false)
             .map(|batch| {
                 self.rollback_batch(batch.rollbacks);
                 batch
@@ -7345,6 +7398,7 @@ impl ChainInner {
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
         stop_on_flush: bool,
+        record_metrics: bool,
     ) -> Result<ConnectedBatch, ConnectBlocksError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
@@ -7381,6 +7435,8 @@ impl ChainInner {
                     &self.tip,
                     &blocks[batch_start..batch_end],
                 );
+                let prefetch_started =
+                    (record_metrics && self.utxo.forest().is_some()).then(std::time::Instant::now);
                 let prefetched = if let Some(reader) = self
                     .store
                     .utxo_grid_reader_for(self.mode.active_grid_slot())
@@ -7397,6 +7453,13 @@ impl ChainInner {
                         .map(crate::utxo_forest::PrefetchSource::Storage);
                     self.utxo.prefetch_blocks(storage, &candidates)
                 };
+                if let Some(started) = prefetch_started {
+                    let lookup_stats = prefetched
+                        .as_ref()
+                        .map(crate::utxo::PrefetchedBlocks::lookup_stats)
+                        .unwrap_or_default();
+                    self.utxo.record_prefetch(started.elapsed(), lookup_stats);
+                }
                 let prefetched = match prefetched {
                     Ok(prefetched) => prefetched,
                     Err(_) if candidates.len() > 1 => {
@@ -7433,11 +7496,16 @@ impl ChainInner {
 
                     let below_tip = &self.below_tip;
                     let tip = &self.tip;
-                    let outcome = match self.utxo.connect_prefetched_block(
+                    let connect_started = record_metrics.then(std::time::Instant::now);
+                    let outcome = self.utxo.connect_prefetched_block(
                         &prefetched_block,
                         |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
                         &mut session,
-                    ) {
+                    );
+                    if let Some(started) = connect_started {
+                        self.utxo.record_block_connect(started.elapsed());
+                    }
+                    let outcome = match outcome {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             non_script_error = Some((block_index, error));
@@ -7465,10 +7533,14 @@ impl ChainInner {
                 }
                 assert!(rollbacks.len() > batch_start);
             }
+            let script_wait_started = record_metrics.then(std::time::Instant::now);
             let script_result = match &non_script_error {
                 Some((failed_block, _)) => session.finish_before(*failed_block),
                 None => session.finish(),
             };
+            if let Some(started) = script_wait_started {
+                self.utxo.record_script_wait(started.elapsed());
+            }
             if stopped_on_script_failure {
                 assert!(script_result.is_err());
             }
@@ -7540,7 +7612,7 @@ impl ChainInner {
             rollbacks,
             tx_counts,
             fees: _,
-        } = match self.connect_batch_in_memory(first, rest, stop_on_flush) {
+        } = match self.connect_batch_in_memory(first, rest, stop_on_flush, true) {
             Ok(batch) => batch,
             Err(error) => {
                 if !self.mode.is_snapshot_backed()
