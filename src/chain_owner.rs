@@ -1522,7 +1522,7 @@ impl ChainHandle {
             let current = self
                 .call(|reply| ChainCommand::HintsScanVersion { reply })
                 .await?;
-            if version == current {
+            if !version.is_stale(&current) {
                 return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
             }
         }

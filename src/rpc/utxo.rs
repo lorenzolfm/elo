@@ -800,6 +800,11 @@ fn load_tx_out_set_params(
 }
 
 fn dump_hints_info_json(info: &crate::utxo::DumpSwiftSyncHintsInfo) -> crate::json::Value {
+    assert!(info.height <= crate::swiftsync::HINTSFILE_HEIGHT_MAX);
+    assert!(
+        info.bytes_written
+            >= u64::try_from(crate::swiftsync::HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+    );
     super::object([
         (
             "path",
@@ -807,7 +812,7 @@ fn dump_hints_info_json(info: &crate::utxo::DumpSwiftSyncHintsInfo) -> crate::js
         ),
         (
             "height",
-            crate::json::Value::unsigned(super::usize_to_u64(info.height)),
+            crate::json::Value::unsigned(u64::from(info.height)),
         ),
         (
             "blockhash",
@@ -975,10 +980,16 @@ fn dump_hints_error(error: crate::chain_owner::DumpSwiftSyncHintsCallError) -> s
             crate::utxo::DumpHintsError::Interrupted,
         ) => super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down"),
         crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
-            crate::utxo::DumpHintsError::Storage(error),
+            crate::utxo::DumpHintsError::UtxoStorage(error),
         ) => super::RpcError::new(
             super::RPC_INTERNAL_ERROR,
             format!("Unable to read UTXO set: {error}"),
+        ),
+        crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
+            crate::utxo::DumpHintsError::BlockMetaStorage(error),
+        ) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Unable to read block metadata: {error}"),
         ),
         crate::chain_owner::DumpSwiftSyncHintsCallError::Dump(
             crate::utxo::DumpHintsError::CorruptBlockMeta,

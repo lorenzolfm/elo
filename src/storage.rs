@@ -10578,15 +10578,17 @@ pub(crate) enum BlockOutRangeVisitError<E> {
 }
 
 #[derive(Debug)]
-pub(crate) struct BlockOutRangeScan {
+struct FullSectorRangeScan {
     network: crate::chainparams::Network,
-    stop_height: usize,
-    from_full_sectors: usize,
-    sectors_needed: usize,
-    last_sector_digest: Option<[u8; DIGEST_SIZE]>,
-    tail_ranges: Vec<crate::swiftsync::BlockOutRange>,
-    staged_ranges: Vec<crate::swiftsync::BlockOutRange>,
+    blocks_count: std::num::NonZeroUsize,
+    last_sector_digest: [u8; DIGEST_SIZE],
     reader: BlockSectorReader,
+}
+
+#[derive(Debug)]
+pub(crate) struct BlockOutRangeScan {
+    full_sectors: Option<FullSectorRangeScan>,
+    in_memory_ranges: Vec<crate::swiftsync::BlockOutRange>,
     reorg_epoch: u64,
 }
 
@@ -10595,21 +10597,28 @@ impl BlockOutRangeScan {
         self.reorg_epoch
     }
 
+    pub(crate) fn stop_height(&self) -> usize {
+        self.full_sectors
+            .as_ref()
+            .map_or(0, |full| full.blocks_count.get())
+            + self.in_memory_ranges.len()
+    }
+
     pub(crate) fn try_for_each_range<E>(
         &self,
         mut visit: impl FnMut(crate::swiftsync::BlockOutRange) -> Result<(), E>,
     ) -> Result<(), BlockOutRangeVisitError<E>> {
         let mut emitted = 0usize;
-        if self.sectors_needed > 0 {
-            let expected_last = self
-                .last_sector_digest
-                .expect("non-zero full sectors has last digest");
+        if let Some(full) = &self.full_sectors {
+            let from_full_sectors = full.blocks_count.get();
+            let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
             let mut prev_digest = [0u8; DIGEST_SIZE];
             let mut sector = Sector::ZERO;
             let mut sector_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
-            for sector_index in 0..self.sectors_needed {
+            for sector_index in 0..sectors_needed {
                 let sector_u64 = u64::try_from(sector_index).expect("sector index fits in u64");
-                match self.reader.read_meta_sector(sector_u64, &mut sector) {
+                match full.reader.read_meta_sector(sector_u64, &mut sector) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                         return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
@@ -10621,7 +10630,7 @@ impl BlockOutRangeScan {
                 sector_metas.clear();
                 let Some(digest) = decode_chained_rows_versioned(
                     FormatVersion::V6,
-                    self.network,
+                    full.network,
                     sector_u64,
                     prev_digest,
                     &sector,
@@ -10629,29 +10638,25 @@ impl BlockOutRangeScan {
                 ) else {
                     return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
                 };
-                if sector_index + 1 == self.sectors_needed && digest != expected_last {
+                if sector_index + 1 == sectors_needed && digest != full.last_sector_digest {
                     return Err(BlockOutRangeVisitError::Read(ReadBlockError::Corrupt));
                 }
                 prev_digest = digest;
-                let remaining = self.from_full_sectors - emitted;
+                let remaining = from_full_sectors - emitted;
                 let take = remaining.min(sector_metas.len());
                 for meta in &sector_metas[..take] {
                     visit(meta.out_range()).map_err(BlockOutRangeVisitError::Visit)?;
                     emitted += 1;
                 }
             }
-            assert_eq!(prev_digest, expected_last);
+            assert_eq!(prev_digest, full.last_sector_digest);
+            assert_eq!(emitted, from_full_sectors);
         }
-        assert_eq!(emitted, self.from_full_sectors);
-        for &range in &self.tail_ranges {
+        for &range in &self.in_memory_ranges {
             visit(range).map_err(BlockOutRangeVisitError::Visit)?;
             emitted += 1;
         }
-        for &range in &self.staged_ranges {
-            visit(range).map_err(BlockOutRangeVisitError::Visit)?;
-            emitted += 1;
-        }
-        assert_eq!(emitted, self.stop_height);
+        assert_eq!(emitted, self.stop_height());
         Ok(())
     }
 }
@@ -13676,40 +13681,43 @@ impl HeaderStore {
     pub(crate) fn block_out_range_scan(&self, stop_height: usize) -> BlockOutRangeScan {
         assert!(stop_height <= self.staged_blocks_height());
         let committed_wanted = stop_height.min(self.blocks_height());
-        let full_sectors = usize::try_from(self.blocks.meta_full_sectors)
+        let full_sectors_total = usize::try_from(self.blocks.meta_full_sectors)
             .expect("meta full sectors fits in usize");
-        let full_count = full_sectors
+        let full_count = full_sectors_total
             .checked_mul(BLOCK_METAS_PER_SECTOR)
             .expect("full meta count fits in usize");
         let from_full_sectors = committed_wanted.min(full_count);
-        let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
-        let last_sector_digest =
-            (sectors_needed > 0).then(|| self.block_meta_sector_digests[sectors_needed - 1]);
+        let full_sectors = std::num::NonZeroUsize::new(from_full_sectors).map(|blocks_count| {
+            let sectors_needed = blocks_count.get().div_ceil(BLOCK_METAS_PER_SECTOR);
+            assert!(sectors_needed >= 1);
+            assert!(sectors_needed <= self.block_meta_sector_digests.len());
+            FullSectorRangeScan {
+                network: self.network,
+                blocks_count,
+                last_sector_digest: self.block_meta_sector_digests[sectors_needed - 1],
+                reader: self.storage.block_sector_reader(),
+            }
+        });
         let from_tail = committed_wanted - from_full_sectors;
-        let tail_ranges: Vec<crate::swiftsync::BlockOutRange> = self.block_meta_tail[..from_tail]
-            .iter()
-            .map(BlockMeta::out_range)
-            .collect();
         let from_staged = stop_height - committed_wanted;
-        let staged_ranges: Vec<crate::swiftsync::BlockOutRange> = self.staged.metas[..from_staged]
-            .iter()
-            .map(BlockMeta::out_range)
-            .collect();
-        assert_eq!(
-            from_full_sectors + tail_ranges.len() + staged_ranges.len(),
-            stop_height
+        let mut in_memory_ranges = Vec::with_capacity(from_tail + from_staged);
+        in_memory_ranges.extend(
+            self.block_meta_tail[..from_tail]
+                .iter()
+                .map(BlockMeta::out_range),
         );
-        BlockOutRangeScan {
-            network: self.network,
-            stop_height,
-            from_full_sectors,
-            sectors_needed,
-            last_sector_digest,
-            tail_ranges,
-            staged_ranges,
-            reader: self.storage.block_sector_reader(),
+        in_memory_ranges.extend(
+            self.staged.metas[..from_staged]
+                .iter()
+                .map(BlockMeta::out_range),
+        );
+        let scan = BlockOutRangeScan {
+            full_sectors,
+            in_memory_ranges,
             reorg_epoch: self.reorg_epoch,
-        }
+        };
+        assert_eq!(scan.stop_height(), stop_height);
+        scan
     }
 
     #[cfg(test)]
@@ -25729,7 +25737,7 @@ mod tests {
         .unwrap();
         assert_eq!(count, committed);
 
-        scan.last_sector_digest = Some([0xff; super::DIGEST_SIZE]);
+        scan.full_sectors.as_mut().unwrap().last_sector_digest = [0xff; super::DIGEST_SIZE];
         let mismatch =
             scan.try_for_each_range(|_| -> Result<(), std::convert::Infallible> { Ok(()) });
         assert!(matches!(

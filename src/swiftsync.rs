@@ -1168,14 +1168,55 @@ pub(crate) struct HintsfileWriteSummary<W> {
 }
 
 #[derive(Debug)]
-pub(crate) struct HintsfileFileWriter<W: std::io::Write> {
+struct HashedWriter<W: std::io::Write> {
     writer: std::io::BufWriter<W>,
     sha256: bitcoin_hashes::sha256::HashEngine,
+    bytes_written: u64,
+}
+
+impl<W: std::io::Write> HashedWriter<W> {
+    fn new(writer: W) -> HashedWriter<W> {
+        HashedWriter {
+            writer: std::io::BufWriter::with_capacity(HINTSFILE_WRITE_BUFFER_BYTES, writer),
+            sha256: bitcoin_hashes::sha256::Hash::engine(),
+            bytes_written: 0,
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        assert!(!bytes.is_empty());
+        self.writer.write_all(bytes)?;
+        self.sha256.input(bytes);
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(u64::try_from(bytes.len()).expect("usize fits in u64"))
+            .expect("hintsfile byte count fits in u64");
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(W, u64, [u8; 32]), std::io::Error> {
+        use std::io::Write;
+        assert!(
+            self.bytes_written >= u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+        );
+        self.writer.flush()?;
+        let writer = self
+            .writer
+            .into_inner()
+            .map_err(|error| error.into_error())?;
+        let sha256 = bitcoin_hashes::sha256::Hash::from_engine(self.sha256).to_byte_array();
+        Ok((writer, self.bytes_written, sha256))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HintsfileFileWriter<W: std::io::Write> {
+    out: HashedWriter<W>,
     stop_height: u32,
     blocks_written: u32,
     expected_first: u64,
     total_unspent: u64,
-    bytes_written: u64,
     unspent_offsets: Vec<u64>,
     record_buf: Vec<u8>,
 }
@@ -1184,41 +1225,28 @@ impl<W: std::io::Write> HintsfileFileWriter<W> {
     pub(crate) fn new(
         writer: W,
         stop_height: u32,
-    ) -> Result<HintsfileFileWriter<W>, HintsfileWriteError> {
+    ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
         assert!(stop_height <= HINTSFILE_HEIGHT_MAX);
         let mut header = Vec::with_capacity(HINTSFILE_HEADER_SIZE);
         HINTSFILE_MAGIC.encode(&mut header);
         HINTSFILE_VERSION.encode(&mut header);
         stop_height.encode(&mut header);
         assert_eq!(header.len(), HINTSFILE_HEADER_SIZE);
-        let mut stream = HintsfileFileWriter {
-            writer: std::io::BufWriter::with_capacity(HINTSFILE_WRITE_BUFFER_BYTES, writer),
-            sha256: bitcoin_hashes::sha256::Hash::engine(),
+        let mut out = HashedWriter::new(writer);
+        out.write_all(&header)?;
+        assert_eq!(
+            out.bytes_written,
+            u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+        );
+        Ok(HintsfileFileWriter {
+            out,
             stop_height,
             blocks_written: 0,
             expected_first: 0,
             total_unspent: 0,
-            bytes_written: 0,
             unspent_offsets: Vec::new(),
             record_buf: Vec::new(),
-        };
-        stream.write_bytes(&header)?;
-        assert_eq!(
-            stream.bytes_written,
-            u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
-        );
-        Ok(stream)
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
-        use std::io::Write;
-        self.writer.write_all(bytes)?;
-        self.sha256.input(bytes);
-        self.bytes_written = self
-            .bytes_written
-            .checked_add(u64::try_from(bytes.len()).expect("usize fits in u64"))
-            .expect("hintsfile byte count fits in u64");
-        Ok(())
+        })
     }
 
     pub(crate) fn push_block(
@@ -1243,39 +1271,36 @@ impl<W: std::io::Write> HintsfileFileWriter<W> {
             .expect("block unspent offsets are sorted and bounded");
         self.record_buf.clear();
         record.encode(&mut self.record_buf);
+        assert!(!self.record_buf.is_empty());
         assert!(self.record_buf.len() <= HINTSFILE_BLOCK_RECORD_BYTES_MAX);
-        let record_len = self.record_buf.len();
-        let bytes = std::mem::take(&mut self.record_buf);
-        let write_result = self.write_bytes(&bytes);
-        self.record_buf = bytes;
-        write_result?;
-        assert_eq!(self.record_buf.len(), record_len);
+        self.out.write_all(&self.record_buf)?;
         self.expected_first = next_first;
-        self.total_unspent += u64::try_from(record.len()).expect("usize fits in u64");
+        self.total_unspent = self
+            .total_unspent
+            .checked_add(u64::try_from(record.len()).expect("usize fits in u64"))
+            .expect("unspent output count fits in u64");
         self.blocks_written += 1;
+        assert!(self.total_unspent <= bitset.len());
+        assert!(self.blocks_written <= self.stop_height);
         Ok(())
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         bitset: &SpentBitset,
     ) -> Result<HintsfileWriteSummary<W>, HintsfileWriteError> {
-        use std::io::Write;
         if self.blocks_written != self.stop_height
             || self.expected_first != bitset.len()
             || self.total_unspent != bitset.unspent_count()
         {
             return Err(HintsfileWriteError::RangeMismatch);
         }
-        self.writer.flush()?;
-        let writer = self
-            .writer
-            .into_inner()
-            .map_err(|error| error.into_error())?;
-        let sha256 = bitcoin_hashes::sha256::Hash::from_engine(self.sha256).to_byte_array();
+        assert!(self.total_unspent <= bitset.len());
+        let (writer, bytes_written, sha256) = self.out.finish()?;
+        assert!(bytes_written >= u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64"));
         Ok(HintsfileWriteSummary {
             writer,
-            bytes_written: self.bytes_written,
+            bytes_written,
             sha256,
             unspent_outputs: self.total_unspent,
         })
