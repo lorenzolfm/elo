@@ -287,9 +287,9 @@ const OP_BOOLAND: u8 = 0x9a;
 
 const OP_BOOLOR: u8 = 0x9b;
 
-const OP_NUMEQUAL: u8 = 0x9c;
+pub(crate) const OP_NUMEQUAL: u8 = 0x9c;
 
-const OP_NUMEQUALVERIFY: u8 = 0x9d;
+pub(crate) const OP_NUMEQUALVERIFY: u8 = 0x9d;
 
 const OP_NUMNOTEQUAL: u8 = 0x9e;
 
@@ -299,7 +299,7 @@ const OP_GREATERTHAN: u8 = 0xa0;
 
 const OP_LESSTHANOREQUAL: u8 = 0xa1;
 
-const OP_GREATERTHANOREQUAL: u8 = 0xa2;
+pub(crate) const OP_GREATERTHANOREQUAL: u8 = 0xa2;
 
 const OP_MIN: u8 = 0xa3;
 
@@ -347,7 +347,7 @@ const OP_NOP9: u8 = 0xb8;
 
 const OP_NOP10: u8 = 0xb9;
 
-const OP_CHECKSIGADD: u8 = 0xba;
+pub(crate) const OP_CHECKSIGADD: u8 = 0xba;
 
 const _: () = assert!(OP_1 == OP_1_OFFSET + 1);
 const _: () = assert!(OP_2 == OP_1 + 1);
@@ -443,9 +443,11 @@ mod tapscript {
     }
 }
 
+pub(crate) use control_block::{ControlBlock, TapLeafVersion};
+
 mod control_block {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct TapLeafVersion(u8);
+    pub(crate) struct TapLeafVersion(u8);
 
     impl TapLeafVersion {
         fn from_control_byte(byte: u8) -> (TapLeafVersion, secp256k1::Parity) {
@@ -465,17 +467,17 @@ mod control_block {
             TapLeafVersion(byte)
         }
 
-        pub(super) fn raw(self) -> u8 {
+        pub(crate) fn raw(self) -> u8 {
             assert_eq!(self.0 & super::TAPROOT_LEAF_MASK, self.0);
             self.0
         }
 
-        pub(super) fn is_tapscript(self) -> bool {
+        pub(crate) fn is_tapscript(self) -> bool {
             self.0 == super::TAPROOT_LEAF_TAPSCRIPT
         }
     }
 
-    pub(super) struct ControlBlock<'a> {
+    pub(crate) struct ControlBlock<'a> {
         leaf_version: TapLeafVersion,
         parity: secp256k1::Parity,
         internal_key: [u8; super::SCHNORR_PUBLIC_KEY_SIZE],
@@ -483,7 +485,7 @@ mod control_block {
     }
 
     impl<'a> ControlBlock<'a> {
-        pub(super) fn parse(bytes: &'a [u8]) -> Result<ControlBlock<'a>, super::ScriptError> {
+        pub(crate) fn parse(bytes: &'a [u8]) -> Result<ControlBlock<'a>, super::ScriptError> {
             let Some((header, rest)) =
                 bytes.split_first_chunk::<{ super::TAPROOT_CONTROL_BASE_SIZE }>()
             else {
@@ -511,7 +513,7 @@ mod control_block {
             })
         }
 
-        pub(super) fn leaf_version(&self) -> TapLeafVersion {
+        pub(crate) fn leaf_version(&self) -> TapLeafVersion {
             self.leaf_version
         }
 
@@ -1778,7 +1780,30 @@ fn check_schnorr_signature(
         .map_err(|_| ScriptError::SchnorrSig)
 }
 
-fn compute_tapleaf_hash(leaf_version: control_block::TapLeafVersion, script: &[u8]) -> [u8; 32] {
+#[cfg(test)]
+pub(crate) fn tapscript_sighash(
+    spending: crate::transaction::SpendingInput<'_>,
+    hash_type: u8,
+    tapleaf_hash: [u8; 32],
+) -> Option<[u8; 32]> {
+    let parsed_hash_type = SchnorrHashType::from_byte(hash_type)?;
+    let mut output_hash = None;
+    schnorr_signature_hash(
+        spending,
+        parsed_hash_type,
+        SchnorrSpend::Tapscript {
+            tapleaf_hash,
+            codeseparator_position: CODESEPARATOR_POSITION_NONE,
+            output_hash: &mut output_hash,
+        },
+        None,
+    )
+}
+
+pub(crate) fn compute_tapleaf_hash(
+    leaf_version: control_block::TapLeafVersion,
+    script: &[u8],
+) -> [u8; 32] {
     assert!(script.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
     let mut engine = TAP_LEAF_MIDSTATE.to_engine();
     engine.input(&[leaf_version.raw()]);
@@ -1818,7 +1843,7 @@ fn compute_taptweak_hash(
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-fn verify_taproot_commitment(
+pub(crate) fn verify_taproot_commitment(
     control: &control_block::ControlBlock<'_>,
     output_key: [u8; WITNESS_V1_TAPROOT_SIZE],
     tapleaf_hash: [u8; 32],
