@@ -722,12 +722,18 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-v1",
     "--no-listen",
     "--embedded-asmap",
+    "--no-onlynet",
+    "--no-peer",
+    "--no-connect",
     "--no-signetchallenge",
     "--no-signetseednode",
 ];
 
 const RESET_SETTINGS: &[&str] = &[
     "no-asmap = false",
+    "no-metrics = true",
+    "no-rpc = true",
+    "no-rpc-cookie = true",
     "no-proxy = true",
     "no-onion = true",
     "no-rpc-auth = true",

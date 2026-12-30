@@ -60,6 +60,42 @@ impl ZmqEndpointSetting {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricsSetting {
+    Address(std::net::SocketAddr),
+    Disabled,
+}
+
+impl MetricsSetting {
+    pub fn address(self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcSetting {
+    Address(std::net::SocketAddr),
+    Disabled,
+}
+
+impl RpcSetting {
+    pub fn address(self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RpcCookieSetting {
+    Path(String),
+    Disabled,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcAuthSetting {
     Users(Vec<crate::rpc::RpcAuth>),
@@ -215,18 +251,20 @@ impl PeerConfig {
             .map(|entry| entry.value.into_target(network))
             .collect::<Vec<_>>();
         assert!(peers.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
-        Ok(match self.kind {
-            PeerKind::Peer
-                if peers.is_empty() && network == crate::chainparams::Network::Regtest =>
-            {
+        Ok(if peers.is_empty() {
+            if network == crate::chainparams::Network::Regtest {
                 crate::node::PeerMode::Standalone
+            } else {
+                crate::node::PeerMode::Automatic {
+                    manual_peers: Vec::new(),
+                }
             }
-            PeerKind::Peer => crate::node::PeerMode::Automatic {
-                manual_peers: peers,
-            },
-            PeerKind::Connect => {
-                assert!(!peers.is_empty());
-                crate::node::PeerMode::ConnectOnly { peers }
+        } else {
+            match self.kind {
+                PeerKind::Peer => crate::node::PeerMode::Automatic {
+                    manual_peers: peers,
+                },
+                PeerKind::Connect => crate::node::PeerMode::ConnectOnly { peers },
             }
         })
     }
@@ -301,9 +339,9 @@ pub struct Section {
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
     pub prune: Option<Spanned<crate::storage::PruneMode>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
-    pub metrics: Option<Spanned<std::net::SocketAddr>>,
-    pub rpc: Option<Spanned<std::net::SocketAddr>>,
-    pub rpc_cookie: Option<Spanned<String>>,
+    pub metrics: Option<Spanned<MetricsSetting>>,
+    pub rpc: Option<Spanned<RpcSetting>>,
+    pub rpc_cookie: Option<Spanned<RpcCookieSetting>>,
     pub rpc_auth: Option<Spanned<RpcAuthSetting>>,
     pub rpc_allowip: Option<Spanned<Vec<crate::rpc::RpcAllowIp>>>,
     pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
@@ -1174,6 +1212,12 @@ impl Config {
             assert!(entries.value.len() <= crate::rpc::RPC_WHITELIST_MAX);
             return Some(entries.clone());
         }
+        if matches!(
+            specific.rpc.as_ref().map(|entry| entry.value),
+            Some(RpcSetting::Disabled)
+        ) {
+            return None;
+        }
         let mut inherited = self.global.rpc_whitelist.clone()?;
         let before_len = inherited.value.len();
         assert!(before_len <= crate::rpc::RPC_WHITELIST_MAX);
@@ -1211,6 +1255,54 @@ impl Config {
                 .seed_nodes_for(signet.as_ref().map(|entry| &entry.value))
         });
         let rpc_whitelist = self.rpc_whitelist_for(network, None);
+        let section_disables_rpc = matches!(
+            specific.rpc.as_ref().map(|entry| entry.value),
+            Some(RpcSetting::Disabled)
+        );
+        let rpc_cookie = if section_disables_rpc {
+            specific.rpc_cookie.clone()
+        } else {
+            specific
+                .rpc_cookie
+                .clone()
+                .or_else(|| self.global.rpc_cookie.clone())
+        };
+        let rpc_auth = if section_disables_rpc {
+            specific.rpc_auth.clone()
+        } else {
+            specific
+                .rpc_auth
+                .clone()
+                .or_else(|| self.global.rpc_auth.clone())
+        };
+        let rpc_allowip = if section_disables_rpc {
+            specific.rpc_allowip.clone()
+        } else {
+            specific
+                .rpc_allowip
+                .clone()
+                .or_else(|| self.global.rpc_allowip.clone())
+        };
+        let rpc_whitelist_default = if section_disables_rpc {
+            specific.rpc_whitelist_default
+        } else {
+            specific
+                .rpc_whitelist_default
+                .or(self.global.rpc_whitelist_default)
+        };
+        let rest = if section_disables_rpc {
+            specific.rest
+        } else {
+            specific.rest.or(self.global.rest)
+        };
+        if section_disables_rpc {
+            assert_eq!(rpc_cookie, specific.rpc_cookie);
+            assert_eq!(rpc_auth, specific.rpc_auth);
+            assert_eq!(rpc_allowip, specific.rpc_allowip);
+            assert_eq!(rpc_whitelist, specific.rpc_whitelist);
+            assert_eq!(rpc_whitelist_default, specific.rpc_whitelist_default);
+            assert_eq!(rest, specific.rest);
+        }
         let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
         let section_enables_via_bind = specific.listen.is_none() && specific.bind.is_some();
         let listen =
@@ -1268,23 +1360,12 @@ impl Config {
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
             metrics: specific.metrics.or(self.global.metrics),
             rpc: specific.rpc.or(self.global.rpc),
-            rpc_cookie: specific
-                .rpc_cookie
-                .clone()
-                .or_else(|| self.global.rpc_cookie.clone()),
-            rpc_auth: specific
-                .rpc_auth
-                .clone()
-                .or_else(|| self.global.rpc_auth.clone()),
-            rpc_allowip: specific
-                .rpc_allowip
-                .clone()
-                .or_else(|| self.global.rpc_allowip.clone()),
+            rpc_cookie,
+            rpc_auth,
+            rpc_allowip,
             rpc_whitelist,
-            rpc_whitelist_default: specific
-                .rpc_whitelist_default
-                .or(self.global.rpc_whitelist_default),
-            rest: specific.rest.or(self.global.rest),
+            rpc_whitelist_default,
+            rest,
             electrum: specific.electrum.or(self.global.electrum),
             zmqpubrawblock: specific.zmqpubrawblock.or(self.global.zmqpubrawblock),
             zmqpubhashblock: specific.zmqpubhashblock.or(self.global.zmqpubhashblock),
@@ -1550,12 +1631,11 @@ fn set_onlynet(
     if section.onlynet.is_some() {
         return Err(ConfigErrorKind::DuplicateKey("onlynet"));
     }
-    if networks == crate::net::AllowedNetworks::NONE {
-        return Err(ConfigErrorKind::InvalidType {
-            key: "onlynet",
-            expected: "non-empty array of strings",
-        });
-    }
+    let networks = if networks == crate::net::AllowedNetworks::NONE {
+        crate::net::AllowedNetworks::ALL
+    } else {
+        networks
+    };
     assert!(networks.ipv4 || networks.ipv6 || networks.onion);
     section.onlynet = Some(Spanned::new(networks, line));
     Ok(())
@@ -1579,12 +1659,6 @@ fn set_peers(
             ConfigErrorKind::DuplicateKey(key)
         } else {
             ConfigErrorKind::ConflictingKeys("peer", "connect")
-        });
-    }
-    if kind == PeerKind::Connect && entries.is_empty() {
-        return Err(ConfigErrorKind::InvalidType {
-            key,
-            expected: "non-empty array of strings",
         });
     }
     assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
@@ -1658,6 +1732,33 @@ impl NegatableSetting for ZmqEndpointSetting {
     }
 }
 
+impl NegatableSetting for MetricsSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Address(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
+impl NegatableSetting for RpcSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Address(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
+impl NegatableSetting for RpcCookieSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Path(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
 impl NegatableSetting for RpcAuthSetting {
     fn key_polarity(&self) -> KeyPolarity {
         match self {
@@ -1698,6 +1799,9 @@ impl NegatableKeys {
     }
 }
 
+const METRICS_KEYS: NegatableKeys = NegatableKeys::new("metrics", "no-metrics");
+const RPC_KEYS: NegatableKeys = NegatableKeys::new("rpc", "no-rpc");
+const RPC_COOKIE_KEYS: NegatableKeys = NegatableKeys::new("rpc-cookie", "no-rpc-cookie");
 const RPC_AUTH_KEYS: NegatableKeys = NegatableKeys::new("rpc-auth", "no-rpc-auth");
 const ELECTRUM_KEYS: NegatableKeys = NegatableKeys::new("electrum", "no-electrum");
 const ASMAP_KEYS: NegatableKeys = NegatableKeys::new("asmap", "no-asmap");
@@ -2019,16 +2123,58 @@ fn apply_key(
             set_once(&mut section.mempool_bytes, "mempool-bytes", bytes, line)
         }
         "metrics" => {
-            let address = expect_address("metrics", value)?;
-            set_once(&mut section.metrics, "metrics", address, line)
+            let address = expect_address(METRICS_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.metrics,
+                METRICS_KEYS,
+                key,
+                MetricsSetting::Address(address),
+                line,
+            )
+        }
+        "no-metrics" => {
+            expect_negation_true(METRICS_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.metrics,
+                METRICS_KEYS,
+                key,
+                MetricsSetting::Disabled,
+                line,
+            )
         }
         "rpc" => {
-            let address = expect_address("rpc", value)?;
-            set_once(&mut section.rpc, "rpc", address, line)
+            let address = expect_address(RPC_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.rpc,
+                RPC_KEYS,
+                key,
+                RpcSetting::Address(address),
+                line,
+            )
+        }
+        "no-rpc" => {
+            expect_negation_true(RPC_KEYS.negative, value)?;
+            set_negatable(&mut section.rpc, RPC_KEYS, key, RpcSetting::Disabled, line)
         }
         "rpc-cookie" => {
-            let text = expect_path("rpc-cookie", value)?;
-            set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
+            let text = expect_path(RPC_COOKIE_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.rpc_cookie,
+                RPC_COOKIE_KEYS,
+                key,
+                RpcCookieSetting::Path(text),
+                line,
+            )
+        }
+        "no-rpc-cookie" => {
+            expect_negation_true(RPC_COOKIE_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.rpc_cookie,
+                RPC_COOKIE_KEYS,
+                key,
+                RpcCookieSetting::Disabled,
+                line,
+            )
         }
         "rpc-auth" => {
             let setting = expect_rpc_auth(value)?;
@@ -2405,7 +2551,9 @@ pub(crate) mod fuzz {
         }
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
-            assert_path(&rpc_cookie.value);
+            if let super::RpcCookieSetting::Path(path) = &rpc_cookie.value {
+                assert_path(path);
+            }
         }
         if let Some(rpc_auth) = rpc_auth {
             assert!(rpc_auth.line.get() <= line_count);
@@ -2457,9 +2605,6 @@ pub(crate) mod fuzz {
             assert!(peers.line.get() <= line_count);
             let entries = &peers.value.entries;
             assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
-            if peers.value.kind == super::PeerKind::Connect {
-                assert!(!entries.is_empty());
-            }
             for entry in entries {
                 assert!(entry.line >= peers.line);
                 assert!(entry.line.get() <= line_count);
@@ -2822,9 +2967,14 @@ pub(crate) mod fuzz {
             out.push('\n');
         }
         if let Some(metrics) = metrics {
-            out.push_str("metrics = ");
-            push_escaped_string(out, &metrics.value.to_string());
-            out.push('\n');
+            match metrics.value {
+                super::MetricsSetting::Address(address) => {
+                    out.push_str("metrics = ");
+                    push_escaped_string(out, &address.to_string());
+                    out.push('\n');
+                }
+                super::MetricsSetting::Disabled => out.push_str("no-metrics = true\n"),
+            }
         }
         if let Some(electrum) = electrum {
             match electrum.value {
@@ -2852,14 +3002,24 @@ pub(crate) mod fuzz {
             push_zmq_setting(out, "zmqpubsequence", zmqpubsequence.value);
         }
         if let Some(rpc) = rpc {
-            out.push_str("rpc = ");
-            push_escaped_string(out, &rpc.value.to_string());
-            out.push('\n');
+            match rpc.value {
+                super::RpcSetting::Address(address) => {
+                    out.push_str("rpc = ");
+                    push_escaped_string(out, &address.to_string());
+                    out.push('\n');
+                }
+                super::RpcSetting::Disabled => out.push_str("no-rpc = true\n"),
+            }
         }
         if let Some(rpc_cookie) = rpc_cookie {
-            out.push_str("rpc-cookie = ");
-            push_escaped_string(out, &rpc_cookie.value);
-            out.push('\n');
+            match &rpc_cookie.value {
+                super::RpcCookieSetting::Path(path) => {
+                    out.push_str("rpc-cookie = ");
+                    push_escaped_string(out, path);
+                    out.push('\n');
+                }
+                super::RpcCookieSetting::Disabled => out.push_str("no-rpc-cookie = true\n"),
+            }
         }
         if let Some(rpc_auth) = rpc_auth {
             match &rpc_auth.value {
@@ -3044,48 +3204,79 @@ pub(crate) mod fuzz {
                     );
                     assert_eq!(resolved.metrics, specific.metrics.or(config.global.metrics));
                     assert_eq!(resolved.rpc, specific.rpc.or(config.global.rpc));
+                    let section_disables_rpc = matches!(
+                        specific.rpc.as_ref().map(|entry| entry.value),
+                        Some(super::RpcSetting::Disabled)
+                    );
                     assert_eq!(
                         resolved.rpc_cookie,
-                        specific
-                            .rpc_cookie
-                            .clone()
-                            .or_else(|| config.global.rpc_cookie.clone())
+                        if section_disables_rpc {
+                            specific.rpc_cookie.clone()
+                        } else {
+                            specific
+                                .rpc_cookie
+                                .clone()
+                                .or_else(|| config.global.rpc_cookie.clone())
+                        }
                     );
                     assert_eq!(
                         resolved.rpc_auth,
-                        specific
-                            .rpc_auth
-                            .clone()
-                            .or_else(|| config.global.rpc_auth.clone())
+                        if section_disables_rpc {
+                            specific.rpc_auth.clone()
+                        } else {
+                            specific
+                                .rpc_auth
+                                .clone()
+                                .or_else(|| config.global.rpc_auth.clone())
+                        }
                     );
                     assert_eq!(
                         resolved.rpc_allowip,
-                        specific
-                            .rpc_allowip
-                            .clone()
-                            .or_else(|| config.global.rpc_allowip.clone())
+                        if section_disables_rpc {
+                            specific.rpc_allowip.clone()
+                        } else {
+                            specific
+                                .rpc_allowip
+                                .clone()
+                                .or_else(|| config.global.rpc_allowip.clone())
+                        }
                     );
-                    let expected_rpc_whitelist = specific.rpc_whitelist.clone().or_else(|| {
-                        config.global.rpc_whitelist.clone().map(|mut inherited| {
-                            if matches!(
-                                specific.rpc_auth.as_ref().map(|entry| &entry.value),
-                                Some(super::RpcAuthSetting::Disabled)
-                            ) {
+                    let expected_rpc_whitelist = if section_disables_rpc {
+                        specific.rpc_whitelist.clone()
+                    } else {
+                        specific.rpc_whitelist.clone().or_else(|| {
+                            config.global.rpc_whitelist.clone().map(|mut inherited| {
+                                if matches!(
+                                    specific.rpc_auth.as_ref().map(|entry| &entry.value),
+                                    Some(super::RpcAuthSetting::Disabled)
+                                ) {
+                                    inherited
+                                        .value
+                                        .retain(|entry| entry.user() == crate::rpc::COOKIE_USER);
+                                }
                                 inherited
-                                    .value
-                                    .retain(|entry| entry.user() == crate::rpc::COOKIE_USER);
-                            }
-                            inherited
+                            })
                         })
-                    });
+                    };
                     assert_eq!(resolved.rpc_whitelist, expected_rpc_whitelist);
                     assert_eq!(
                         resolved.rpc_whitelist_default,
-                        specific
-                            .rpc_whitelist_default
-                            .or(config.global.rpc_whitelist_default)
+                        if section_disables_rpc {
+                            specific.rpc_whitelist_default
+                        } else {
+                            specific
+                                .rpc_whitelist_default
+                                .or(config.global.rpc_whitelist_default)
+                        }
                     );
-                    assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
+                    assert_eq!(
+                        resolved.rest,
+                        if section_disables_rpc {
+                            specific.rest
+                        } else {
+                            specific.rest.or(config.global.rest)
+                        }
+                    );
                     assert_eq!(
                         resolved.electrum,
                         specific.electrum.or(config.global.electrum)
@@ -3335,20 +3526,23 @@ mempool-bytes = 5_000_000
         assert_eq!(
             main.metrics,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9091)),
+                super::MetricsSetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 9091))),
                 15
             ))
         );
         assert_eq!(
             main.rpc,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                super::RpcSetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 8332))),
                 8
             ))
         );
         assert_eq!(
             main.rpc_cookie,
-            Some(Spanned::new("/run/elo/.cookie".to_owned(), 9))
+            Some(Spanned::new(
+                super::RpcCookieSetting::Path("/run/elo/.cookie".to_owned()),
+                9
+            ))
         );
         assert_eq!(main.rest, None);
         assert_eq!(main.v1, Some(Spanned::new(false, 16)));
@@ -3387,13 +3581,16 @@ mempool-bytes = 5_000_000
         );
         assert_eq!(
             signet.rpc_cookie,
-            Some(Spanned::new("/run/elo/signet.cookie".to_owned(), 26))
+            Some(Spanned::new(
+                super::RpcCookieSetting::Path("/run/elo/signet.cookie".to_owned()),
+                26
+            ))
         );
         assert_eq!(signet.rest, Some(Spanned::new(true, 28)));
         assert_eq!(
             signet.rpc,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 38332)),
+                super::RpcSetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 38332))),
                 27
             ))
         );
@@ -3419,7 +3616,10 @@ mempool-bytes = 5_000_000
         );
         assert_eq!(
             config.global.rpc_cookie,
-            Some(Spanned::new("/tmp/raw\\path\t#1=2".to_owned(), 2))
+            Some(Spanned::new(
+                super::RpcCookieSetting::Path("/tmp/raw\\path\t#1=2".to_owned()),
+                2
+            ))
         );
     }
 
@@ -3816,14 +4016,28 @@ connect = [ # comment after open
             }
         );
 
-        let err = parse("connect = []\n").unwrap_err();
-        assert_eq!(err.line, Some(1));
+        let empty_connect = parse("connect = []\n").unwrap();
         assert_eq!(
-            err.kind,
-            ConfigErrorKind::InvalidType {
-                key: "connect",
-                expected: "non-empty array of strings",
+            empty_connect
+                .for_network(Network::Mainnet)
+                .peers
+                .unwrap()
+                .value
+                .into_mode(Network::Mainnet)
+                .unwrap(),
+            crate::node::PeerMode::Automatic {
+                manual_peers: Vec::new(),
             }
+        );
+        assert_eq!(
+            empty_connect
+                .for_network(Network::Regtest)
+                .peers
+                .unwrap()
+                .value
+                .into_mode(Network::Regtest)
+                .unwrap(),
+            crate::node::PeerMode::Standalone
         );
 
         let err =
@@ -4454,14 +4668,10 @@ no-onion = true
             }
         );
 
-        let err = parse("onlynet = []\n").unwrap_err();
-        assert_eq!(err.line, Some(1));
+        let cleared_onlynet = parse("onlynet = [\"onion\"]\n[regtest]\nonlynet = []\n").unwrap();
         assert_eq!(
-            err.kind,
-            ConfigErrorKind::InvalidType {
-                key: "onlynet",
-                expected: "non-empty array of strings",
-            }
+            cleared_onlynet.for_network(Network::Regtest).onlynet,
+            Some(Spanned::new(crate::net::AllowedNetworks::ALL, 3))
         );
 
         let err = parse("onlynet = [\"ipv4\"]\nonlynet = [\"onion\"]\n").unwrap_err();
@@ -5588,6 +5798,150 @@ rpc-whitelist = ['alice:uptime']
             super::ConfigErrorKind::Setting(super::SettingError::InvalidUtreexoProofsFrom(
                 "4294967296".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn no_metrics_no_rpc_and_no_rpc_cookie_override_global_and_suppress_rpc_dependents() {
+        let alice = "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+        let toml = format!(
+            "metrics = 9090\nrpc = 8332\nrpc-cookie = \"/tmp/custom.cookie\"\nrpc-auth = [\"{alice}\"]\nrpc-allowip = [\"10.0.0.1\"]\nrpc-whitelist = [\"alice:getblockcount\", \"__cookie__:getblockchaininfo\"]\nrpc-whitelist-default = false\nrest = true\n\n[regtest]\nno-metrics = true\nno-rpc = true\n\n[testnet4]\nno-rpc-cookie = true\n\n[signet]\nno-rpc = true\nrpc-cookie = \"/tmp/bad.cookie\"\nrpc-auth = [\"{alice}\"]\nrpc-allowip = [\"10.0.0.2\"]\nrpc-whitelist = [\"alice:getblockcount\"]\nrpc-whitelist-default = false\nrest = true\n"
+        );
+        let parsed = parse(&toml).unwrap();
+        super::fuzz::config_toml(toml.as_bytes());
+
+        let main = parsed.for_network(Network::Mainnet);
+        assert_eq!(
+            main.metrics.map(|s| s.value),
+            Some(super::MetricsSetting::Address(std::net::SocketAddr::from(
+                ([127, 0, 0, 1], 9090)
+            )))
+        );
+        assert_eq!(
+            main.rpc.map(|s| s.value),
+            Some(super::RpcSetting::Address(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                8332
+            ))))
+        );
+        assert_eq!(
+            main.rpc_cookie.map(|s| s.value),
+            Some(super::RpcCookieSetting::Path(
+                "/tmp/custom.cookie".to_owned()
+            ))
+        );
+        assert!(main.rpc_auth.is_some());
+        assert!(main.rpc_allowip.is_some());
+        assert!(main.rpc_whitelist.is_some());
+        assert_eq!(main.rpc_whitelist_default.map(|s| s.value), Some(false));
+        assert_eq!(main.rest.map(|s| s.value), Some(true));
+
+        let regtest = parsed.for_network(Network::Regtest);
+        assert_eq!(
+            regtest.metrics.map(|s| s.value),
+            Some(super::MetricsSetting::Disabled)
+        );
+        assert_eq!(
+            regtest.rpc.map(|s| s.value),
+            Some(super::RpcSetting::Disabled)
+        );
+        assert_eq!(regtest.rpc_cookie, None);
+        assert_eq!(regtest.rpc_auth, None);
+        assert_eq!(regtest.rpc_allowip, None);
+        assert_eq!(regtest.rpc_whitelist, None);
+        assert_eq!(parsed.rpc_whitelist_for(Network::Regtest, None), None);
+        assert_eq!(regtest.rpc_whitelist_default, None);
+        assert_eq!(regtest.rest, None);
+
+        let testnet4 = parsed.for_network(Network::Testnet4);
+        assert_eq!(
+            testnet4.rpc_cookie.map(|s| s.value),
+            Some(super::RpcCookieSetting::Disabled)
+        );
+        assert_eq!(
+            testnet4.rpc.map(|s| s.value),
+            Some(super::RpcSetting::Address(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                8332
+            ))))
+        );
+
+        let signet = parsed.for_network(Network::Signet);
+        assert_eq!(
+            signet.rpc.map(|s| s.value),
+            Some(super::RpcSetting::Disabled)
+        );
+        assert_eq!(
+            signet.rpc_cookie.map(|s| s.value),
+            Some(super::RpcCookieSetting::Path("/tmp/bad.cookie".to_owned()))
+        );
+        assert!(signet.rpc_auth.is_some());
+        assert!(signet.rpc_allowip.is_some());
+        assert!(signet.rpc_whitelist.is_some());
+        assert!(parsed.rpc_whitelist_for(Network::Signet, None).is_some());
+        assert_eq!(signet.rpc_whitelist_default.map(|s| s.value), Some(false));
+        assert_eq!(signet.rest.map(|s| s.value), Some(true));
+
+        for (key, positive_line, negative_key) in [
+            ("metrics", "metrics = 9090", "no-metrics"),
+            ("rpc", "rpc = 8332", "no-rpc"),
+            ("rpc-cookie", "rpc-cookie = \"/tmp/c\"", "no-rpc-cookie"),
+        ] {
+            let err = parse(&format!("{negative_key} = false\n")).unwrap_err();
+            assert_eq!(err.line, Some(1));
+            assert_eq!(err.kind, ConfigErrorKind::NegationNotTrue(negative_key));
+
+            let err =
+                parse(&format!("{negative_key} = true\n{negative_key} = true\n")).unwrap_err();
+            assert_eq!(err.line, Some(2));
+            assert_eq!(err.kind, ConfigErrorKind::DuplicateKey(negative_key));
+
+            let err = parse(&format!("{positive_line}\n{negative_key} = true\n")).unwrap_err();
+            assert_eq!(err.line, Some(2));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::ConflictingKeys(key, negative_key)
+            );
+
+            let err = parse(&format!("{negative_key} = true\n{positive_line}\n")).unwrap_err();
+            assert_eq!(err.line, Some(2));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::ConflictingKeys(key, negative_key)
+            );
+        }
+
+        let cleared_lists = "onlynet = [\"onion\"]\nconnect = [\"127.0.0.1:8333\"]\n\n[testnet4]\nonlynet = []\nconnect = []\n\n[regtest]\nconnect = []\n";
+        let lists = parse(cleared_lists).unwrap();
+        super::fuzz::config_toml(cleared_lists.as_bytes());
+        assert_eq!(
+            lists
+                .for_network(Network::Testnet4)
+                .onlynet
+                .map(|s| s.value),
+            Some(crate::net::AllowedNetworks::ALL)
+        );
+        assert_eq!(
+            lists
+                .for_network(Network::Testnet4)
+                .peers
+                .unwrap()
+                .value
+                .into_mode(Network::Testnet4)
+                .unwrap(),
+            crate::node::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            }
+        );
+        assert_eq!(
+            lists
+                .for_network(Network::Regtest)
+                .peers
+                .unwrap()
+                .value
+                .into_mode(Network::Regtest)
+                .unwrap(),
+            crate::node::PeerMode::Standalone
         );
     }
 }
