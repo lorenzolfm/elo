@@ -8431,6 +8431,17 @@ impl ChainInner {
         Some(self.header_info_at(self.header_height(hash)?))
     }
 
+    pub(crate) fn connected_header_info_by_height(&self, height: usize) -> Option<HeaderInfo> {
+        if height <= self.connected_height() {
+            let info = self.header_info_at(height);
+            assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+            assert_eq!(info.height, height);
+            Some(info)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn headers_for_locator(
         &self,
         locator: &[bitcoin_hashes::sha256d::Hash],
