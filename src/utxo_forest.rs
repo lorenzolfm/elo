@@ -3327,6 +3327,7 @@ fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
 
     let mut batch_pointers: Vec<crate::grid::BlockPointer> =
         Vec::with_capacity(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+    let mut read_scratch = crate::grid::new_run_scratch();
     for (batch_idx, chunk_batch) in index
         .chunks
         .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
@@ -3336,7 +3337,11 @@ fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
         for chunk in chunk_batch {
             batch_pointers.push(chunk.pointer);
         }
-        let payloads = grid.read_blocks(&batch_pointers, crate::grid::UserBlockKind::TableData)?;
+        let payloads = grid.read_blocks_into(
+            &batch_pointers,
+            crate::grid::UserBlockKind::TableData,
+            &mut read_scratch,
+        )?;
         assert_eq!(payloads.len(), chunk_batch.len());
         for (offset, (chunk, payload)) in chunk_batch.iter().zip(payloads.iter()).enumerate() {
             let chunk_index = batch_idx * crate::grid::GRID_IO_BATCH_BLOCKS_MAX + offset;
@@ -6902,6 +6907,7 @@ enum StreamingTableState<'a> {
         next_read_chunk: usize,
         next_decode_chunk: usize,
         pending_payloads: std::collections::VecDeque<Vec<u8>>,
+        read_scratch: crate::storage::AlignedSectorBuf,
     },
 }
 
@@ -6950,6 +6956,7 @@ impl<'a> StreamingTableReader<'a> {
                     next_read_chunk: 0,
                     next_decode_chunk: 0,
                     pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
+                    read_scratch: crate::grid::new_run_scratch(),
                 }
             }
         };
@@ -7094,6 +7101,7 @@ impl<'a> StreamingTableReader<'a> {
                 next_read_chunk,
                 next_decode_chunk,
                 pending_payloads,
+                read_scratch,
             } => {
                 let chunk_count = index.chunks.len();
                 assert!(chunk_count >= 2);
@@ -7124,9 +7132,10 @@ impl<'a> StreamingTableReader<'a> {
                     {
                         *slot = chunk.pointer;
                     }
-                    let payloads = grid.read_blocks(
+                    let payloads = grid.read_blocks_into(
                         &pointers[..batch_len],
                         crate::grid::UserBlockKind::TableData,
+                        read_scratch,
                     )?;
                     assert_eq!(payloads.len(), batch_len);
                     *next_read_chunk = batch_end;
@@ -19568,16 +19577,18 @@ mod tests {
             self.inner.read_block_into(pointer, expected_kind, scratch)
         }
 
-        fn read_blocks(
+        fn read_blocks_into(
             &self,
             pointers: &[crate::grid::BlockPointer],
             expected_kind: crate::grid::UserBlockKind,
+            scratch: &mut crate::storage::AlignedSectorBuf,
         ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
             self.read_blocks_calls.set(self.read_blocks_calls.get() + 1);
             self.max_batch_len
                 .set(self.max_batch_len.get().max(pointers.len()));
             self.record_kind(expected_kind, pointers.len());
-            self.inner.read_blocks(pointers, expected_kind)
+            self.inner
+                .read_blocks_into(pointers, expected_kind, scratch)
         }
     }
 
@@ -21326,6 +21337,53 @@ mod tests {
         let report = forest.finish_compact_step(compact_prep);
         assert!(report.compacted);
         assert_eq!(report.steps, 1);
+    }
+
+    #[test]
+    fn streaming_table_reader_and_indexed_batch_read_reuse_aligned_scratch_buffers() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 256);
+
+        let table = make_sorted_table(50_000, 3_000, 220, false);
+        let meta = {
+            let mut writer = grid.as_writer(&mut storage);
+            super::write_table_meta_to_grid(&mut writer, 1, &table).unwrap()
+        };
+        let super::TableMetaStorage::Indexed { index_root, index } = &meta.storage else {
+            panic!("expected multi-chunk indexed table");
+        };
+        assert!(index.chunks.len() >= 9);
+        let index_root = *index_root;
+
+        let reader = grid.as_reader(&storage);
+        let allocs_before_stream = crate::storage::aligned_buf_allocs();
+        let mut streaming = super::StreamingTableReader::from_table_meta(&meta).unwrap();
+        let mut streamed_entries = Vec::with_capacity(table.entries().len());
+        while let Some(entry) = streaming.take_entry(&reader).unwrap() {
+            streamed_entries.push(entry);
+        }
+        assert_eq!(
+            crate::storage::aligned_buf_allocs() - allocs_before_stream,
+            1
+        );
+        assert_eq!(streamed_entries.as_slice(), table.entries());
+
+        let index_payload = grid
+            .read_block(&storage, index_root, crate::grid::UserBlockKind::TableIndex)
+            .unwrap();
+        let allocs_before_batch = crate::storage::aligned_buf_allocs();
+        let (batch_entries, _, _) = super::read_indexed_table_entries_from_grid(
+            &reader,
+            index_root.address,
+            &index_payload,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::storage::aligned_buf_allocs() - allocs_before_batch,
+            1
+        );
+        assert_eq!(batch_entries.as_slice(), table.entries());
     }
 
     fn bitcoin_workload_scaled_config(scale_divisor: usize) -> super::ForestConfig {
