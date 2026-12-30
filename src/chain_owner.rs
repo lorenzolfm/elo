@@ -3106,7 +3106,7 @@ pub(crate) fn connect_window_blocks(
     assert!(rest.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
     let height_before = inner.connected_height();
     let mut rest_len = rest.len();
-    let mut failure = None;
+    let mut failure: Option<(crate::utxo::ConnectError, bitcoin_hashes::sha256d::Hash)> = None;
     let (connected_first, connected_rest) = loop {
         let blocks: Vec<&crate::block::CheckedBlock> =
             rest[..rest_len].iter().map(|(block, _)| block).collect();
@@ -3123,13 +3123,22 @@ pub(crate) fn connect_window_blocks(
                 assert!(index <= rest_len);
                 assert_eq!(inner.connected_height(), height_before);
                 let Some(valid_rest_len) = index.checked_sub(1) else {
+                    if let Err(storage_error) =
+                        inner.record_invalid_block_and_rollback(first.position().hash())
+                    {
+                        return NodeConnectBlocksOutcome::Storage {
+                            error: storage_error,
+                            connected_height: inner.connected_height(),
+                        };
+                    }
                     return NodeConnectBlocksOutcome::OldestInvalid {
                         error,
                         unconnected: rest,
                     };
                 };
+                let failed_hash = rest[valid_rest_len].0.position().hash();
                 rest_len = valid_rest_len;
-                failure = Some(error);
+                failure = Some((error, failed_hash));
             }
         }
     };
@@ -3137,11 +3146,19 @@ pub(crate) fn connect_window_blocks(
     assert!(connected_rest.len() <= rest_len);
     let connected_height = inner.connected_height();
     assert_eq!(connected_height, height_before + 1 + connected_rest.len());
-    let tip_height = crate::chain::ChainAccess::tip(inner).height();
     let mut unconnected = rest.split_off(connected_rest.len());
     match failure {
-        Some(error) if connected_rest.len() == rest_len => {
-            unconnected.remove(0);
+        Some((error, failed_hash)) if connected_rest.len() == rest_len => {
+            let (removed, _) = unconnected.remove(0);
+            assert_eq!(removed.position().hash(), failed_hash);
+            if let Err(storage_error) = inner.record_invalid_block_and_rollback(failed_hash) {
+                return NodeConnectBlocksOutcome::Storage {
+                    error: storage_error,
+                    connected_height: inner.connected_height(),
+                };
+            }
+            let tip_height = crate::chain::ChainAccess::tip(inner).height();
+            assert_eq!(tip_height, connected_height);
             NodeConnectBlocksOutcome::BufferedInvalid {
                 first: connected_first,
                 rest: connected_rest,
@@ -3151,13 +3168,16 @@ pub(crate) fn connect_window_blocks(
                 unconnected_tail: unconnected,
             }
         }
-        Some(_) | None => NodeConnectBlocksOutcome::Connected {
-            first: connected_first,
-            rest: connected_rest,
-            connected_height,
-            tip_height,
-            unconnected,
-        },
+        Some(_) | None => {
+            let tip_height = crate::chain::ChainAccess::tip(inner).height();
+            NodeConnectBlocksOutcome::Connected {
+                first: connected_first,
+                rest: connected_rest,
+                connected_height,
+                tip_height,
+                unconnected,
+            }
+        }
     }
 }
 

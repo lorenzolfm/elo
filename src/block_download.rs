@@ -2433,6 +2433,7 @@ mod tests {
         };
         assert_eq!(error, crate::utxo::ConnectError::MissingInputs);
         assert_eq!(chain.connected_height(), 0);
+        assert_eq!(chain.tip().height(), 0);
         assert_eq!(
             downloader.finish_connect_oldest_invalid(0, unconnected),
             peer
@@ -2440,8 +2441,8 @@ mod tests {
         assert_eq!(downloader.buffered_count(), 2);
         assert_eq!(downloader.buffered_bytes(), bytes_before);
         let retry = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
-        assert_eq!(retry.len(), 1);
-        assert_eq!(downloader.peer_in_flight_heights(peer), vec![1]);
+        assert!(retry.is_empty());
+        assert!(downloader.peer_in_flight_heights(peer).is_empty());
     }
 
     #[test]

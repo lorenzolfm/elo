@@ -2449,6 +2449,12 @@ impl SyncedState {
         }
     }
 
+    pub(crate) fn request_headers_resync(&mut self) {
+        if matches!(self.sync, PostSyncState::Synced) {
+            self.sync = PostSyncState::Due(PostSyncDownload::Chain);
+        }
+    }
+
     pub(crate) fn is_synced(&self) -> bool {
         matches!(self.sync, PostSyncState::Synced)
     }
