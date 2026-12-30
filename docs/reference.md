@@ -193,7 +193,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -213,13 +213,22 @@ back.
 
 For `--metrics`, `--rpc`, `--electrum`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`,
 `--zmqpubhashtx`, and `--zmqpubsequence`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
+`--no-metrics` clears `metrics` set in configuration (mutually exclusive with `--metrics`).
 With `--rpc [<ip>:]<port>`, elo serves JSON-RPC and requires `--datadir`,
 `--rpc-cookie <path>` or `--rpc-auth`.
+`--no-rpc` disables JSON-RPC when set in configuration (mutually exclusive with `--rpc`)
+and suppresses inherited `rpc-cookie`, `rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
+`rpc-whitelist-default`, and `rest` keys from configuration.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
 and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
 [custom signet](#custom-signet), `<network>` is `signet_<magic>`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
+`--no-rpc-cookie` clears `rpc-cookie` set in configuration (mutually exclusive with `--rpc-cookie`),
+restoring the default cookie file when `--rpc` and `--datadir` are set without `--rpc-auth`,
+and dropping inherited `rpc-whitelist` rules for `__cookie__` when `rpc-auth` is set unless
+`rpc-whitelist` is overridden in the active section or on the CLI;
+like `--no-rpc-auth`, it is also accepted when `--rpc` is not set.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
 is also set. `--no-rpc-auth` clears `rpc-auth` set in configuration, restoring the default
@@ -291,7 +300,8 @@ routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
 `--no-proxy` keeps the `onion` proxy, and after `--no-onion`, Tor v3 peers use the
 `proxy` address if set. Clear both to use no proxy at all.
 `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
-to the specified network(s) and may be repeated. `--onlynet onion` without
+to the specified network(s) and may be repeated. `--no-onlynet` clears `onlynet`
+set in configuration (mutually exclusive with `--onlynet`). `--onlynet onion` without
 clearnet networks requires `--proxy` or `--onion`; because DNS seeds and
 clearnet fixed seeds are unavailable under `--onlynet onion`, a fresh node
 requires `--peer`, `--connect`, or a populated `addrman.dat` to bootstrap. Value
@@ -303,7 +313,10 @@ options accept both `--flag value` and `--flag=value`. For paths starting with
 automatic slot and netgroup limits) alongside the 8 full outbound and 2
 block-relay-only automatic connections. `--connect <host[:port]>` runs in
 exclusive mode (repeatable up to 8, mutually exclusive with `--peer`), dialing
-only those peers with no automatic outbound, DNS seeds, or anchors. Each peer
+only those peers with no automatic outbound, DNS seeds, or anchors. `--no-peer`
+and `--no-connect` clear inherited `peer` or `connect` targets from configuration
+(mutually exclusive with `--peer`, `--connect`, and each other), restoring automatic
+discovery or standalone mode on regtest. Each peer
 target is an IP address or a name. Before each dial, elo looks up a name
 with the resolver of the OS, within 30 s. It takes at most 256 of its
 addresses, in a random order, and dials them in that order until one takes the
@@ -320,8 +333,8 @@ the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses.
 
-Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
-no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
+Regtest has no seeds. Without `--peer` or `--connect` (and with no or an empty
+`peer` or `connect` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
 warning. A standalone elo receives blocks or peers via JSON-RPC or inbound P2P, so it requires
 `--rpc` (with a datadir, an RPC cookie path, or an RPC user) or `--listen`/`--bind` (or `rpc`,
@@ -400,9 +413,9 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 48 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
-`rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
+Supported TOML keys match the 51 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
+`rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
@@ -421,7 +434,18 @@ comments. Quote paths and addresses that include a host. Use integers
 for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
-`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-electrum = true` in a section
+`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-metrics = true`,
+`no-rpc = true`, or `no-rpc-cookie = true` in a section to clear the global `metrics` address,
+`rpc` address, or `rpc-cookie` path (the TOML equivalents of `--no-metrics`, `--no-rpc`, and
+`--no-rpc-cookie`); `false` is an error, as is pairing any of those keys with its `no-*`
+counterpart in the same section. Setting `no-rpc = true` in a network section (or passing CLI
+`--no-rpc`) disables JSON-RPC and suppresses inherited global `rpc-cookie`, `rpc-auth`,
+`rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, and `rest` keys (explicit RPC-dependent
+keys in the same section or on the CLI still fail validation). `no-rpc-cookie = true` restores
+the default cookie file when `rpc` and `datadir` are set without `rpc-auth`, drops inherited
+`rpc-whitelist` rules for `__cookie__` when `rpc-auth` is set unless `rpc-whitelist` is
+overridden in the active section or on the CLI, and is also allowed
+when `rpc` is unset. Set `no-electrum = true` in a section
 to clear the global Electrum address (the TOML equivalent of `--no-electrum`); `false` is an error,
 as is pairing `electrum` with `no-electrum` in the same section. Set `no-zmqpubrawblock = true`,
 `no-zmqpubhashblock = true`, `no-zmqpubrawtx = true`, `no-zmqpubhashtx = true`, or
@@ -447,9 +471,11 @@ proxy = "127.0.0.1:9050"
 no-proxy = true
 ```
 
-`onlynet` takes a non-empty array of
-distinct `ipv4`, `ipv6`, and/or `onion` strings; the active network section's
-`onlynet` replaces the global list, and CLI `--onlynet` replaces the configured set.
+`onlynet` takes an array of
+distinct `ipv4`, `ipv6`, and/or `onion` strings; `onlynet = []` clears inherited
+restrictions to allow all networks (the TOML equivalent of `--no-onlynet`). The
+active network section's `onlynet` replaces the global list, and CLI `--onlynet`
+or `--no-onlynet` replaces or clears the configured set.
 
 `listen` takes a boolean, `bind` takes a quoted `<ip>[:<port>]` or `localhost[:<port>]`
 string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
@@ -464,10 +490,10 @@ distinct targets in the same format as its CLI flag. The loader checks every
 section, including inactive sections. Omitted ports use the network default,
 so a global list can contain a duplicate on one network and be valid on another.
 The active network's list replaces the global list. CLI `--peer` or `--connect`
-replaces the entire configured list and selects the corresponding mode.
-`peer = []` clears inherited targets and restores automatic discovery, or
-standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).
-`connect` requires at least one target and disables automatic discovery.
+replaces the entire configured list and selects the corresponding mode, while
+`--no-peer` or `--no-connect` clears inherited targets.
+`peer = []` or `connect = []` clears inherited targets and restores automatic
+discovery, or standalone mode on regtest (which requires `rpc`, `listen`, or `bind`).
 
 `signetchallenge` takes a hex string, and `signetseednode` takes an array of
 up to 8 distinct seeds. Put them under `[signet]`. At top level, they are an error when
