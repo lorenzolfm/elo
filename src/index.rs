@@ -222,6 +222,14 @@ pub(crate) enum IndexErrorKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterReadFailure {
+    Corrupt(IndexError),
+    Io(crate::storage::StorageError),
+    ChangedDuringRead,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexError(IndexErrorKind);
 
 impl IndexError {
@@ -255,6 +263,35 @@ impl IndexError {
             | IndexErrorKind::ReadTaskFailed
             | IndexErrorKind::BatchTaskFailed
             | IndexErrorKind::PrunedBlocks { .. } => false,
+        }
+    }
+
+    pub(crate) fn classify_filter_read(self) -> FilterReadFailure {
+        match self.0 {
+            IndexErrorKind::CorruptFilterMeta { .. } | IndexErrorKind::CorruptFilter { .. } => {
+                FilterReadFailure::Corrupt(self)
+            }
+            IndexErrorKind::Storage(error) => FilterReadFailure::Io(error),
+            IndexErrorKind::ChangedDuringRead => FilterReadFailure::ChangedDuringRead,
+            IndexErrorKind::ChainClosed | IndexErrorKind::ReadTaskFailed => {
+                FilterReadFailure::Shutdown
+            }
+            IndexErrorKind::AlreadyRunning
+            | IndexErrorKind::NoStore
+            | IndexErrorKind::CorruptBlockMeta { .. }
+            | IndexErrorKind::CorruptBlock { .. }
+            | IndexErrorKind::CorruptUndo { .. }
+            | IndexErrorKind::CorruptTxposMeta { .. }
+            | IndexErrorKind::CorruptTxpos { .. }
+            | IndexErrorKind::CorruptTxidMeta { .. }
+            | IndexErrorKind::CorruptTxid
+            | IndexErrorKind::CorruptElectrumMeta { .. }
+            | IndexErrorKind::CorruptElectrum
+            | IndexErrorKind::ScriptHistoryTooLong { .. }
+            | IndexErrorKind::BatchTaskFailed
+            | IndexErrorKind::PrunedBlocks { .. } => {
+                unreachable!("non-filter index error during filter read: {self}")
+            }
         }
     }
 
@@ -10827,5 +10864,50 @@ mod tests {
         eprintln!(
             "64 SegWit blocks x 500 txs (filter+electrum): median={median:?} min={min:?} max={max:?} ({bps:.1} blk/s) final_filter={final_filter_header:?} electrum_keys={total_electrum_keys}"
         );
+    }
+
+    #[test]
+    fn filter_read_error_classification_separates_storage_faults_from_races_and_shutdown() {
+        let corrupt_meta =
+            super::IndexError::new(super::IndexErrorKind::CorruptFilterMeta { height: 7 });
+        assert_eq!(
+            corrupt_meta.classify_filter_read(),
+            super::FilterReadFailure::Corrupt(corrupt_meta)
+        );
+
+        let corrupt_filter =
+            super::IndexError::new(super::IndexErrorKind::CorruptFilter { height: 9 });
+        assert_eq!(
+            corrupt_filter.classify_filter_read(),
+            super::FilterReadFailure::Corrupt(corrupt_filter)
+        );
+
+        let storage = crate::storage::StorageError::from_io(
+            crate::storage::FileId::FilterMeta,
+            crate::storage::Operation::Read,
+            &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(
+            super::IndexError::from(storage).classify_filter_read(),
+            super::FilterReadFailure::Io(storage)
+        );
+
+        assert_eq!(
+            super::IndexError::new(super::IndexErrorKind::ChangedDuringRead).classify_filter_read(),
+            super::FilterReadFailure::ChangedDuringRead
+        );
+        assert_eq!(
+            super::IndexError::new(super::IndexErrorKind::ChainClosed).classify_filter_read(),
+            super::FilterReadFailure::Shutdown
+        );
+        assert_eq!(
+            super::IndexError::new(super::IndexErrorKind::ReadTaskFailed).classify_filter_read(),
+            super::FilterReadFailure::Shutdown
+        );
+
+        let non_filter = std::panic::catch_unwind(|| {
+            super::IndexError::new(super::IndexErrorKind::CorruptElectrum).classify_filter_read()
+        });
+        assert!(non_filter.is_err());
     }
 }

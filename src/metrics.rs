@@ -505,6 +505,33 @@ impl UtreexoServeCounters {
 }
 
 #[derive(Debug)]
+pub(crate) struct FilterServeCounters {
+    errors: [std::sync::atomic::AtomicU64; FilterServeErrorKind::ALL.len()],
+}
+
+impl Default for FilterServeCounters {
+    fn default() -> Self {
+        Self {
+            errors: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+impl FilterServeCounters {
+    pub(crate) fn record_error(&self, kind: FilterServeErrorKind) {
+        let index = kind.index();
+        assert!(index < self.errors.len());
+        atomic_saturating_add(&self.errors[index], 1);
+    }
+
+    fn errors(&self, kind: FilterServeErrorKind) -> u64 {
+        let index = kind.index();
+        assert!(index < self.errors.len());
+        self.errors[index].load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
@@ -513,7 +540,7 @@ pub struct Metrics {
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
-    filter_serve_errors: [std::cell::Cell<u64>; FilterServeErrorKind::ALL.len()],
+    filter_serve: std::sync::Arc<FilterServeCounters>,
     filter_serve_dropped: std::cell::Cell<u64>,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     utreexo_serve: std::sync::Arc<UtreexoServeCounters>,
@@ -605,7 +632,7 @@ impl PeerPoolSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FilterServeErrorKind {
+pub enum FilterServeErrorKind {
     Corrupt,
     Io,
 }
@@ -620,7 +647,7 @@ impl FilterServeErrorKind {
         }
     }
 
-    pub(crate) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Corrupt => "corrupt",
             Self::Io => "io",
@@ -628,7 +655,14 @@ impl FilterServeErrorKind {
     }
 }
 
-const _: () = assert!(FilterServeErrorKind::ALL.len() == 2);
+const _: () = {
+    assert!(FilterServeErrorKind::ALL.len() == 2);
+    let mut index = 0;
+    while index < FilterServeErrorKind::ALL.len() {
+        assert!(FilterServeErrorKind::ALL[index].index() == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisconnectCause {
@@ -740,8 +774,7 @@ impl Metrics {
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
-            filter_serve_errors: [const { std::cell::Cell::new(0) };
-                FilterServeErrorKind::ALL.len()],
+            filter_serve: std::sync::Arc::new(FilterServeCounters::default()),
             filter_serve_dropped: std::cell::Cell::new(0),
             utreexo_bridge: None,
             utreexo_serve: std::sync::Arc::new(UtreexoServeCounters::default()),
@@ -792,6 +825,10 @@ impl Metrics {
     ) -> Self {
         self.utreexo_bridge = Some(handle);
         self
+    }
+
+    pub(crate) fn filter_serve_counters(&self) -> std::sync::Arc<FilterServeCounters> {
+        std::sync::Arc::clone(&self.filter_serve)
     }
 
     pub(crate) fn utreexo_serve_counters(&self) -> std::sync::Arc<UtreexoServeCounters> {
@@ -891,11 +928,6 @@ impl Metrics {
                 .get()
                 .saturating_add(skipped),
         );
-    }
-
-    pub(crate) fn record_filter_serve_error(&self, kind: FilterServeErrorKind) {
-        let counter = &self.filter_serve_errors[kind.index()];
-        counter.set(counter.get().saturating_add(1));
     }
 
     pub(crate) fn record_filter_serve_dropped(&self) {
@@ -1226,11 +1258,7 @@ impl Metrics {
         }
         let mut family = text.family(FILTER_SERVE_ERRORS);
         for kind in FilterServeErrorKind::ALL {
-            family.sample_labelled(
-                "kind",
-                kind.name(),
-                self.filter_serve_errors[kind.index()].get(),
-            );
+            family.sample_labelled("kind", kind.name(), self.filter_serve.errors(kind));
         }
         text.family(FILTER_SERVE_DROPPED)
             .sample(self.filter_serve_dropped.get());
@@ -3887,9 +3915,10 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
             assert!(before.contains(expected), "{expected}: {before}");
         }
 
-        metrics.record_filter_serve_error(super::FilterServeErrorKind::Corrupt);
-        metrics.record_filter_serve_error(super::FilterServeErrorKind::Corrupt);
-        metrics.record_filter_serve_error(super::FilterServeErrorKind::Io);
+        let filter_serve = metrics.filter_serve_counters();
+        filter_serve.record_error(super::FilterServeErrorKind::Corrupt);
+        filter_serve.record_error(super::FilterServeErrorKind::Corrupt);
+        filter_serve.record_error(super::FilterServeErrorKind::Io);
         metrics.record_filter_serve_dropped();
         metrics.record_filter_serve_dropped();
         metrics.record_filter_serve_dropped();

@@ -312,12 +312,12 @@ pub enum Event<'a> {
         skipped: u64,
     },
     FilterServeError {
-        kind: &'static str,
+        kind: crate::metrics::FilterServeErrorKind,
         reason: &'a dyn std::fmt::Display,
     },
     FilterServeDropped {
         peer: crate::net::RemoteAddrRef<'a>,
-        limit: usize,
+        limit: std::num::NonZeroUsize,
     },
     Migrate(crate::storage::MigrationEvent),
     #[cfg(test)]
@@ -878,12 +878,12 @@ impl Event<'_> {
             }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
             Event::FilterServeError { kind, reason } => {
-                line.field("kind", kind);
+                line.field("kind", kind.name());
                 line.field("reason", reason);
             }
             Event::FilterServeDropped { peer, limit } => {
                 line.field("peer", peer);
-                line.field("limit", limit);
+                line.field("limit", limit.get());
             }
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
@@ -2583,19 +2583,29 @@ mod tests {
 
     #[test]
     fn filter_serve_warning_events_format_at_warn_within_limits() {
-        let error = line(super::Event::FilterServeError {
-            kind: "corrupt",
+        let corrupt = line(super::Event::FilterServeError {
+            kind: crate::metrics::FilterServeErrorKind::Corrupt,
             reason: &"corrupt block filter at height 7",
         });
         assert_eq!(
-            error,
+            corrupt,
             "level=warn event=filter_serve_error kind=corrupt reason=\"corrupt block filter at height 7\"\n"
         );
-        assert!(error.len() <= super::LINE_LENGTH_MAX);
+        assert!(corrupt.len() <= super::LINE_LENGTH_MAX);
+
+        let io = line(super::Event::FilterServeError {
+            kind: crate::metrics::FilterServeErrorKind::Io,
+            reason: &"storage I/O failure on filter_meta",
+        });
+        assert_eq!(
+            io,
+            "level=warn event=filter_serve_error kind=io reason=\"storage I/O failure on filter_meta\"\n"
+        );
+        assert!(io.len() <= super::LINE_LENGTH_MAX);
 
         let dropped = line(super::Event::FilterServeDropped {
             peer: crate::net::RemoteAddrRef::Socket(PEER.into()),
-            limit: 4,
+            limit: std::num::NonZeroUsize::new(4).unwrap(),
         });
         assert_eq!(
             dropped,

@@ -30,7 +30,8 @@ Options:
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
       Advertises NODE_COMPACT_FILTERS and serves BIP157 filters over P2P only
-      when --listen or --bind is active (otherwise serves RPC getblockfilter only).
+      when --listen or --bind is active (otherwise serves RPC getblockfilter
+      and REST blockfilter endpoints only).
       Mutually exclusive with --no-blockfilterindex.
   --no-blockfilterindex
       Disable BIP157/158 basic block filter index (overrides config).
