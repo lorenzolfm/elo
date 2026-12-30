@@ -673,11 +673,25 @@ enum LocalBlockPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CompactBlockV2Mode {
+pub(crate) enum CompactBlockV2Mode {
     #[default]
     Unsupported,
     LowBandwidth,
     HighBandwidth,
+}
+
+impl CompactBlockV2Mode {
+    pub(crate) const fn is_high_bandwidth(self) -> bool {
+        matches!(self, CompactBlockV2Mode::HighBandwidth)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            CompactBlockV2Mode::Unsupported => "unsupported",
+            CompactBlockV2Mode::LowBandwidth => "low-bandwidth",
+            CompactBlockV2Mode::HighBandwidth => "high-bandwidth",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -689,6 +703,10 @@ struct PeerActivity {
 }
 
 impl PeerActivity {
+    fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.compact_block_v2
+    }
+
     fn supports_compact_block_v2(&self) -> bool {
         matches!(
             self.compact_block_v2,
@@ -698,7 +716,7 @@ impl PeerActivity {
 
     #[cfg(test)]
     fn wants_compact_block_announce(&self) -> bool {
-        self.compact_block_v2 == CompactBlockV2Mode::HighBandwidth
+        self.compact_block_v2.is_high_bandwidth()
     }
 
     fn receive_sendcmpct(&mut self, payload: &[u8]) {
@@ -815,6 +833,10 @@ impl WaitingState {
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
+    }
+
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
@@ -1999,6 +2021,10 @@ impl SyncingState {
         self.activity.ping.last_rtt()
     }
 
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
+    }
+
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
         self.activity
             .ping
@@ -2307,6 +2333,10 @@ impl SyncedState {
 
     pub(crate) fn supports_compact_block_v2(&self) -> bool {
         self.activity.supports_compact_block_v2()
+    }
+
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
     }
 
     pub(crate) fn record_block_request(
