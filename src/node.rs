@@ -931,13 +931,19 @@ struct RpcRequests {
 type AddrmanSaveHandle =
     tokio::task::JoinHandle<Result<crate::addrman::SavedGeneration, std::io::Error>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialSyncTipSource {
+    InitialSynced,
+    TipUpdate,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum InitialSyncTracker {
     Waiting,
     Syncing {
         started_at: tokio::time::Instant,
         start_blocks_connected: u64,
-        start_forest: crate::utxo::UtxoForestMetrics,
+        start_counters: crate::utxo::UtxoForestCounters,
     },
     Logged,
 }
@@ -4428,7 +4434,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             tip: &tip,
                         })
                         .map_err(RunStop::Stdout)?;
-                        self.observe_initial_sync_tip(tip, true);
+                        self.observe_initial_sync_tip(tip, InitialSyncTipSource::InitialSynced);
                         tip_advanced = true;
                         should_schedule = true;
                     }
@@ -4445,7 +4451,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 tip: &tip,
                             })
                             .map_err(RunStop::Stdout)?;
-                            self.observe_initial_sync_tip(tip, false);
+                            self.observe_initial_sync_tip(tip, InitialSyncTipSource::TipUpdate);
                             tip_advanced = true;
                         }
                         should_schedule = true;
@@ -4729,6 +4735,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .map_err(RunStop::Stdout)?;
             }
         }
+        self.maybe_log_initial_sync(on_log)?;
         let peer_ids: Vec<crate::peer_manager::PeerId> = self.connected.keys().copied().collect();
         assert!(peer_ids.len() <= crate::peer_manager::PEERS_COUNT_MAX);
         let mut any_dropped = false;
@@ -4808,7 +4815,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
-    fn observe_initial_sync_tip(&mut self, tip: crate::chain::Tip, is_initial_synced: bool) {
+    fn observe_initial_sync_tip(&mut self, tip: crate::chain::Tip, source: InitialSyncTipSource) {
+        assert!(self.in_flight_connect.is_none());
         if !matches!(self.initial_sync_tracker, InitialSyncTracker::Waiting) {
             return;
         }
@@ -4821,9 +4829,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             self.initial_sync_tracker = InitialSyncTracker::Syncing {
                 started_at: tokio::time::Instant::now(),
                 start_blocks_connected: snapshot.blocks_connected(),
-                start_forest: snapshot.forest(),
+                start_counters: snapshot.forest().counters,
             };
-        } else if is_initial_synced {
+        } else if source == InitialSyncTipSource::InitialSynced {
             self.initial_sync_tracker = InitialSyncTracker::Logged;
         }
     }
@@ -4835,7 +4843,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let InitialSyncTracker::Syncing {
             started_at,
             start_blocks_connected,
-            start_forest,
+            start_counters,
         } = self.initial_sync_tracker
         else {
             return Ok(());
@@ -4843,23 +4851,24 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if self.in_flight_connect.is_some() || self.compaction.is_running {
             return Ok(());
         }
-        let tip = self.tip();
+        let snapshot = self.chain.snapshot();
+        let tip = snapshot.tip();
         if tip.work() < self.work_min {
             return Ok(());
         }
-        let snapshot = self.chain.snapshot();
         if self.synced_connected_height < tip.height() || snapshot.block_count() < tip.height() {
             return Ok(());
         }
-        let blocks = snapshot
-            .blocks_connected()
-            .saturating_sub(start_blocks_connected);
         self.initial_sync_tracker = InitialSyncTracker::Logged;
-        if blocks == 0 {
+        let Some(blocks) = std::num::NonZeroU64::new(
+            snapshot
+                .blocks_connected()
+                .saturating_sub(start_blocks_connected),
+        ) else {
             return Ok(());
-        }
+        };
         let elapsed = tokio::time::Instant::now().saturating_duration_since(started_at);
-        let totals = snapshot.forest().saturating_sub(start_forest);
+        let totals = snapshot.forest().counters.delta_since(start_counters);
         on_log(&crate::logging::Event::InitialSync {
             blocks,
             elapsed,
@@ -9526,7 +9535,7 @@ mod tests {
             let (_, rest) = chain.connect_blocks(&checked, &[]).unwrap();
             assert!(rest.is_empty());
             assert!(chain.forest_metrics().nursery_bytes > 0);
-            assert_eq!(chain.forest_metrics().flushes_total, 0);
+            assert_eq!(chain.forest_metrics().counters.flushes_total, 0);
 
             let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
@@ -9566,7 +9575,7 @@ mod tests {
                 ]
             );
             assert_eq!(node.chain.snapshot().forest().nursery_bytes, 0);
-            assert!(node.chain.snapshot().forest().flushes_total > 0);
+            assert!(node.chain.snapshot().forest().counters.flushes_total > 0);
             assert!(!dir.path().join("anchors.dat").exists());
         });
     }
@@ -15520,7 +15529,10 @@ mod tests {
                 }
             });
 
-            let mut initial_sync_logs: Vec<(u64, crate::utxo::UtxoForestMetrics)> = Vec::new();
+            let mut initial_sync_logs: Vec<(
+                std::num::NonZeroU64,
+                crate::utxo::UtxoForestCounters,
+            )> = Vec::new();
             let mut on_log = |event: &crate::logging::Event<'_>| {
                 if let crate::logging::Event::InitialSync { blocks, totals, .. } = event {
                     initial_sync_logs.push((*blocks, *totals));
@@ -15541,18 +15553,18 @@ mod tests {
             )
             .await;
 
-            let forest = handle.snapshot().forest();
-            assert!(forest.prefetches_total > 0, "{forest:?}");
-            assert_eq!(forest.block_connects_total, 120, "{forest:?}");
-            assert!(forest.script_waits_total > 0, "{forest:?}");
-            assert!(forest.flushes_total > 0, "{forest:?}");
-            assert!(forest.flush_bytes_total > 0, "{forest:?}");
-            assert!(forest.compactions_total > 0, "{forest:?}");
-            assert!(forest.compaction_bytes_total > 0, "{forest:?}");
-            assert!(forest.checkpoints_total > 0, "{forest:?}");
+            let counters = handle.snapshot().forest().counters;
+            assert!(counters.prefetches_total > 0, "{counters:?}");
+            assert_eq!(counters.block_connects_total, 120, "{counters:?}");
+            assert!(counters.script_waits_total > 0, "{counters:?}");
+            assert!(counters.flushes_total > 0, "{counters:?}");
+            assert!(counters.flush_bytes_total > 0, "{counters:?}");
+            assert!(counters.compactions_total > 0, "{counters:?}");
+            assert!(counters.compaction_bytes_total > 0, "{counters:?}");
+            assert!(counters.checkpoints_total > 0, "{counters:?}");
             assert_eq!(initial_sync_logs.len(), 1, "{initial_sync_logs:?}");
-            assert_eq!(initial_sync_logs[0].0, 120);
-            assert_eq!(initial_sync_logs[0].1, forest);
+            assert_eq!(initial_sync_logs[0].0.get(), 120);
+            assert_eq!(initial_sync_logs[0].1, counters);
 
             handle_node.shutdown(None).await.unwrap();
             peer_task.await.unwrap();

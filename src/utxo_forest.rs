@@ -5975,6 +5975,13 @@ fn merge_manifest_prefetch_results(
         assert!(previous.is_none());
     }
     let lookups = u64::try_from(nursery_misses.len()).expect("usize fits in u64");
+    if lookups == 0 {
+        assert_eq!(grid_reads, 0);
+        assert_eq!(filter_false_positives, 0);
+    }
+    if grid_reads == 0 {
+        assert_eq!(filter_false_positives, 0);
+    }
     Ok(PrefetchedCoins {
         entries,
         stats: ForestLookupStats {
@@ -8033,6 +8040,8 @@ impl ExternalCoinForest {
         prepared: PreparedForestCompaction,
     ) -> CompactionReport {
         assert!(self.has_pending_checkpoint);
+        assert!(prepared.report.compacted);
+        assert!(prepared.report.steps >= 1);
         self.has_pending_checkpoint = false;
         self.grid = prepared.grid;
         self.grid.finish_checkpoint(prepared.prepared_grid);
@@ -8499,6 +8508,7 @@ impl ForestWriter {
             };
 
             let released_blocks = release_addresses.len();
+            assert!(steps_completed >= 1);
             Ok(Some(BatchOutcome {
                 working_manifest,
                 new_manifest_root,

@@ -941,39 +941,41 @@ impl Metrics {
             .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
         let forest = progress.forest();
+        let counters = forest.counters;
         text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
-        text.family(UTXO_PREFETCHES).sample(forest.prefetches_total);
+        text.family(UTXO_PREFETCHES)
+            .sample(counters.prefetches_total);
         text.family(UTXO_PREFETCH_SECONDS)
-            .sample(Seconds(forest.prefetch_nanos_total));
+            .sample(Seconds::from_nanos(counters.prefetch_nanos_total));
         text.family(UTXO_BLOCK_CONNECTS)
-            .sample(forest.block_connects_total);
+            .sample(counters.block_connects_total);
         text.family(UTXO_BLOCK_CONNECT_SECONDS)
-            .sample(Seconds(forest.block_connect_nanos_total));
+            .sample(Seconds::from_nanos(counters.block_connect_nanos_total));
         text.family(UTXO_SCRIPT_WAITS)
-            .sample(forest.script_waits_total);
+            .sample(counters.script_waits_total);
         text.family(UTXO_SCRIPT_WAIT_SECONDS)
-            .sample(Seconds(forest.script_wait_nanos_total));
-        text.family(UTXO_FLUSHES).sample(forest.flushes_total);
+            .sample(Seconds::from_nanos(counters.script_wait_nanos_total));
+        text.family(UTXO_FLUSHES).sample(counters.flushes_total);
         text.family(UTXO_FLUSH_BYTES)
-            .sample(forest.flush_bytes_total);
+            .sample(counters.flush_bytes_total);
         text.family(UTXO_FLUSH_SECONDS)
-            .sample(Seconds(forest.flush_nanos_total));
+            .sample(Seconds::from_nanos(counters.flush_nanos_total));
         text.family(UTXO_COMPACTIONS)
-            .sample(forest.compactions_total);
+            .sample(counters.compactions_total);
         text.family(UTXO_COMPACTION_BYTES)
-            .sample(forest.compaction_bytes_total);
+            .sample(counters.compaction_bytes_total);
         text.family(UTXO_COMPACTION_SECONDS)
-            .sample(Seconds(forest.compaction_nanos_total));
+            .sample(Seconds::from_nanos(counters.compaction_nanos_total));
         text.family(UTXO_CHECKPOINTS)
-            .sample(forest.checkpoints_total);
+            .sample(counters.checkpoints_total);
         text.family(UTXO_CHECKPOINT_SECONDS)
-            .sample(Seconds(forest.checkpoint_nanos_total));
+            .sample(Seconds::from_nanos(counters.checkpoint_nanos_total));
         text.family(UTXO_FOREST_LOOKUPS)
-            .sample(forest.forest_lookups_total);
+            .sample(counters.forest_lookups_total);
         text.family(UTXO_FOREST_GRID_READS)
-            .sample(forest.forest_grid_reads_total);
+            .sample(counters.forest_grid_reads_total);
         text.family(UTXO_FOREST_FILTER_FALSE_POSITIVES)
-            .sample(forest.forest_filter_false_positives_total);
+            .sample(counters.forest_filter_false_positives_total);
         text.family(MEMPOOL_TRANSACTIONS)
             .sample(mempool.transactions);
         text.family(MEMPOOL_BYTES).sample(mempool.bytes);
@@ -1347,7 +1349,19 @@ impl Value for FixedRate {
     const LENGTH_MAX: usize = 14;
 }
 
-struct Seconds(u64);
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+const SUBSEC_DIGITS_MAX: usize = 9;
+
+struct Seconds {
+    nanos: u64,
+}
+
+impl Seconds {
+    const fn from_nanos(nanos: u64) -> Seconds {
+        Seconds { nanos }
+    }
+}
 
 impl Value for Seconds {
     const LENGTH_MAX: usize = 21;
@@ -1355,19 +1369,26 @@ impl Value for Seconds {
 
 impl std::fmt::Display for Seconds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let secs = self.0 / 1_000_000_000;
-        let mut subsec = self.0 % 1_000_000_000;
+        let secs = self.nanos / NANOS_PER_SECOND;
+        let mut subsec = self.nanos % NANOS_PER_SECOND;
         if subsec == 0 {
             return write!(f, "{secs}");
         }
-        let mut width = 9usize;
-        while subsec.is_multiple_of(10) {
+        assert!(subsec < NANOS_PER_SECOND);
+        let mut width = SUBSEC_DIGITS_MAX;
+        for _ in 0..(SUBSEC_DIGITS_MAX - 1) {
+            if !subsec.is_multiple_of(10) {
+                break;
+            }
             subsec /= 10;
             width -= 1;
         }
+        assert!(!subsec.is_multiple_of(10));
+        assert!((1..=SUBSEC_DIGITS_MAX).contains(&width));
         write!(f, "{secs}.{subsec:0width$}")
     }
 }
+
 struct Text {
     text: String,
     growth: usize,
@@ -2833,9 +2854,9 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 
         let forest = chain.forest_metrics();
         assert_eq!(forest.nursery_bytes, 0);
-        assert!(forest.flushes_total >= 4);
-        assert!(forest.flush_bytes_total > 0);
-        assert!(forest.compaction_bytes_total > 0);
+        assert!(forest.counters.flushes_total >= 4);
+        assert!(forest.counters.flush_bytes_total > 0);
+        assert!(forest.counters.compaction_bytes_total > 0);
         let text = metrics.text();
         assert!(
             text.contains(&format!(
@@ -2847,21 +2868,21 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         assert!(
             text.contains(&format!(
                 "elo_utxo_flushes_total {}\n",
-                forest.flushes_total
+                forest.counters.flushes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_flush_bytes_total {}\n",
-                forest.flush_bytes_total
+                forest.counters.flush_bytes_total
             )),
             "{text}"
         );
         assert!(
             text.contains(&format!(
                 "elo_utxo_compaction_bytes_total {}\n",
-                forest.compaction_bytes_total
+                forest.counters.compaction_bytes_total
             )),
             "{text}"
         );
@@ -3489,12 +3510,12 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 
     #[test]
     fn seconds_formatting_covers_zero_fractions_and_max() {
-        assert_eq!(super::Seconds(0).to_string(), "0");
-        assert_eq!(super::Seconds(1).to_string(), "0.000000001");
-        assert_eq!(super::Seconds(1_000).to_string(), "0.000001");
-        assert_eq!(super::Seconds(1_500_000_000).to_string(), "1.5");
-        assert_eq!(super::Seconds(2_000_000_000).to_string(), "2");
-        let max = super::Seconds(u64::MAX).to_string();
+        assert_eq!(super::Seconds::from_nanos(0).to_string(), "0");
+        assert_eq!(super::Seconds::from_nanos(1).to_string(), "0.000000001");
+        assert_eq!(super::Seconds::from_nanos(1_000).to_string(), "0.000001");
+        assert_eq!(super::Seconds::from_nanos(1_500_000_000).to_string(), "1.5");
+        assert_eq!(super::Seconds::from_nanos(2_000_000_000).to_string(), "2");
+        let max = super::Seconds::from_nanos(u64::MAX).to_string();
         assert_eq!(max, "18446744073.709551615");
         assert_eq!(max.len(), <super::Seconds as super::Value>::LENGTH_MAX);
     }
@@ -3617,68 +3638,75 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 
         let forest = disk_chain.forest_metrics();
         forest.assert_monotonic_since(prev_forest);
-        assert_eq!(forest.prefetches_total, 102);
-        assert_eq!(forest.block_connects_total, 102);
-        assert_eq!(forest.script_waits_total, 102);
-        assert!(forest.flushes_total >= 4, "{forest:?}");
-        assert!(forest.compactions_total >= 1, "{forest:?}");
+        let counters = forest.counters;
+        assert_eq!(counters.prefetches_total, 102);
+        assert_eq!(counters.block_connects_total, 102);
+        assert_eq!(counters.script_waits_total, 102);
+        assert!(counters.flushes_total >= 4, "{counters:?}");
+        assert!(counters.compactions_total >= 1, "{counters:?}");
         assert!(
-            forest.checkpoints_total >= forest.flushes_total,
-            "{forest:?}"
+            counters.checkpoints_total >= counters.flushes_total,
+            "{counters:?}"
         );
-        assert!(forest.forest_lookups_total >= 1, "{forest:?}");
-        assert!(forest.forest_grid_reads_total >= 1, "{forest:?}");
+        assert!(counters.forest_lookups_total >= 1, "{counters:?}");
+        assert!(counters.forest_grid_reads_total >= 1, "{counters:?}");
 
         let disk_text = disk_metrics.text();
         assert!(disk_text.len() <= super::BODY_LENGTH_MAX);
         for expected in [
-            format!("elo_utxo_prefetches_total {}\n", forest.prefetches_total),
+            format!("elo_utxo_prefetches_total {}\n", counters.prefetches_total),
             format!(
                 "elo_utxo_prefetch_seconds_total {}\n",
-                super::Seconds(forest.prefetch_nanos_total)
+                super::Seconds::from_nanos(counters.prefetch_nanos_total)
             ),
             format!(
                 "elo_utxo_block_connects_total {}\n",
-                forest.block_connects_total
+                counters.block_connects_total
             ),
             format!(
                 "elo_utxo_block_connect_seconds_total {}\n",
-                super::Seconds(forest.block_connect_nanos_total)
+                super::Seconds::from_nanos(counters.block_connect_nanos_total)
             ),
             format!(
                 "elo_utxo_script_waits_total {}\n",
-                forest.script_waits_total
+                counters.script_waits_total
             ),
             format!(
                 "elo_utxo_script_wait_seconds_total {}\n",
-                super::Seconds(forest.script_wait_nanos_total)
+                super::Seconds::from_nanos(counters.script_wait_nanos_total)
             ),
-            format!("elo_utxo_flushes_total {}\n", forest.flushes_total),
+            format!("elo_utxo_flushes_total {}\n", counters.flushes_total),
             format!(
                 "elo_utxo_flush_seconds_total {}\n",
-                super::Seconds(forest.flush_nanos_total)
+                super::Seconds::from_nanos(counters.flush_nanos_total)
             ),
-            format!("elo_utxo_compactions_total {}\n", forest.compactions_total),
+            format!(
+                "elo_utxo_compactions_total {}\n",
+                counters.compactions_total
+            ),
             format!(
                 "elo_utxo_compaction_seconds_total {}\n",
-                super::Seconds(forest.compaction_nanos_total)
+                super::Seconds::from_nanos(counters.compaction_nanos_total)
             ),
-            format!("elo_utxo_checkpoints_total {}\n", forest.checkpoints_total),
+            format!(
+                "elo_utxo_checkpoints_total {}\n",
+                counters.checkpoints_total
+            ),
             format!(
                 "elo_utxo_checkpoint_seconds_total {}\n",
-                super::Seconds(forest.checkpoint_nanos_total)
+                super::Seconds::from_nanos(counters.checkpoint_nanos_total)
             ),
             format!(
                 "elo_utxo_forest_lookups_total {}\n",
-                forest.forest_lookups_total
+                counters.forest_lookups_total
             ),
             format!(
                 "elo_utxo_forest_grid_reads_total {}\n",
-                forest.forest_grid_reads_total
+                counters.forest_grid_reads_total
             ),
             format!(
                 "elo_utxo_forest_filter_false_positives_total {}\n",
-                forest.forest_filter_false_positives_total
+                counters.forest_filter_false_positives_total
             ),
         ] {
             assert!(
@@ -3698,22 +3726,10 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         memory_chain.flush();
         memory_metrics.progress(memory_chain.progress());
 
-        let mem_forest = memory_chain.forest_metrics();
-        assert_eq!(mem_forest.block_connects_total, 10);
-        assert_eq!(mem_forest.script_waits_total, 10);
-        assert_eq!(mem_forest.prefetches_total, 0);
-        assert_eq!(mem_forest.prefetch_nanos_total, 0);
-        assert_eq!(mem_forest.flushes_total, 0);
-        assert_eq!(mem_forest.flush_bytes_total, 0);
-        assert_eq!(mem_forest.flush_nanos_total, 0);
-        assert_eq!(mem_forest.compactions_total, 0);
-        assert_eq!(mem_forest.compaction_bytes_total, 0);
-        assert_eq!(mem_forest.compaction_nanos_total, 0);
-        assert_eq!(mem_forest.checkpoints_total, 0);
-        assert_eq!(mem_forest.checkpoint_nanos_total, 0);
-        assert_eq!(mem_forest.forest_lookups_total, 0);
-        assert_eq!(mem_forest.forest_grid_reads_total, 0);
-        assert_eq!(mem_forest.forest_filter_false_positives_total, 0);
+        let mem_counters = memory_chain.forest_metrics().counters;
+        assert_eq!(mem_counters.block_connects_total, 10);
+        assert_eq!(mem_counters.script_waits_total, 10);
+        mem_counters.assert_disk_zero();
 
         let mem_text = memory_metrics.text();
         assert!(mem_text.len() <= super::BODY_LENGTH_MAX);

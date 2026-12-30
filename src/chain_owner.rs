@@ -3667,7 +3667,7 @@ pub(crate) mod test_support {
                 )
                 .unwrap();
             for block in &blocks[..height_max] {
-                if chain.forest_metrics().compaction_bytes_total > 0 {
+                if chain.forest_metrics().counters.compaction_bytes_total > 0 {
                     break;
                 }
                 let height = std::num::NonZeroUsize::new(chain.connected_height() + 1).unwrap();
@@ -3687,7 +3687,7 @@ pub(crate) mod test_support {
         assert!(compacted_height < blocks.len());
         let (storage, chain) = connect_until_compaction(compacted_height - 1);
         assert_eq!(chain.connected_height(), compacted_height - 1);
-        assert_eq!(chain.forest_metrics().compaction_bytes_total, 0);
+        assert_eq!(chain.forest_metrics().counters.compaction_bytes_total, 0);
         (storage, chain)
     }
 
@@ -4347,7 +4347,10 @@ mod tests {
                 .await;
             }
 
-            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
+            assert_batched_flushes(
+                handle.snapshot().forest().counters.flushes_total,
+                blocks.len(),
+            );
 
             owner.shutdown().await.unwrap();
         });
@@ -4710,7 +4713,10 @@ mod tests {
                 .await;
             }
             assert_eq!(handle.snapshot().block_count(), 12);
-            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
+            assert_batched_flushes(
+                handle.snapshot().forest().counters.flushes_total,
+                blocks.len(),
+            );
             node.shutdown(None).await.unwrap();
             owner.shutdown().await.unwrap();
         });
@@ -5528,7 +5534,7 @@ mod tests {
             assert_eq!(*compaction.borrow(), super::CompactionState::Running);
             let connected = sim.handle.snapshot();
             assert_eq!(connected.block_count(), sim.next_height);
-            assert_eq!(connected.forest().compaction_bytes_total, 0);
+            assert_eq!(connected.forest().counters.compaction_bytes_total, 0);
             sim.assert_reads_are_served().await;
             let mining = sim.handle.mining_base(crate::fixtures::CLOCK).await;
             assert_eq!(mining.unwrap().prev_hash, connecting_hash);
@@ -5537,7 +5543,14 @@ mod tests {
                 .wait_for(|state| *state == super::CompactionState::Idle)
                 .await
                 .unwrap();
-            assert!(sim.handle.snapshot().forest().compaction_bytes_total > 0);
+            assert!(
+                sim.handle
+                    .snapshot()
+                    .forest()
+                    .counters
+                    .compaction_bytes_total
+                    > 0
+            );
             sim.shutdown().await.unwrap();
         });
         let reopened = reopened_after_power_loss(&sim.storage);
@@ -6691,9 +6704,9 @@ mod tests {
                     .unwrap();
                 let end = std::time::Instant::now();
                 let after = handle.snapshot().forest();
-                if after.compaction_bytes_total > before.compaction_bytes_total {
+                if after.counters.compaction_bytes_total > before.counters.compaction_bytes_total {
                     compactions.push((start, end));
-                } else if after.flushes_total > before.flushes_total {
+                } else if after.counters.flushes_total > before.counters.flushes_total {
                     flushes.push((start, end));
                 }
             }

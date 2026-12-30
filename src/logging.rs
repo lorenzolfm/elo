@@ -42,6 +42,8 @@ const NUMERIC_FIELDS_COUNT_MAX: usize = 24;
 
 const NUMERIC_VALUE_LENGTH_MAX: usize = 20;
 
+const NANOS_PER_MILLI: u64 = 1_000_000;
+
 const KEY_LENGTH_MAX: usize = 18;
 
 const ESCAPE_LENGTH_MAX: usize = 6;
@@ -55,10 +57,19 @@ const PREFIX_LENGTH_MAX: usize = 40;
 
 const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
 
+const NUMERIC_LINE_LENGTH_MAX: usize =
+    PREFIX_LENGTH_MAX + (NUMERIC_FIELDS_COUNT_MAX - 2) * NUMERIC_FIELD_LENGTH_MAX + 1;
+
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
-const _: () = assert!(
-    PREFIX_LENGTH_MAX + (NUMERIC_FIELDS_COUNT_MAX - 2) * NUMERIC_FIELD_LENGTH_MAX < LINE_LENGTH_MAX
-);
+const _: () = assert!(NUMERIC_LINE_LENGTH_MAX <= LINE_LENGTH_MAX);
+
+fn nanos_to_millis_floor(nanos: u64) -> u64 {
+    nanos / NANOS_PER_MILLI
+}
+
+fn duration_millis_floor(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -174,9 +185,9 @@ pub enum Event<'a> {
         block: &'a crate::utxo::ConnectedBlock,
     },
     InitialSync {
-        blocks: u64,
+        blocks: std::num::NonZeroU64,
         elapsed: std::time::Duration,
-        totals: crate::utxo::UtxoForestMetrics,
+        totals: crate::utxo::UtxoForestCounters,
     },
     Stall {
         peer: crate::net::RemoteAddrRef<'a>,
@@ -442,10 +453,7 @@ impl Event<'_> {
     }
 
     fn line(&self) -> String {
-        let mut line = match self {
-            Event::InitialSync { .. } => Line::new_numeric(self.level(), self.name()),
-            _ => Line::new(self.level(), self.name()),
-        };
+        let mut line = Line::new(self.level(), self.name());
         match *self {
             Event::Start {
                 version,
@@ -597,26 +605,33 @@ impl Event<'_> {
                 elapsed,
                 totals,
             } => {
-                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                let block_connect_ms = totals.block_connect_nanos_total / 1_000_000;
+                let mut line = line.into_numeric();
+                let elapsed_ms = duration_millis_floor(elapsed);
+                let prefetch_ms = nanos_to_millis_floor(totals.prefetch_nanos_total);
+                let block_connect_ms = nanos_to_millis_floor(totals.block_connect_nanos_total);
+                let script_wait_ms = nanos_to_millis_floor(totals.script_wait_nanos_total);
+                let flush_ms = nanos_to_millis_floor(totals.flush_nanos_total);
+                let compaction_ms = nanos_to_millis_floor(totals.compaction_nanos_total);
+                let checkpoint_ms = nanos_to_millis_floor(totals.checkpoint_nanos_total);
                 let false_positives = totals.forest_filter_false_positives_total;
-                line.field("blocks", blocks);
+                line.field("blocks", blocks.get());
                 line.field("elapsed_ms", elapsed_ms);
                 line.field("prefetches", totals.prefetches_total);
-                line.field("prefetch_ms", totals.prefetch_nanos_total / 1_000_000);
+                line.field("prefetch_ms", prefetch_ms);
                 line.field("block_connects", totals.block_connects_total);
                 line.field("block_connect_ms", block_connect_ms);
                 line.field("script_waits", totals.script_waits_total);
-                line.field("script_wait_ms", totals.script_wait_nanos_total / 1_000_000);
+                line.field("script_wait_ms", script_wait_ms);
                 line.field("flushes", totals.flushes_total);
-                line.field("flush_ms", totals.flush_nanos_total / 1_000_000);
+                line.field("flush_ms", flush_ms);
                 line.field("compactions", totals.compactions_total);
-                line.field("compaction_ms", totals.compaction_nanos_total / 1_000_000);
+                line.field("compaction_ms", compaction_ms);
                 line.field("checkpoints", totals.checkpoints_total);
-                line.field("checkpoint_ms", totals.checkpoint_nanos_total / 1_000_000);
+                line.field("checkpoint_ms", checkpoint_ms);
                 line.field("forest_lookups", totals.forest_lookups_total);
                 line.field("forest_grid_reads", totals.forest_grid_reads_total);
                 line.field("false_positives", false_positives);
+                return line.end();
             }
             Event::Stall { peer, stall } => {
                 assert!(stall.elapsed() >= stall.kind().warn_after());
@@ -959,32 +974,26 @@ impl Level {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineBudget {
-    Standard,
-    Numeric,
+fn assert_valid_key(key: &'static str) {
+    assert!(!key.is_empty());
+    assert!(key.len() <= KEY_LENGTH_MAX, "{key}");
+    assert!(
+        key.bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+        "{key}"
+    );
 }
 
 struct Line {
     text: String,
     fields_count: usize,
-    budget: LineBudget,
 }
 
 impl Line {
     fn new(level: Level, event: &'static str) -> Self {
-        Self::with_budget(level, event, LineBudget::Standard)
-    }
-
-    fn new_numeric(level: Level, event: &'static str) -> Self {
-        Self::with_budget(level, event, LineBudget::Numeric)
-    }
-
-    fn with_budget(level: Level, event: &'static str, budget: LineBudget) -> Self {
         let mut line = Self {
             text: String::new(),
             fields_count: 0,
-            budget,
         };
         line.field("level", level.name());
         line.field("event", event);
@@ -992,26 +1001,23 @@ impl Line {
         line
     }
 
+    fn into_numeric(self) -> NumericLine {
+        assert_eq!(self.fields_count, 2);
+        NumericLine {
+            text: self.text,
+            fields_count: self.fields_count,
+        }
+    }
+
     fn field(&mut self, key: &'static str, value: impl std::fmt::Display) {
-        let fields_count_max = match self.budget {
-            LineBudget::Standard => FIELDS_COUNT_MAX,
-            LineBudget::Numeric => NUMERIC_FIELDS_COUNT_MAX,
-        };
         assert!(
-            self.fields_count < fields_count_max,
+            self.fields_count < FIELDS_COUNT_MAX,
             "{key}: too many fields"
         );
-        assert!(!key.is_empty());
-        assert!(key.len() <= KEY_LENGTH_MAX, "{key}");
-        assert!(
-            key.bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
-            "{key}"
-        );
+        assert_valid_key(key);
         if self.fields_count > 0 {
             self.text.push(' ');
         }
-        let is_prefix = self.fields_count < 2;
         self.fields_count += 1;
         self.text.push_str(key);
         self.text.push('=');
@@ -1023,17 +1029,6 @@ impl Line {
             text: mut value_text,
             cut,
         } = capped;
-        if self.budget == LineBudget::Numeric && !is_prefix {
-            assert!(!cut, "{key}: numeric value truncated");
-            assert!(
-                value_text.len() <= NUMERIC_VALUE_LENGTH_MAX,
-                "{key}: numeric value too long"
-            );
-            assert!(
-                !value_text.is_empty() && value_text.bytes().all(|byte| byte.is_ascii_digit()),
-                "{key}: non-numeric value {value_text:?}"
-            );
-        }
         if cut {
             value_text.push_str(CUT_MARK);
         }
@@ -1065,6 +1060,45 @@ impl Line {
         assert!(!self.text.contains('\n'), "{:?}", self.text);
         self.text.push('\n');
         assert!(self.text.len() <= LINE_LENGTH_MAX, "{}", self.text.len());
+        self.text
+    }
+}
+
+struct NumericLine {
+    text: String,
+    fields_count: usize,
+}
+
+impl NumericLine {
+    fn field(&mut self, key: &'static str, value: u64) {
+        assert!(
+            self.fields_count < NUMERIC_FIELDS_COUNT_MAX,
+            "{key}: too many fields"
+        );
+        assert_valid_key(key);
+        assert!(self.fields_count >= 2);
+        self.text.push(' ');
+        self.fields_count += 1;
+        self.text.push_str(key);
+        self.text.push('=');
+        let value_start = self.text.len();
+        let written = write!(self.text, "{value}");
+        assert!(written.is_ok(), "{key}: the value failed to write");
+        assert!(
+            self.text.len() - value_start <= NUMERIC_VALUE_LENGTH_MAX,
+            "{key}: numeric value too long"
+        );
+    }
+
+    fn end(mut self) -> String {
+        assert!(self.fields_count >= 2, "{}", self.fields_count);
+        assert!(!self.text.contains('\n'), "{:?}", self.text);
+        self.text.push('\n');
+        assert!(
+            self.text.len() <= NUMERIC_LINE_LENGTH_MAX,
+            "{}",
+            self.text.len()
+        );
         self.text
     }
 }
@@ -2424,10 +2458,9 @@ mod tests {
     #[test]
     fn initial_sync_event_formats_all_fields_within_line_bounds() {
         let summary = line(super::Event::InitialSync {
-            blocks: 120,
+            blocks: std::num::NonZeroU64::new(120).unwrap(),
             elapsed: std::time::Duration::from_millis(4_321),
-            totals: crate::utxo::UtxoForestMetrics {
-                nursery_bytes: 0,
+            totals: crate::utxo::UtxoForestCounters {
                 prefetches_total: 12,
                 prefetch_nanos_total: 55_000_000,
                 block_connects_total: 120,
@@ -2454,10 +2487,9 @@ mod tests {
         assert!(summary.len() <= super::LINE_LENGTH_MAX);
 
         let max = line(super::Event::InitialSync {
-            blocks: u64::MAX,
+            blocks: std::num::NonZeroU64::MAX,
             elapsed: std::time::Duration::MAX,
-            totals: crate::utxo::UtxoForestMetrics {
-                nursery_bytes: usize::MAX,
+            totals: crate::utxo::UtxoForestCounters {
                 prefetches_total: u64::MAX,
                 prefetch_nanos_total: u64::MAX,
                 block_connects_total: u64::MAX,

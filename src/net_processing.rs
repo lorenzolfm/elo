@@ -1503,7 +1503,7 @@ impl Progress {
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-        assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
+        forest.counters.assert_invariants();
         if utxo.height() == 0 {
             assert_eq!(forest.nursery_bytes, 0);
         }
