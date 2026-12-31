@@ -193,7 +193,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -263,22 +263,28 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--electrum-wss-cert <path>` and `--electrum-wss-key <path>` load and validate the PEM certificate chain and private key at startup; both require `--electrum-wss`.
 `--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port`, `tcp_port`, `ws_port`, and/or `wss_port` in the Electrum server features `hosts` map and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`. `<host>` is a host name or an IP address, without a scheme, brackets or a port.
 `--no-electrum-public-host` clears `electrum-public-host` set in configuration (mutually exclusive with `--electrum-public-host`).
-`--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
-`--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
-`--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
+`--zmqpubrawblock <endpoint>`, `--zmqpubhashblock <endpoint>`,
+`--zmqpubrawtx <endpoint>`, `--zmqpubhashtx <endpoint>`, and
+`--zmqpubsequence <endpoint>` publish connected blocks, block disconnects, and mempool
 additions, confirmations, or removals over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
 messages (`topic`, `body`, and 4-byte little-endian sequence per topic), sharing one listener when
-multiple topics bind the same non-zero address. For `sequence`, block connects and disconnects carry
+multiple topics bind the same non-zero TCP address or canonical IPC path. For `sequence`, block connects and disconnects carry
 a 33-byte body (reversed 32-byte block hash plus `C` or `D`), and mempool additions and non-block
 removals carry a 41-byte body (reversed 32-byte txid, `A` or `R`, and an 8-byte little-endian
 monotonic mempool sequence number starting at 1).
-All five flags also accept `tcp://<ip>:<port>` and `tcp://localhost:<port>` URIs (bare ports after
-`tcp://` and non-TCP schemes such as `ipc://` are rejected). `--no-zmqpubrawblock`,
-`--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and `--no-zmqpubsequence` clear a
-ZMQ endpoint set in configuration (each mutually exclusive with its positive flag).
+All five flags accept `[[tcp://]<ip>:]<port>`, `tcp://localhost:<port>`, `ipc://<path>`, and
+`unix:<path>` endpoints (normalized to `ipc://<path>` in logs and `getzmqnotifications`; bare ports after
+`tcp://` and empty or directory IPC paths are rejected; IPC sockets require Unix and are unlinked on
+clean shutdown). Each flag is repeatable up to 16 times per topic, deduplicating identical
+`(topic, endpoint)` bindings. `--no-zmqpubrawblock`,
+`--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and `--no-zmqpubsequence` clear all
+ZMQ endpoints set in configuration for that topic (each mutually exclusive with its positive flag).
+`--zmqpubrawblockhwm <count>`, `--zmqpubhashblockhwm <count>`, `--zmqpubrawtxhwm <count>`,
+`--zmqpubhashtxhwm <count>`, and `--zmqpubsequencehwm <count>` set the per-topic outbound message
+high-water mark (`1..=100000`, default `1000`).
 As in Bitcoin Core, elo publishes nothing during the initial block download: it starts when the
 tip has the minimum work and is at most 24 h old. elo serves up to 64 subscribers at a time and
-keeps up to 1,000 messages for each one. It drops the newest messages above that, so a gap in the
+enforces each topic's configured HWM independently per subscriber. It drops the newest messages above that, so a gap in the
 sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
@@ -435,12 +441,12 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 65 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 70 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`,
-`zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
-`zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
+`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
+`zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubhashblockhwm`, `zmqpubrawtx`, `no-zmqpubrawtx`, `zmqpubrawtxhwm`,
+`zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubhashtxhwm`, `zmqpubsequence`, `no-zmqpubsequence`, `zmqpubsequencehwm`, `v1`,
 `listen`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
@@ -453,10 +459,11 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
+for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes`, `script-threads`, `zmqpubrawblockhwm`,
+`zmqpubhashblockhwm`, `zmqpubrawtxhwm`, `zmqpubhashtxhwm`, and `zmqpubsequencehwm`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `electrum-tls`, `electrum-ws`, `electrum-wss`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
-`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-metrics = true`,
+`tcp://<ip>:<port>`, `tcp://localhost:<port>`, `ipc://<path>`, and `unix:<path>` strings, or a non-empty array of up to 16 endpoint strings. Set `no-metrics = true`,
 `no-rpc = true`, or `no-rpc-cookie = true` in a section to clear the global `metrics` address,
 `rpc` address, or `rpc-cookie` path (the TOML equivalents of `--no-metrics`, `--no-rpc`, and
 `--no-rpc-cookie`); `false` is an error, as is pairing any of those keys with its `no-*`
