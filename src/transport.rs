@@ -499,6 +499,8 @@ impl ReadTarget<'_> {
                 assert!(remaining > 0);
                 if buf.len() == buf.capacity() {
                     let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(remaining);
+                    assert!(grow > 0);
+                    assert!(grow <= remaining);
                     buf.reserve_exact(grow);
                 }
                 let spare = buf.capacity() - buf.len();
@@ -1171,7 +1173,9 @@ impl PartialV1Frame {
                 ..
             }
         ));
-        let payload = Vec::with_capacity(header.payload_length().min(PAYLOAD_ALLOC_CHUNK_BYTES));
+        let initial_capacity = header.payload_length().min(PAYLOAD_ALLOC_CHUNK_BYTES);
+        assert!(initial_capacity <= PAYLOAD_ALLOC_CHUNK_BYTES);
+        let payload = Vec::with_capacity(initial_capacity);
         *self = Self::Payload { header, payload };
     }
 

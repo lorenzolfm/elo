@@ -1354,9 +1354,19 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         &self.discouraged
     }
 
-    pub fn discourage(&mut self, addr: impl Into<crate::net::NetAddr>) {
+    pub fn discourage_inbound(
+        &mut self,
+        addr: impl Into<crate::net::NetAddr>,
+        listener_permissions: crate::net_permissions::NetPermissions,
+    ) {
         self.assert_invariants();
-        self.discouraged.discourage(addr);
+        let canonical = addr.into().to_canonical();
+        if !self
+            .effective_permissions(canonical, listener_permissions)
+            .has(crate::net_permissions::NetPermissions::NO_BAN)
+        {
+            self.discouraged.discourage(canonical);
+        }
         self.assert_invariants();
     }
 
@@ -7312,5 +7322,63 @@ mod tests {
             }] if *peer == malformed_peer
         ));
         assert!(!mgr.discouraged().contains(malformed_addr.addr()));
+    }
+
+    #[test]
+    fn discourage_inbound_and_handshake_misbehavior_respect_noban_permissions() {
+        let whitelisted_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 20));
+        let whitebind_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 21));
+        let normal_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 22));
+        let mapped_normal =
+            std::net::IpAddr::V6(std::net::Ipv4Addr::new(198, 51, 100, 23).to_ipv6_mapped());
+        let whitelist_entry =
+            crate::net_permissions::WhitelistEntry::parse("noban@198.51.100.20").unwrap();
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::Standalone,
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap()
+        .with_inbound_slots(4)
+        .unwrap()
+        .with_whitelist(vec![whitelist_entry]);
+        let mut mgr = super::PeerManager::new(
+            config,
+            crate::addrman::AddrMan::new(
+                [1u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+
+        mgr.discourage_inbound(whitelisted_ip, crate::net_permissions::NetPermissions::NONE);
+        mgr.record_inbound_handshake_misbehavior(
+            std::net::SocketAddr::new(whitelisted_ip, 41020),
+            crate::net_permissions::NetPermissions::NONE,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(!mgr.discouraged().contains(whitelisted_ip));
+
+        mgr.discourage_inbound(whitebind_ip, crate::net_permissions::NetPermissions::NO_BAN);
+        mgr.record_inbound_handshake_misbehavior(
+            std::net::SocketAddr::new(whitebind_ip, 41021),
+            crate::net_permissions::NetPermissions::NO_BAN,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(!mgr.discouraged().contains(whitebind_ip));
+
+        mgr.discourage_inbound(normal_ip, crate::net_permissions::NetPermissions::NONE);
+        assert!(mgr.discouraged().contains(normal_ip));
+
+        mgr.record_inbound_handshake_misbehavior(
+            std::net::SocketAddr::new(mapped_normal, 41023),
+            crate::net_permissions::NetPermissions::NONE,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(
+            mgr.discouraged()
+                .contains(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    198, 51, 100, 23
+                )))
+        );
     }
 }

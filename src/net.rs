@@ -2631,6 +2631,9 @@ const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::PEERS_COUNT_M
 const _: () = assert!(PEER_INBOX_MESSAGES_MAX >= 1);
 const _: () =
     assert!(crate::peer_manager::PEERS_COUNT_MAX * PEER_INBOX_MESSAGES_MAX < OWNER_INBOX_CAPACITY);
+const _: () = assert!(
+    crate::p2p_bounds::RECEIVE_BUDGET_PEERS_MAX * PEER_INBOX_MESSAGES_MAX < OWNER_INBOX_CAPACITY
+);
 const _: () = assert!(PEER_OUTBOX_CAPACITY >= 16);
 
 struct PeerReceiveSlot {
@@ -2653,7 +2656,9 @@ impl ReceiveBudget {
     pub(crate) fn new() -> Self {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(ReceiveBudgetState {
-                tracker: crate::p2p_bounds::ResourceTracker::new(),
+                tracker: crate::p2p_bounds::ResourceTracker::with_peers_max(
+                    crate::p2p_bounds::RECEIVE_BUDGET_PEERS_MAX,
+                ),
                 peers: std::collections::BTreeMap::new(),
             })),
             notify: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -3531,31 +3536,40 @@ struct HandshakeOutcome {
     result: Result<(PeerSocket, HandshakeNegotiated), HandshakeError>,
 }
 
+#[derive(Clone, Copy)]
+enum HandshakeMode<'a> {
+    Outbound,
+    Inbound {
+        budget: &'a PeerReceiveBudget,
+        step_timeout: std::time::Duration,
+    },
+}
+
 async fn drive_handshake_machine(
     socket: &mut PeerSocket,
     mut machine: crate::net_processing::HandshakeMachine,
     traffic: &mut HandshakeTraffic,
-    budget: Option<&PeerReceiveBudget>,
-    step_timeout: Option<std::time::Duration>,
+    mode: HandshakeMode<'_>,
 ) -> Result<HandshakeNegotiated, HandshakeError> {
     assert!(traffic.sent.len() <= 1);
     assert!(traffic.received.is_empty());
+    if let HandshakeMode::Inbound { step_timeout, .. } = mode {
+        assert!(!step_timeout.is_zero());
+    }
     let relay = machine.relay();
     for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
-        let receive_fut = async {
-            match budget {
-                Some(peer_budget) => {
-                    let (message, permit) = socket.receive_bounded(peer_budget).await?;
-                    Ok::<_, HandshakeError>((message, Some(permit)))
-                }
-                None => Ok((socket.receive().await?, None)),
+        let (message, _permit) = match mode {
+            HandshakeMode::Outbound => (socket.receive().await?, None),
+            HandshakeMode::Inbound {
+                budget,
+                step_timeout,
+            } => {
+                let (message, permit) =
+                    tokio::time::timeout(step_timeout, socket.receive_bounded(budget))
+                        .await
+                        .map_err(|_| HandshakeError::HandshakeTimeout)??;
+                (message, Some(permit))
             }
-        };
-        let (message, _permit) = match step_timeout {
-            Some(limit) => tokio::time::timeout(limit, receive_fut)
-                .await
-                .map_err(|_| HandshakeError::HandshakeTimeout)??,
-            None => receive_fut.await?,
         };
         traffic
             .received
@@ -3566,10 +3580,23 @@ async fn drive_handshake_machine(
         {
             crate::net_processing::HandshakeMachineStep::Wait(next) => machine = next,
             crate::net_processing::HandshakeMachineStep::Reply(next, outbound) => {
-                socket
-                    .send_handshake_outbound(&outbound, &mut traffic.sent)
-                    .await
-                    .map_err(HandshakeError::Io)?;
+                match mode {
+                    HandshakeMode::Outbound => {
+                        socket
+                            .send_handshake_outbound(&outbound, &mut traffic.sent)
+                            .await
+                            .map_err(HandshakeError::Io)?;
+                    }
+                    HandshakeMode::Inbound { step_timeout, .. } => {
+                        tokio::time::timeout(
+                            step_timeout,
+                            socket.send_handshake_outbound(&outbound, &mut traffic.sent),
+                        )
+                        .await
+                        .map_err(|_| HandshakeError::HandshakeTimeout)?
+                        .map_err(HandshakeError::Io)?;
+                    }
+                }
                 machine = next;
             }
             crate::net_processing::HandshakeMachineStep::Done {
@@ -3649,7 +3676,8 @@ async fn run_connection_handshake(
             .await
             .map_err(HandshakeError::Io)?;
         let negotiated =
-            drive_handshake_machine(&mut socket, machine, &mut traffic, None, None).await?;
+            drive_handshake_machine(&mut socket, machine, &mut traffic, HandshakeMode::Outbound)
+                .await?;
         let mut payload = Vec::new();
         crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
         let len = socket
@@ -3696,6 +3724,8 @@ async fn exchange_inbound_handshake(
     traffic: &mut HandshakeTraffic,
     peer_budget: &PeerReceiveBudget,
 ) -> Result<(PeerSocket, HandshakeNegotiated), HandshakeError> {
+    assert!(traffic.sent.is_empty());
+    assert!(traffic.received.is_empty());
     let mut socket = tokio::time::timeout(
         INBOUND_HANDSHAKE_PROGRESS_TIMEOUT,
         accept_transport(stream, network, transport),
@@ -3714,8 +3744,10 @@ async fn exchange_inbound_handshake(
         &mut socket,
         machine,
         traffic,
-        Some(peer_budget),
-        Some(INBOUND_HANDSHAKE_PROGRESS_TIMEOUT),
+        HandshakeMode::Inbound {
+            budget: peer_budget,
+            step_timeout: INBOUND_HANDSHAKE_PROGRESS_TIMEOUT,
+        },
     )
     .await?;
     Ok((socket, negotiated))
@@ -3768,11 +3800,16 @@ struct ConnectedPeer {
     handshake: HandshakeTraffic,
 }
 
+enum PeerBudget {
+    Registered(PeerReceiveBudget),
+    Unregistered(ReceiveBudget),
+}
+
 async fn finish_connected_peer(
     peer: ConnectedPeer,
     from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
-    peer_budget: PeerReceiveBudget,
+    budget: PeerBudget,
 ) {
     assert!(peer.handshake.sent.len() >= HANDSHAKE_CORE_SENT_COUNT_MIN);
     assert!(peer.handshake.sent.len() <= HANDSHAKE_CORE_SENT_COUNT_MAX + 1);
@@ -3781,6 +3818,9 @@ async fn finish_connected_peer(
         peer.handshake.received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
     );
+    if let PeerBudget::Registered(peer_budget) = &budget {
+        assert_eq!(peer_budget.peer_id, peer.peer_id);
+    }
     let (destination, address, role) = match peer.target {
         ConnectedTarget::Outbound {
             destination,
@@ -3826,6 +3866,12 @@ async fn finish_connected_peer(
         return;
     }
 
+    let peer_budget = match budget {
+        PeerBudget::Registered(peer_budget) => peer_budget,
+        PeerBudget::Unregistered(receive_budget) => {
+            receive_budget.register_peer(peer.peer_id).await
+        }
+    };
     run_connected_loop(peer.peer_id, peer.socket, from_owner, to_owner, peer_budget).await;
 }
 
@@ -3968,7 +4014,6 @@ async fn run_connection(
             return;
         }
     };
-    let peer_budget = receive_budget.register_peer(peer_id).await;
     finish_connected_peer(
         ConnectedPeer {
             peer_id,
@@ -3983,7 +4028,7 @@ async fn run_connection(
         },
         from_owner,
         to_owner,
-        peer_budget,
+        PeerBudget::Unregistered(receive_budget),
     )
     .await;
 }
@@ -4049,7 +4094,7 @@ async fn run_inbound_connection(
         },
         from_owner,
         to_owner,
-        peer_budget,
+        PeerBudget::Registered(peer_budget),
     )
     .await;
 }
@@ -6426,6 +6471,58 @@ mod tests {
             drop(permits);
             drop(peer_budgets);
             assert_eq!(budget.global_receive_bytes(), 0);
+            assert_eq!(budget.tracked_peers(), 0);
+        });
+    }
+
+    #[test]
+    fn receive_budget_allows_pending_inbounds_when_connected_peers_at_cap() {
+        block_on(async {
+            let budget = super::ReceiveBudget::new();
+            let mut connected = Vec::with_capacity(crate::p2p_bounds::PEERS_COUNT_MAX);
+            for id in 1..=crate::p2p_bounds::PEERS_COUNT_MAX {
+                let peer = crate::peer_manager::PeerId::new(u64::try_from(id).unwrap());
+                connected.push(budget.register_peer(peer).await);
+            }
+            assert_eq!(budget.tracked_peers(), crate::p2p_bounds::PEERS_COUNT_MAX);
+
+            let mut pending = Vec::with_capacity(crate::p2p_bounds::PENDING_INBOUND_MAX);
+            for offset in 1..=crate::p2p_bounds::PENDING_INBOUND_MAX {
+                let peer = crate::peer_manager::PeerId::new(
+                    u64::try_from(crate::p2p_bounds::PEERS_COUNT_MAX + offset).unwrap(),
+                );
+                let registered = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    budget.register_peer(peer),
+                )
+                .await
+                .expect(
+                    "pending inbound must register when connected peers are at PEERS_COUNT_MAX",
+                );
+                pending.push(registered);
+            }
+            assert_eq!(
+                budget.tracked_peers(),
+                crate::p2p_bounds::PEERS_COUNT_MAX + crate::p2p_bounds::PENDING_INBOUND_MAX
+            );
+
+            let feeler = crate::peer_manager::PeerId::new(
+                u64::try_from(crate::p2p_bounds::RECEIVE_BUDGET_PEERS_MAX).unwrap(),
+            );
+            let feeler_budget = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                budget.register_peer(feeler),
+            )
+            .await
+            .expect("feeler must register alongside full connected and pending inbound slots");
+            assert_eq!(
+                budget.tracked_peers(),
+                crate::p2p_bounds::RECEIVE_BUDGET_PEERS_MAX
+            );
+
+            drop(feeler_budget);
+            drop(pending);
+            drop(connected);
             assert_eq!(budget.tracked_peers(), 0);
         });
     }
