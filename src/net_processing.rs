@@ -1027,7 +1027,7 @@ pub(crate) enum SyncingStateStep {
 
 #[derive(Debug)]
 enum SyncingCommitKind {
-    Genesis {
+    BelowMinimum {
         token: crate::chain::PendingCommitToken<()>,
         salt: crate::headerssync::Salt,
     },
@@ -1064,7 +1064,7 @@ impl PendingSyncingStateCommit {
         completed: crate::chain::CompletedStoreCommit,
     ) -> Result<SyncingStateReceived, PeerError> {
         let next = match self.kind {
-            SyncingCommitKind::Genesis { token, salt } => {
+            SyncingCommitKind::BelowMinimum { token, salt } => {
                 chain
                     .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
@@ -1512,7 +1512,7 @@ impl SendHeadersState {
 
 #[derive(Debug)]
 enum InitialDownload {
-    Genesis(crate::headerssync::Salt),
+    BelowMinimum(crate::headerssync::Salt),
     Presync(Box<crate::headerssync::Presync>),
     Redownload(Box<crate::headerssync::Redownload>),
     PostSync(PostSyncDownload),
@@ -1790,7 +1790,7 @@ impl InitialDownload {
 
     fn branch_hash(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
         match self {
-            InitialDownload::Genesis(_) => None,
+            InitialDownload::BelowMinimum(_) => None,
             InitialDownload::Presync(presync) => Some(presync.last_hash()),
             InitialDownload::Redownload(redownload) => Some(redownload.last_hash()),
             InitialDownload::PostSync(download) => download.branch_hash(),
@@ -1800,14 +1800,14 @@ impl InitialDownload {
     fn low_work_download_at(&self, tip_height: usize) -> Option<LowWorkDownload> {
         match self {
             InitialDownload::Presync(presync) => {
-                assert_eq!(tip_height, 0);
+                assert!(tip_height < presync.height().get());
                 Some(LowWorkDownload::Presync(presync.height()))
             }
             InitialDownload::Redownload(redownload) => {
                 assert_eq!(tip_height, redownload.released_height());
                 Some(LowWorkDownload::Redownload(redownload.height()))
             }
-            InitialDownload::Genesis(_) => None,
+            InitialDownload::BelowMinimum(_) => None,
             InitialDownload::PostSync(download) => download.low_work_download_at(tip_height),
         }
     }
@@ -2048,6 +2048,18 @@ impl<C: crate::chain::ChainAccess + ChainStore<Chain = C>> ChainStore
 }
 
 impl SyncingState {
+    pub(crate) fn take_waiting_state(
+        &mut self,
+        salt: crate::headerssync::Salt,
+        timestamp: i64,
+    ) -> WaitingState {
+        WaitingState {
+            activity: std::mem::take(&mut self.activity),
+            salt,
+            timestamp,
+        }
+    }
+
     pub(crate) fn new(
         chain: &impl crate::chain::ChainAccess,
         work_min: crate::pow::Work,
@@ -2065,7 +2077,7 @@ impl SyncingState {
         timestamp: i64,
     ) -> SyncingState {
         let (download, salt) = if chain.tip().work() < work_min {
-            (InitialDownload::Genesis(salt), None)
+            (InitialDownload::BelowMinimum(salt), None)
         } else {
             (
                 InitialDownload::PostSync(PostSyncDownload::on_tip(chain, work_min)),
@@ -2262,7 +2274,7 @@ impl SyncingState {
                                 }
                             }
                         }
-                        InitialDownload::Genesis(_)
+                        InitialDownload::BelowMinimum(_)
                         | InitialDownload::Presync(_)
                         | InitialDownload::Redownload(_) => {
                             assert_eq!(chain.tip().hash(), tip);
@@ -2401,6 +2413,18 @@ impl SyncingState {
 }
 
 impl SyncedState {
+    pub(crate) fn take_waiting_state(
+        &mut self,
+        salt: crate::headerssync::Salt,
+        timestamp: i64,
+    ) -> WaitingState {
+        WaitingState {
+            activity: std::mem::take(&mut self.activity),
+            salt,
+            timestamp,
+        }
+    }
+
     pub(crate) fn new_inbound(
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
@@ -2820,6 +2844,9 @@ impl SyncedState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<SyncedLocalTick, PeerError> {
+        if tip.work() < self.work_min {
+            return Ok(SyncedLocalTick::NeedsChain(self));
+        }
         let chain_tick = self.chain_sync.tick(now, tip, self.is_synced());
         let ask = matches!(chain_tick, Ok((_, true, _)));
         let sync_tick = match self.sync {
@@ -4070,8 +4097,8 @@ fn receive_initial_answer<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
         download if !download.is_answered_by(chain, &headers) => {
             return Ok(InitialAnswer::Ready(Answer::Skipped(download)));
         }
-        InitialDownload::Genesis(genesis_salt) => {
-            return receive_on_genesis(chain, work_min, salt, genesis_salt, headers, clock);
+        InitialDownload::BelowMinimum(sync_salt) => {
+            return receive_below_minimum(chain, work_min, salt, sync_salt, headers, clock);
         }
         InitialDownload::Presync(presync) => {
             let step = presync.receive(headers).map_err(PeerError::HeadersSync)?;
@@ -4117,7 +4144,7 @@ fn receive_initial_answer<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
     Ok(InitialAnswer::Ready(Answer::Next(next)))
 }
 
-fn receive_on_genesis(
+fn receive_below_minimum(
     chain: &mut impl crate::chain::ChainAccess,
     work_min: crate::pow::Work,
     salt_left: &mut Option<crate::headerssync::Salt>,
@@ -4125,8 +4152,21 @@ fn receive_on_genesis(
     headers: crate::protocol::Headers,
     clock: u64,
 ) -> Result<InitialAnswer, PeerError> {
-    assert_eq!(chain.tip().height(), 0);
+    assert_eq!(chain.tip().height(), chain.connected_height());
     assert!(chain.tip().work() < work_min);
+    if let Some(first) = headers.first()
+        && first.prev != chain.tip().hash()
+    {
+        let (_, height) = chain
+            .header_work_and_height(first.prev)
+            .expect("the locator contains the fork");
+        assert!(height < chain.connected_height());
+        let start = chain.sync_start(height);
+        let presync = crate::headerssync::Presync::new(start, work_min, clock, salt);
+        let step = presync.receive(headers).map_err(PeerError::HeadersSync)?;
+        let download = InitialDownload::PostSync(branch_presync_next(start, step));
+        return Ok(InitialAnswer::Ready(Answer::Next(Some(download))));
+    }
     if headers.is_full() {
         let presync =
             crate::headerssync::Presync::new(chain.sync_start_on_tip(), work_min, clock, salt);
@@ -4146,7 +4186,7 @@ fn receive_on_genesis(
             }
         }
         crate::chain::ChainStep::Pending(token, commit) => Ok(InitialAnswer::Pending(
-            SyncingCommitKind::Genesis { token, salt },
+            SyncingCommitKind::BelowMinimum { token, salt },
             commit,
         )),
     }

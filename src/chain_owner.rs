@@ -3106,7 +3106,7 @@ pub(crate) fn connect_window_blocks(
     assert!(rest.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
     let height_before = inner.connected_height();
     let mut rest_len = rest.len();
-    let mut failure: Option<(crate::utxo::ConnectError, bitcoin_hashes::sha256d::Hash)> = None;
+    let mut failure = None;
     let (connected_first, connected_rest) = loop {
         let blocks: Vec<&crate::block::CheckedBlock> =
             rest[..rest_len].iter().map(|(block, _)| block).collect();
@@ -3123,9 +3123,7 @@ pub(crate) fn connect_window_blocks(
                 assert!(index <= rest_len);
                 assert_eq!(inner.connected_height(), height_before);
                 let Some(valid_rest_len) = index.checked_sub(1) else {
-                    if let Err(storage_error) =
-                        inner.record_invalid_block_and_rollback(first.position().hash())
-                    {
+                    if let Err(storage_error) = inner.record_invalid_block_and_rollback() {
                         return NodeConnectBlocksOutcome::Storage {
                             error: storage_error,
                             connected_height: inner.connected_height(),
@@ -3136,9 +3134,8 @@ pub(crate) fn connect_window_blocks(
                         unconnected: rest,
                     };
                 };
-                let failed_hash = rest[valid_rest_len].0.position().hash();
                 rest_len = valid_rest_len;
-                failure = Some((error, failed_hash));
+                failure = Some(error);
             }
         }
     };
@@ -3148,10 +3145,9 @@ pub(crate) fn connect_window_blocks(
     assert_eq!(connected_height, height_before + 1 + connected_rest.len());
     let mut unconnected = rest.split_off(connected_rest.len());
     match failure {
-        Some((error, failed_hash)) if connected_rest.len() == rest_len => {
-            let (removed, _) = unconnected.remove(0);
-            assert_eq!(removed.position().hash(), failed_hash);
-            if let Err(storage_error) = inner.record_invalid_block_and_rollback(failed_hash) {
+        Some(error) if connected_rest.len() == rest_len => {
+            unconnected.remove(0);
+            if let Err(storage_error) = inner.record_invalid_block_and_rollback() {
                 return NodeConnectBlocksOutcome::Storage {
                     error: storage_error,
                     connected_height: inner.connected_height(),

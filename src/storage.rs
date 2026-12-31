@@ -12528,20 +12528,19 @@ fn load_invalid_blocks(
     network: crate::chainparams::Network,
 ) -> Result<(Vec<bitcoin_hashes::sha256d::Hash>, u64), OpenError> {
     let file_bytes = storage.file_bytes(FileId::InvalidBlocks)?;
-    if file_bytes == 0 {
+    let slot_bytes = INVALID_BLOCKS_SLOT_BYTES as u64;
+    if file_bytes < slot_bytes {
         return Ok((Vec::new(), 0));
     }
-    let slot_bytes = INVALID_BLOCKS_SLOT_BYTES as u64;
     let slot_count = (file_bytes / slot_bytes).min(INVALID_BLOCKS_SLOT_COUNT as u64);
-    if slot_count == 0 {
-        return Err(OpenError::Corrupt(CorruptReason::InvalidBlocks));
-    }
     let mut best: Option<(u64, Vec<bitcoin_hashes::sha256d::Hash>)> = None;
     let mut sectors = vec![Sector([0; SECTOR_SIZE]); INVALID_BLOCKS_SLOT_SECTORS];
     for slot in 0..slot_count {
         let start_sector = slot * (INVALID_BLOCKS_SLOT_SECTORS as u64);
         storage.read_sectors(FileId::InvalidBlocks, start_sector, &mut sectors)?;
-        if let Some((sequence, hashes)) = decode_invalid_blocks_slot(network, &sectors) {
+        if let Some((sequence, hashes)) = decode_invalid_blocks_slot(network, &sectors)
+            && (sequence - 1) % INVALID_BLOCKS_SLOT_COUNT as u64 == slot
+        {
             let replace = match &best {
                 None => true,
                 Some((best_sequence, _)) => sequence > *best_sequence,
@@ -13312,10 +13311,13 @@ impl HeaderStore {
         self.ensure_healthy()?;
         assert!(!self.commit_in_flight);
         assert!(hashes.len() <= INVALIDATED_BLOCKS_MAX);
-        let next_sequence = self
-            .invalid_blocks_sequence
-            .checked_add(1)
-            .expect("invalid blocks sequence overflow");
+        let next_sequence = self.invalid_blocks_sequence.checked_add(1).ok_or_else(|| {
+            StorageError::from_io(
+                FileId::InvalidBlocks,
+                Operation::Write,
+                &std::io::ErrorKind::InvalidData.into(),
+            )
+        })?;
         let slot = (next_sequence - 1) % (INVALID_BLOCKS_SLOT_COUNT as u64);
         let start_sector = slot * (INVALID_BLOCKS_SLOT_SECTORS as u64);
         let sectors = encode_invalid_blocks_slot(self.network, next_sequence, hashes);
@@ -37656,6 +37658,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_blocks_first_write_recovers_after_interrupted_sync() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x12; 32]);
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        shared
+            .disk()
+            .set_fail_once_at(1, std::io::ErrorKind::StorageFull);
+        assert_eq!(
+            store.write_invalid_blocks(&[hash]).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert!(store.invalid_blocks().is_empty());
+        drop(store);
+        let crashes = shared.disk().crash_variants(&[
+            1,
+            super::SECTOR_SIZE,
+            super::INVALID_BLOCKS_SLOT_BYTES - 1,
+        ]);
+        for disk in crashes {
+            let complete = disk.durable_bytes(super::FileId::InvalidBlocks).len()
+                == super::INVALID_BLOCKS_SLOT_BYTES;
+            let shared = super::test_support::SharedSimStorage::new(disk);
+            let (mut store, _) =
+                super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+            if complete {
+                assert_eq!(store.invalid_blocks(), &[hash]);
+            } else {
+                assert!(store.invalid_blocks().is_empty());
+                store.write_invalid_blocks(&[hash]).unwrap();
+                drop(store);
+                let (store, _) = super::HeaderStore::open(Box::new(shared), network).unwrap();
+                assert_eq!(store.invalid_blocks(), &[hash]);
+            }
+        }
+    }
+
+    #[test]
     fn invalid_blocks_persists_across_reopen_alternates_slots_and_detects_corruption() {
         let network = crate::chainparams::Network::Regtest;
         let shared =
@@ -37719,10 +37760,12 @@ mod tests {
             ))
         ));
 
-        let dir =
-            std::env::temp_dir().join(format!("elo-invalid-blocks-posix-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "elo-invalid-blocks-posix-{}-{}",
+            std::process::id(),
+            crate::net::nonce()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let posix = super::PosixStorage::open(&dir).unwrap();
         let (mut posix_store, _) = super::HeaderStore::open(Box::new(posix), network).unwrap();
         assert!(!dir.join(super::FileId::InvalidBlocks.name()).exists());
@@ -37735,7 +37778,7 @@ mod tests {
             super::HeaderStore::open(Box::new(posix_reopen), network).unwrap();
         assert_eq!(reopened_posix.invalid_blocks(), &[hash_b, hash_c]);
         drop(reopened_posix);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn synthetic_txpos(tx_num: u64) -> crate::txindex::TxPos {

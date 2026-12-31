@@ -1143,6 +1143,7 @@ pub(crate) trait ChainAccess {
     fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash>;
     fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition>;
     fn sync_start_on_tip(&self) -> SyncStart;
+    fn sync_start(&self, height: usize) -> SyncStart;
     fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip>;
     fn extend_branch_tip(
         &self,
@@ -2883,6 +2884,10 @@ impl ChainAccess for Chain {
         Chain::sync_start_on_tip(self)
     }
 
+    fn sync_start(&self, height: usize) -> SyncStart {
+        self.inner.borrow().sync_start(height)
+    }
+
     fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip> {
         Chain::branch_tip_current(self, tip)
     }
@@ -2993,6 +2998,10 @@ impl ChainAccess for ChainInner {
 
     fn sync_start_on_tip(&self) -> SyncStart {
         ChainInner::sync_start_on_tip(self)
+    }
+
+    fn sync_start(&self, height: usize) -> SyncStart {
+        ChainInner::sync_start(self, height)
     }
 
     fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip> {
@@ -3776,38 +3785,25 @@ impl ChainInner {
             chain.utxo.coins_count(),
             store.utxo_checkpoint().coins_count
         );
+        let mut first_invalid: Option<usize> = None;
         for &hash in store.invalid_blocks() {
-            if chain.invalidated_blocks.insert(hash) {
-                chain.invalidated_order.push_back(hash);
+            assert!(chain.invalidated_blocks.insert(hash));
+            chain.invalidated_order.push_back(hash);
+            if let Some(height) = chain.header_height(hash) {
+                if height <= chain.connected_height() {
+                    return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
+                        crate::storage::CorruptReason::InvalidBlocks,
+                    )));
+                }
+                first_invalid = Some(first_invalid.map_or(height, |prior| prior.min(height)));
             }
         }
-        assert_eq!(
-            chain.invalidated_blocks.len(),
-            chain.invalidated_order.len()
-        );
         assert!(chain.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
-        if !chain.invalidated_blocks.is_empty() {
-            let connected_height = chain.connected_height();
-            let first_invalid = ((connected_height + 1)..=chain.below_tip.len())
-                .find(|&height| chain.is_block_invalid(chain.header_at(height).hash()));
-            if let Some(invalid_height) = first_invalid {
-                let rollback_height = invalid_height - 1;
-                assert!(rollback_height >= connected_height);
-                let plan = store
-                    .prepare_commit(
-                        rollback_height,
-                        &chain.below_tip,
-                        &chain.tip,
-                        &[],
-                        chain.header_at(rollback_height).hash(),
-                        chain.work_at(rollback_height),
-                    )
-                    .map_err(crate::storage::OpenError::Io)?;
-                store
-                    .execute_commit(plan)
-                    .map_err(crate::storage::OpenError::Io)?;
-                chain.truncate_headers_to(rollback_height);
-            }
+        if let Some(height) = first_invalid {
+            chain
+                .commit_header_truncation(&mut store, height - 1)
+                .map_err(crate::storage::OpenError::Io)?;
+            chain.truncate_headers_to(height - 1);
         }
         chain.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(store)));
         Ok(chain)
@@ -5067,6 +5063,11 @@ impl ChainInner {
     ) -> Result<Option<StoreCommit>, crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
+        if self.work < work_min && self.blocks_connected > 0 {
+            self.drop_unconnected_headers()?;
+            assert_eq!(self.work, self.connected_work);
+            return Ok(None);
+        }
         if self.work < work_min && !self.mode.is_snapshot_backed() {
             assert_eq!(self.utxo.height(), 0);
             assert_eq!(self.blocks_connected, 0);
@@ -5350,7 +5351,13 @@ impl ChainInner {
             &mut work_cache,
         )?;
         let work_branch = work_branch_before.saturating_add(work_batch);
-        let work_stop = work_branch.saturating_add(self.branch_margin(work_min));
+        let work_stop = if self.work < work_min {
+            assert!(matches!(batch, Batch::Released { .. }));
+            assert!(self.work_at(fork_height).saturating_add(work_branch) >= work_min);
+            work_branch
+        } else {
+            work_branch.saturating_add(self.branch_margin(work_min))
+        };
         let mut work_above_fork = crate::pow::Work::ZERO;
         for height in fork_height + 1..=tip_height {
             let header_work = stored_work_cached(&mut work_cache, self.header_at(height));
@@ -8314,16 +8321,7 @@ impl ChainInner {
             return Ok(0);
         }
         if let StoreState::Persistent(store) = &self.store {
-            let mut store = lock_header_store(store);
-            let plan = store.prepare_commit(
-                connected_height,
-                &self.below_tip,
-                &self.tip,
-                &[],
-                self.header_at(connected_height).hash(),
-                self.work_at(connected_height),
-            )?;
-            store.execute_commit(plan)?;
+            self.commit_header_truncation(&mut lock_header_store(store), connected_height)?;
         }
         self.truncate_headers_to(connected_height);
         assert_eq!(self.connected_height(), self.below_tip.len());
@@ -8331,70 +8329,64 @@ impl ChainInner {
         Ok(dropped)
     }
 
+    fn commit_header_truncation(
+        &self,
+        store: &mut crate::storage::HeaderStore,
+        height: usize,
+    ) -> Result<(), crate::storage::StorageError> {
+        assert!(height >= self.connected_height());
+        assert!(height < self.below_tip.len());
+        let plan = store.prepare_commit(
+            height,
+            &self.below_tip,
+            &self.tip,
+            &[],
+            self.header_at(height).hash(),
+            self.work_at(height),
+        )?;
+        store.execute_commit(plan)
+    }
+
     fn has_invalidated_blocks(&self) -> bool {
         !self.invalidated_blocks.is_empty() || !self.invalidated.entries.is_empty()
     }
 
-    pub(crate) fn is_block_invalid(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+    fn is_block_invalid(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
         (!self.invalidated_blocks.is_empty() && self.invalidated_blocks.contains(&hash))
             || self.invalidated.contains(hash)
     }
 
-    pub(crate) fn persist_invalidated_blocks(
-        &self,
-        hashes: &[bitcoin_hashes::sha256d::Hash],
-    ) -> Result<(), crate::storage::StorageError> {
-        assert!(hashes.len() <= INVALIDATED_BLOCKS_MAX);
-        if let StoreState::Persistent(store) = &self.store {
-            let mut store = lock_header_store(store);
-            store.write_invalid_blocks(hashes)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn record_invalid_block_and_rollback(
         &mut self,
-        invalid_hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<usize, crate::storage::StorageError> {
+    ) -> Result<(), crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
-        assert_ne!(invalid_hash, self.network().genesis().hash());
         let connected_height = self.connected_height();
+        assert!(connected_height < self.below_tip.len());
+        let invalid_hash = self.header_at(connected_height + 1).hash();
+        assert!(!self.is_block_invalid(invalid_hash));
         let mut next_order = self.invalidated_order.clone();
-        if !self.invalidated_blocks.contains(&invalid_hash) {
-            if next_order.len() == INVALIDATED_BLOCKS_MAX {
-                next_order.pop_front();
-            }
-            next_order.push_back(invalid_hash);
-            let serialized: Vec<bitcoin_hashes::sha256d::Hash> =
-                next_order.iter().copied().collect();
-            self.persist_invalidated_blocks(&serialized)?;
+        let evicted = if next_order.len() == INVALIDATED_BLOCKS_MAX {
+            next_order.pop_front()
+        } else {
+            None
+        };
+        next_order.push_back(invalid_hash);
+        if let StoreState::Persistent(store) = &self.store {
+            let mut store = lock_header_store(store);
+            store.write_invalid_blocks(next_order.make_contiguous())?;
+            self.commit_header_truncation(&mut store, connected_height)?;
         }
-        let dropped = self.below_tip.len() - connected_height;
-        if dropped > 0 {
-            if let StoreState::Persistent(store) = &self.store {
-                let mut store = lock_header_store(store);
-                let plan = store.prepare_commit(
-                    connected_height,
-                    &self.below_tip,
-                    &self.tip,
-                    &[],
-                    self.header_at(connected_height).hash(),
-                    self.work_at(connected_height),
-                )?;
-                store.execute_commit(plan)?;
-            }
-            self.truncate_headers_to(connected_height);
-            self.invalidation_epoch = self
-                .invalidation_epoch
-                .checked_add(1)
-                .expect("invalidation epoch fits in u64");
-        }
+        self.truncate_headers_to(connected_height);
+        self.invalidation_epoch = self
+            .invalidation_epoch
+            .checked_add(1)
+            .expect("invalidation epoch fits in u64");
         self.invalidated_order = next_order;
-        self.invalidated_blocks.clear();
-        for &hash in &self.invalidated_order {
-            self.invalidated_blocks.insert(hash);
+        if let Some(hash) = evicted {
+            assert!(self.invalidated_blocks.remove(&hash));
         }
+        assert!(self.invalidated_blocks.insert(invalid_hash));
         if self
             .precious_block
             .is_some_and(|precious| self.is_block_invalid(precious))
@@ -8405,7 +8397,7 @@ impl ChainInner {
         assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
         assert_eq!(self.connected_height(), self.below_tip.len());
         self.publish_snapshot();
-        Ok(connected_height)
+        Ok(())
     }
 
     pub(crate) fn invalidate_block(
@@ -24267,6 +24259,36 @@ mod tests {
     }
 
     #[test]
+    fn startup_rejects_invalid_hash_on_connected_chain() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let block = mined_coinbase_block(network, 1, genesis, genesis.time + 1);
+        let clock = u64::from(block.header.time);
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&[block.header]), clock)
+            .unwrap();
+        let checked = decode_checked(&chain, 1, &block);
+        chain.connect_blocks(&checked, &[]).unwrap();
+        chain.flush().unwrap();
+        drop(chain);
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        store.write_invalid_blocks(&[block.header.hash()]).unwrap();
+        drop(store);
+        assert!(matches!(
+            super::Chain::open_with_storage(network, Box::new(shared), clock),
+            Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::InvalidBlocks
+            ))
+        ));
+    }
+
+    #[test]
     fn startup_rolls_back_unconnected_headers_matching_persisted_invalid_block() {
         let network = crate::chainparams::Network::Regtest;
         let genesis = network.genesis();
@@ -24290,11 +24312,23 @@ mod tests {
         let checked_1 = decode_checked(&chain, 1, &good_1);
         chain.connect_blocks(&checked_1, &[]).unwrap();
         chain.flush().unwrap();
-        chain
-            .inner
-            .borrow()
-            .persist_invalidated_blocks(&[bad_2.header.hash()])
-            .unwrap();
+        shared
+            .disk()
+            .set_fail_once_at(2, std::io::ErrorKind::StorageFull);
+        let checked_bad = decode_checked(&chain, 2, &bad_2);
+        assert!(matches!(
+            chain.connect_window_blocks(&checked_bad, Vec::new()),
+            crate::chain_owner::NodeConnectBlocksOutcome::Storage {
+                connected_height: 1,
+                ..
+            }
+        ));
+        assert!(
+            !shared
+                .disk()
+                .durable_bytes(crate::storage::FileId::InvalidBlocks)
+                .is_empty()
+        );
         assert_eq!(chain.tip().height(), 3);
         drop(chain);
 

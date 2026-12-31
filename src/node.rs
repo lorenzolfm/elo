@@ -6327,7 +6327,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if self.tip().work() >= self.work_min {
             let state = self.new_syncing_state(salt, timestamp).await?;
             Ok(PeerSync::Syncing(state))
-        } else if self.initial_sync_peer.is_none() {
+        } else if self.initial_sync_peer.is_none() && self.in_flight_connect.is_none() {
             self.restart_chain_below_work_min().await?;
             let state = self.new_syncing_state(salt, timestamp).await?;
             self.initial_sync_peer = Some(peer_id);
@@ -6376,7 +6376,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.synced_connected_height = self.connected_height();
         self.compact_blocks.clear();
         self.window_positions.clear();
-        assert!(self.tip().work() >= self.work_min || self.tip().height() == 0);
+        assert!(
+            self.tip().work() >= self.work_min || self.tip().height() == self.connected_height()
+        );
         Ok(())
     }
 
@@ -6662,13 +6664,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let culprit = self
                     .downloader
                     .finish_connect_oldest_invalid(self.synced_connected_height, unconnected);
-                self.downloader.clear();
-                self.compact_blocks.clear();
-                self.window_positions.clear();
-                self.metrics
-                    .rolled_back(self.aggregate_progress(now_tokio.into_std()));
-                self.synced_invalidation_epoch = self.chain.snapshot().invalidation_epoch();
-                self.last_logged_tip = Some(self.tip());
+                self.reset_after_invalid_block(now_tokio.into_std());
                 let run_error = crate::net::RunError::from(
                     crate::net_processing::PeerError::BlockConnect(error),
                 );
@@ -6695,13 +6691,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     unconnected_tail,
                 );
                 self.synced_connected_height = connected_height;
-                self.downloader.clear();
-                self.compact_blocks.clear();
-                self.window_positions.clear();
-                self.metrics
-                    .rolled_back(self.aggregate_progress(now_tokio.into_std()));
-                self.synced_invalidation_epoch = self.chain.snapshot().invalidation_epoch();
-                self.last_logged_tip = Some(self.tip());
+                self.reset_after_invalid_block(now_tokio.into_std());
                 let delivered_by = self.record_connected_batch(
                     prefix,
                     &fallback_address,
@@ -6739,12 +6729,53 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .await
     }
 
+    fn reset_after_invalid_block(&mut self, now: std::time::Instant) {
+        let snapshot = self.chain.snapshot();
+        assert_eq!(snapshot.block_count(), self.synced_connected_height);
+        assert_eq!(snapshot.tip().height(), self.synced_connected_height);
+        self.pending_schedule = false;
+        self.downloader.clear();
+        self.compact_blocks.clear();
+        self.window_positions.clear();
+        self.metrics.rolled_back(self.aggregate_progress(now));
+        self.synced_invalidation_epoch = snapshot.invalidation_epoch();
+        self.last_logged_tip = Some(snapshot.tip());
+    }
+
+    async fn reset_peers_below_minimum_work(&mut self) -> Result<(), RunStop> {
+        assert!(self.tip().work() < self.work_min);
+        let count = self.connected.len();
+        assert!(count <= crate::peer_manager::PEERS_COUNT_MAX);
+        let salts = tokio::task::spawn_blocking(move || {
+            (0..count)
+                .map(|_| crate::net::salt())
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .expect("salt task panicked")
+        .map_err(|error| RunStop::Fatal(crate::net::HandshakeError::Salt(error).to_string()))?;
+        let timestamp = crate::net::timestamp();
+        self.initial_sync_peer = None;
+        for (session, salt) in self.connected.values_mut().zip(salts) {
+            let waiting = match &mut session.sync {
+                PeerSync::Waiting(_) => continue,
+                PeerSync::Synced(state) => state.take_waiting_state(salt, timestamp),
+                PeerSync::Syncing(state) => state.take_waiting_state(salt, timestamp),
+            };
+            session.sync = PeerSync::Waiting(waiting);
+        }
+        Ok(())
+    }
+
     async fn resume_chain_work(
         &mut self,
         mut dropped_culprit: bool,
         rolled_back_invalid_fork: bool,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
+        if rolled_back_invalid_fork && self.tip().work() < self.work_min {
+            self.reset_peers_below_minimum_work().await?;
+        }
         if !self.deferred_chain_work.is_empty() {
             self.refresh_metrics(tokio::time::Instant::now().into_std());
             self.drain_deferred_chain_work(on_log).await?;
@@ -8516,7 +8547,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .collect();
             self.sync_connected_height_from_chain();
             let connected_height = self.synced_connected_height;
-            let tip = self.tip();
+            let snapshot = self.chain.snapshot();
+            if self.in_flight_connect.is_some()
+                && snapshot.invalidation_epoch() != self.synced_invalidation_epoch
+            {
+                return Ok(any_dropped);
+            }
+            let tip = snapshot.tip();
             let tip_height = tip.height();
             self.prune_window_positions_through(connected_height);
             if connected_height < tip_height && !candidates.is_empty() {
@@ -8556,10 +8593,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     self.pending_schedule = false;
                 }
             }
-            let allow_compact = !self
-                .chain
-                .snapshot()
-                .is_initial_download(crate::net::clock());
+            let allow_compact = !snapshot.is_initial_download(crate::net::clock());
             let assigned = self.downloader.assign_blocks_with_positions(
                 connected_height,
                 tip,
@@ -9411,7 +9445,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 if self.promote_waiting_peers(on_log).await? {
                     dropped_in_pass = true;
                 }
-            } else if self.initial_sync_peer.is_none() {
+            } else if self.initial_sync_peer.is_none() && self.in_flight_connect.is_none() {
                 let next_waiting = self.connected.iter().find_map(|(&id, session)| {
                     (session.meta.role != crate::peer_manager::PeerRole::Inbound
                         && matches!(session.sync, PeerSync::Waiting(_)))
@@ -19497,7 +19531,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            let invalid_b5 = mine_regtest_block_with_txs(
+            let invalid_b4 = mine_regtest_block_with_txs(
                 valid_blocks[2].header,
                 crate::block::Transactions {
                     first: bad_cb,
@@ -19544,7 +19578,7 @@ mod tests {
             handle_node.ensure_decode_pool().unwrap();
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
             let now = tokio::time::Instant::now().into_std();
-            let clock = u64::from(invalid_b5.header.time) + 10;
+            let clock = u64::from(invalid_b4.header.time) + 10;
             let work_min = crate::pow::chain_work_min(network);
             let mut tmp_chain = crate::chain::Chain::new(network);
             let mut make_synced = || {
@@ -19724,6 +19758,19 @@ mod tests {
                 n.in_flight_connect.is_some()
             })
             .await;
+            assert_eq!(
+                handle.header(buffered_bad_b4.header.hash()).await.unwrap(),
+                None
+            );
+            assert_eq!(handle_node.tip().height(), 3);
+            assert!(handle_node.window_positions.contains_key(&4));
+            assert!(
+                !handle_node
+                    .schedule_block_downloads(None, &mut on_log)
+                    .await
+                    .unwrap()
+            );
+            assert!(handle_node.in_flight_connect.is_some());
             handle_node
                 .handle_peer_message_with_permit(
                     id_honest,
@@ -19760,7 +19807,7 @@ mod tests {
             }
             let mut block_inv = vec![1];
             block_inv.extend_from_slice(&2u32.to_le_bytes());
-            block_inv.extend_from_slice(invalid_b5.header.hash().as_ref());
+            block_inv.extend_from_slice(invalid_b4.header.hash().as_ref());
             for (message, queued) in [
                 (test_message(crate::protocol::INV, &block_inv), 0),
                 (test_message(crate::protocol::HEADERS, &[0]), 1),
@@ -19804,20 +19851,20 @@ mod tests {
                     .contains(addr_evil3.ip())
             );
 
-            let h5_invalid_msg = test_message(
+            let h4_invalid_msg = test_message(
                 crate::protocol::HEADERS,
-                &encode_headers_payload(&[invalid_b5.header]),
+                &encode_headers_payload(&[invalid_b4.header]),
             );
             handle_node
-                .handle_peer_message(id_evil2, h5_invalid_msg, &mut on_log)
+                .handle_peer_message(id_evil2, h4_invalid_msg, &mut on_log)
                 .await
                 .unwrap();
-            let mut invalid_b5_payload = Vec::new();
-            invalid_b5.encode(&mut invalid_b5_payload);
+            let mut invalid_b4_payload = Vec::new();
+            invalid_b4.encode(&mut invalid_b4_payload);
             handle_node
                 .handle_peer_message(
                     id_evil2,
-                    test_message(crate::protocol::BLOCK, &invalid_b5_payload),
+                    test_message(crate::protocol::BLOCK, &invalid_b4_payload),
                     &mut on_log,
                 )
                 .await
@@ -27149,145 +27196,87 @@ mod tests {
 
     #[test]
     fn invalid_heavier_fork_rolls_back_disconnects_bad_peer_and_resyncs_honest_peer() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
+        check_invalid_fork_resync(crate::pow::Work::ZERO, 1);
+    }
+
+    #[test]
+    fn invalid_fork_below_minimum_work_resumes_initial_sync_from_connected_prefix() {
+        check_invalid_fork_resync(work_u128(6), 1);
+    }
+
+    #[test]
+    fn invalid_fork_below_minimum_work_verifies_a_branch_before_the_connected_tip() {
+        check_invalid_fork_resync(work_u128(6), 0);
+    }
+
+    fn check_invalid_fork_resync(work_min: crate::pow::Work, fork_height: usize) {
+        runtime().block_on(async {
             let network = crate::chainparams::Network::Regtest;
             let genesis = network.genesis();
-            let make_coinbase_block =
-                |height: usize, prev: crate::block::BlockHeader, time: u32, tag: u8| {
-                    let mut script_sig = crate::block::encode_bip34_height(
-                        std::num::NonZeroUsize::new(height).unwrap(),
-                    )
-                    .as_slice()
-                    .to_vec();
-                    script_sig.push(tag);
-                    let coinbase = crate::transaction::Transaction::new(
-                        1,
-                        vec![crate::transaction::TxIn {
-                            previous_output: crate::transaction::OutPoint {
-                                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                                vout: u32::MAX,
-                            },
-                            script_sig,
-                            sequence: u32::MAX,
-                            witness: crate::transaction::Witness::default(),
-                        }],
-                        vec![crate::transaction::TxOut {
-                            value: 5_000_000_000_i64 >> (height / 150),
-                            script_pubkey: vec![0x51],
-                        }],
-                        0,
-                    )
-                    .unwrap();
-                    let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                        version: crate::fixtures::HEADER_VERSION,
-                        prev: prev.hash(),
-                        merkle_root: *coinbase.txid().as_byte_array(),
-                        time,
-                        bits: network.genesis().bits,
-                        nonce: 0,
-                    });
-                    crate::block::Block {
-                        header,
-                        transactions: Some(crate::block::Transactions {
-                            first: coinbase,
-                            rest: Vec::new(),
-                        }),
-                    }
-                };
-            let make_invalid_block = |height: usize, prev: crate::block::BlockHeader, time: u32| {
-                let mut script_sig =
-                    crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
-                        .as_slice()
-                        .to_vec();
-                script_sig.push(0xaa);
-                let coinbase = crate::transaction::Transaction::new(
-                    1,
-                    vec![crate::transaction::TxIn {
-                        previous_output: crate::transaction::OutPoint {
-                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                            vout: u32::MAX,
-                        },
-                        script_sig,
-                        sequence: u32::MAX,
-                        witness: crate::transaction::Witness::default(),
-                    }],
-                    vec![crate::transaction::TxOut {
-                        value: 5_000_000_000_i64 >> (height / 150),
-                        script_pubkey: vec![0x51],
-                    }],
-                    0,
-                )
-                .unwrap();
-                let missing_spend = crate::transaction::Transaction::new(
-                    1,
-                    vec![crate::transaction::TxIn {
-                        previous_output: crate::transaction::OutPoint {
-                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]),
-                            vout: 0,
-                        },
-                        script_sig: vec![0x51],
-                        sequence: u32::MAX,
-                        witness: crate::transaction::Witness::default(),
-                    }],
-                    vec![crate::transaction::TxOut {
-                        value: 1_000,
-                        script_pubkey: vec![0x51],
-                    }],
-                    0,
-                )
-                .unwrap();
-                let merkle_root = crate::merkle::root(vec![
-                    coinbase.txid().to_byte_array(),
-                    missing_spend.txid().to_byte_array(),
-                ])
-                .hash;
-                let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                    version: crate::fixtures::HEADER_VERSION,
-                    prev: prev.hash(),
-                    merkle_root,
-                    time,
-                    bits: network.genesis().bits,
-                    nonce: 0,
-                });
-                crate::block::Block {
-                    header,
-                    transactions: Some(crate::block::Transactions {
-                        first: coinbase,
-                        rest: vec![missing_spend],
-                    }),
-                }
+            let block_1 = mine_regtest_block(1, genesis, 1);
+            let honest_1 = match fork_height {
+                0 => mine_regtest_block(1, genesis, 10),
+                1 => block_1.clone(),
+                _ => unreachable!(),
             };
-
-            let block_1 = make_coinbase_block(1, genesis, genesis.time + 1, 1);
-            let bad_2 = make_invalid_block(2, block_1.header, block_1.header.time + 1);
-            let bad_3 = make_coinbase_block(3, bad_2.header, bad_2.header.time + 1, 3);
-            let bad_4 = make_coinbase_block(4, bad_3.header, bad_3.header.time + 1, 4);
-            let honest_2 = make_coinbase_block(2, block_1.header, block_1.header.time + 2, 20);
+            let honest_2 = mine_regtest_block(2, honest_1.header, 20);
+            let missing_spend = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]),
+                        vout: 0,
+                    },
+                    script_sig: vec![0x51],
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let mut transactions = mine_regtest_block(2, block_1.header, 2)
+                .transactions
+                .unwrap();
+            transactions.rest.push(missing_spend);
+            let bad_2 = mine_regtest_block_with_txs(block_1.header, transactions);
+            let bad_3 = mine_regtest_block(3, bad_2.header, 3);
+            let bad_4 = mine_regtest_block(4, bad_3.header, 4);
             let clock = u64::from(bad_4.header.time + 10);
 
             let shared = crate::storage::test_support::SharedSimStorage::new(
                 crate::storage::test_support::SimDisk::new(),
             );
-            let mut raw_chain =
-                crate::chain::Chain::open_with_storage(network, Box::new(shared.clone()), clock)
-                    .unwrap();
+            let mut raw_chain = crate::chain::Chain::open_with_storage_work_min(
+                network,
+                Box::new(shared.clone()),
+                clock,
+                work_min,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let headers = [block_1.header, bad_2.header, bad_3.header, bad_4.header];
+            let initial_count = if work_min == crate::pow::Work::ZERO {
+                1
+            } else {
+                2
+            };
             raw_chain
-                .extend(crate::fixtures::headers_batch(&[block_1.header]), clock)
+                .extend(
+                    crate::fixtures::headers_batch(&headers[..initial_count]),
+                    clock,
+                )
                 .unwrap();
+            assert!(raw_chain.tip().work() >= work_min);
             let pos_1 = raw_chain
                 .block_position(std::num::NonZeroUsize::new(1).unwrap())
                 .unwrap();
-            let encode_block = |block: &crate::block::Block| {
-                let mut raw = Vec::new();
-                crate::serialize::Encode::encode(block, &mut raw);
-                raw
-            };
             let checked_1 =
-                crate::block::CheckedBlock::decode_raw(pos_1, &encode_block(&block_1)).unwrap();
+                crate::block::CheckedBlock::decode_raw(pos_1, &encode_block_payload(&block_1))
+                    .unwrap();
             raw_chain.connect_blocks(&checked_1, &[]).unwrap();
 
             let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
@@ -27305,29 +27294,28 @@ mod tests {
             )
             .unwrap();
             let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
-            let metrics = Box::leak(Box::new(crate::metrics::Metrics::from_handle(&handle)));
-            let rpc_peers = Box::leak(Box::new(super::RpcPeers::default()));
-            let rpc_stale_tip = Box::leak(Box::new(super::RpcStaleTip::new(false)));
-            let mut node = super::Node::new_with_handle(
-                handle.clone(),
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &chain,
                 peer_manager,
                 DetRng(88),
                 &super::PeerMode::Standalone,
                 crate::net::Transport::V1Only,
-                crate::net::ProxyConfig::default(),
-                metrics,
-                rpc_peers,
-                rpc_stale_tip,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
                 None,
-            )
-            .unwrap();
+            );
+            node.work_min = work_min;
             let mut on_log = |_event: &crate::logging::Event<'_>| Ok::<(), std::io::Error>(());
 
             let peer_bad = crate::peer_manager::PeerId::new(1);
             let peer_honest = crate::peer_manager::PeerId::new(2);
             let synced_bad = make_synced_on_handle(
                 &node.chain,
-                crate::pow::Work::ZERO,
+                work_min,
                 crate::headerssync::Salt::new([1, 2], 1),
                 clock,
                 tokio::time::Instant::now().into_std(),
@@ -27335,13 +27323,13 @@ mod tests {
             .await;
             let synced_honest = make_synced_on_handle(
                 &node.chain,
-                crate::pow::Work::ZERO,
+                work_min,
                 crate::headerssync::Salt::new([3, 4], 2),
                 clock,
                 tokio::time::Instant::now().into_std(),
             )
             .await;
-            let mut rx_bad = insert_synthetic_peer(
+            let _rx_bad = insert_synthetic_peer(
                 &mut node,
                 peer_bad,
                 "12.3.0.1:18444".parse().unwrap(),
@@ -27360,10 +27348,11 @@ mod tests {
 
             node.tick_peer_once(peer_bad, &mut on_log).await.unwrap();
             node.tick_peer_once(peer_honest, &mut on_log).await.unwrap();
-            while rx_bad.try_recv().is_ok() {}
-            while rx_honest.try_recv().is_ok() {}
+            for _ in 0..rx_honest.len() {
+                rx_honest.try_recv().unwrap();
+            }
 
-            let bad_headers = encode_headers_payload(&[bad_2.header, bad_3.header, bad_4.header]);
+            let bad_headers = encode_headers_payload(&headers[initial_count..]);
             node.handle_peer_message(
                 peer_bad,
                 test_message(crate::protocol::HEADERS, &bad_headers),
@@ -27373,16 +27362,39 @@ mod tests {
             .unwrap();
             assert_eq!(node.tip().height(), 4);
             assert_eq!(node.tip().hash(), bad_4.header.hash());
-            while rx_bad.try_recv().is_ok() {}
-            while rx_honest.try_recv().is_ok() {}
+            for _ in 0..rx_honest.len() {
+                rx_honest.try_recv().unwrap();
+            }
 
-            node.handle_peer_message(
+            node.handle_peer_message_with_permit(
                 peer_bad,
-                test_message(crate::protocol::BLOCK, &encode_block(&bad_2)),
+                test_message(crate::protocol::BLOCK, &encode_block_payload(&bad_2)),
+                None,
                 &mut on_log,
             )
             .await
             .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            step_handle_node_until(&mut node, deadline, |node| node.in_flight_connect.is_some())
+                .await;
+            assert_eq!(handle.header(bad_2.header.hash()).await.unwrap(), None);
+            if node.tip().work() < work_min {
+                let joining = node
+                    .init_peer_sync(
+                        crate::peer_manager::PeerId::new(3),
+                        crate::peer_manager::PeerRole::OutboundFull,
+                        crate::headerssync::Salt::new([5, 6], 3),
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(joining, super::PeerSync::Waiting(_)));
+                node.tick_peer_once(peer_honest, &mut on_log).await.unwrap();
+                assert!(node.has_deferred_locator_tick(peer_honest));
+            }
+            node.finish_single_in_flight_connect(&mut on_log)
+                .await
+                .unwrap();
 
             assert!(!node.connected.contains_key(&peer_bad));
             assert!(node.connected.contains_key(&peer_honest));
@@ -27390,8 +27402,17 @@ mod tests {
             assert_eq!(node.tip().height(), 1);
             assert_eq!(node.tip().hash(), block_1.header.hash());
 
+            if node.tip().work() < work_min {
+                assert_eq!(node.initial_sync_peer, Some(peer_honest));
+                assert!(matches!(
+                    node.connected[&peer_honest].sync,
+                    super::PeerSync::Syncing(_)
+                ));
+            }
+
             let mut saw_getheaders = false;
-            while let Ok(msg) = rx_honest.try_recv() {
+            for _ in 0..rx_honest.len() {
+                let msg = rx_honest.try_recv().unwrap();
                 if matches!(
                     msg,
                     crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetHeaders(
@@ -27403,7 +27424,19 @@ mod tests {
             }
             assert!(saw_getheaders);
 
-            let honest_headers = encode_headers_payload(&[honest_2.header]);
+            let honest_headers =
+                encode_headers_payload(&[honest_1.header, honest_2.header][fork_height..]);
+            if fork_height == 0 {
+                node.handle_peer_message(
+                    peer_honest,
+                    test_message(crate::protocol::HEADERS, &honest_headers),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+                assert_eq!(node.tip().hash(), block_1.header.hash());
+                assert_eq!(node.connected_height(), 1);
+            }
             node.handle_peer_message(
                 peer_honest,
                 test_message(crate::protocol::HEADERS, &honest_headers),
@@ -27414,9 +27447,20 @@ mod tests {
             assert_eq!(node.tip().height(), 2);
             assert_eq!(node.tip().hash(), honest_2.header.hash());
 
+            assert_eq!(node.connected_height(), fork_height);
+            if fork_height == 0 {
+                node.handle_peer_message(
+                    peer_honest,
+                    test_message(crate::protocol::BLOCK, &encode_block_payload(&honest_1)),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+                assert_eq!(node.connected_height(), 1);
+            }
             node.handle_peer_message(
                 peer_honest,
-                test_message(crate::protocol::BLOCK, &encode_block(&honest_2)),
+                test_message(crate::protocol::BLOCK, &encode_block_payload(&honest_2)),
                 &mut on_log,
             )
             .await
@@ -27434,7 +27478,7 @@ mod tests {
                 crate::chain::Chain::open_with_storage(network, Box::new(shared), clock).unwrap();
             assert_eq!(
                 restarted.extend_on_locator(
-                    crate::fixtures::headers_batch(&[bad_2.header, bad_3.header, bad_4.header]),
+                    crate::fixtures::headers_batch(&headers[fork_height..]),
                     clock,
                     crate::pow::Work::ZERO,
                 ),
