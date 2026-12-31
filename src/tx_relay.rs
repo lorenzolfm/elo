@@ -34,6 +34,8 @@ const ORPHAN_LATENCY_INPUTS_DIVISOR: usize = 10;
 
 const PACKAGE_1P1C_ATTEMPTS_MAX: usize = 8;
 
+const TX_COMPLETED_MAX: usize = crate::p2p_bounds::TX_OFFERS_MAX;
+
 const _: () = assert!(INV_COUNT_TARGET <= crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
 const _: () = assert!(OUTBOUND_INV_INTERVAL_MEAN.as_secs() >= 1);
 const _: () = assert!(OUTBOUND_INV_INTERVAL_MEAN.as_secs() < INBOUND_INV_INTERVAL_MEAN.as_secs());
@@ -45,6 +47,8 @@ const _: () = assert!(
 const _: () = assert!(LAG_UNBROADCAST_COOLDOWN.as_secs() < UNBROADCAST_INTERVAL.as_secs());
 const _: () = assert!(ORPHAN_LATENCY_INPUTS_DIVISOR >= 1);
 const _: () = assert!(PACKAGE_1P1C_ATTEMPTS_MAX >= 1);
+const _: () = assert!(TX_COMPLETED_MAX >= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+const _: () = assert!(TX_COMPLETED_MAX <= crate::p2p_bounds::TX_KNOWN_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -448,6 +452,20 @@ impl Orphanage {
             })
     }
 
+    fn needs_parent(&self, hash: crate::protocol::TxHash) -> bool {
+        let crate::protocol::TxHash::Txid(txid) = hash else {
+            return false;
+        };
+        self.orphans.iter().any(|orphan| {
+            orphan
+                .received
+                .transaction
+                .inputs()
+                .iter()
+                .any(|input| input.previous_output.txid == txid)
+        })
+    }
+
     fn peer_weight(&self, peer: PeerId) -> usize {
         self.peer_usage.get(&peer).map_or(0, |usage| usage.weight)
     }
@@ -731,6 +749,11 @@ impl Offers {
             .first_key_value()
             .map(|(&(ready_at, _), _)| ready_at)
     }
+
+    fn len(&self) -> usize {
+        assert_eq!(self.keys.len(), self.by_time.len());
+        self.keys.len()
+    }
 }
 
 struct Peer {
@@ -738,6 +761,8 @@ struct Peer {
     inv_schedule: InvSchedule,
     offers: Offers,
     in_flight: std::collections::BTreeMap<crate::protocol::TxHash, Instant>,
+    completed: crate::rolling_set::RollingSet<crate::protocol::TxHash, TX_COMPLETED_MAX>,
+    next_overloaded_request: Option<Instant>,
     known: crate::rolling_set::RollingSet<
         crate::protocol::TxHash,
         { crate::p2p_bounds::TX_KNOWN_MAX },
@@ -918,6 +943,8 @@ impl TxRelay {
             inv_schedule,
             offers: Offers::default(),
             in_flight: std::collections::BTreeMap::new(),
+            completed: crate::rolling_set::RollingSet::default(),
+            next_overloaded_request: None,
             known: crate::rolling_set::RollingSet::default(),
             announce_queue: std::collections::VecDeque::new(),
             package_info_requests: std::collections::VecDeque::new(),
@@ -959,6 +986,13 @@ impl TxRelay {
     #[cfg(test)]
     pub(crate) fn orphan_count(&self) -> usize {
         self.orphanage.orphans.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_package_info_request_count(&self, peer: PeerId) -> usize {
+        self.peers
+            .get(&peer)
+            .map_or(0, |peer| peer.package_info_requests.len())
     }
 
     #[cfg(test)]
@@ -1038,10 +1072,9 @@ impl TxRelay {
             peer.known.insert(entry.hash());
             if !self.rejects.contains(&entry.hash())
                 && !self.fee_rejects.contains(&entry.hash())
-                && !peer.in_flight.contains_key(&entry.hash())
                 && !self.orphanage.contains(entry.hash())
             {
-                peer.offers.insert(entry.hash(), ready_at);
+                peer.queue_offer(entry.hash(), ready_at);
             }
         }
     }
@@ -1052,15 +1085,19 @@ impl TxRelay {
         entries: &[crate::protocol::TxEntry],
         now: Instant,
     ) {
+        assert!(entries.len() <= crate::p2p_bounds::INV_COUNT_MAX);
+        if !self.peers.contains_key(&from) {
+            return;
+        }
         for entry in entries {
-            let Some(peer) = self.peers.get_mut(&from) else {
-                return;
-            };
-            if let crate::protocol::TxHash::Wtxid(wtxid) = entry.hash() {
-                peer.remove_package_info_request(wtxid);
-            }
-            if peer.in_flight.remove(&entry.hash()).is_some() {
-                self.release(entry.hash(), now);
+            let hash = entry.hash();
+            let completed = self
+                .peers
+                .get_mut(&from)
+                .is_some_and(|peer| peer.complete_in_flight(hash).is_some());
+            if completed {
+                self.release(hash, now);
+                assert!(!self.requested.contains_key(&hash));
             }
         }
     }
@@ -1082,7 +1119,9 @@ impl TxRelay {
         let hash = crate::protocol::TxHash::Wtxid(info.wtxid);
         peer.known.insert(hash);
         if self.rejects.contains(&hash)
+            || self.fee_rejects.contains(&hash)
             || peer.in_flight.contains_key(&hash)
+            || peer.completed.contains(&hash)
             || peer.has_package_info_request(info.wtxid)
             || peer.package_info_requests.len() >= crate::p2p_bounds::PACKAGE_INFO_REQUESTS_MAX
         {
@@ -1098,10 +1137,7 @@ impl TxRelay {
             let mut queued_any = false;
             for parent_txid in parents {
                 let parent_hash = crate::protocol::TxHash::Txid(parent_txid);
-                if !self.rejects.contains(&parent_hash)
-                    && !peer.in_flight.contains_key(&parent_hash)
-                    && peer.offers.insert(parent_hash, ready_at)
-                {
+                if !self.rejects.contains(&parent_hash) && peer.queue_offer(parent_hash, ready_at) {
                     queued_any = true;
                 }
             }
@@ -1113,7 +1149,7 @@ impl TxRelay {
             }
             return;
         }
-        if peer.offers.insert(hash, ready_at) {
+        if peer.queue_offer(hash, ready_at) {
             peer.track_package_info_request(
                 info.wtxid,
                 now + crate::p2p_bounds::TX_REQUEST_TIMEOUT,
@@ -1151,12 +1187,12 @@ impl TxRelay {
         ];
         let peer = self.peers.get_mut(&from)?;
         let mut is_requested = false;
-        peer.remove_package_info_request(received.wtxid);
         for hash in hashes {
-            is_requested |= peer.in_flight.remove(&hash).is_some();
+            is_requested |= peer.remove_in_flight(hash).is_some();
             peer.known.insert(hash);
         }
         if is_requested {
+            peer.remove_package_info_request(received.wtxid);
             self.accept_queue.push_back(Box::new(received));
             return self.accept_queue.back().map(Box::as_ref);
         }
@@ -1186,7 +1222,7 @@ impl TxRelay {
         self.requested.remove(&hash);
         for peer in self.peers.values_mut() {
             peer.offers.remove(hash);
-            peer.in_flight.remove(&hash);
+            peer.remove_in_flight(hash);
         }
         assert!(!self.requested.contains_key(&hash));
         assert!(
@@ -1202,7 +1238,7 @@ impl TxRelay {
         self.requested.remove(&hash);
         for peer in self.peers.values_mut() {
             peer.offers.remove(hash);
-            peer.in_flight.remove(&hash);
+            peer.remove_in_flight(hash);
             peer.remove_package_info_request(wtxid);
         }
         assert!(!self.requested.contains_key(&hash));
@@ -1214,7 +1250,7 @@ impl TxRelay {
         let txid_hash = crate::protocol::TxHash::Txid(received.txid);
         if let Some(peer) = self.peers.get_mut(&received.from) {
             peer.offers.remove(txid_hash);
-            peer.in_flight.remove(&txid_hash);
+            peer.remove_in_flight(txid_hash);
         }
         let still_in_flight = self
             .peers
@@ -1289,16 +1325,24 @@ impl TxRelay {
     }
 
     fn expire(&mut self, now: Instant) {
+        let mut expired = Vec::new();
         for peer in self.peers.values_mut() {
-            let requested = &mut self.requested;
-            peer.in_flight.retain(|hash, deadline| {
-                let is_kept = *deadline > now;
-                if !is_kept {
-                    requested.remove(hash);
-                }
-                is_kept
-            });
+            let peer_expired: Vec<crate::protocol::TxHash> = peer
+                .in_flight
+                .iter()
+                .filter_map(|(&hash, &deadline)| (deadline <= now).then_some(hash))
+                .collect();
+            assert!(peer_expired.len() <= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+            for hash in peer_expired {
+                assert!(peer.complete_in_flight(hash).is_some());
+                expired.push(hash);
+            }
             peer.expire_package_info_requests(now);
+        }
+        assert!(expired.len() <= self.peers.len() * crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+        for hash in expired {
+            self.release(hash, now);
+            assert!(!self.requested.contains_key(&hash));
         }
         self.orphanage.take_if(|orphan| orphan.expires <= now);
     }
@@ -1320,16 +1364,28 @@ impl TxRelay {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
-            let room =
-                crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX.saturating_sub(peer.in_flight.len());
+            if peer.in_flight.len() >= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX
+                || peer.is_overloaded(now)
+            {
+                continue;
+            }
             let bypass_ibd = peer
                 .permissions
                 .has(crate::net_permissions::NetPermissions::RELAY);
-            let mut hashes = Vec::new();
-            while hashes.len() < room
-                && let Some(hash) = peer.offers.pop_ready(now)
-            {
-                if (conditions.is_initial_download && !bypass_ibd) || self.rejects.contains(&hash) {
+            let offer_count = peer.offers.len();
+            assert!(offer_count <= crate::p2p_bounds::TX_OFFERS_MAX);
+            for _ in 0..offer_count {
+                let Some(hash) = peer.offers.pop_ready(now) else {
+                    break;
+                };
+                assert!(!peer.in_flight.contains_key(&hash));
+                assert!(!peer.completed.contains(&hash));
+                let is_fee_rejected =
+                    self.fee_rejects.contains(&hash) && !self.orphanage.needs_parent(hash);
+                if (conditions.is_initial_download && !bypass_ibd)
+                    || self.rejects.contains(&hash)
+                    || is_fee_rejected
+                {
                     if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
                         peer.remove_package_info_request(wtxid);
                     }
@@ -1337,18 +1393,18 @@ impl TxRelay {
                 }
                 if let Some(&deadline) = self.requested.get(&hash) {
                     assert!(deadline > now);
-                    peer.offers.insert(hash, deadline);
+                    assert!(peer.queue_offer(hash, deadline));
                     continue;
                 }
                 let deadline = now + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
-                self.requested.insert(hash, deadline);
-                peer.in_flight.insert(hash, deadline);
-                hashes.push(hash);
-            }
-            assert!(peer.in_flight.len() <= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
-            if !hashes.is_empty() {
+                let previous = self.requested.insert(hash, deadline);
+                assert!(previous.is_none());
+                peer.start_in_flight(hash, now, deadline);
                 self.last_requested = Some(id);
-                return Some(Job::FindUnknown { peer: id, hashes });
+                return Some(Job::FindUnknown {
+                    peer: id,
+                    hashes: vec![hash],
+                });
             }
         }
         None
@@ -1368,13 +1424,16 @@ impl TxRelay {
                 let Some(peer) = self.peers.get_mut(&id) else {
                     return Ok(Vec::new());
                 };
+                let mut removed_deadline: Option<Instant> = None;
                 for hash in hashes {
                     if !unknown.contains(&hash) {
-                        if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
-                            peer.remove_package_info_request(wtxid);
-                        }
-                        if peer.in_flight.remove(&hash).is_some() {
+                        if let Some(deadline) = peer.complete_in_flight(hash) {
                             self.requested.remove(&hash);
+                            removed_deadline = Some(
+                                removed_deadline.map_or(deadline, |current| current.max(deadline)),
+                            );
+                        } else if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
+                            peer.remove_package_info_request(wtxid);
                         }
                     }
                 }
@@ -1383,6 +1442,9 @@ impl TxRelay {
                     .filter(|hash| peer.in_flight.contains_key(hash))
                     .collect();
                 if wanted.is_empty() {
+                    if let Some(deadline) = removed_deadline {
+                        peer.clear_overloaded_if_latest(deadline);
+                    }
                     return Ok(Vec::new());
                 }
                 let get_data = crate::protocol::TxEntries::request(wanted.into_iter());
@@ -1633,7 +1695,7 @@ impl TxRelay {
             return;
         };
         for parent in parents {
-            peer.offers.insert(parent, now);
+            peer.queue_offer(parent, now);
         }
         self.orphanage.add(received, now);
     }
@@ -1751,8 +1813,7 @@ impl TxRelay {
         let is_serving = self.peers.values().any(|peer| !peer.serve_queue.is_empty());
         let next_serve = is_serving.then(|| now + SERVE_RETRY);
         let peers = self.peers.values().flat_map(|peer| {
-            let has_room = peer.in_flight.len() < crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX;
-            let next_offer = has_room.then(|| peer.offers.next_ready()).flatten();
+            let next_offer = peer.next_offer_ready();
             let next_timeout = peer.in_flight.values().min().copied();
             [next_offer, next_timeout]
         });
@@ -1776,6 +1837,75 @@ impl Peer {
             InvSchedule::Outbound(next_inv) => next_inv,
             InvSchedule::Inbound => inbound_next_inv,
         }
+    }
+
+    fn is_overloaded(&self, now: Instant) -> bool {
+        assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
+        self.next_overloaded_request
+            .is_some_and(|until| now < until)
+    }
+
+    fn next_offer_ready(&self) -> Option<Instant> {
+        assert!(self.in_flight.len() <= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+        assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
+        if self.in_flight.len() == crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX {
+            return None;
+        }
+        let ready = self.offers.next_ready()?;
+        Some(match self.next_overloaded_request {
+            Some(until) => ready.max(until),
+            None => ready,
+        })
+    }
+
+    fn queue_offer(&mut self, hash: crate::protocol::TxHash, ready_at: Instant) -> bool {
+        if self.in_flight.contains_key(&hash) || self.completed.contains(&hash) {
+            return false;
+        }
+        self.offers.insert(hash, ready_at)
+    }
+
+    fn start_in_flight(&mut self, hash: crate::protocol::TxHash, now: Instant, deadline: Instant) {
+        assert!(deadline > now);
+        assert!(self.in_flight.len() < crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+        assert!(!self.in_flight.contains_key(&hash));
+        assert!(!self.completed.contains(&hash));
+        assert!(!self.offers.keys.contains_key(&hash));
+        let previous = self.in_flight.insert(hash, deadline);
+        assert!(previous.is_none());
+        self.next_overloaded_request = Some(now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY);
+        assert!(self.in_flight.len() <= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
+    }
+
+    fn remove_in_flight(&mut self, hash: crate::protocol::TxHash) -> Option<Instant> {
+        let deadline = self.in_flight.remove(&hash)?;
+        if self.in_flight.is_empty() {
+            self.next_overloaded_request = None;
+        }
+        assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
+        Some(deadline)
+    }
+
+    fn complete_in_flight(&mut self, hash: crate::protocol::TxHash) -> Option<Instant> {
+        let deadline = self.remove_in_flight(hash)?;
+        assert!(!self.offers.keys.contains_key(&hash));
+        if let crate::protocol::TxHash::Wtxid(wtxid) = hash {
+            self.remove_package_info_request(wtxid);
+        }
+        self.completed.insert(hash);
+        assert!(self.completed.contains(&hash));
+        Some(deadline)
+    }
+
+    fn clear_overloaded_if_latest(&mut self, removed_deadline: Instant) {
+        let has_newer = self
+            .in_flight
+            .values()
+            .any(|&deadline| deadline > removed_deadline);
+        if !has_newer {
+            self.next_overloaded_request = None;
+        }
+        assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
     }
 
     fn expire_package_info_requests(&mut self, now: Instant) {
@@ -2034,9 +2164,14 @@ mod tests {
     #[test]
     fn one_peer_at_a_time_is_asked_for_a_transaction() {
         let now = Instant::now();
-        let mut relay = two_peers(now);
+        let c = PeerId::new(3);
+        let mut relay = relay(
+            &[(A, IdKind::Wtxid), (B, IdKind::Wtxid), (c, IdKind::Wtxid)],
+            now,
+        );
         relay.receive_inv(A, &[wtxid(1)], now);
         relay.receive_inv(B, &[wtxid(1)], now);
+        relay.receive_inv(c, &[wtxid(1)], now);
         assert_eq!(request(&mut relay, now), Some((A, vec![wtxid(1).hash()])));
         assert_eq!(request(&mut relay, now), None);
         let later = now + super::TXID_REQUEST_DELAY;
@@ -2047,15 +2182,12 @@ mod tests {
         let deadline = later + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
         assert_eq!(
             request(&mut relay, deadline),
-            Some((A, vec![wtxid(1).hash()]))
+            Some((c, vec![wtxid(1).hash()]))
         );
         relay.receive_inv(B, &[wtxid(1)], deadline);
         assert_eq!(request(&mut relay, deadline), None);
-        relay.remove_peer(A, deadline);
-        assert_eq!(
-            request(&mut relay, deadline),
-            Some((B, vec![wtxid(1).hash()]))
-        );
+        relay.remove_peer(c, deadline);
+        assert_eq!(request(&mut relay, deadline), None);
     }
 
     #[test]
@@ -2067,6 +2199,21 @@ mod tests {
         else {
             panic!("no request");
         };
+        assert_eq!((peer, &hashes), (A, &vec![wtxid(1).hash()]));
+        let done = JobDone::FoundUnknown {
+            peer,
+            hashes,
+            unknown: Vec::new(),
+        };
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
+        assert!(relay.requested.is_empty());
+        assert!(relay.peers[&A].in_flight.is_empty());
+
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("no request");
+        };
+        assert_eq!((peer, &hashes), (A, &vec![wtxid(2).hash()]));
         let done = JobDone::FoundUnknown {
             peer,
             hashes,
@@ -2098,14 +2245,18 @@ mod tests {
         }
         assert_eq!(relay.next_wake(now, false), Some(now));
         let (_, hashes) = request(&mut relay, now).unwrap();
-        assert_eq!(hashes.len(), crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
-        assert_eq!(hashes[0], wtxid(0).hash());
+        assert_eq!(hashes, [wtxid(0).hash()]);
         assert_eq!(request(&mut relay, now), None);
-        let deadline = now + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
-        assert_eq!(relay.next_wake(now, false), Some(deadline));
-        relay.receive_not_found(A, &[wtxid(0)], now);
-        let (_, hashes) = request(&mut relay, now).unwrap();
-        assert_eq!(hashes, [wtxid(100).hash()]);
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(relay.next_wake(now, false), Some(paced));
+        let (_, hashes) = request(&mut relay, paced).unwrap();
+        assert_eq!(hashes, [wtxid(1).hash()]);
+        assert_eq!(request(&mut relay, paced), None);
+        relay.receive_not_found(A, &[wtxid(0), wtxid(1)], paced);
+        let (_, hashes) = request(&mut relay, paced).unwrap();
+        assert_eq!(hashes, [wtxid(2).hash()]);
+        relay.receive_inv(A, &[wtxid(0)], paced);
+        assert!(!relay.peers[&A].offers.keys.contains_key(&wtxid(0).hash()));
     }
 
     #[test]
@@ -2119,7 +2270,9 @@ mod tests {
         assert_eq!(request(&mut relay, later), Some((A, vec![txid(2).hash()])));
         relay.remove_peer(B, now);
         relay.receive_inv(A, &[txid(4)], later);
-        assert_eq!(request(&mut relay, later), Some((A, vec![txid(4).hash()])));
+        assert_eq!(request(&mut relay, later), None);
+        let paced = later + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(request(&mut relay, paced), Some((A, vec![txid(4).hash()])));
     }
 
     #[test]
@@ -3013,8 +3166,10 @@ mod tests {
 
         relay.receive_inv(inbound, &[wtxid(3)], now);
         assert_eq!(request(&mut relay, now), None);
+        assert_eq!(request(&mut relay, after_delay), None);
+        let after_overload = after_delay + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
         assert_eq!(
-            request(&mut relay, after_delay),
+            request(&mut relay, after_overload),
             Some((inbound, vec![wtxid(3).hash()]))
         );
 
@@ -3354,6 +3509,190 @@ mod tests {
             .filter(|(peer, out)| *peer == A && matches!(out, Outbound::AncPkgInfo(_)))
             .count();
         assert_eq!(second_count, 5);
+    }
+
+    #[test]
+    fn fee_rejected_hash_is_skipped_by_ancpkginfo_and_next_request() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(
+            B,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+
+        let low_fee_tx = transaction(hash(300), 0);
+        let low_fee_wtxid = low_fee_tx.wtxid();
+        let info = crate::protocol::AncPkgInfo::new(low_fee_wtxid);
+        relay.receive_ancpkginfo(A, info, now);
+        relay.receive_ancpkginfo(B, info, now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![TxHash::Wtxid(low_fee_wtxid)]))
+        );
+        let fee_reject = Err(Error::Reject(Reject::Detailed(
+            crate::mempool_accept::RejectDetail::BelowMinRelayFee {
+                fee: crate::transaction::Amount::ZERO,
+                fee_sats_min: 100,
+            },
+        )));
+        deliver(&mut relay, A, &low_fee_tx, fee_reject, now);
+
+        relay.receive_ancpkginfo(A, info, now);
+        assert_eq!(request(&mut relay, now), None);
+        assert!(relay.peers[&A].package_info_requests.is_empty());
+
+        let queued_wtxid = hash(301);
+        relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(queued_wtxid), now);
+        assert_eq!(relay.peers[&A].package_info_requests.len(), 1);
+        relay.receive_not_found(A, &[TxEntry::Wtxid(queued_wtxid)], now);
+        assert_eq!(relay.peers[&A].package_info_requests.len(), 1);
+
+        relay.fee_rejects.insert(TxHash::Wtxid(queued_wtxid));
+        assert_eq!(request(&mut relay, now), None);
+        assert!(relay.peers[&A].package_info_requests.is_empty());
+    }
+
+    #[test]
+    fn fee_rejected_legacy_parent_is_still_requested_for_orphan_1p1c() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(
+            B,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+
+        let with_witness = transaction(hash(310), 0);
+        let mut stripped_inputs = with_witness.inputs().to_vec();
+        stripped_inputs[0].witness = crate::mempool_accept::support::witness(&[]);
+        let legacy_parent =
+            Transaction::new(2, stripped_inputs, with_witness.outputs().to_vec(), 0).unwrap();
+        assert_eq!(legacy_parent.txid(), legacy_parent.wtxid());
+
+        let parent_txid_hash = TxHash::Txid(legacy_parent.txid());
+        let parent_wtxid_hash = TxHash::Wtxid(legacy_parent.wtxid());
+        relay.receive_inv(A, &[TxEntry::Wtxid(legacy_parent.wtxid())], now);
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_wtxid_hash])));
+        let fee_reject = Err(Error::Reject(Reject::Detailed(
+            crate::mempool_accept::RejectDetail::BelowMinRelayFee {
+                fee: crate::transaction::Amount::ZERO,
+                fee_sats_min: 100,
+            },
+        )));
+        deliver(&mut relay, A, &legacy_parent, fee_reject, now);
+        assert!(relay.fee_rejects.contains(&parent_txid_hash));
+
+        let child = transaction(legacy_parent.txid(), 0);
+        relay.keep_orphan(super::Received::new(A, child.clone(), None), now);
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_txid_hash])));
+
+        relay.receive_not_found(
+            A,
+            &[TxEntry::Txid(legacy_parent.txid(), TxEncoding::Witness)],
+            now,
+        );
+        relay.receive_ancpkginfo(B, crate::protocol::AncPkgInfo::new(child.wtxid()), now);
+        assert_eq!(request(&mut relay, now), Some((B, vec![parent_txid_hash])));
+    }
+
+    #[test]
+    fn keep_orphan_does_not_requeue_in_flight_or_completed_parent() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let parent = transaction(hash(320), 0);
+        let parent_hash = TxHash::Txid(parent.txid());
+        let child_one = transaction(parent.txid(), 0);
+        let child_two = transaction(parent.txid(), 1);
+
+        relay.keep_orphan(super::Received::new(A, child_one, None), now);
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_hash])));
+        assert!(relay.peers[&A].in_flight.contains_key(&parent_hash));
+
+        relay.keep_orphan(super::Received::new(A, child_two.clone(), None), now);
+        assert!(!relay.peers[&A].offers.keys.contains_key(&parent_hash));
+
+        relay.receive_not_found(A, &[TxEntry::Txid(parent.txid(), TxEncoding::Witness)], now);
+        assert!(relay.peers[&A].completed.contains(&parent_hash));
+        assert!(!relay.peers[&A].offers.keys.contains_key(&parent_hash));
+        assert_eq!(request(&mut relay, now), None);
+
+        let child_three = transaction(parent.txid(), 2);
+        relay.keep_orphan(super::Received::new(A, child_three, None), now);
+        assert!(!relay.peers[&A].offers.keys.contains_key(&parent_hash));
+        assert_eq!(request(&mut relay, now), None);
+        assert!(relay.orphanage.contains(TxHash::Txid(child_two.txid())));
+    }
+
+    #[test]
+    fn unsolicited_transaction_preserves_package_info_request_quota() {
+        let now = Instant::now();
+        let mut relay = TxRelay::new(now);
+        relay.add_peer(
+            A,
+            PeerProtocol::WtxidPackagesV1,
+            super::PeerDirection::Outbound,
+            now,
+        );
+        let tx = transaction(hash(330), 0);
+        relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(tx.wtxid()), now);
+        assert_eq!(relay.peers[&A].package_info_requests.len(), 1);
+
+        assert!(relay.receive_transaction(A, tx, None).is_none());
+        assert_eq!(relay.peers[&A].package_info_requests.len(), 1);
+    }
+
+    #[test]
+    fn already_known_find_unknown_does_not_rearm_overloaded_pacing() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.receive_inv(A, &[wtxid(1), wtxid(2), wtxid(3), wtxid(4)], now);
+
+        assert_eq!(request(&mut relay, now), Some((A, vec![wtxid(1).hash()])));
+        assert_eq!(request(&mut relay, now), None);
+
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(paced), |_| true)
+        else {
+            panic!("expected FindUnknown after overloaded delay");
+        };
+        assert_eq!((peer, &hashes), (A, &vec![wtxid(2).hash()]));
+        let outbounds = relay
+            .finish_job(
+                JobDone::FoundUnknown {
+                    peer,
+                    hashes,
+                    unknown: Vec::new(),
+                },
+                paced,
+            )
+            .unwrap();
+        assert!(outbounds.is_empty());
+        assert!(relay.peers[&A].completed.contains(&wtxid(2).hash()));
+        relay.receive_inv(A, &[wtxid(2)], paced);
+        assert!(!relay.peers[&A].offers.keys.contains_key(&wtxid(2).hash()));
+
+        assert_eq!(request(&mut relay, paced), Some((A, vec![wtxid(3).hash()])));
+        assert_eq!(request(&mut relay, paced), None);
+        let next_paced = paced + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(
+            request(&mut relay, next_paced),
+            Some((A, vec![wtxid(4).hash()]))
+        );
     }
 
     #[test]
@@ -3869,9 +4208,13 @@ mod tests {
         assert!(!relay.rejects.contains(&parent_txid));
         assert!(!relay.rejects.contains(&child_txid));
         assert!(!relay.requested.contains_key(&parent_txid));
+        assert_eq!(request(&mut relay, now), Some((B, vec![child_txid])));
         assert_eq!(
-            request(&mut relay, now),
-            Some((B, vec![child_txid, parent_txid]))
+            request(
+                &mut relay,
+                now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY
+            ),
+            Some((B, vec![parent_txid]))
         );
     }
 
