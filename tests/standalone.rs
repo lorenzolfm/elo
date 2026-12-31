@@ -3589,6 +3589,14 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
     let (head, _) = elo.request("GET", &format!("/rest/tx/{genesis_txid}.json"));
     assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
 
+    let unknown_txid = "00".repeat(32);
+    let (head, body) = elo.request("GET", &format!("/rest/tx/{unknown_txid}.json"));
+    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!("{unknown_txid} not found\r\n")
+    );
+
     let (head, body) = elo.request("GET", "/rest/mempool/info.json");
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     let info_json = String::from_utf8(body).unwrap();
@@ -3793,6 +3801,17 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
     elo.stop();
 
     let no_index = Elo::start(&datadir, &["--rest"]);
+    let (head, body) = no_index.request("GET", &format!("/rest/tx/{mempool_txid}.hex"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(String::from_utf8(body).unwrap(), format!("{mempool_hex}\n"));
+
+    let (head, body) = no_index.request("GET", &format!("/rest/tx/{genesis_txid}.json"));
+    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!("{genesis_txid} not found\r\n")
+    );
+
     let (head, body) = no_index.request("GET", &format!("/rest/tx/{confirmed_txid}.json"));
     assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
     assert_eq!(
@@ -3801,31 +3820,26 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
             "{confirmed_txid} not found (enable --txindex to serve confirmed transactions)\r\n"
         )
     );
-    let (head, body) =
-        no_index.request("GET", &format!("/rest/blockfilter/basic/{mined_hash}.json"));
-    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
-    assert_eq!(
-        String::from_utf8(body).unwrap(),
-        "Index is not enabled for filtertype basic (enable --blockfilterindex)\r\n"
-    );
-    let (head, body) = no_index.request(
-        "GET",
-        &format!("/rest/blockfilterheaders/basic/1/{mined_hash}.json"),
-    );
-    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
-    assert_eq!(
-        String::from_utf8(body).unwrap(),
-        "Index is not enabled for filtertype basic (enable --blockfilterindex)\r\n"
-    );
-    let (head, body) = no_index.request(
-        "GET",
-        &format!("/rest/blockfilter/unknown/{mined_hash}.json"),
-    );
-    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
-    assert_eq!(
-        String::from_utf8(body).unwrap(),
-        "Unknown filtertype unknown (available: basic)\r\n"
-    );
+    for (endpoint, count) in [("blockfilter", ""), ("blockfilterheaders", "1/")] {
+        let (head, body) = no_index.request(
+            "GET",
+            &format!("/rest/{endpoint}/basic/{count}{mined_hash}.json"),
+        );
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "Index is not enabled for filtertype basic (enable --blockfilterindex)\r\n"
+        );
+        let (head, body) = no_index.request(
+            "GET",
+            &format!("/rest/{endpoint}/unknown/{count}{mined_hash}.json"),
+        );
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "Unknown filtertype unknown (available: basic)\r\n"
+        );
+    }
     let (head, body) = no_index.request("GET", &format!("/rest/blockfilter/{mined_hash}.json"));
     assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
     assert_eq!(

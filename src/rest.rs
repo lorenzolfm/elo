@@ -840,25 +840,19 @@ fn encode_getutxos(
     }
 }
 
-fn parse_filter_type(raw: &str) -> Result<crate::protocol::BlockFilterType, Failure> {
-    match raw {
-        "basic" => Ok(crate::protocol::BlockFilterType::Basic),
+fn require_indexed_filter_type(
+    raw: &str,
+    indexes: crate::index::IndexConfig,
+) -> Result<crate::protocol::BlockFilterType, Failure> {
+    match (raw, indexes.blockfilterindex) {
+        ("basic", true) => Ok(crate::protocol::BlockFilterType::Basic),
+        ("basic", false) => Err(Failure::bad_request(
+            "Index is not enabled for filtertype basic (enable --blockfilterindex)",
+        )),
         _ => Err(Failure::bad_request(format!(
             "Unknown filtertype {raw} (available: basic)"
         ))),
     }
-}
-
-fn require_blockfilterindex(
-    indexes: crate::index::IndexConfig,
-    raw_filtertype: &str,
-) -> Result<(), Failure> {
-    if !indexes.blockfilterindex {
-        return Err(Failure::bad_request(format!(
-            "Index is not enabled for filtertype {raw_filtertype} (enable --blockfilterindex)"
-        )));
-    }
-    Ok(())
 }
 
 async fn block_filter(
@@ -877,8 +871,7 @@ async fn block_filter(
         }
     };
     let hash = parse_hash(raw_hash)?;
-    let filter_type = parse_filter_type(raw_filtertype)?;
-    require_blockfilterindex(indexes, raw_filtertype)?;
+    let filter_type = require_indexed_filter_type(raw_filtertype, indexes)?;
     let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     chain
@@ -947,8 +940,7 @@ async fn block_filter_headers(
             ))
         })?;
     let hash = parse_hash(raw_hash)?;
-    let _filter_type = parse_filter_type(raw_filtertype)?;
-    require_blockfilterindex(indexes, raw_filtertype)?;
+    require_indexed_filter_type(raw_filtertype, indexes)?;
     let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     let headers = chain
@@ -1491,33 +1483,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_filter_type_accepts_basic_and_hints_on_unknown() {
-        assert_eq!(
-            super::parse_filter_type("basic"),
-            Ok(crate::protocol::BlockFilterType::Basic)
-        );
-        let err = super::parse_filter_type("unknown").unwrap_err();
-        assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
-        assert_eq!(err.message, "Unknown filtertype unknown (available: basic)");
-    }
-
-    #[test]
-    fn require_blockfilterindex_checks_config_and_names_flag() {
+    fn only_basic_with_the_index_enabled_is_available() {
         let enabled = crate::index::IndexConfig {
             blockfilterindex: true,
             ..crate::index::IndexConfig::default()
         };
-        assert_eq!(super::require_blockfilterindex(enabled, "basic"), Ok(()));
-
-        let disabled = crate::index::IndexConfig {
-            blockfilterindex: false,
-            ..crate::index::IndexConfig::default()
-        };
-        let err = super::require_blockfilterindex(disabled, "basic").unwrap_err();
+        let disabled = crate::index::IndexConfig::default();
+        assert_eq!(
+            super::require_indexed_filter_type("basic", enabled),
+            Ok(crate::protocol::BlockFilterType::Basic)
+        );
+        let err = super::require_indexed_filter_type("basic", disabled).unwrap_err();
         assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
         assert_eq!(
             err.message,
             "Index is not enabled for filtertype basic (enable --blockfilterindex)"
         );
+        for indexes in [enabled, disabled] {
+            let err = super::require_indexed_filter_type("unknown", indexes).unwrap_err();
+            assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
+            assert_eq!(err.message, "Unknown filtertype unknown (available: basic)");
+        }
     }
 }
