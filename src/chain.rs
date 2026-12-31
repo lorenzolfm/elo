@@ -1593,9 +1593,9 @@ pub struct Tip {
     work: crate::pow::Work,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Position {
-    #[cfg(any(test, fuzzing))]
     Genesis {
         network: crate::chainparams::Network,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -11333,8 +11333,8 @@ impl Tip {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl Position {
-    #[cfg(any(test, fuzzing))]
     #[cfg_attr(false, mutants::skip)]
     pub(crate) fn genesis(
         network: crate::chainparams::Network,
@@ -11345,7 +11345,6 @@ impl Position {
 
     pub(crate) fn network(self) -> crate::chainparams::Network {
         match self {
-            #[cfg(any(test, fuzzing))]
             Position::Genesis { network, .. } => network,
             Position::Block(block) => block.network,
         }
@@ -11353,7 +11352,6 @@ impl Position {
 
     pub(crate) fn height(self) -> usize {
         match self {
-            #[cfg(any(test, fuzzing))]
             Position::Genesis { .. } => 0,
             Position::Block(block) => block.height.get(),
         }
@@ -11361,7 +11359,6 @@ impl Position {
 
     pub(crate) fn hash(self) -> bitcoin_hashes::sha256d::Hash {
         match self {
-            #[cfg(any(test, fuzzing))]
             Position::Genesis { hash, .. } => hash,
             Position::Block(block) => block.hash,
         }
@@ -11385,6 +11382,7 @@ impl BlockPosition {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn position(self) -> Position {
         Position::Block(self)
     }
