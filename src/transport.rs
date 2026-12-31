@@ -4238,7 +4238,7 @@ mod tests {
             .feed(
                 &mut resp_recv,
                 &[],
-                super::V2PacketLimit::Standard,
+                super::V2ContentsLimit::App(super::V2PacketLimit::Standard),
                 &mut prefix,
             )
             .unwrap();
