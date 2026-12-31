@@ -4,12 +4,12 @@ pub const P2P_WHITEBIND_MAX: usize = 16;
 
 pub const P2P_PERMISSIONS_PER_RULE_MAX: usize = 8;
 
-pub const P2P_LISTENERS_MAX: usize = 1 + P2P_WHITEBIND_MAX;
+pub const P2P_LISTENERS_MAX: usize = 2 + P2P_WHITEBIND_MAX;
 
 const _: () = assert!(P2P_WHITELIST_MAX >= 1);
 const _: () = assert!(P2P_WHITEBIND_MAX >= 1);
 const _: () = assert!(P2P_PERMISSIONS_PER_RULE_MAX >= 8);
-const _: () = assert!(P2P_LISTENERS_MAX == 1 + P2P_WHITEBIND_MAX);
+const _: () = assert!(P2P_LISTENERS_MAX == 2 + P2P_WHITEBIND_MAX);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NetPermissions(u32);
@@ -138,6 +138,34 @@ const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::DOWNL
 const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::ADDR));
 const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::BLOOM_FILTER));
 const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::FORCE_RELAY));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundOrigin {
+    Direct(NetPermissions),
+    Onion,
+}
+
+impl InboundOrigin {
+    pub const fn permissions(self) -> NetPermissions {
+        match self {
+            Self::Direct(permissions) => permissions,
+            Self::Onion => NetPermissions::NONE,
+        }
+    }
+
+    pub const fn is_discourageable(self) -> bool {
+        match self {
+            Self::Direct(permissions) => !permissions.has(NetPermissions::NO_BAN),
+            Self::Onion => false,
+        }
+    }
+}
+
+impl From<NetPermissions> for InboundOrigin {
+    fn from(permissions: NetPermissions) -> Self {
+        Self::Direct(permissions)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RulePermissions {
@@ -269,6 +297,9 @@ impl WhitebindEntry {
         let Some(bind) = crate::config::P2pBindAddr::parse(target) else {
             return Err(PermissionParseError::InvalidTarget(target.to_owned()));
         };
+        if bind.onion {
+            return Err(PermissionParseError::InvalidTarget(target.to_owned()));
+        }
         let entry = Self { permissions, bind };
         assert!(!entry.permissions().is_empty());
         Ok(entry)

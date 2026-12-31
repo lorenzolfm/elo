@@ -31,6 +31,8 @@ pub(crate) const GETADDR_CACHE_TTL_MIN_SECS: u64 = 21 * 3_600;
 pub(crate) const GETADDR_CACHE_TTL_JITTER_SECS: u64 = 6 * 3_600;
 pub(crate) const GETADDR_MAX_ADDRESSES: usize = crate::p2p_bounds::ADDR_COUNT_MAX;
 pub(crate) const GETADDR_MAX_PCT: u8 = 23;
+pub(crate) const SELF_ADVERTISE_INTERVAL_SECS: u64 = 24 * 3_600;
+const SELF_ADVERTISE_JITTER_SECS: u64 = 3_600;
 
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(IPV4_LENGTH == 4);
@@ -53,6 +55,8 @@ const _: () = assert!(GETADDR_CACHE_TTL_JITTER_SECS == 21_600);
 const _: () = assert!(GETADDR_CACHE_TTL_MIN_SECS + GETADDR_CACHE_TTL_JITTER_SECS == 27 * 3_600);
 const _: () = assert!(GETADDR_MAX_ADDRESSES == crate::p2p_bounds::ADDR_COUNT_MAX);
 const _: () = assert!(GETADDR_MAX_PCT == 23);
+const _: () = assert!(SELF_ADVERTISE_INTERVAL_SECS == 86_400);
+const _: () = assert!(SELF_ADVERTISE_JITTER_SECS == 3_600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrError {
@@ -123,6 +127,20 @@ impl AddrNetwork {
             crate::net::NetAddr::V6(_) => Self::Ipv6,
             crate::net::NetAddr::TorV3(_) => Self::Onion,
         }
+    }
+
+    pub(crate) fn from_remote_addr(addr: &crate::net::RemoteAddr) -> Self {
+        match addr {
+            crate::net::RemoteAddr::Socket(socket) => Self::from_net_addr(socket.addr()),
+            crate::net::RemoteAddr::Domain { host, .. } if crate::net::is_onion_host(host) => {
+                Self::Onion
+            }
+            crate::net::RemoteAddr::Domain { .. } => Self::Ipv4,
+        }
+    }
+
+    fn may_learn(self, local: Self) -> bool {
+        self == local || (self != Self::Onion && local != Self::Onion)
     }
 }
 
@@ -313,6 +331,14 @@ pub(crate) struct AddrReply {
 }
 
 impl AddrReply {
+    pub(crate) fn single(format: AddrFormat, entry: WireAddr) -> Self {
+        assert!(format == AddrFormat::V2 || entry.addr.ip().is_some());
+        Self {
+            format,
+            addresses: vec![entry],
+        }
+    }
+
     #[cfg(test)]
     pub(crate) const fn format(&self) -> AddrFormat {
         self.format
@@ -338,15 +364,40 @@ impl AddrReply {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InboundGetAddr {
-    Ready {
-        peer_network: AddrNetwork,
-        format: AddrFormat,
-    },
+    Ready,
     Replied,
-    Repeatable {
-        peer_network: AddrNetwork,
-        format: AddrFormat,
-    },
+    Repeatable,
+}
+
+pub(crate) fn select_local_address(
+    local_addrs: &[crate::net::LocalAddress],
+    peer_network: AddrNetwork,
+    format: AddrFormat,
+    onlynet: crate::net::AllowedNetworks,
+) -> Option<crate::net::NetSocketAddr> {
+    assert!(local_addrs.len() <= crate::net::LOCAL_ADDRESSES_MAX);
+    let mut best: Option<((bool, crate::net::LocalScore), crate::net::NetSocketAddr)> = None;
+    for entry in local_addrs {
+        let addr = entry.addr.canonical();
+        let network = AddrNetwork::from_net_addr(addr.addr());
+        if !peer_network.may_learn(network) {
+            continue;
+        }
+        if format == AddrFormat::V1 && network == AddrNetwork::Onion {
+            continue;
+        }
+        if addr.port() == 0 || !addr.addr().is_routable() {
+            continue;
+        }
+        if !onlynet.allows_net_addr(addr.addr()) {
+            continue;
+        }
+        let rank = (network == peer_network, entry.score);
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, addr));
+        }
+    }
+    best.map(|(_, addr)| addr)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,53 +414,95 @@ enum PeerAddrKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PeerAddrRelay {
     kind: PeerAddrKind,
+    peer_network: AddrNetwork,
+    format: AddrFormat,
     rate_limit: AddrRateLimit,
+    next_self_advertise_secs: u64,
 }
 
 impl PeerAddrRelay {
     #[cfg(test)]
     pub(crate) fn outbound_full(now: u64) -> Self {
-        Self::outbound_full_with_limit(now, AddrRateLimit::Enforced)
+        Self::outbound_full_with_limit(AddrNetwork::Ipv4, now, AddrRateLimit::Enforced)
     }
 
-    pub(crate) fn outbound_full_with_limit(now: u64, rate_limit: AddrRateLimit) -> Self {
+    pub(crate) fn outbound_full_with_limit(
+        peer_network: AddrNetwork,
+        now: u64,
+        rate_limit: AddrRateLimit,
+    ) -> Self {
         Self {
             kind: PeerAddrKind::Outbound {
                 bucket: AddrBucket::getaddr_sent(now),
             },
+            peer_network,
+            format: AddrFormat::V1,
             rate_limit,
+            next_self_advertise_secs: now,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn inbound(peer_addr: crate::net::NetAddr, format: AddrFormat, now: u64) -> Self {
-        Self::inbound_with_limit(peer_addr, format, now, AddrRateLimit::Enforced)
+        Self::inbound_with_limit(
+            AddrNetwork::from_net_addr(peer_addr),
+            format,
+            now,
+            AddrRateLimit::Enforced,
+        )
     }
 
     pub(crate) fn inbound_with_limit(
-        peer_addr: crate::net::NetAddr,
+        peer_network: AddrNetwork,
         format: AddrFormat,
         now: u64,
         rate_limit: AddrRateLimit,
     ) -> Self {
-        let peer_network = AddrNetwork::from_net_addr(peer_addr);
         let getaddr = match rate_limit {
-            AddrRateLimit::Enforced => InboundGetAddr::Ready {
-                peer_network,
-                format,
-            },
-            AddrRateLimit::Bypassed => InboundGetAddr::Repeatable {
-                peer_network,
-                format,
-            },
+            AddrRateLimit::Enforced => InboundGetAddr::Ready,
+            AddrRateLimit::Bypassed => InboundGetAddr::Repeatable,
         };
         Self {
             kind: PeerAddrKind::Inbound {
                 bucket: AddrBucket::new(now),
                 getaddr,
             },
+            peer_network,
+            format,
             rate_limit,
+            next_self_advertise_secs: now,
         }
+    }
+
+    pub(crate) fn set_format(&mut self, format: AddrFormat) {
+        self.format = format;
+    }
+
+    pub(crate) fn maybe_self_advertise(
+        &mut self,
+        now: u64,
+        local_services: u64,
+        local_addrs: &[crate::net::LocalAddress],
+        onlynet: crate::net::AllowedNetworks,
+        rng: &mut impl crate::addrman::AddrRng,
+    ) -> Option<AddrReply> {
+        if now < self.next_self_advertise_secs {
+            return None;
+        }
+        let addr = select_local_address(local_addrs, self.peer_network, self.format, onlynet)?;
+        let jitter = rng.next_u64() % SELF_ADVERTISE_JITTER_SECS;
+        self.next_self_advertise_secs = now
+            .saturating_add(SELF_ADVERTISE_INTERVAL_SECS)
+            .saturating_add(jitter);
+        let time = u32::try_from(now).unwrap_or(u32::MAX);
+        Some(AddrReply::single(
+            self.format,
+            WireAddr {
+                addr,
+                services: local_services,
+                time,
+            },
+        ))
     }
 
     pub(crate) fn on_addr_payload(
@@ -436,28 +529,21 @@ impl PeerAddrRelay {
         let PeerAddrKind::Inbound { getaddr, .. } = &mut self.kind else {
             return None;
         };
-        let (peer_network, format) = match *getaddr {
-            InboundGetAddr::Repeatable {
-                peer_network,
-                format,
-            } => {
+        match *getaddr {
+            InboundGetAddr::Repeatable => {
                 assert_eq!(self.rate_limit, AddrRateLimit::Bypassed);
-                (peer_network, format)
             }
-            InboundGetAddr::Ready {
-                peer_network,
-                format,
-            } => {
+            InboundGetAddr::Ready => {
                 assert_eq!(self.rate_limit, AddrRateLimit::Enforced);
                 *getaddr = InboundGetAddr::Replied;
-                (peer_network, format)
             }
             InboundGetAddr::Replied => {
                 assert_eq!(self.rate_limit, AddrRateLimit::Enforced);
                 return None;
             }
-        };
-        let mut addresses = cache.reply(peer_network, addrman, now, rng);
+        }
+        let format = self.format;
+        let mut addresses = cache.reply(self.peer_network, addrman, now, rng);
         if format == AddrFormat::V1 {
             addresses.retain(|entry| entry.addr.ip().is_some());
         }
@@ -1735,5 +1821,121 @@ mod tests {
         }
         let populated = cache.reply(super::AddrNetwork::Ipv4, &addrman, now + 1, &mut rng);
         assert!(!populated.is_empty());
+    }
+
+    struct AdvertRng(u64);
+
+    impl crate::addrman::AddrRng for AdvertRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            self.0
+        }
+    }
+
+    fn scored(addr: &str, score: crate::net::LocalScore) -> crate::net::LocalAddress {
+        crate::net::LocalAddress {
+            addr: crate::net::NetSocketAddr::from_socket_addr(addr.parse().unwrap()),
+            score,
+        }
+    }
+
+    fn scored_onion(score: crate::net::LocalScore) -> crate::net::LocalAddress {
+        crate::net::LocalAddress {
+            addr: crate::net::NetSocketAddr::tor_v3([0x55u8; crate::net::TORV3_PUBKEY_LEN], 8333),
+            score,
+        }
+    }
+
+    #[test]
+    fn local_address_choice_never_links_onion_and_clearnet() {
+        let ipv4 = scored("8.8.8.8:8333", crate::net::LocalScore::Bind);
+        let ipv6 = scored("[2606:4700::1]:8333", crate::net::LocalScore::Manual);
+        let onion = scored_onion(crate::net::LocalScore::Manual);
+        let loopback = scored("127.0.0.1:8333", crate::net::LocalScore::Manual);
+        let all = crate::net::AllowedNetworks::ALL;
+        let v1 = super::AddrFormat::V1;
+        let v2 = super::AddrFormat::V2;
+        let choose = super::select_local_address;
+
+        for clearnet in [super::AddrNetwork::Ipv4, super::AddrNetwork::Ipv6] {
+            assert_eq!(choose(&[loopback, onion], clearnet, v1, all), None);
+            assert_eq!(choose(&[loopback, onion], clearnet, v2, all), None);
+        }
+        let onion_peer = super::AddrNetwork::Onion;
+        assert_eq!(choose(&[loopback, ipv4, ipv6], onion_peer, v2, all), None);
+        assert_eq!(
+            choose(&[ipv4, ipv6, onion], onion_peer, v2, all),
+            Some(onion.addr)
+        );
+        assert_eq!(choose(&[ipv4, ipv6, onion], onion_peer, v1, all), None);
+
+        assert_eq!(
+            choose(&[ipv6, ipv4], super::AddrNetwork::Ipv4, v2, all),
+            Some(ipv4.addr)
+        );
+        assert_eq!(
+            choose(&[ipv4, ipv6], super::AddrNetwork::Ipv6, v1, all),
+            Some(ipv6.addr)
+        );
+        assert_eq!(
+            choose(&[ipv6], super::AddrNetwork::Ipv4, v1, all),
+            Some(ipv6.addr)
+        );
+
+        let ipv4_only = crate::net::AllowedNetworks {
+            ipv4: true,
+            ipv6: false,
+            onion: false,
+        };
+        assert_eq!(choose(&[onion], onion_peer, v2, ipv4_only), None);
+        assert_eq!(
+            choose(&[ipv6], super::AddrNetwork::Ipv4, v2, ipv4_only),
+            None
+        );
+    }
+
+    #[test]
+    fn self_advertisement_reaches_an_onion_peer_once_per_interval() {
+        let mut rng = AdvertRng(0x1234);
+        let local_addrs = [
+            scored("8.8.8.8:8333", crate::net::LocalScore::Manual),
+            scored_onion(crate::net::LocalScore::Onion),
+        ];
+        let now = 1_700_000_000;
+        let all = crate::net::AllowedNetworks::ALL;
+        let mut relay = super::PeerAddrRelay::outbound_full_with_limit(
+            super::AddrNetwork::Onion,
+            now,
+            super::AddrRateLimit::Enforced,
+        );
+        assert!(
+            relay
+                .maybe_self_advertise(now, 9, &local_addrs, all, &mut rng)
+                .is_none()
+        );
+
+        relay.set_format(super::AddrFormat::V2);
+        let first = relay
+            .maybe_self_advertise(now, 9, &local_addrs, all, &mut rng)
+            .expect("initial advertisement");
+        assert_eq!(first.msg_type(), crate::protocol::ADDRV2);
+        let payload = first.encode_payload();
+        let decoded = super::decode_v2(&mut payload.as_slice()).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].addr, local_addrs[1].addr);
+        assert_eq!(decoded[0].services, 9);
+
+        let too_soon = now + super::SELF_ADVERTISE_INTERVAL_SECS - 1;
+        assert!(
+            relay
+                .maybe_self_advertise(too_soon, 9, &local_addrs, all, &mut rng)
+                .is_none()
+        );
+        let due = now + super::SELF_ADVERTISE_INTERVAL_SECS + super::SELF_ADVERTISE_JITTER_SECS;
+        assert!(
+            relay
+                .maybe_self_advertise(due, 9, &local_addrs, all, &mut rng)
+                .is_some()
+        );
     }
 }

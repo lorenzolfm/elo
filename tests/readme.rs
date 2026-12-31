@@ -721,6 +721,8 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-rpc-whitelist-default",
     "--no-v1",
     "--no-listen",
+    "--no-listenonion",
+    "--no-externalip",
     "--no-whitelist",
     "--no-whitebind",
     "--embedded-asmap",

@@ -315,40 +315,108 @@ impl<T> Spanned<T> {
     }
 }
 
+pub const EXTERNALIP_MAX: usize = 16;
+
+const _: () = assert!(EXTERNALIP_MAX == 16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalIpAddr {
+    addr: crate::net::NetAddr,
+    port: Option<std::num::NonZeroU16>,
+}
+
+impl ExternalIpAddr {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (addr, port) = Self::parse_parts(text)?;
+        addr.is_routable().then_some(Self { addr, port })
+    }
+
+    fn parse_parts(text: &str) -> Option<(crate::net::NetAddr, Option<std::num::NonZeroU16>)> {
+        if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
+            let port = std::num::NonZeroU16::new(socket.port())?;
+            return Some((crate::net::NetAddr::from_ip(socket.ip()), Some(port)));
+        }
+        if let Some(ip) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return Some((ip.parse::<std::net::Ipv6Addr>().ok()?.into(), None));
+        }
+        if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+            return Some((crate::net::NetAddr::from_ip(ip), None));
+        }
+        let (host, port) = match text.split_once(':') {
+            Some((host, port_text)) => (host, Some(port_text.parse().ok()?)),
+            None => (text, None),
+        };
+        let pubkey = crate::net::decode_tor_v3_host(host)?;
+        Some((crate::net::NetAddr::TorV3(pubkey), port))
+    }
+
+    pub fn resolve(self, default_port: std::num::NonZeroU16) -> crate::net::NetSocketAddr {
+        crate::net::NetSocketAddr::new(self.addr, self.port.unwrap_or(default_port).get())
+    }
+}
+
+impl std::fmt::Display for ExternalIpAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.addr, self.port) {
+            (crate::net::NetAddr::V6(ip), Some(port)) => write!(f, "[{ip}]:{port}"),
+            (crate::net::NetAddr::V6(ip), None) => write!(f, "[{ip}]"),
+            (addr, Some(port)) => write!(f, "{addr}:{port}"),
+            (addr, None) => write!(f, "{addr}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P2pBindAddr {
     pub ip: std::net::IpAddr,
     pub port: Option<u16>,
+    pub onion: bool,
 }
 
 impl P2pBindAddr {
     pub fn parse(text: &str) -> Option<Self> {
-        if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
+        let (addr_part, onion) = match text.split_once('=') {
+            Some((addr_part, "onion")) => (addr_part, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
+        if let Ok(socket) = addr_part.parse::<std::net::SocketAddr>() {
             return Some(Self {
                 ip: socket.ip(),
                 port: Some(socket.port()),
+                onion,
             });
         }
-        if let Some(socket) = localhost_address(text) {
+        if let Some(socket) = localhost_address(addr_part) {
             return Some(Self {
                 ip: socket.ip(),
                 port: Some(socket.port()),
+                onion,
             });
         }
-        if text.eq_ignore_ascii_case("localhost") {
+        if addr_part.eq_ignore_ascii_case("localhost") {
             return Some(Self {
                 ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 port: None,
+                onion,
             });
         }
-        if let Some(ip) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Some(ip) = addr_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
             return Some(Self {
                 ip: std::net::IpAddr::V6(ip.parse::<std::net::Ipv6Addr>().ok()?),
                 port: None,
+                onion,
             });
         }
-        if let Ok(ip) = text.parse::<std::net::IpAddr>() {
-            return Some(Self { ip, port: None });
+        if let Ok(ip) = addr_part.parse::<std::net::IpAddr>() {
+            return Some(Self {
+                ip,
+                port: None,
+                onion,
+            });
         }
         None
     }
@@ -399,6 +467,10 @@ pub struct Section {
     pub zmqpubsequencehwm: Option<Spanned<crate::zmq::HighWaterMark>>,
     pub v1: Option<Spanned<bool>>,
     pub listen: Option<Spanned<bool>>,
+    pub listenonion: Option<Spanned<bool>>,
+    pub torcontrol: Option<Spanned<crate::torcontrol::TorControlEndpoint>>,
+    pub torpassword: Option<Spanned<crate::torcontrol::TorPassword>>,
+    pub externalip: Option<Spanned<Vec<ExternalIpAddr>>>,
     pub bind: Option<Spanned<P2pBindAddr>>,
     pub whitelist: Option<Spanned<Vec<crate::net_permissions::WhitelistEntry>>>,
     pub whitebind: Option<Spanned<Vec<crate::net_permissions::WhitebindEntry>>>,
@@ -581,6 +653,11 @@ pub enum SettingError {
         value: String,
     },
     InvalidBind(String),
+    DuplicateBind(std::net::SocketAddr),
+    InvalidTorControl(String),
+    InvalidTorPassword,
+    InvalidExternalIp(String),
+    TooManyExternalIps,
     InvalidWhitelist {
         value: String,
         reason: crate::net_permissions::PermissionParseError,
@@ -736,9 +813,30 @@ impl SettingError {
             ),
             SettingError::InvalidBind(value) => write!(
                 f,
-                "invalid bind address '{}' for '{prefix}bind' (expected <ip>[:<port>] or localhost[:<port>])",
+                "invalid bind address '{}' for '{prefix}bind' (expected <ip>[:<port>][=onion] or localhost[:<port>][=onion])",
                 style.escape(value)
             ),
+            SettingError::DuplicateBind(addr) => {
+                write!(f, "duplicate bind address '{addr}' for '{prefix}bind'")
+            }
+            SettingError::InvalidTorControl(value) => write!(
+                f,
+                "invalid address '{}' for '{prefix}torcontrol' (expected <ip>:<port> or unix:<path>)",
+                style.escape(value)
+            ),
+            SettingError::InvalidTorPassword => write!(
+                f,
+                "invalid value for '{prefix}torpassword' (expected non-empty string without control characters)"
+            ),
+            SettingError::InvalidExternalIp(value) => write!(
+                f,
+                "invalid {} '{}' for '{prefix}externalip' (expected a routable <ip|onion>[:<port>])",
+                style.item_noun(),
+                style.escape(value)
+            ),
+            SettingError::TooManyExternalIps => {
+                style.fmt_limit("externalip", EXTERNALIP_MAX, "entries", f)
+            }
             SettingError::InvalidWhitelist { value, reason } => write!(
                 f,
                 "invalid {} '{}' for '{prefix}whitelist': {reason} (expected [permissions@]<ip|cidr>)",
@@ -1120,6 +1218,7 @@ enum TomlValue {
     Whitelist(Vec<crate::net_permissions::WhitelistEntry>),
     Whitebind(Vec<crate::net_permissions::WhitebindEntry>),
     ZmqEndpoints(Vec<crate::zmq::EndpointAddress>),
+    ExternalIp(Vec<ExternalIpAddr>),
 }
 
 impl Config {
@@ -1326,6 +1425,20 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::ZmqEndpoints(endpoints)
+                } else if key == "externalip" {
+                    let mut entries = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if entries.len() == EXTERNALIP_MAX {
+                            return Err(ConfigErrorKind::Setting(SettingError::TooManyExternalIps));
+                        }
+                        let entry = ExternalIpAddr::parse(&item).ok_or(
+                            ConfigErrorKind::Setting(SettingError::InvalidExternalIp(item)),
+                        )?;
+                        entries.push(entry);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::ExternalIp(entries)
                 } else {
                     let peer_key = match key {
                         "peer" => Some("peer"),
@@ -1545,6 +1658,27 @@ impl Config {
             } else {
                 specific.listen.or(self.global.listen)
             };
+        let listenonion = if section_disables_listen {
+            specific.listenonion
+        } else {
+            specific.listenonion.or(self.global.listenonion)
+        };
+        let torcontrol = if section_disables_listen {
+            specific.torcontrol.clone()
+        } else {
+            specific
+                .torcontrol
+                .clone()
+                .or_else(|| self.global.torcontrol.clone())
+        };
+        let torpassword = if section_disables_listen {
+            specific.torpassword.clone()
+        } else {
+            specific
+                .torpassword
+                .clone()
+                .or_else(|| self.global.torpassword.clone())
+        };
         let bind = if section_disables_listen {
             specific.bind
         } else {
@@ -1569,6 +1703,9 @@ impl Config {
             specific.maxconnections.or(self.global.maxconnections)
         };
         if section_disables_listen {
+            assert_eq!(listenonion, specific.listenonion);
+            assert_eq!(torcontrol, specific.torcontrol);
+            assert_eq!(torpassword, specific.torpassword);
             assert_eq!(bind, specific.bind);
             assert_eq!(whitebind, specific.whitebind);
             assert_eq!(port, specific.port);
@@ -1732,6 +1869,13 @@ impl Config {
             zmqpubsequencehwm: specific.zmqpubsequencehwm.or(self.global.zmqpubsequencehwm),
             v1: specific.v1.or(self.global.v1),
             listen,
+            listenonion,
+            torcontrol,
+            torpassword,
+            externalip: specific
+                .externalip
+                .clone()
+                .or_else(|| self.global.externalip.clone()),
             bind,
             whitelist: specific
                 .whitelist
@@ -1976,7 +2120,8 @@ fn expect_string_or_integer(
         | TomlValue::RpcWhitelist(_)
         | TomlValue::Whitelist(_)
         | TomlValue::Whitebind(_)
-        | TomlValue::ZmqEndpoints(_) => Err(ConfigErrorKind::InvalidType {
+        | TomlValue::ZmqEndpoints(_)
+        | TomlValue::ExternalIp(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
@@ -2288,6 +2433,19 @@ fn expect_whitebind(
     }
 }
 
+fn expect_externalip(value: TomlValue) -> Result<Vec<ExternalIpAddr>, ConfigErrorKind> {
+    match value {
+        TomlValue::ExternalIp(entries) => {
+            assert!(entries.len() <= EXTERNALIP_MAX);
+            Ok(entries)
+        }
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "externalip",
+            expected: "array of strings",
+        }),
+    }
+}
+
 pub fn onlynet_entry<'a>(
     networks: &'a mut crate::net::AllowedNetworks,
     text: &str,
@@ -2300,7 +2458,7 @@ pub fn onlynet_entry<'a>(
     }
 }
 
-fn localhost_address(text: &str) -> Option<std::net::SocketAddr> {
+pub(crate) fn localhost_address(text: &str) -> Option<std::net::SocketAddr> {
     let (host, port) = text.split_once(':')?;
     if !host.eq_ignore_ascii_case("localhost") {
         return None;
@@ -2946,6 +3104,27 @@ fn apply_key(
             let flag = expect_bool("listen", value)?;
             set_once(&mut section.listen, "listen", flag, line)
         }
+        "listenonion" => {
+            let flag = expect_bool("listenonion", value)?;
+            set_once(&mut section.listenonion, "listenonion", flag, line)
+        }
+        "torcontrol" => {
+            let text = expect_string("torcontrol", value)?;
+            let endpoint = crate::torcontrol::TorControlEndpoint::parse(&text).ok_or(
+                ConfigErrorKind::Setting(SettingError::InvalidTorControl(text)),
+            )?;
+            set_once(&mut section.torcontrol, "torcontrol", endpoint, line)
+        }
+        "torpassword" => {
+            let text = expect_string("torpassword", value)?;
+            let password = crate::torcontrol::TorPassword::new(text)
+                .ok_or(ConfigErrorKind::Setting(SettingError::InvalidTorPassword))?;
+            set_once(&mut section.torpassword, "torpassword", password, line)
+        }
+        "externalip" => {
+            let entries = expect_externalip(value)?;
+            set_once(&mut section.externalip, "externalip", entries, line)
+        }
         "bind" => {
             let text = expect_string("bind", value)?;
             let addr = P2pBindAddr::parse(&text)
@@ -3114,6 +3293,10 @@ pub(crate) mod fuzz {
             zmqpubsequencehwm,
             v1,
             listen,
+            listenonion,
+            torcontrol,
+            torpassword,
+            externalip,
             bind,
             whitelist,
             whitebind,
@@ -3130,6 +3313,19 @@ pub(crate) mod fuzz {
         } = section;
         if let Some(listen) = listen {
             assert!(listen.line.get() <= line_count);
+        }
+        if let Some(listenonion) = listenonion {
+            assert!(listenonion.line.get() <= line_count);
+        }
+        if let Some(torcontrol) = torcontrol {
+            assert!(torcontrol.line.get() <= line_count);
+        }
+        if let Some(torpassword) = torpassword {
+            assert!(torpassword.line.get() <= line_count);
+        }
+        if let Some(externalip) = externalip {
+            assert!(externalip.line.get() <= line_count);
+            assert!(externalip.value.len() <= super::EXTERNALIP_MAX);
         }
         if let Some(bind) = bind {
             assert!(bind.line.get() <= line_count);
@@ -3391,6 +3587,10 @@ pub(crate) mod fuzz {
             zmqpubsequencehwm,
             v1,
             listen,
+            listenonion,
+            torcontrol,
+            torpassword,
+            externalip,
             bind,
             whitelist,
             whitebind,
@@ -3450,6 +3650,10 @@ pub(crate) mod fuzz {
         assert_eq!(value(zmqpubsequencehwm), value(&right.zmqpubsequencehwm));
         assert_eq!(value(v1), value(&right.v1));
         assert_eq!(value(listen), value(&right.listen));
+        assert_eq!(value(listenonion), value(&right.listenonion));
+        assert_eq!(value(torcontrol), value(&right.torcontrol));
+        assert_eq!(value(torpassword), value(&right.torpassword));
+        assert_eq!(value(externalip), value(&right.externalip));
         assert_eq!(value(bind), value(&right.bind));
         assert_eq!(value(whitelist), value(&right.whitelist));
         assert_eq!(value(whitebind), value(&right.whitebind));
@@ -3652,6 +3856,10 @@ pub(crate) mod fuzz {
             zmqpubsequencehwm,
             v1,
             listen,
+            listenonion,
+            torcontrol,
+            torpassword,
+            externalip,
             bind,
             whitelist,
             whitebind,
@@ -3673,14 +3881,44 @@ pub(crate) mod fuzz {
                 "listen = false\n"
             });
         }
+        if let Some(listenonion) = listenonion {
+            out.push_str(if listenonion.value {
+                "listenonion = true\n"
+            } else {
+                "listenonion = false\n"
+            });
+        }
+        if let Some(torcontrol) = torcontrol {
+            out.push_str("torcontrol = ");
+            push_escaped_string(out, &torcontrol.value.to_string());
+            out.push('\n');
+        }
+        if let Some(torpassword) = torpassword {
+            out.push_str("torpassword = ");
+            push_escaped_string(out, torpassword.value.as_str());
+            out.push('\n');
+        }
+        if let Some(externalip) = externalip {
+            out.push_str("externalip = [");
+            for (index, entry) in externalip.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &entry.to_string());
+            }
+            out.push_str("]\n");
+        }
         if let Some(bind) = bind {
             out.push_str("bind = ");
-            let text = match (bind.value.ip, bind.value.port) {
+            let mut text = match (bind.value.ip, bind.value.port) {
                 (std::net::IpAddr::V6(ip), Some(port)) => format!("[{ip}]:{port}"),
                 (std::net::IpAddr::V6(ip), None) => format!("[{ip}]"),
                 (std::net::IpAddr::V4(ip), Some(port)) => format!("{ip}:{port}"),
                 (std::net::IpAddr::V4(ip), None) => format!("{ip}"),
             };
+            if bind.value.onion {
+                text.push_str("=onion");
+            }
             push_escaped_string(out, &text);
             out.push('\n');
         }
@@ -7448,6 +7686,70 @@ electrum-wss = '0.0.0.0:60604'
         assert_eq!(
             bad_neg_wss.kind,
             ConfigErrorKind::NegationNotTrue("no-electrum-wss")
+        );
+    }
+
+    #[test]
+    fn parses_tor_control_externalip_and_onion_bind() {
+        let onion_host = crate::net::encode_tor_v3_host(&[0x33u8; crate::net::TORV3_PUBKEY_LEN]);
+        let input = format!(
+            "listen = true\nlistenonion = false\ntorcontrol = \"unix:/run/tor/control\"\ntorpassword = \"secret-pass\"\nbind = \"127.0.0.1:8334=onion\"\nexternalip = [\"8.8.8.8\", \"[2606:4700::1]:8333\", \"{onion_host}\", \"{onion_host}:9333\"]\n"
+        );
+        let cfg = parse(&input).unwrap();
+        assert_eq!(cfg.global.listenonion.map(|s| s.value), Some(false));
+        assert_eq!(
+            cfg.global.torcontrol.as_ref().map(|s| &s.value),
+            Some(&crate::torcontrol::TorControlEndpoint::Unix(
+                std::path::PathBuf::from("/run/tor/control")
+            ))
+        );
+        assert_eq!(
+            cfg.global.torpassword.as_ref().map(|s| s.value.as_str()),
+            Some("secret-pass")
+        );
+        let bind = cfg.global.bind.unwrap().value;
+        assert_eq!(bind.ip, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert_eq!(bind.port, Some(8334));
+        assert!(bind.onion);
+        let ext = &cfg.global.externalip.unwrap().value;
+        assert_eq!(ext.len(), 4);
+        assert_eq!(
+            ext[0].resolve(std::num::NonZeroU16::new(8333).unwrap()),
+            crate::net::NetSocketAddr::from_socket_addr("8.8.8.8:8333".parse().unwrap())
+        );
+        assert_eq!(
+            ext[1].resolve(std::num::NonZeroU16::new(8333).unwrap()),
+            crate::net::NetSocketAddr::from_socket_addr("[2606:4700::1]:8333".parse().unwrap())
+        );
+        assert_eq!(
+            ext[2].resolve(std::num::NonZeroU16::new(8333).unwrap()),
+            crate::net::NetSocketAddr::tor_v3([0x33u8; crate::net::TORV3_PUBKEY_LEN], 8333)
+        );
+        assert_eq!(
+            ext[3].resolve(std::num::NonZeroU16::new(8333).unwrap()),
+            crate::net::NetSocketAddr::tor_v3([0x33u8; crate::net::TORV3_PUBKEY_LEN], 9333)
+        );
+
+        assert!(super::P2pBindAddr::parse("127.0.0.1:8334=invalid").is_none());
+        for invalid in [
+            "0.0.0.0",
+            "192.168.0.1",
+            "203.0.113.5",
+            "[::1]:8333",
+            "8.8.8.8:0",
+            "not-an-address",
+        ] {
+            assert_eq!(super::ExternalIpAddr::parse(invalid), None, "{invalid}");
+        }
+        let bad_ctrl = parse("torcontrol = \"unix:\"\n").unwrap_err();
+        assert_eq!(
+            bad_ctrl.kind,
+            ConfigErrorKind::Setting(SettingError::InvalidTorControl(String::from("unix:")))
+        );
+        let bad_pass = parse("torpassword = \"\"\n").unwrap_err();
+        assert_eq!(
+            bad_pass.kind,
+            ConfigErrorKind::Setting(SettingError::InvalidTorPassword)
         );
     }
 }

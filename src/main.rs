@@ -266,8 +266,28 @@ Options:
   --no-listen
       Disable inbound P2P connections (overrides config).
       Mutually exclusive with --listen.
-  --bind <ip>[:<port>]
+  --listenonion
+      Automatically create a Tor v3 onion service over Tor ControlPort when listening.
+      Default: on when listening is active. Mutually exclusive with --no-listenonion.
+  --no-listenonion
+      Disable automatic Tor v3 onion service creation (overrides config).
+      Mutually exclusive with --listenonion.
+  --torcontrol <ip:port|unix:path>
+      Tor ControlPort endpoint for automatic onion services.
+      Also accepts localhost:<port> and unix:<path>. Default: 127.0.0.1:9051.
+  --torpassword <pass>
+      Tor ControlPort password for HASHEDPASSWORD authentication.
+  --externalip <addr[:port]>
+      Advertise a routable IPv4, [IPv6], or .onion v3 address to peers and in
+      getnetworkinfo. Repeatable up to 16 times. Mutually exclusive with --no-externalip.
+      Default port: the port of --bind, or --port.
+  --no-externalip
+      Clear configured externalip entries (overrides config).
+      Mutually exclusive with --externalip.
+  --bind <ip>[:<port>][=onion]
       Bind address for inbound P2P connections (implies --listen unless --no-listen).
+      Append =onion to bind a dedicated listener for inbound Tor traffic. Its peers
+      get no --whitelist permissions, because Tor hides their addresses.
       Default: 0.0.0.0:<port>.
   --whitelist [permissions@]<ip|cidr>
       Grant P2P permissions to peers matching the given IPv4/IPv6 address, CIDR
@@ -392,7 +412,8 @@ electrum-wss-key, electrum-public-host, no-electrum-public-host, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubrawblockhwm, zmqpubhashblock, no-zmqpubhashblock,
 zmqpubhashblockhwm, zmqpubrawtx, no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx,
 no-zmqpubhashtx, zmqpubhashtxhwm, zmqpubsequence, no-zmqpubsequence,
-zmqpubsequencehwm, v1, listen, bind, port, maxconnections, whitelist, whitebind,
+zmqpubsequencehwm, v1, listen, listenonion, torcontrol, torpassword, externalip,
+bind, port, maxconnections, whitelist, whitebind,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
@@ -552,6 +573,13 @@ impl ListenBindings {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct TorOnionOptions {
+    endpoint: elo::torcontrol::TorControlEndpoint,
+    password: Option<elo::torcontrol::TorPassword>,
+    virtual_port: std::num::NonZeroU16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ListenOptions {
     bindings: ListenBindings,
     max_connections: std::num::NonZeroUsize,
@@ -571,7 +599,7 @@ struct BoundTcpListener {
 
 struct BoundP2pListener {
     tcp: BoundTcpListener,
-    permissions: elo::net_permissions::NetPermissions,
+    origin: elo::net_permissions::InboundOrigin,
     inbound_slots: std::num::NonZeroUsize,
     max_connections: std::num::NonZeroUsize,
 }
@@ -597,31 +625,62 @@ struct BoundListeners<'a> {
     rpc: Option<BoundRpcListener<'a>>,
 }
 
-fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
-    let p2p = match &options.listen {
-        Some(listen) => {
-            let mut bound = Vec::new();
-            let targets = listen.bindings.targets();
-            assert!(!targets.is_empty());
-            assert!(targets.len() <= elo::net_permissions::P2P_LISTENERS_MAX);
-            for (target, permissions) in targets {
-                let listener = elo::net::listen_p2p(target)
-                    .map_err(|error| format!("p2p: {target}: {error}"))?;
-                let address = listener
-                    .local_addr()
-                    .map_err(|error| format!("p2p: {target}: {error}"))?;
-                assert_ne!(address.port(), 0);
-                bound.push(BoundP2pListener {
-                    tcp: BoundTcpListener { listener, address },
-                    permissions,
-                    inbound_slots: listen.inbound_slots,
-                    max_connections: listen.max_connections,
-                });
-            }
-            bound
-        }
-        None => Vec::new(),
+fn bind_p2p(
+    target: std::net::SocketAddr,
+    origin: elo::net_permissions::InboundOrigin,
+    listen: &ListenOptions,
+) -> Result<BoundP2pListener, String> {
+    let listener =
+        elo::net::listen_p2p(target).map_err(|error| format!("p2p: {target}: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("p2p: {target}: {error}"))?;
+    assert_ne!(address.port(), 0);
+    Ok(BoundP2pListener {
+        tcp: BoundTcpListener { listener, address },
+        origin,
+        inbound_slots: listen.inbound_slots,
+        max_connections: listen.max_connections,
+    })
+}
+
+fn bind_automatic_onion(
+    virtual_port: std::num::NonZeroU16,
+    listen: &ListenOptions,
+) -> Result<BoundP2pListener, String> {
+    let bind = |port| {
+        bind_p2p(
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            elo::net_permissions::InboundOrigin::Onion,
+            listen,
+        )
     };
+    match virtual_port.checked_add(1) {
+        Some(preferred) => bind(preferred.get()).or_else(|_| bind(0)),
+        None => bind(0),
+    }
+}
+
+fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
+    let mut p2p = Vec::new();
+    if let Some(listen) = &options.listen {
+        let mut targets: Vec<_> = listen
+            .bindings
+            .targets()
+            .into_iter()
+            .filter(|&(target, _)| options.onion_bind != Some(target))
+            .map(|(target, permissions)| (target, permissions.into()))
+            .collect();
+        targets.extend(
+            options
+                .onion_bind
+                .map(|target| (target, elo::net_permissions::InboundOrigin::Onion)),
+        );
+        for (target, origin) in targets {
+            p2p.push(bind_p2p(target, origin, listen)?);
+        }
+        assert!(!p2p.is_empty());
+    }
     let metrics = options
         .metrics
         .map(|address| {
@@ -702,6 +761,13 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
             })
         })
         .transpose()?;
+    if let Some(listen) = &options.listen
+        && let Some(tor) = &options.tor_onion
+        && options.onion_bind.is_none()
+    {
+        p2p.push(bind_automatic_onion(tor.virtual_port, listen)?);
+    }
+    assert!(p2p.len() <= elo::net_permissions::P2P_LISTENERS_MAX);
     assert_eq!(!p2p.is_empty(), options.listen.is_some());
     assert_eq!(metrics.is_some(), options.metrics.is_some());
     assert_eq!(electrum.is_some(), options.electrum.is_some());
@@ -736,6 +802,9 @@ struct Options {
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     listen: Option<ListenOptions>,
+    onion_bind: Option<std::net::SocketAddr>,
+    tor_onion: Option<TorOnionOptions>,
+    externalip: Vec<elo::net::NetSocketAddr>,
     whitelist: Vec<elo::net_permissions::WhitelistEntry>,
     storage: Option<StorageOptions>,
     mempool_bytes: std::num::NonZeroUsize,
@@ -764,7 +833,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(signals) => signals,
         Err(error) => return exit(&format_args!("signals: {error}")),
     };
-    let stopping = Stopping::new(log_stopping);
+    let stopping = Stopping::new(log_or_fallback);
     let asmap = match load_asmap(&options.asmap) {
         Ok(asmap) => asmap,
         Err(error) => return exit(&format_args!("asmap: {error}")),
@@ -1275,10 +1344,35 @@ async fn run_opened(
             bound.inbound_slots.get()
         );
     }
-    let local_addresses: Vec<std::net::SocketAddr> = p2p_listeners
-        .iter()
-        .map(|bound| bound.tcp.address)
-        .collect();
+    let local_addresses = elo::net::SharedLocalAddresses::new();
+    let mut onion_target = None;
+    for bound in &p2p_listeners {
+        match bound.origin {
+            elo::net_permissions::InboundOrigin::Direct(_) => {
+                let address = elo::net::NetSocketAddr::from_socket_addr(bound.tcp.address);
+                assert!(local_addresses.insert(address, elo::net::LocalScore::Bind));
+            }
+            elo::net_permissions::InboundOrigin::Onion => {
+                assert!(onion_target.is_none());
+                onion_target = Some(bound.tcp.address);
+            }
+        }
+    }
+    for &external in &options.externalip {
+        assert!(local_addresses.insert(external, elo::net::LocalScore::Manual));
+    }
+    let tor_controller = options.tor_onion.as_ref().map(|tor| {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let controller = elo::torcontrol::TorController::new(elo::torcontrol::TorControlConfig {
+            endpoint: tor.endpoint.clone(),
+            password: tor.password.clone(),
+            target: onion_target.expect("an onion service has a bound listener"),
+            virtual_port: tor.virtual_port,
+            key_dir: network_dir.clone(),
+            local_addresses: local_addresses.clone(),
+        });
+        (stop, tokio::spawn(controller.run(stopped, log_or_fallback)))
+    });
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
         let stopped = Stopped::Signal(signal);
@@ -1592,6 +1686,7 @@ async fn run_opened(
     .with_submissions(submissions)
     .with_peer_commands(peer_commands)
     .with_local_services(local_services)
+    .with_local_addresses(local_addresses.clone())
     .with_serve_bspent(serve_bspent)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     if let Some(stop_height) = swiftsync_stop_height {
@@ -1607,7 +1702,7 @@ async fn run_opened(
         ));
     }
     for bound in p2p_listeners {
-        node = node.with_p2p_listener_with_permissions(bound.tcp.listener, bound.permissions);
+        node = node.with_p2p_listener_from(bound.tcp.listener, bound.origin);
     }
     if let Some(handle) = utreexo_bridge_handle {
         node = node.with_utreexo_bridge(handle);
@@ -1708,6 +1803,10 @@ async fn run_opened(
         }
         if let Some(runner) = electrum_runner {
             signals.during(stopping, runner.drain(&metrics)).await;
+        }
+        if let Some((stop, controller)) = tor_controller {
+            let _ = stop.send(true);
+            let _ = signals.during(stopping, controller).await;
         }
         done
     };
@@ -1932,7 +2031,7 @@ fn log(event: &elo::logging::Event<'_>) -> Result<(), std::io::Error> {
     event.write(&mut std::io::stdout().lock())
 }
 
-fn log_stopping(event: &elo::logging::Event<'_>) {
+fn log_or_fallback(event: &elo::logging::Event<'_>) {
     event.write_or_fallback(&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
 }
 
@@ -3243,7 +3342,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut zmqpubsequencehwm = None;
     let mut force_v1 = None;
     let mut listen = None;
-    let mut bind = None;
+    let mut listenonion = None;
+    let mut torcontrol = None;
+    let mut torpassword = None;
+    let mut externalip: Option<ListOption<elo::config::ExternalIpAddr>> = None;
+    let mut bind: Option<elo::config::P2pBindAddr> = None;
+    let mut onion_bind: Option<elo::config::P2pBindAddr> = None;
     let mut whitelist: Option<ListOption<elo::net_permissions::WhitelistEntry>> = None;
     let mut whitebind: Option<ListOption<elo::net_permissions::WhitebindEntry>> = None;
     let mut port = None;
@@ -3788,12 +3892,90 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             ["--listen", "--no-listen"],
                         )?);
                     }
-                    b"--bind" => {
-                        if bind.is_some() {
-                            return Err(ParseError::DuplicateFlag("--bind"));
+                    b"--listenonion" | b"--no-listenonion" => {
+                        listenonion = Some(parse_switch(
+                            name,
+                            inline,
+                            listenonion,
+                            ["--listenonion", "--no-listenonion"],
+                        )?);
+                    }
+                    b"--torcontrol" => {
+                        if torcontrol.is_some() {
+                            return Err(ParseError::DuplicateFlag("--torcontrol"));
                         }
+                        let value = take_value("--torcontrol", inline, args, &mut index)?;
+                        let text = value.to_str().ok_or_else(|| {
+                            ParseError::Setting(elo::config::SettingError::InvalidTorControl(
+                                value.to_string_lossy().into_owned(),
+                            ))
+                        })?;
+                        let endpoint = elo::torcontrol::TorControlEndpoint::parse(text)
+                            .ok_or_else(|| {
+                                ParseError::Setting(elo::config::SettingError::InvalidTorControl(
+                                    text.to_owned(),
+                                ))
+                            })?;
+                        torcontrol = Some(endpoint);
+                    }
+                    b"--torpassword" => {
+                        if torpassword.is_some() {
+                            return Err(ParseError::DuplicateFlag("--torpassword"));
+                        }
+                        let value = take_value("--torpassword", inline, args, &mut index)?;
+                        let text = value.to_str().ok_or(ParseError::Setting(
+                            elo::config::SettingError::InvalidTorPassword,
+                        ))?;
+                        let password = elo::torcontrol::TorPassword::new(text.to_owned()).ok_or(
+                            ParseError::Setting(elo::config::SettingError::InvalidTorPassword),
+                        )?;
+                        torpassword = Some(password);
+                    }
+                    b"--externalip" | b"--no-externalip" => {
+                        externalip = Some(parse_list_option(
+                            name,
+                            inline,
+                            externalip.take(),
+                            ListOptionSpec {
+                                positive: "--externalip",
+                                negative: "--no-externalip",
+                                values_max: elo::config::EXTERNALIP_MAX,
+                                too_many: elo::config::SettingError::TooManyExternalIps,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                let text = value.to_str().ok_or_else(|| {
+                                    ParseError::Setting(
+                                        elo::config::SettingError::InvalidExternalIp(
+                                            value.to_string_lossy().into_owned(),
+                                        ),
+                                    )
+                                })?;
+                                elo::config::ExternalIpAddr::parse(text).ok_or_else(|| {
+                                    ParseError::Setting(
+                                        elo::config::SettingError::InvalidExternalIp(
+                                            text.to_owned(),
+                                        ),
+                                    )
+                                })
+                            },
+                        )?);
+                    }
+                    b"--bind" => {
                         let value = take_value("--bind", inline, args, &mut index)?;
-                        bind = Some(parse_p2p_bind(value)?);
+                        let parsed = parse_p2p_bind(value)?;
+                        if parsed.onion {
+                            if onion_bind.is_some() {
+                                return Err(ParseError::DuplicateFlag("--bind"));
+                            }
+                            onion_bind = Some(parsed);
+                        } else {
+                            if bind.is_some() {
+                                return Err(ParseError::DuplicateFlag("--bind"));
+                            }
+                            bind = Some(parsed);
+                        }
                     }
                     b"--whitelist" | b"--no-whitelist" => {
                         whitelist = Some(parse_list_option(
@@ -4176,7 +4358,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut zmqpubhashtx = zmqpubhashtx.map(zmq_setting_from_cli);
     let mut zmqpubsequence = zmqpubsequence.map(zmq_setting_from_cli);
     let mut listen = listen.map(|flag| (flag, OptionSource::Cli));
+    let mut listenonion = listenonion.map(|flag| (flag, OptionSource::Cli));
+    let mut torcontrol = torcontrol.map(|endpoint| (endpoint, OptionSource::Cli));
+    let mut torpassword = torpassword.map(|password| (password, OptionSource::Cli));
+    let mut externalip = externalip.map(|entries| (entries, OptionSource::Cli));
     let mut bind = bind.map(|addr| (addr, OptionSource::Cli));
+    let mut onion_bind = onion_bind.map(|addr| (addr, OptionSource::Cli));
     let mut whitelist = whitelist.map(|entries| (entries, OptionSource::Cli));
     let mut whitebind = whitebind.map(|entries| (entries, OptionSource::Cli));
     let mut port = port.map(|value| (value, OptionSource::Cli));
@@ -4361,7 +4548,33 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .listen
                 .map(|entry| (entry.value, source(entry.line)))
         });
-        bind = bind.or_else(|| section.bind.map(|entry| (entry.value, source(entry.line))));
+        listenonion = listenonion.or_else(|| {
+            section
+                .listenonion
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        torcontrol = torcontrol.or_else(|| {
+            section
+                .torcontrol
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        torpassword = torpassword.or_else(|| {
+            section
+                .torpassword
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        externalip = externalip.or_else(|| {
+            section
+                .externalip
+                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+        });
+        if let Some(entry) = section.bind {
+            if entry.value.onion {
+                onion_bind = onion_bind.or_else(|| Some((entry.value, source(entry.line))));
+            } else {
+                bind = bind.or_else(|| Some((entry.value, source(entry.line))));
+            }
+        }
         whitelist = whitelist.or_else(|| {
             section
                 .whitelist
@@ -4867,101 +5080,147 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         Some((ListOption::Cleared, _)) | None => None,
     };
-    let listening = match (&listen, &bind, &whitebind_active) {
-        (Some((enabled, OptionSource::Cli)), _, _) => *enabled,
-        (_, Some((_, OptionSource::Cli)), _) => true,
-        (_, _, Some((_, OptionSource::Cli))) => true,
-        (Some((enabled, OptionSource::Config(..))), _, _) => *enabled,
-        (None, Some((_, OptionSource::Config(..))), _) => true,
-        (None, None, Some((_, OptionSource::Config(..)))) => true,
-        (None, None, None) => false,
+    let listening = match (&listen, &bind, &onion_bind, &whitebind_active) {
+        (Some((enabled, OptionSource::Cli)), _, _, _) => *enabled,
+        (_, Some((_, OptionSource::Cli)), _, _) => true,
+        (_, _, Some((_, OptionSource::Cli)), _) => true,
+        (_, _, _, Some((_, OptionSource::Cli))) => true,
+        (Some((enabled, OptionSource::Config(..))), _, _, _) => *enabled,
+        (None, Some((_, OptionSource::Config(..))), _, _) => true,
+        (None, None, Some((_, OptionSource::Config(..))), _) => true,
+        (None, None, None, Some((_, OptionSource::Config(..)))) => true,
+        (None, None, None, None) => false,
     };
-    let listen_options =
-        if listening {
-            let default_port = port.map_or_else(|| network.default_port(), |(value, _)| value);
-            let mut seen_addrs = std::collections::BTreeSet::new();
-            let explicit_bind = bind.map(|(entry, _)| {
-                let addr = entry.resolve(default_port);
-                assert!(seen_addrs.insert(addr));
-                addr
-            });
-            let mut whitebinds = Vec::new();
-            if let Some((entries, source)) = whitebind_active {
-                for entry in entries {
-                    let (addr, perms) = entry.resolve(default_port);
-                    if !seen_addrs.insert(addr) {
-                        return Err(source
-                            .setting_error(elo::config::SettingError::DuplicateWhitebind(addr)));
-                    }
-                    whitebinds.push((addr, perms));
-                }
+    let resolved_default_port = port.map_or_else(|| network.default_port(), |(value, _)| value);
+    let externalip_default_port = bind
+        .and_then(|(entry, _)| entry.port)
+        .and_then(std::num::NonZeroU16::new)
+        .unwrap_or(resolved_default_port);
+    let externalip_entries: Vec<elo::net::NetSocketAddr> = match externalip {
+        Some((ListOption::Values(entries), _)) => entries
+            .into_vec()
+            .into_iter()
+            .map(|entry| entry.resolve(externalip_default_port))
+            .collect(),
+        Some((ListOption::Cleared, _)) | None => Vec::new(),
+    };
+    let mut resolved_onion_bind = None;
+    let mut resolved_tor_onion = None;
+    let listen_options = if listening {
+        let default_port = resolved_default_port;
+        let mut seen_addrs = std::collections::BTreeSet::new();
+        let explicit_bind = bind.map(|(entry, _)| {
+            let addr = entry.resolve(default_port);
+            assert!(seen_addrs.insert(addr));
+            addr
+        });
+        if let Some((entry, source)) = onion_bind {
+            let addr = entry.resolve(default_port);
+            if !seen_addrs.insert(addr) {
+                return Err(source.setting_error(elo::config::SettingError::DuplicateBind(addr)));
             }
-            let bindings = match (
-                explicit_bind,
-                non_empty_vec::NonEmptyVec::from_vec(whitebinds),
-            ) {
-                (Some(bind), Some(whitebinds)) => {
-                    ListenBindings::BindAndWhitebinds { bind, whitebinds }
+            resolved_onion_bind = Some(addr);
+        }
+        let mut whitebinds = Vec::new();
+        if let Some((entries, source)) = whitebind_active {
+            for entry in entries {
+                let (addr, perms) = entry.resolve(default_port);
+                if !seen_addrs.insert(addr) {
+                    return Err(
+                        source.setting_error(elo::config::SettingError::DuplicateWhitebind(addr))
+                    );
                 }
-                (Some(bind), None) => ListenBindings::Bind(bind),
-                (None, Some(whitebinds)) => ListenBindings::Whitebinds(whitebinds),
-                (None, None) => ListenBindings::Bind(std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                    default_port.get(),
-                )),
-            };
-            let reserved = peers.reserved_outbound_slots();
-            let min_connections = reserved + 1;
-            assert!(reserved < elo::peer_manager::PEERS_COUNT_MAX);
-            assert!(min_connections <= elo::peer_manager::PEERS_COUNT_MAX);
-            let max_connections = match maxconnections {
-                Some((count, source)) => {
-                    if count.get() < min_connections {
-                        return Err(source.setting_error(
-                            elo::config::SettingError::MaxConnectionsTooLow {
-                                value: count.get(),
-                                min: min_connections,
-                            },
-                        ));
-                    }
-                    count
+                whitebinds.push((addr, perms));
+            }
+        }
+        let bindings = match (
+            explicit_bind,
+            non_empty_vec::NonEmptyVec::from_vec(whitebinds),
+            resolved_onion_bind,
+        ) {
+            (Some(bind), Some(whitebinds), _) => {
+                ListenBindings::BindAndWhitebinds { bind, whitebinds }
+            }
+            (Some(bind), None, _) => ListenBindings::Bind(bind),
+            (None, Some(whitebinds), _) => ListenBindings::Whitebinds(whitebinds),
+            (None, None, Some(onion)) => ListenBindings::Bind(onion),
+            (None, None, None) => ListenBindings::Bind(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                default_port.get(),
+            )),
+        };
+        let default_listenonion =
+            network != elo::chainparams::Network::Regtest || resolved_onion_bind.is_some();
+        let listenonion_enabled = listenonion.map_or(default_listenonion, |(enabled, _)| enabled);
+        if listenonion_enabled {
+            resolved_tor_onion = Some(TorOnionOptions {
+                endpoint: torcontrol.map_or_else(
+                    elo::torcontrol::TorControlEndpoint::default_tcp,
+                    |(endpoint, _)| endpoint,
+                ),
+                password: torpassword.map(|(password, _)| password),
+                virtual_port: default_port,
+            });
+        }
+        let reserved = peers.reserved_outbound_slots();
+        let min_connections = reserved + 1;
+        assert!(reserved < elo::peer_manager::PEERS_COUNT_MAX);
+        assert!(min_connections <= elo::peer_manager::PEERS_COUNT_MAX);
+        let max_connections = match maxconnections {
+            Some((count, source)) => {
+                if count.get() < min_connections {
+                    return Err(source.setting_error(
+                        elo::config::SettingError::MaxConnectionsTooLow {
+                            value: count.get(),
+                            min: min_connections,
+                        },
+                    ));
                 }
-                None => std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
-                    .expect("PEERS_COUNT_MAX is non-zero"),
-            };
-            assert!(max_connections.get() <= elo::peer_manager::PEERS_COUNT_MAX);
-            let inbound_slots = std::num::NonZeroUsize::new(max_connections.get() - reserved)
-                .expect("validated max_connections leaves at least one inbound slot");
-            assert_eq!(inbound_slots.get() + reserved, max_connections.get());
-            Some(ListenOptions {
-                bindings,
-                max_connections,
-                inbound_slots,
-            })
-        } else {
-            let cli_disabled = matches!(listen, Some((false, OptionSource::Cli)));
-            if let Some((_, source)) = whitebind_active {
+                count
+            }
+            None => std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
+                .expect("PEERS_COUNT_MAX is non-zero"),
+        };
+        assert!(max_connections.get() <= elo::peer_manager::PEERS_COUNT_MAX);
+        let inbound_slots = std::num::NonZeroUsize::new(max_connections.get() - reserved)
+            .expect("validated max_connections leaves at least one inbound slot");
+        assert_eq!(inbound_slots.get() + reserved, max_connections.get());
+        Some(ListenOptions {
+            bindings,
+            max_connections,
+            inbound_slots,
+        })
+    } else {
+        let cli_disabled = matches!(listen, Some((false, OptionSource::Cli)));
+        if let Some((_, source)) = whitebind_active {
+            let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
+            if !suppressed {
+                return Err(
+                    source.setting_error(elo::config::SettingError::WhitebindRequiresListen)
+                );
+            }
+        }
+        for (setting, source) in [
+            ("port", port.map(|(_, source)| source)),
+            ("maxconnections", maxconnections.map(|(_, source)| source)),
+            (
+                "listenonion",
+                listenonion.and_then(|(enabled, source)| enabled.then_some(source)),
+            ),
+            ("torcontrol", torcontrol.map(|(_, source)| source)),
+            ("torpassword", torpassword.map(|(_, source)| source)),
+        ] {
+            if let Some(source) = source {
                 let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
                 if !suppressed {
                     return Err(
-                        source.setting_error(elo::config::SettingError::WhitebindRequiresListen)
+                        source.setting_error(elo::config::SettingError::RequiresListen(setting))
                     );
                 }
             }
-            for (setting, source) in [
-                ("port", port.map(|(_, source)| source)),
-                ("maxconnections", maxconnections.map(|(_, source)| source)),
-            ] {
-                if let Some(source) = source {
-                    let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
-                    if !suppressed {
-                        return Err(source
-                            .setting_error(elo::config::SettingError::RequiresListen(setting)));
-                    }
-                }
-            }
-            None
-        };
+        }
+        None
+    };
     if peers.is_standalone() && rpc.is_none() && listen_options.is_none() {
         return Err(peers_source.setting_error(elo::config::SettingError::StandaloneRequiresRpc));
     }
@@ -4980,6 +5239,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         peers,
         transport,
         listen: listen_options,
+        onion_bind: resolved_onion_bind,
+        tor_onion: resolved_tor_onion,
+        externalip: externalip_entries,
         whitelist: whitelist_entries,
         storage,
         mempool_bytes: mempool_bytes.unwrap_or(elo::chain::DEFAULT_MEMPOOL_BYTES),
@@ -12407,5 +12669,186 @@ no-rpc-auth = true
                 key: std::path::PathBuf::from("/tmp/a.key"),
             })
         );
+    }
+
+    #[test]
+    fn cli_tor_control_externalip_and_onion_bind_parsing() {
+        let onion_host = elo::net::encode_tor_v3_host(&[0x44u8; elo::net::TORV3_PUBKEY_LEN]);
+        let options = parse_options(&[
+            "--listen",
+            "--bind",
+            "0.0.0.0:8333",
+            "--bind",
+            "127.0.0.1:8334=onion",
+            "--torcontrol",
+            "127.0.0.1:9051",
+            "--torpassword",
+            "my-secret",
+            "--externalip",
+            "8.8.8.8",
+            "--externalip",
+            &onion_host,
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(options.onion_bind, Some("127.0.0.1:8334".parse().unwrap()));
+        let tor = options.tor_onion.unwrap();
+        assert_eq!(
+            tor.endpoint,
+            elo::torcontrol::TorControlEndpoint::Tcp("127.0.0.1:9051".parse().unwrap())
+        );
+        assert_eq!(tor.password.as_ref().map(|p| p.as_str()), Some("my-secret"));
+        assert_eq!(tor.virtual_port.get(), 8333);
+        assert_eq!(options.externalip.len(), 2);
+
+        let disabled = parse_options(&[
+            "--bind",
+            "127.0.0.1:8334=onion",
+            "--no-listenonion",
+            "--externalip",
+            &onion_host,
+            "mainnet",
+        ])
+        .unwrap();
+        assert!(disabled.listen.is_some());
+        assert_eq!(disabled.onion_bind, Some("127.0.0.1:8334".parse().unwrap()));
+        assert_eq!(disabled.tor_onion, None);
+        assert_eq!(disabled.externalip.len(), 1);
+
+        assert!(parse_options(&["--listenonion", "--no-listenonion", "mainnet"]).is_err());
+        assert!(parse_options(&["--torcontrol", "bad", "mainnet"]).is_err());
+        for unroutable in ["0.0.0.0", "10.0.0.1", "127.0.0.1:8333", "[fe80::1]"] {
+            assert!(parse_options(&["--externalip", unroutable, "mainnet"]).is_err());
+        }
+    }
+
+    #[test]
+    fn externalip_without_a_port_advertises_the_port_that_accepts_connections() {
+        for (args, expected) in [
+            (vec!["--listen"], "8.8.8.8:8333"),
+            (vec!["--listen", "--port=9000"], "8.8.8.8:9000"),
+            (vec!["--bind=0.0.0.0:9001", "--port=9000"], "8.8.8.8:9001"),
+            (vec!["--bind=0.0.0.0", "--port=9000"], "8.8.8.8:9000"),
+            (vec!["--bind=127.0.0.1:9002=onion"], "8.8.8.8:8333"),
+        ] {
+            let args: Vec<&str> = args
+                .into_iter()
+                .chain(["--externalip=8.8.8.8", "mainnet"])
+                .collect();
+            let options = parse_options(&args).unwrap();
+            assert_eq!(
+                options.externalip,
+                [expected.parse::<elo::net::NetSocketAddr>().unwrap()],
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn onion_settings_need_a_listener_and_an_address_of_their_own() {
+        for (args, setting) in [
+            (["--listenonion", "mainnet"].as_slice(), "listenonion"),
+            (&["--torcontrol=127.0.0.1:9051", "mainnet"], "torcontrol"),
+            (&["--torpassword=secret", "mainnet"], "torpassword"),
+            (&["--no-listen", "--listenonion", "mainnet"], "listenonion"),
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Err(super::ParseError::Setting(
+                    elo::config::SettingError::RequiresListen(setting)
+                )),
+                "{args:?}"
+            );
+        }
+        assert!(parse_options(&["--no-listenonion", "mainnet"]).is_ok());
+
+        let address: std::net::SocketAddr = "127.0.0.1:8334".parse().unwrap();
+        assert_eq!(
+            parse_result(&[
+                "--bind=127.0.0.1:8334",
+                "--bind=127.0.0.1:8334=onion",
+                "mainnet"
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::DuplicateBind(address)
+            ))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--whitebind=noban@127.0.0.1:8334",
+                "--bind=127.0.0.1:8334=onion",
+                "mainnet"
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::DuplicateWhitebind(address)
+            ))
+        );
+    }
+
+    #[test]
+    fn automatic_onion_listener_leaves_configured_ports_alone() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let metrics = probe.local_addr().unwrap();
+            drop(probe);
+            let port = metrics.port() - 1;
+            let options = parse_options(&[
+                "--bind=127.0.0.1:0",
+                &format!("--port={port}"),
+                &format!("--metrics={metrics}"),
+                "mainnet",
+            ])
+            .unwrap();
+            let bound = super::bind_listeners(&options).unwrap();
+            assert_eq!(bound.metrics.unwrap().address, metrics);
+            let origins: Vec<_> = bound.p2p.iter().map(|bound| bound.origin).collect();
+            assert_eq!(
+                origins,
+                [
+                    elo::net_permissions::NetPermissions::NONE.into(),
+                    elo::net_permissions::InboundOrigin::Onion,
+                ]
+            );
+            let onion = bound.p2p[1].tcp.address;
+            assert!(onion.ip().is_loopback());
+            assert_ne!(onion.port(), metrics.port());
+        });
+    }
+
+    #[test]
+    fn explicit_onion_bind_is_the_only_onion_listener() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (args, origins) in [
+                (
+                    ["--bind=127.0.0.1:0=onion", "mainnet"].as_slice(),
+                    vec![elo::net_permissions::InboundOrigin::Onion],
+                ),
+                (
+                    &[
+                        "--whitebind=noban@127.0.0.1:0",
+                        "--bind=127.0.0.2:0=onion",
+                        "--no-listenonion",
+                        "mainnet",
+                    ],
+                    vec![
+                        elo::net_permissions::NetPermissions::NO_BAN.into(),
+                        elo::net_permissions::InboundOrigin::Onion,
+                    ],
+                ),
+            ] {
+                let options = parse_options(args).unwrap();
+                let bound = super::bind_listeners(&options).unwrap();
+                let bound: Vec<_> = bound.p2p.iter().map(|bound| bound.origin).collect();
+                assert_eq!(bound, origins, "{args:?}");
+            }
+        });
     }
 }
