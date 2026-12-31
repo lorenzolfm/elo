@@ -14916,6 +14916,29 @@ mod tests {
                 node.drive_dials(&mut on_log).unwrap(),
                 super::DriveDialsOutcome::NoDrop
             );
+            assert!(!node.peer_manager.is_trying_extra_outbound());
+            assert_eq!(node.peer_manager.pending_automatic_dial_count(), 0);
+            assert_eq!(node.peer_manager.pending_dial_count(), 1);
+            assert_eq!(node.pending_dials.len(), 1);
+            let (&feeler_id, feeler) = node.pending_dials.first_key_value().unwrap();
+            feeler.handle.abort();
+            let destination = feeler.destination.clone();
+            node.handle_conn_event(
+                crate::net::ConnToOwner::DialFailed {
+                    peer_id: feeler_id,
+                    destination,
+                    role: crate::peer_manager::PeerRole::Feeler,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::Io(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.peer_manager.pending_dial_count(), 0);
             assert!(node.pending_dials.is_empty());
 
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -28773,6 +28796,150 @@ mod tests {
             assert_eq!(node.tip().hash(), losing_child.header.hash());
             assert!(node.is_high_bandwidth_peer(reorg_peer));
             assert!(!node.high_bandwidth_demoted.contains_key(&reorg_peer));
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn feeler_dial_action_promotes_address_and_disconnects_cleanly() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(
+                crate::chain::Chain::new(crate::chainparams::Network::Regtest),
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_peers_stale = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let mut addrman = crate::addrman::AddrMan::new(
+                [0x77_u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            );
+            let now_secs = crate::net::clock();
+            let feeler_addr: std::net::SocketAddr = "127.0.0.41:18444".parse().unwrap();
+            let failed_feeler_addr: std::net::SocketAddr = "127.0.0.42:18444".parse().unwrap();
+            let source: std::net::IpAddr = "127.0.0.99".parse().unwrap();
+            let mut seed_rng = DetRng(77);
+            assert!(addrman.add(feeler_addr, 1, now_secs, source, 0, now_secs, &mut seed_rng));
+            assert!(addrman.add(
+                failed_feeler_addr,
+                1,
+                now_secs,
+                source,
+                0,
+                now_secs,
+                &mut seed_rng
+            ));
+            assert_eq!(addrman.tried_len(), 0);
+
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(78),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_peers_stale,
+                None,
+            );
+            let mut logged_reasons = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                if let crate::logging::Event::End { reason, .. } = event {
+                    logged_reasons.push(reason.to_string());
+                }
+                Ok(())
+            };
+
+            node.execute_peer_actions(
+                vec![crate::peer_manager::PeerAction::Dial {
+                    addr: feeler_addr.into(),
+                    role: crate::peer_manager::PeerRole::Feeler,
+                }],
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.pending_dials.len(), 1);
+            let (&peer_id, pending) = node.pending_dials.iter().next().unwrap();
+            let dest = pending.destination.clone();
+
+            node.handle_conn_event(
+                crate::net::ConnToOwner::Connected {
+                    peer_id,
+                    destination: dest,
+                    address: feeler_addr.into(),
+                    role: crate::peer_manager::PeerRole::Feeler,
+                    tx_relay: crate::tx_relay::PeerProtocol::Wtxid,
+                    version: fake_version(),
+                    addr_format: crate::addr_relay::AddrFormat::V1,
+                    session_id: None,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    traffic: crate::net::ConnTraffic::default(),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            assert!(node.pending_dials.is_empty());
+            assert!(node.connected.is_empty());
+            assert_eq!(node.peer_manager().addrman().tried_len(), 1);
+            assert_eq!(
+                node.peer_manager()
+                    .addrman()
+                    .get(feeler_addr)
+                    .unwrap()
+                    .table,
+                crate::addrman::Table::Tried
+            );
+
+            node.execute_peer_actions(
+                vec![crate::peer_manager::PeerAction::Dial {
+                    addr: failed_feeler_addr.into(),
+                    role: crate::peer_manager::PeerRole::Feeler,
+                }],
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.pending_dials.len(), 1);
+            let (&failed_id, failed_pending) = node.pending_dials.iter().next().unwrap();
+            let failed_dest = failed_pending.destination.clone();
+            node.handle_conn_event(
+                crate::net::ConnToOwner::DialFailed {
+                    peer_id: failed_id,
+                    destination: failed_dest,
+                    role: crate::peer_manager::PeerRole::Feeler,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    )),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(node.pending_dials.is_empty());
+            assert!(node.connected.is_empty());
+            assert!(
+                node.peer_manager()
+                    .addrman()
+                    .get(failed_feeler_addr)
+                    .unwrap()
+                    .attempts
+                    >= 1
+            );
+            assert!(
+                logged_reasons
+                    .iter()
+                    .any(|reason| reason.contains("feeler connection complete")),
+                "expected feeler completion log, got {logged_reasons:?}"
+            );
             node.drain_background().await;
         });
     }

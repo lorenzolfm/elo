@@ -2873,35 +2873,6 @@ pub(crate) struct InvalidDataStats {
     pub(crate) oversized_frames: u64,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FeelerSchedule {
-    interval_ms: std::num::NonZeroU64,
-    next_at: SimTime,
-}
-
-#[cfg(test)]
-impl FeelerSchedule {
-    fn new(interval: SimDuration) -> Self {
-        let interval_ms =
-            std::num::NonZeroU64::new(interval.as_millis()).expect("feeler interval is positive");
-        Self {
-            interval_ms,
-            next_at: SimTime::ZERO.saturating_add(interval),
-        }
-    }
-
-    fn poll_due(&mut self, now: SimTime) -> bool {
-        if now >= self.next_at {
-            self.next_at = now.saturating_add(SimDuration::from_millis(self.interval_ms.get()));
-            assert!(self.next_at >= now);
-            true
-        } else {
-            false
-        }
-    }
-}
-
 pub(crate) struct SimPeerManager {
     config: crate::peer_manager::PeerManagerConfig,
     inner: crate::peer_manager::PeerManager<SimGroupMapper>,
@@ -2913,8 +2884,6 @@ pub(crate) struct SimPeerManager {
     connected_height: u64,
     downloader: SimBlockDownloader,
     next_ping_nonce: u64,
-    #[cfg(test)]
-    feeler: Option<FeelerSchedule>,
     #[cfg(test)]
     stall_stats: StallStats,
     #[cfg(test)]
@@ -2962,18 +2931,10 @@ impl SimPeerManager {
             downloader: SimBlockDownloader::new(),
             next_ping_nonce: 1,
             #[cfg(test)]
-            feeler: None,
-            #[cfg(test)]
             stall_stats: StallStats::default(),
             #[cfg(test)]
             invalid_data_stats: InvalidDataStats::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_feeler_interval(mut self, interval: SimDuration) -> Self {
-        self.feeler = Some(FeelerSchedule::new(interval));
-        self
     }
 
     #[cfg(test)]
@@ -3465,18 +3426,6 @@ impl PeerManager for SimPeerManager {
                 );
                 self.translate_actions(&pm_actions, actions);
                 self.assign_blocks(None, now, actions);
-
-                #[cfg(test)]
-                if let Some(feeler) = self.feeler.as_mut()
-                    && feeler.poll_due(now)
-                    && let Some(feeler_addr) = self.inner.select_feeler_addr(now.as_secs(), rng)
-                    && let Some(socket) = feeler_addr.socket_addr()
-                {
-                    actions.push(PeerAction::Dial {
-                        addr: socket,
-                        role: PeerRole::Feeler,
-                    });
-                }
             }
             PeerEvent::Disconnected { peer, now } => {
                 self.sync.remove(&peer);
@@ -8011,9 +7960,9 @@ mod tests {
             crate::peer_manager::PeerPolicy::automatic_with_manual(attacker_source_addrs.clone()),
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
         )
-        .unwrap();
-        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
-            .with_feeler_interval(super::SimDuration::from_secs(2));
+        .unwrap()
+        .with_feeler_interval_secs(2);
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman);
 
         let mut sim_config = base_config(nodes);
         sim_config.tick_interval = super::SimDuration::from_secs(2);
@@ -8343,8 +8292,7 @@ mod tests {
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
         )
         .unwrap();
-        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
-            .with_feeler_interval(super::SimDuration::from_mins(2));
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman);
 
         let mut sim_config = base_config(nodes);
         sim_config.tick_interval = super::SimDuration::from_secs(10);
@@ -8425,7 +8373,6 @@ mod tests {
     const HEILMAN_BOTNET_ASN_BASE: u32 = 65_000;
     const HEILMAN_FLOOD_CYCLES_MAX: u64 = 64;
     const HEILMAN_TICK_INTERVAL: super::SimDuration = super::SimDuration::from_secs(10);
-    const HEILMAN_FEELER_INTERVAL: super::SimDuration = super::SimDuration::from_secs(10);
     const HEILMAN_RECONNECT_DOWN_DURATION: super::SimDuration = super::SimDuration::from_secs(20);
     const HEILMAN_WARMUP_DURATION: super::SimDuration = super::SimDuration::from_mins(2);
     const HEILMAN_BLOCK_INTERVAL: super::SimDuration = super::SimDuration::from_mins(10);
@@ -8939,9 +8886,9 @@ mod tests {
             crate::peer_manager::PeerPolicy::automatic_with_manual(attacker_sources.clone()),
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
         )
-        .expect("peer manager config is valid");
-        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
-            .with_feeler_interval(HEILMAN_FEELER_INTERVAL);
+        .expect("peer manager config is valid")
+        .with_feeler_interval_secs(10);
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman);
 
         let mut sim_config = base_config(nodes);
         sim_config.tick_interval = HEILMAN_TICK_INTERVAL;
@@ -10462,31 +10409,33 @@ mod tests {
         let mut config = base_config(nodes.clone());
         config.tick_interval = super::SimDuration::from_secs(5);
         config.block_interval = Some(super::SimDuration::from_mins(10));
-        config.liveness_bound = super::SimDuration::from_mins(30);
+        let duration = super::SimDuration::from_hours(4);
+        let baseline = pm_config
+            .clone()
+            .with_feeler_interval_secs(duration.to_std().as_secs() + 1);
+        for (policy, bound_minutes) in [(baseline, 30), (pm_config, 45)] {
+            config.liveness_bound = super::SimDuration::from_mins(bound_minutes);
+            let run = |seed: u64| {
+                let mut sim = build_peer_manager_sim(seed, config.clone(), policy.clone(), &nodes);
+                let outcome = sim
+                    .run_until(super::SimTime::ZERO.saturating_add(duration), 2_000_000)
+                    .unwrap();
+                let stall_blocks_height = sim.nodes[4].chain_height;
+                (outcome, sim.manager().stall_stats(), stall_blocks_height)
+            };
 
-        let run = |seed: u64| {
-            let mut sim = build_peer_manager_sim(seed, config.clone(), pm_config.clone(), &nodes);
-            let outcome = sim
-                .run_until(
-                    super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(4)),
-                    2_000_000,
-                )
-                .unwrap();
-            let stall_blocks_height = sim.nodes[4].chain_height;
-            (outcome, sim.manager().stall_stats(), stall_blocks_height)
-        };
-
-        let (first, stats, stall_blocks_height) = run(182_005);
-        let (replay, replay_stats, replay_height) = run(182_005);
-        assert_eq!(first, replay);
-        assert_eq!(stats, replay_stats);
-        assert_eq!(stall_blocks_height, replay_height);
-        assert!(first.best_tip_height >= 43);
-        assert_eq!(stall_blocks_height, 44);
-        assert!(stats.headers_timeouts >= 1);
-        assert!(stats.block_timeouts >= 1);
-        assert!(stats.blocks_reassigned >= 1);
-        assert!(first.connections_closed >= stats.headers_timeouts + stats.block_timeouts);
+            let (first, stats, stall_blocks_height) = run(182_005);
+            let (replay, replay_stats, replay_height) = run(182_005);
+            assert_eq!(first, replay);
+            assert_eq!(stats, replay_stats);
+            assert_eq!(stall_blocks_height, replay_height);
+            assert!(first.best_tip_height >= 43);
+            assert_eq!(stall_blocks_height, 44);
+            assert!(stats.headers_timeouts >= 1);
+            assert!(stats.block_timeouts >= 1);
+            assert!(stats.blocks_reassigned >= 1);
+            assert!(first.connections_closed >= stats.headers_timeouts + stats.block_timeouts);
+        }
     }
 
     #[test]
@@ -10940,7 +10889,8 @@ mod tests {
             },
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
         )
-        .unwrap();
+        .unwrap()
+        .with_feeler_interval_secs(5);
         let mut config = base_config(nodes.clone());
         config.bounds = super::PeerBounds {
             max_full_outbound: 1,
@@ -10956,7 +10906,6 @@ mod tests {
         let mut rng = super::SimRng::new(183_003);
         let (manager, seeded_groups) =
             super::SimPeerManager::new(pm_config, &nodes, &nodes, [183; 32], &mut rng);
-        let manager = manager.with_feeler_interval(super::SimDuration::from_secs(5));
         let mut sim = super::Simulation::new(183_003, config, manager).unwrap();
         for (addr_group, source_group) in seeded_groups {
             sim.record_seeded_address(addr_group, source_group);
@@ -11866,7 +11815,6 @@ mod tests {
         let mut rng = super::SimRng::new(183_301);
         let (manager, seeded_groups) =
             super::SimPeerManager::new(pm_config, &nodes, &nodes, [184; 32], &mut rng);
-        let manager = manager.with_feeler_interval(super::SimDuration::from_secs(5));
         let mut sim = super::Simulation::new(183_301, config, manager).unwrap();
         for (addr_group, source_group) in seeded_groups {
             sim.record_seeded_address(addr_group, source_group);
@@ -11880,7 +11828,7 @@ mod tests {
 
         let outcome = sim
             .run_until(
-                super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(30)),
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(3)),
                 100_000,
             )
             .unwrap();
@@ -12911,6 +12859,312 @@ mod tests {
         assert_eq!(leaving.peers_left, 1);
         assert!(leaving.not_found_handled >= 1);
         assert!(leaving.max_waiting_bytes <= 4_096);
+    }
+
+    #[test]
+    fn production_tick_schedules_feelers_and_falls_back_on_ineligible_scan() {
+        let mut rng = super::SimRng::new(914_001);
+        let secret = [0x61_u8; 32];
+        let incumbent = v4(44, 1, 1, 1);
+        let source = v4(70, 1, 1, 1).ip();
+        let mut nodes = vec![super::SimNodeConfig {
+            addr: incumbent,
+            group: super::NetGroup::Ipv4Prefix16([44, 1]),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        }];
+        let mut probe_am = crate::addrman::AddrMan::new(
+            secret,
+            super::ADDR_NETWORK,
+            super::SimGroupMapper::from_nodes(&nodes),
+        );
+        let t0 = 1_000_u64;
+        assert!(probe_am.add(incumbent, 1, t0, source, 0, t0, &mut rng));
+        assert!(probe_am.good(incumbent, false, t0));
+        let target_slot = probe_am.tried_slot(incumbent);
+        let mut collider = None;
+        for third in 1..=254_u8 {
+            for fourth in 1..=254_u8 {
+                let candidate = v4(44, 1, third, fourth);
+                if candidate != incumbent && probe_am.tried_slot(candidate) == target_slot {
+                    collider = Some(candidate);
+                    break;
+                }
+            }
+            if collider.is_some() {
+                break;
+            }
+        }
+        let collider = collider.expect("found colliding address in tried slot");
+        nodes.push(super::SimNodeConfig {
+            addr: collider,
+            group: super::NetGroup::Ipv4Prefix16([44, 1]),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        });
+        let mapper = super::SimGroupMapper::from_nodes(&nodes);
+        let mut am = crate::addrman::AddrMan::new(secret, super::ADDR_NETWORK, mapper);
+        assert!(am.add(incumbent, 1, t0, source, 0, t0, &mut rng));
+        assert!(am.good(incumbent, false, t0));
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 0,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut manager = super::SimPeerManager::with_addrman(pm_config, am);
+        let mut actions = Vec::new();
+        super::PeerManager::handle(
+            &mut manager,
+            super::PeerEvent::Tick {
+                now: super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(t0)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let collide_at = t0 + crate::addrman::REPLACEMENT_SECS + 10;
+        manager
+            .inner
+            .record_peer_good(collider, 1, collide_at, &mut rng);
+        assert_eq!(manager.inner.addrman().tried_collisions_len(), 1);
+
+        actions.clear();
+        super::PeerManager::handle(
+            &mut manager,
+            super::PeerEvent::Tick {
+                now: super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(collide_at)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.contains(&super::PeerAction::Dial {
+            addr: incumbent,
+            role: super::PeerRole::Feeler,
+        }));
+
+        actions.clear();
+        super::PeerManager::handle(
+            &mut manager,
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: incumbent,
+                group: super::NetGroup::Ipv4Prefix16([44, 1]),
+                role: super::PeerRole::Feeler,
+                now: super::SimTime::ZERO
+                    .saturating_add(super::SimDuration::from_secs(collide_at + 1)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        let past_window = collide_at + crate::addrman::TEST_WINDOW_SECS + 1;
+        actions.clear();
+        super::PeerManager::handle(
+            &mut manager,
+            super::PeerEvent::Tick {
+                now: super::SimTime::ZERO
+                    .saturating_add(super::SimDuration::from_secs(past_window)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            manager.inner.addrman().get(incumbent).unwrap().table,
+            crate::addrman::Table::Tried
+        );
+        assert_eq!(manager.inner.addrman().tried_collisions_len(), 0);
+
+        let mut promo_nodes = Vec::new();
+        for idx in 1..=50_u8 {
+            promo_nodes.push(super::SimNodeConfig {
+                addr: v4(50, idx, 1, 1),
+                group: super::NetGroup::Ipv4Prefix16([50, idx]),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 0,
+            });
+        }
+        let promo_pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 0,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let (mut promo_manager, _) = super::SimPeerManager::new(
+            promo_pm_config,
+            &promo_nodes,
+            &promo_nodes,
+            [0x62_u8; 32],
+            &mut rng,
+        );
+        let initial_tried = promo_manager.inner.addrman().tried_len();
+        assert_eq!(initial_tried, 0);
+        let mut next_peer_id = 10_u64;
+        for step in 0..=120_u64 {
+            let now = super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(step));
+            let mut tick_actions = Vec::new();
+            super::PeerManager::handle(
+                &mut promo_manager,
+                super::PeerEvent::Tick { now },
+                &mut rng,
+                &mut tick_actions,
+            );
+            for action in tick_actions {
+                if let super::PeerAction::Dial {
+                    addr,
+                    role: super::PeerRole::Feeler,
+                } = action
+                {
+                    let peer = super::PeerId::new(next_peer_id);
+                    next_peer_id += 1;
+                    let group = match addr.ip() {
+                        std::net::IpAddr::V4(ip) => {
+                            let octets = ip.octets();
+                            super::NetGroup::Ipv4Prefix16([octets[0], octets[1]])
+                        }
+                        std::net::IpAddr::V6(_) => unreachable!(),
+                    };
+                    let mut conn_actions = Vec::new();
+                    super::PeerManager::handle(
+                        &mut promo_manager,
+                        super::PeerEvent::Connected {
+                            peer,
+                            addr,
+                            group,
+                            role: super::PeerRole::Feeler,
+                            now,
+                        },
+                        &mut rng,
+                        &mut conn_actions,
+                    );
+                }
+            }
+        }
+        assert!(promo_manager.inner.addrman().tried_len() > initial_tried);
+
+        let mut refill_nodes = Vec::new();
+        let mut tried_addrs = Vec::new();
+        for idx in 1..=8_u8 {
+            let addr = v4(60, idx, 1, 1);
+            tried_addrs.push(addr);
+            refill_nodes.push(super::SimNodeConfig {
+                addr,
+                group: super::NetGroup::Ipv4Prefix16([60, idx]),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 0,
+            });
+        }
+        let mut eligible_honest = std::collections::BTreeSet::new();
+        for idx in 1..=10_u8 {
+            let addr = v4(61, idx, 1, 1);
+            eligible_honest.insert(addr);
+            refill_nodes.push(super::SimNodeConfig {
+                addr,
+                group: super::NetGroup::Ipv4Prefix16([61, idx]),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 0,
+            });
+        }
+        let refill_mapper = super::SimGroupMapper::from_nodes(&refill_nodes);
+        let mut refill_am =
+            crate::addrman::AddrMan::new([0x63_u8; 32], super::ADDR_NETWORK, refill_mapper);
+        let refill_now = 10_000_u64;
+        for &addr in &tried_addrs {
+            assert!(refill_am.add(addr, 1, refill_now, source, 0, refill_now, &mut rng));
+            assert!(refill_am.good(addr, false, refill_now));
+        }
+        for i in 0..500_u16 {
+            let used_prefix = u8::try_from((i % 7) + 2).unwrap();
+            let third = u8::try_from((i / 200) + 2).unwrap();
+            let fourth = u8::try_from((i % 200) + 2).unwrap();
+            let poisoned = v4(60, used_prefix, third, fourth);
+            let poison_src = v4(72, u8::try_from((i % 64) + 1).unwrap(), 1, 1).ip();
+            refill_am.add(poisoned, 1, refill_now, poison_src, 0, refill_now, &mut rng);
+        }
+        for &addr in &eligible_honest {
+            assert!(refill_am.add(addr, 1, refill_now, source, 0, refill_now, &mut rng));
+        }
+        let refill_pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 8,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut refill_manager = super::SimPeerManager::with_addrman(refill_pm_config, refill_am);
+        let refill_time =
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(refill_now));
+        for (idx, &addr) in tried_addrs.iter().enumerate() {
+            let mut conn_actions = Vec::new();
+            super::PeerManager::handle(
+                &mut refill_manager,
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new(u64::try_from(idx + 1).unwrap()),
+                    addr,
+                    group: super::NetGroup::Ipv4Prefix16([60, u8::try_from(idx + 1).unwrap()]),
+                    role: super::PeerRole::OutboundFull,
+                    now: refill_time,
+                },
+                &mut rng,
+                &mut conn_actions,
+            );
+        }
+        assert_eq!(refill_manager.inner.slot_counts().full_outbound, 8);
+
+        let mut disc_actions = Vec::new();
+        refill_manager.inner.handle(
+            crate::peer_manager::PeerEvent::Misbehavior {
+                peer: super::PeerId::new(1),
+                violation: crate::misbehavior::Violation::InvalidBlock,
+            },
+            &mut rng,
+            &mut disc_actions,
+        );
+        super::PeerManager::handle(
+            &mut refill_manager,
+            super::PeerEvent::Disconnected {
+                peer: super::PeerId::new(1),
+                now: refill_time,
+            },
+            &mut rng,
+            &mut Vec::new(),
+        );
+        assert_eq!(refill_manager.inner.slot_counts().full_outbound, 7);
+
+        let mut refill_actions = Vec::new();
+        super::PeerManager::handle(
+            &mut refill_manager,
+            super::PeerEvent::Tick { now: refill_time },
+            &mut rng,
+            &mut refill_actions,
+        );
+        let dialed = refill_actions.iter().find_map(|action| match action {
+            super::PeerAction::Dial {
+                addr,
+                role: super::PeerRole::OutboundFull,
+            } => Some(*addr),
+            _ => None,
+        });
+        assert!(
+            dialed.is_some_and(|addr| eligible_honest.contains(&addr)),
+            "expected eligible honest peer on first tick, got {refill_actions:?}"
+        );
     }
 
     #[test]
