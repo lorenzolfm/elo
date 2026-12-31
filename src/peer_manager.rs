@@ -1293,6 +1293,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         role: PeerRole,
         violation: crate::misbehavior::Violation,
     ) {
+        assert_ne!(role, PeerRole::Inbound);
         self.assert_invariants();
         let canonical = addr.into().addr().to_canonical();
         if role != PeerRole::Manual
@@ -1300,6 +1301,21 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 .whitelist_permissions(canonical)
                 .has(crate::net_permissions::NetPermissions::NO_BAN)
         {
+            self.discouraged.punish(canonical, Some(violation));
+        }
+        self.assert_invariants();
+    }
+
+    pub fn record_inbound_handshake_misbehavior(
+        &mut self,
+        addr: impl Into<crate::net::NetSocketAddr>,
+        listener_permissions: crate::net_permissions::NetPermissions,
+        violation: crate::misbehavior::Violation,
+    ) {
+        self.assert_invariants();
+        let canonical = addr.into().addr().to_canonical();
+        let permissions = self.effective_permissions(canonical, listener_permissions);
+        if !permissions.has(crate::net_permissions::NetPermissions::NO_BAN) {
             self.discouraged.punish(canonical, Some(violation));
         }
         self.assert_invariants();
@@ -2471,7 +2487,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                         .expect("static manual peer has concrete socket address");
                     assert!(self.is_manual_addr(sock));
                 }
-                ActiveRole::NamedManual | ActiveRole::Inbound => {}
+                ActiveRole::NamedManual => {}
+                ActiveRole::Inbound => {
+                    assert!(active.addr.net_socket_addr().is_some());
+                }
                 ActiveRole::Automatic(_) => {
                     assert!(active.addr.net_socket_addr().is_some());
                     assert!(seen_auto_groups.insert(active.group));
@@ -7092,5 +7111,200 @@ mod tests {
             &mut actions,
         );
         assert!(mgr.peer(auto_peer).is_some());
+    }
+
+    #[test]
+    fn inbound_handshake_misbehavior_respects_noban_and_penalty() {
+        let whitelist_entry =
+            crate::net_permissions::WhitelistEntry::parse("noban@198.51.100.0/24").unwrap();
+        let config = super::PeerManagerConfig::default_automatic()
+            .with_inbound_slots(4)
+            .unwrap()
+            .with_whitelist(vec![whitelist_entry]);
+        let mut mgr = super::PeerManager::new(
+            config,
+            crate::addrman::AddrMan::new(
+                [3u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+
+        let whitelisted = v4(198, 51, 100, 10, 41000);
+        mgr.record_inbound_handshake_misbehavior(
+            whitelisted,
+            crate::net_permissions::NetPermissions::NONE,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(!mgr.discouraged().contains(whitelisted.addr()));
+
+        let whitebound = v4(203, 0, 113, 10, 41001);
+        mgr.record_inbound_handshake_misbehavior(
+            whitebound,
+            crate::net_permissions::NetPermissions::NO_BAN,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(!mgr.discouraged().contains(whitebound.addr()));
+
+        let disconnect_only = v4(203, 0, 113, 11, 41002);
+        mgr.record_inbound_handshake_misbehavior(
+            disconnect_only,
+            crate::net_permissions::NetPermissions::NONE,
+            crate::misbehavior::Violation::MutatedBlock,
+        );
+        assert!(!mgr.discouraged().contains(disconnect_only.addr()));
+
+        let mapped_ipv4 = std::net::Ipv4Addr::new(203, 0, 113, 12);
+        let mapped_sock =
+            std::net::SocketAddr::new(std::net::IpAddr::V6(mapped_ipv4.to_ipv6_mapped()), 41003);
+        mgr.record_inbound_handshake_misbehavior(
+            crate::net::NetSocketAddr::from(mapped_sock),
+            crate::net_permissions::NetPermissions::RELAY,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(
+            mgr.discouraged()
+                .contains(crate::net::NetAddr::V4(mapped_ipv4))
+        );
+    }
+
+    #[test]
+    fn inbound_connected_misbehavior_and_addr_errors_respect_noban_and_penalty() {
+        let now = 1_700_000_000u64;
+        let config = super::PeerManagerConfig::default_automatic()
+            .with_inbound_slots(4)
+            .unwrap();
+        let mut mgr = super::PeerManager::new(
+            config,
+            crate::addrman::AddrMan::new(
+                [4u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        let mut rng = TestRng(77);
+        let mut actions = Vec::new();
+
+        let noban_addr = v4(203, 0, 113, 20, 42000);
+        let noban_peer = super::PeerId::new(1);
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: noban_peer,
+                addr: noban_addr,
+                addr_format: super::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NO_BAN,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let oversized_addrs: Vec<_> = (0_u16..1_001)
+            .map(|i| {
+                v4(
+                    91,
+                    8,
+                    u8::try_from(i / 256).unwrap(),
+                    u8::try_from(i % 256).unwrap(),
+                    8333,
+                )
+            })
+            .collect();
+        let oversized_payload = addr_v1_payload(&oversized_addrs);
+        mgr.handle(
+            super::PeerEvent::AddrMessage {
+                peer: noban_peer,
+                format: super::AddrFormat::V1,
+                payload: &oversized_payload,
+                now_secs: now + 1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert!(mgr.peer(noban_peer).is_some());
+        assert!(!mgr.discouraged().contains(noban_addr.addr()));
+
+        mgr.handle(
+            super::PeerEvent::Misbehavior {
+                peer: noban_peer,
+                violation: crate::misbehavior::Violation::InvalidHeader,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert!(mgr.peer(noban_peer).is_some());
+        assert!(!mgr.discouraged().contains(noban_addr.addr()));
+
+        let mutated_addr = v4(203, 0, 113, 21, 42001);
+        let mutated_peer = super::PeerId::new(2);
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: mutated_peer,
+                addr: mutated_addr,
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now + 2,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        mgr.handle(
+            super::PeerEvent::Misbehavior {
+                peer: mutated_peer,
+                violation: crate::misbehavior::Violation::MutatedBlock,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: mutated_peer,
+                reason: super::DisconnectReason::Misbehavior(
+                    crate::misbehavior::Violation::MutatedBlock,
+                ),
+            }]
+        );
+        assert!(!mgr.discouraged().contains(mutated_addr.addr()));
+
+        let malformed_addr = v4(203, 0, 113, 22, 42002);
+        let malformed_peer = super::PeerId::new(3);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: malformed_peer,
+                addr: malformed_addr,
+                addr_format: super::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now + 3,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        mgr.handle(
+            super::PeerEvent::AddrMessage {
+                peer: malformed_peer,
+                format: super::AddrFormat::V1,
+                payload: &[1_u8, 0_u8],
+                now_secs: now + 4,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [super::PeerAction::Disconnect {
+                peer,
+                reason: super::DisconnectReason::InvalidAddr(
+                    crate::addr_relay::AddrError::Payload(_),
+                ),
+            }] if *peer == malformed_peer
+        ));
+        assert!(!mgr.discouraged().contains(malformed_addr.addr()));
     }
 }

@@ -5126,14 +5126,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let Some(pending) = self.pending_inbounds.remove(peer_id) else {
                     return Ok(());
                 };
-                if !pending
-                    .permissions
-                    .has(crate::net_permissions::NetPermissions::NO_BAN)
-                    && let Some(violation) = crate::misbehavior::Violation::of_handshake(&error)
-                {
-                    self.peer_manager.record_dial_misbehavior(
+                if let Some(violation) = crate::misbehavior::Violation::of_handshake(&error) {
+                    self.peer_manager.record_inbound_handshake_misbehavior(
                         pending.addr,
-                        crate::peer_manager::PeerRole::Inbound,
+                        pending.permissions,
                         violation,
                     );
                 }
@@ -5167,6 +5163,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     let Some(pending) = self.pending_inbounds.remove(peer_id) else {
                         return Ok(());
                     };
+                    assert_eq!(
+                        address
+                            .net_socket_addr()
+                            .expect("inbound peer has concrete socket address"),
+                        pending.addr
+                    );
                     (
                         destination.clone(),
                         None,
@@ -26526,6 +26528,124 @@ mod tests {
                 metrics
                     .text()
                     .contains("elo_p2p_inbound_failures_total{kind=\"banned\"} 1\n")
+            );
+            node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn inbound_handshake_violation_respects_noban_whitebind_and_whitelist() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let addrman =
+                crate::addrman::AddrMan::new([14_u8; 32], network, LoopbackOctetGroup::distinct());
+            let whitelist_entry =
+                crate::net_permissions::WhitelistEntry::parse("noban@127.0.0.5/32").unwrap();
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Standalone,
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap()
+            .with_whitelist(vec![whitelist_entry]);
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(96),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+
+            let whitebind_addr: std::net::SocketAddr = "127.0.0.6:41006".parse().unwrap();
+            let whitebind_peer_id = crate::peer_manager::PeerId::new(node.next_peer_id);
+            let _client1 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server1, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server1,
+                whitebind_addr,
+                crate::net_permissions::NetPermissions::NO_BAN,
+                &mut on_log,
+            )
+            .unwrap();
+            node.handle_conn_event(
+                crate::net::ConnToOwner::InboundFailed {
+                    peer_id: whitebind_peer_id,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::NetProcessing(
+                        crate::net::PeerHandshakeError::PreHandshakeMessage,
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !node
+                    .peer_manager
+                    .discouraged()
+                    .contains(crate::net::NetAddr::from(whitebind_addr.ip()))
+            );
+
+            let _client2 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server2, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server2,
+                whitebind_addr,
+                crate::net_permissions::NetPermissions::NONE,
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.pending_inbounds.len(), 1);
+            node.pending_inbounds.abort_all();
+
+            let whitelist_addr: std::net::SocketAddr = "127.0.0.5:41005".parse().unwrap();
+            let whitelist_peer_id = crate::peer_manager::PeerId::new(node.next_peer_id);
+            let _client3 = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server3, _) = listener.accept().await.unwrap();
+            node.handle_inbound_accepted(
+                server3,
+                whitelist_addr,
+                crate::net_permissions::NetPermissions::NONE,
+                &mut on_log,
+            )
+            .unwrap();
+            node.handle_conn_event(
+                crate::net::ConnToOwner::InboundFailed {
+                    peer_id: whitelist_peer_id,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::NetProcessing(
+                        crate::net::PeerHandshakeError::PreHandshakeMessage,
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !node
+                    .peer_manager
+                    .discouraged()
+                    .contains(crate::net::NetAddr::from(whitelist_addr.ip()))
             );
             node.abort_all_tasks();
         });
