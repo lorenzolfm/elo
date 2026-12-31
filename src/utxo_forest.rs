@@ -158,6 +158,10 @@ const _: () =
     assert!((TABLE_DATA_ENTRIES_MAX + 1) * TABLE_ENTRY_ENCODED_SIZE_MIN > TABLE_DATA_PAYLOAD_MAX);
 const _: () =
     assert!(TABLE_INDEX_CHUNKS_MAX * TABLE_DATA_ENTRIES_MAX <= TABLE_ENTRIES_MAX as usize);
+const _: () = assert!(
+    (TABLE_INDEX_CHUNKS_MAX + crate::grid::GRID_IO_BATCH_BLOCKS_MAX) * TABLE_DATA_ENTRIES_MAX
+        < TABLE_ENTRIES_MAX as usize
+);
 const _: () = assert!(FILTER_ENCODED_SIZE_MAX == 24_000_016);
 const _: () = assert!(
     table_data_v2_block_len(TABLE_ENTRY_ENCODED_SIZE_MAX, 1) <= crate::grid::BLOCK_PAYLOAD_MAX
@@ -1086,6 +1090,23 @@ pub(crate) enum TableValue {
     Tombstone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableValueRef<'a> {
+    Coin(&'a ForestCoin),
+    Tombstone,
+}
+
+const _: () = assert!(size_of::<TableValueRef<'_>>() == size_of::<&ForestCoin>());
+
+impl TableValue {
+    fn as_ref(&self) -> TableValueRef<'_> {
+        match self {
+            TableValue::Coin(coin) => TableValueRef::Coin(coin),
+            TableValue::Tombstone => TableValueRef::Tombstone,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableEntry {
     outpoint: crate::transaction::NonNullOutPoint,
@@ -1122,6 +1143,13 @@ impl NurseryState {
         match self {
             NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => coin.memory_bytes(),
             NurseryState::Tombstone => NURSERY_TOMBSTONE_BYTES,
+        }
+    }
+
+    fn as_table_value(&self) -> TableValueRef<'_> {
+        match self {
+            NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => TableValueRef::Coin(coin),
+            NurseryState::Tombstone => TableValueRef::Tombstone,
         }
     }
 }
@@ -1209,7 +1237,6 @@ impl Nursery {
         self.bytes_used
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1837,7 +1864,6 @@ impl Table {
         Ok(Table { entries, filter })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1872,7 +1898,6 @@ impl Table {
         }
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut filter_bytes =
             Vec::with_capacity(FILTER_HEADER_SIZE + self.filter.fingerprints_len());
@@ -2181,45 +2206,37 @@ fn encoded_coin_entry_size(coin: &ForestCoin) -> usize {
         + script_len
 }
 
-fn encoded_table_entry_ref_size(coin: Option<&ForestCoin>) -> usize {
-    match coin {
-        None => TABLE_ENTRY_ENCODED_SIZE_MIN,
-        Some(coin) => encoded_coin_entry_size(coin),
+fn encoded_table_entry_ref_size(value: TableValueRef<'_>) -> usize {
+    match value {
+        TableValueRef::Tombstone => TABLE_ENTRY_ENCODED_SIZE_MIN,
+        TableValueRef::Coin(coin) => encoded_coin_entry_size(coin),
     }
 }
 
 fn encode_table_entry_ref(
     outpoint: crate::transaction::NonNullOutPoint,
-    coin: Option<&ForestCoin>,
+    value: TableValueRef<'_>,
     out: &mut Vec<u8>,
 ) {
     let start = out.len();
     outpoint.encode(out);
-    match coin {
-        None => TABLE_TAG_TOMBSTONE.encode(out),
-        Some(coin) => {
+    match value {
+        TableValueRef::Tombstone => TABLE_TAG_TOMBSTONE.encode(out),
+        TableValueRef::Coin(coin) => {
             TABLE_TAG_COIN.encode(out);
             coin.encode_coin(out);
         }
     }
-    assert_eq!(out.len() - start, encoded_table_entry_ref_size(coin));
+    assert_eq!(out.len() - start, encoded_table_entry_ref_size(value));
 }
 
 fn encoded_table_entry_size(entry: &TableEntry) -> usize {
-    let coin = match &entry.value {
-        TableValue::Tombstone => None,
-        TableValue::Coin(coin) => Some(coin),
-    };
-    encoded_table_entry_ref_size(coin)
+    encoded_table_entry_ref_size(entry.value.as_ref())
 }
 
 #[cfg(any(test, fuzzing))]
 fn encode_table_entry(entry: &TableEntry, out: &mut Vec<u8>) {
-    let coin = match &entry.value {
-        TableValue::Tombstone => None,
-        TableValue::Coin(coin) => Some(coin),
-    };
-    encode_table_entry_ref(entry.outpoint, coin, out);
+    encode_table_entry_ref(entry.outpoint, entry.value.as_ref(), out);
 }
 
 fn encode_block_pointer(pointer: crate::grid::BlockPointer, out: &mut Vec<u8>) {
@@ -7351,8 +7368,11 @@ impl StreamingTableWriter {
                 index: std::sync::Arc::new(index),
             }
         };
-        let unique_keys = UniqueFilterKeys::from_owned(std::mem::take(&mut self.filter_keys));
-        let filter = BinaryFuse8::build_unique(&unique_keys).map_err(TableError::Filter)?;
+        assert_eq!(self.filter_keys.len(), u32_to_usize(self.table_entries));
+        let filter = BinaryFuse8::build_unique(&UniqueFilterKeys::from_owned(std::mem::take(
+            &mut self.filter_keys,
+        )))
+        .map_err(TableError::Filter)?;
         assert!(filter.contains(outpoint_key_hash(min_key)));
         assert!(filter.contains(outpoint_key_hash(max_key)));
         let (filter_len, filter_blocks) = write_filter_to_grid(grid, &filter)?;
@@ -7374,7 +7394,7 @@ impl StreamingTableWriter {
             filter_blocks,
             filter,
         }));
-        self.chunks.clear();
+        assert!(self.chunks.is_empty());
         assert!(self.filter_keys.is_empty());
         self.table_entries = 0;
         self.table_bytes = 0;
@@ -7388,23 +7408,18 @@ impl StreamingTableWriter {
         grid: &mut G,
         entry: TableEntry,
     ) -> Result<(), ForestError> {
-        let coin = match &entry.value {
-            TableValue::Tombstone => None,
-            TableValue::Coin(coin) => Some(coin),
-        };
-        self.push_entry_ref(grid, entry.outpoint, coin)
+        self.push_entry_ref(grid, entry.outpoint, entry.value.as_ref())
     }
 
     fn push_entry_ref<G: GridWriter>(
         &mut self,
         grid: &mut G,
         outpoint: crate::transaction::NonNullOutPoint,
-        coin: Option<&ForestCoin>,
+        value: TableValueRef<'_>,
     ) -> Result<(), ForestError> {
-        let entry_bytes = encoded_table_entry_ref_size(coin);
+        let entry_bytes = encoded_table_entry_ref_size(value);
         if self.table_entries > 0
-            && (self.table_entries == TABLE_ENTRIES_MAX
-                || self.table_bytes.saturating_add(entry_bytes) > self.target_table_bytes)
+            && self.table_bytes.saturating_add(entry_bytes) > self.target_table_bytes
         {
             self.finish_active_table(grid)?;
         }
@@ -7412,6 +7427,9 @@ impl StreamingTableWriter {
         if let Some(prev) = self.table_max_key {
             assert!(outpoint > prev);
         } else {
+            if let Some(last_meta) = self.emitted_metas.last() {
+                assert!(outpoint > last_meta.max_key);
+            }
             self.table_min_key = Some(outpoint);
         }
         self.table_max_key = Some(outpoint);
@@ -7431,7 +7449,7 @@ impl StreamingTableWriter {
             self.active_block_restarts.push(offset);
         }
         let start_len = self.active_block.len();
-        encode_table_entry_ref(outpoint, coin, &mut self.active_block);
+        encode_table_entry_ref(outpoint, value, &mut self.active_block);
         assert_eq!(self.active_block.len() - start_len, entry_bytes);
         self.active_block_entries = self
             .active_block_entries
@@ -8347,26 +8365,31 @@ impl ForestWriter {
             return Ok(crate::storage::Unsynced::new(None, Vec::new()));
         }
 
+        assert!(self.config.is_valid());
         let mut next_manifest = (*self.manifest).clone();
         let mut writer = self.grid.as_writer(storage);
         let mut table_writer =
             StreamingTableWriter::new(self.config.flush_bytes_max, next_manifest.next_table_id);
         for (outpoint, slot) in nursery.sorted_slots() {
-            let coin = match &slot.state {
-                NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => Some(coin),
-                NurseryState::Tombstone => None,
-            };
-            table_writer.push_entry_ref(&mut writer, outpoint, coin)?;
+            table_writer.push_entry_ref(&mut writer, outpoint, slot.state.as_table_value())?;
         }
         let (emitted_metas, next_table_id, flushed_table_bytes) =
             table_writer.finish(&mut writer)?;
         assert!(!emitted_metas.is_empty());
-        next_manifest.next_table_id = next_table_id;
+        assert!(flushed_table_bytes > 0);
         let emitted_count = emitted_metas.len();
+        assert_eq!(
+            next_table_id,
+            self.manifest.next_table_id + usize_to_u64(emitted_count)
+        );
+        let emitted_entries: usize = emitted_metas
+            .iter()
+            .map(|meta| u32_to_usize(meta.entry_count.get()))
+            .sum();
+        assert_eq!(emitted_entries, nursery.len());
+        next_manifest.next_table_id = next_table_id;
         let l0 = std::sync::Arc::make_mut(&mut next_manifest.levels[0]);
-        for meta in emitted_metas {
-            l0.insert(0, meta);
-        }
+        l0.splice(0..0, emitted_metas.into_iter().rev());
         let manifest_payload = next_manifest.encode_payload()?;
         let (new_manifest_root, new_manifest_blocks) =
             write_manifest_payload_to_grid(&mut writer, &manifest_payload)?;
@@ -16354,7 +16377,10 @@ mod tests {
 
         let mut collected_entries = Vec::new();
         let mut prev_max: Option<crate::transaction::NonNullOutPoint> = None;
+        let mut expected_id = 0u64;
         for meta in l0.iter().rev() {
+            assert_eq!(meta.id, expected_id);
+            expected_id += 1;
             let table =
                 super::read_table_from_grid(&forest.grid.as_reader(&storage), meta.root()).unwrap();
             let entries = table.entries();
@@ -16374,6 +16400,7 @@ mod tests {
             collected_entries.extend_from_slice(entries);
         }
         assert_eq!(collected_entries, expected_entries);
+        assert_eq!(forest.manifest.next_table_id, expected_id);
 
         let reopened = super::ExternalCoinForest::open(&storage, file, &checkpoint, cfg).unwrap();
         for (op, coin) in &created {
@@ -16382,6 +16409,78 @@ mod tests {
         for (op, _) in &spent {
             assert_eq!(reopened.get(&storage, *op).unwrap(), None);
         }
+
+        let first_flush_count = l0.len();
+        let second_op = created[0].0;
+        let replacement_coin = make_coin(9_999, vec![0x51; 25], 3, false, 9_999);
+        let second_extra_op = make_outpoint(98_000, 0);
+        let second_extra_coin = make_coin(8_888, vec![0x51; 64], 3, false, 10_000);
+        let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+            created: vec![(second_extra_op, second_extra_coin.clone())],
+            spent: Vec::new(),
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: second_op,
+                previous: created[0].1.clone(),
+                replacement: replacement_coin.clone(),
+            }],
+        });
+        let prep2 = forest
+            .prepare_flush_all(&mut storage, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep2);
+        let l0_after = &forest.manifest.levels[0];
+        assert!(l0_after.len() > first_flush_count);
+        for [newer, older] in l0_after.array_windows() {
+            assert!(newer.id > older.id);
+        }
+        assert_eq!(
+            forest.get(&storage, second_op).unwrap(),
+            Some(replacement_coin)
+        );
+        assert_eq!(
+            forest.get(&storage, second_extra_op).unwrap(),
+            Some(second_extra_coin)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "outpoint > last_meta.max_key")]
+    fn streaming_table_writer_rejects_duplicate_key_across_table_boundary() {
+        let mut grid = crate::grid::Grid::open(
+            crate::grid::sim::SimStorage::new(),
+            crate::storage::FileId::UtxoGrid,
+            64,
+        )
+        .unwrap();
+        let mut writer = super::StreamingTableWriter::new(1, 1);
+        let op = make_outpoint(99_001, 0);
+        writer
+            .push_entry_ref(&mut grid, op, super::TableValueRef::Tombstone)
+            .unwrap();
+        writer
+            .push_entry_ref(&mut grid, op, super::TableValueRef::Tombstone)
+            .unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "outpoint > last_meta.max_key")]
+    fn streaming_table_writer_rejects_decreasing_key_across_table_boundary() {
+        let mut grid = crate::grid::Grid::open(
+            crate::grid::sim::SimStorage::new(),
+            crate::storage::FileId::UtxoGrid,
+            64,
+        )
+        .unwrap();
+        let mut writer = super::StreamingTableWriter::new(1, 1);
+        let mut ops = [make_outpoint(99_002, 0), make_outpoint(99_003, 0)];
+        ops.sort();
+        writer
+            .push_entry_ref(&mut grid, ops[1], super::TableValueRef::Tombstone)
+            .unwrap();
+        writer
+            .push_entry_ref(&mut grid, ops[0], super::TableValueRef::Tombstone)
+            .unwrap();
     }
 
     #[test]
