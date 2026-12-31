@@ -58,6 +58,27 @@ pub(crate) enum SwiftSyncHalfKind {
     Spent,
 }
 
+enum HalfPayload {
+    Block(Vec<u8>),
+    Spent(Vec<crate::swiftsync::SpentCoin>),
+}
+
+impl HalfPayload {
+    fn kind(&self) -> SwiftSyncHalfKind {
+        match self {
+            HalfPayload::Block(_) => SwiftSyncHalfKind::Block,
+            HalfPayload::Spent(_) => SwiftSyncHalfKind::Spent,
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            HalfPayload::Block(raw_block) => raw_block_memory_bytes(raw_block),
+            HalfPayload::Spent(spent_coins) => spent_coins_memory_bytes(spent_coins),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SwiftSyncRequest {
     pub(crate) peer: crate::p2p_bounds::PeerId,
@@ -111,6 +132,13 @@ enum HalfSlot<T> {
 }
 
 impl<T> HalfSlot<T> {
+    fn in_flight(peer: crate::p2p_bounds::PeerId, requested_at_ms: u64) -> Self {
+        HalfSlot::InFlight {
+            peer,
+            requested_at_ms,
+        }
+    }
+
     fn is_unassigned(&self) -> bool {
         matches!(self, HalfSlot::Unassigned)
     }
@@ -162,12 +190,6 @@ impl SlotState {
     fn height(&self) -> std::num::NonZeroUsize {
         match *self {
             SlotState::Waiting { height, .. } | SlotState::Absorbing { height, .. } => height,
-        }
-    }
-
-    fn hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        match *self {
-            SlotState::Waiting { hash, .. } | SlotState::Absorbing { hash, .. } => hash,
         }
     }
 
@@ -326,16 +348,7 @@ impl SwiftSyncDownloader {
         peer: crate::p2p_bounds::PeerId,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                SlotState::Waiting {
-                    hash: slot_hash,
-                    block: HalfSlot::InFlight { peer: p, .. },
-                    ..
-                } if *slot_hash == hash && *p == peer
-            )
-        })
+        self.peer_has_in_flight_half(peer, hash, SwiftSyncHalfKind::Block)
     }
 
     pub(crate) fn peer_has_in_flight_spent(
@@ -343,15 +356,31 @@ impl SwiftSyncDownloader {
         peer: crate::p2p_bounds::PeerId,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                SlotState::Waiting {
-                    hash: slot_hash,
-                    spent: HalfSlot::InFlight { peer: p, .. },
-                    ..
-                } if *slot_hash == hash && *p == peer
-            )
+        self.peer_has_in_flight_half(peer, hash, SwiftSyncHalfKind::Spent)
+    }
+
+    fn peer_has_in_flight_half(
+        &self,
+        peer: crate::p2p_bounds::PeerId,
+        hash: bitcoin_hashes::sha256d::Hash,
+        kind: SwiftSyncHalfKind,
+    ) -> bool {
+        self.in_flight_slot_offset(peer, hash, kind).is_some()
+    }
+
+    fn in_flight_slot_offset(
+        &self,
+        peer: crate::p2p_bounds::PeerId,
+        hash: bitcoin_hashes::sha256d::Hash,
+        kind: SwiftSyncHalfKind,
+    ) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            matches!(slot, SlotState::Waiting { hash: h, block, spent, .. } if *h == hash
+                && match kind {
+                    SwiftSyncHalfKind::Block => block.in_flight_peer(),
+                    SwiftSyncHalfKind::Spent => spent.in_flight_peer(),
+                }
+                .is_some_and(|(p, _)| p == peer))
         })
     }
 
@@ -483,49 +512,10 @@ impl SwiftSyncDownloader {
                     refused_spent_peers: std::collections::BTreeSet::new(),
                 });
             }
-            let (hash, need_block, need_spent) = match &self.slots[offset] {
-                SlotState::Waiting {
-                    hash, block, spent, ..
-                } => (*hash, block.is_unassigned(), spent.is_unassigned()),
-                SlotState::Absorbing { .. } => continue,
-            };
-            if need_block
-                && let Some(peer) =
-                    self.pick_peer(offset, height_raw, SwiftSyncHalfKind::Block, candidates)
-            {
-                let SlotState::Waiting { block, .. } = &mut self.slots[offset] else {
-                    unreachable!("checked waiting slot");
-                };
-                *block = HalfSlot::InFlight {
-                    peer,
-                    requested_at_ms: now_ms,
-                };
-                self.peers.entry(peer).or_default().block_in_flight += 1;
-                requests.push(SwiftSyncRequest {
-                    peer,
-                    height,
-                    hash,
-                    kind: SwiftSyncHalfKind::Block,
-                });
-            }
-            if need_spent
-                && let Some(peer) =
-                    self.pick_peer(offset, height_raw, SwiftSyncHalfKind::Spent, candidates)
-            {
-                let SlotState::Waiting { spent, .. } = &mut self.slots[offset] else {
-                    unreachable!("checked waiting slot");
-                };
-                *spent = HalfSlot::InFlight {
-                    peer,
-                    requested_at_ms: now_ms,
-                };
-                self.peers.entry(peer).or_default().spent_in_flight += 1;
-                requests.push(SwiftSyncRequest {
-                    peer,
-                    height,
-                    hash,
-                    kind: SwiftSyncHalfKind::Spent,
-                });
+            for kind in [SwiftSyncHalfKind::Block, SwiftSyncHalfKind::Spent] {
+                if let Some(req) = self.assign_half(offset, height, kind, candidates, now_ms) {
+                    requests.push(req);
+                }
             }
         }
 
@@ -533,6 +523,51 @@ impl SwiftSyncDownloader {
         self.update_stall_state(candidates, now_ms);
         self.assert_invariants();
         requests
+    }
+
+    fn assign_half(
+        &mut self,
+        offset: usize,
+        height: std::num::NonZeroUsize,
+        kind: SwiftSyncHalfKind,
+        candidates: &[SwiftSyncCandidate],
+        now_ms: u64,
+    ) -> Option<SwiftSyncRequest> {
+        let (hash, unassigned) = match &self.slots[offset] {
+            SlotState::Waiting {
+                hash, block, spent, ..
+            } => (
+                *hash,
+                match kind {
+                    SwiftSyncHalfKind::Block => block.is_unassigned(),
+                    SwiftSyncHalfKind::Spent => spent.is_unassigned(),
+                },
+            ),
+            SlotState::Absorbing { .. } => return None,
+        };
+        let peer = unassigned
+            .then(|| self.pick_peer(offset, height.get(), kind, candidates))
+            .flatten()?;
+        let SlotState::Waiting { block, spent, .. } = &mut self.slots[offset] else {
+            unreachable!("checked waiting slot");
+        };
+        let counts = self.peers.entry(peer).or_default();
+        match kind {
+            SwiftSyncHalfKind::Block => {
+                *block = HalfSlot::in_flight(peer, now_ms);
+                counts.block_in_flight += 1;
+            }
+            SwiftSyncHalfKind::Spent => {
+                *spent = HalfSlot::in_flight(peer, now_ms);
+                counts.spent_in_flight += 1;
+            }
+        }
+        Some(SwiftSyncRequest {
+            peer,
+            height,
+            hash,
+            kind,
+        })
     }
 
     fn pick_peer(
@@ -588,64 +623,7 @@ impl SwiftSyncDownloader {
         hash: bitcoin_hashes::sha256d::Hash,
         raw_block: Vec<u8>,
     ) -> ReceiveHalfOutcome {
-        let Some(offset) = self.slots.iter().position(|slot| {
-            matches!(
-                slot,
-                SlotState::Waiting {
-                    hash: slot_hash,
-                    block: HalfSlot::InFlight { peer: p, .. },
-                    ..
-                } if *slot_hash == hash && *p == peer
-            )
-        }) else {
-            return ReceiveHalfOutcome::Ignored;
-        };
-        self.dec_in_flight(peer, SwiftSyncHalfKind::Block);
-        let bytes = raw_block_memory_bytes(&raw_block);
-        let outcome = if offset == 0 {
-            self.shed_tail_for_head(1, bytes);
-            let SlotState::Waiting { block, .. } = &mut self.slots[0] else {
-                unreachable!("matched waiting slot");
-            };
-            *block = HalfSlot::Received {
-                data: raw_block,
-                peer,
-                bytes,
-            };
-            self.waiting_block_bytes = self.waiting_block_bytes.saturating_add(bytes);
-            if self.slots[0].is_ready_pair() {
-                ReceiveHalfOutcome::ReadyAtHead
-            } else {
-                ReceiveHalfOutcome::Buffered
-            }
-        } else if self.waiting_bytes().saturating_add(bytes) > self.waiting_bytes_max {
-            let SlotState::Waiting { block, .. } = &mut self.slots[offset] else {
-                unreachable!("matched waiting slot");
-            };
-            *block = HalfSlot::Unassigned;
-            ReceiveHalfOutcome::ShedForMemoryCap
-        } else {
-            let SlotState::Waiting { block, .. } = &mut self.slots[offset] else {
-                unreachable!("matched waiting slot");
-            };
-            *block = HalfSlot::Received {
-                data: raw_block,
-                peer,
-                bytes,
-            };
-            self.waiting_block_bytes = self.waiting_block_bytes.saturating_add(bytes);
-            ReceiveHalfOutcome::Buffered
-        };
-        if let Some(stall) = self.active_stall
-            && stall.peer == peer
-            && stall.kind == SwiftSyncHalfKind::Block
-            && stall.blocking_height.get() == self.base_height + offset
-        {
-            self.active_stall = None;
-        }
-        self.trim_trailing_unassigned();
-        self.assert_invariants();
-        outcome
+        self.receive_half(peer, hash, HalfPayload::Block(raw_block))
     }
 
     pub(crate) fn receive_spent(
@@ -654,57 +632,45 @@ impl SwiftSyncDownloader {
         hash: bitcoin_hashes::sha256d::Hash,
         spent_coins: Vec<crate::swiftsync::SpentCoin>,
     ) -> ReceiveHalfOutcome {
-        let Some(offset) = self.slots.iter().position(|slot| {
-            matches!(
-                slot,
-                SlotState::Waiting {
-                    hash: slot_hash,
-                    spent: HalfSlot::InFlight { peer: p, .. },
-                    ..
-                } if *slot_hash == hash && *p == peer
-            )
-        }) else {
+        self.receive_half(peer, hash, HalfPayload::Spent(spent_coins))
+    }
+
+    fn receive_half(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        hash: bitcoin_hashes::sha256d::Hash,
+        payload: HalfPayload,
+    ) -> ReceiveHalfOutcome {
+        let kind = payload.kind();
+        let Some(offset) = self.in_flight_slot_offset(peer, hash, kind) else {
             return ReceiveHalfOutcome::Ignored;
         };
-        self.dec_in_flight(peer, SwiftSyncHalfKind::Spent);
-        let bytes = spent_coins_memory_bytes(&spent_coins);
-        let outcome = if offset == 0 {
-            self.shed_tail_for_head(1, bytes);
-            let SlotState::Waiting { spent, .. } = &mut self.slots[0] else {
-                unreachable!("matched waiting slot");
-            };
-            *spent = HalfSlot::Received {
-                data: spent_coins,
-                peer,
-                bytes,
-            };
-            self.waiting_spent_bytes = self.waiting_spent_bytes.saturating_add(bytes);
-            if self.slots[0].is_ready_pair() {
-                ReceiveHalfOutcome::ReadyAtHead
+        self.dec_in_flight(peer, kind);
+        let bytes = payload.memory_bytes();
+        let outcome =
+            if offset != 0 && self.waiting_bytes().saturating_add(bytes) > self.waiting_bytes_max {
+                let SlotState::Waiting { block, spent, .. } = &mut self.slots[offset] else {
+                    unreachable!("matched waiting slot");
+                };
+                match kind {
+                    SwiftSyncHalfKind::Block => *block = HalfSlot::Unassigned,
+                    SwiftSyncHalfKind::Spent => *spent = HalfSlot::Unassigned,
+                }
+                ReceiveHalfOutcome::ShedForMemoryCap
             } else {
-                ReceiveHalfOutcome::Buffered
-            }
-        } else if self.waiting_bytes().saturating_add(bytes) > self.waiting_bytes_max {
-            let SlotState::Waiting { spent, .. } = &mut self.slots[offset] else {
-                unreachable!("matched waiting slot");
+                if offset == 0 {
+                    self.shed_tail_for_head(1, bytes);
+                }
+                self.store_received_half(offset, peer, payload, bytes);
+                if offset == 0 && self.slots[0].is_ready_pair() {
+                    ReceiveHalfOutcome::ReadyAtHead
+                } else {
+                    ReceiveHalfOutcome::Buffered
+                }
             };
-            *spent = HalfSlot::Unassigned;
-            ReceiveHalfOutcome::ShedForMemoryCap
-        } else {
-            let SlotState::Waiting { spent, .. } = &mut self.slots[offset] else {
-                unreachable!("matched waiting slot");
-            };
-            *spent = HalfSlot::Received {
-                data: spent_coins,
-                peer,
-                bytes,
-            };
-            self.waiting_spent_bytes = self.waiting_spent_bytes.saturating_add(bytes);
-            ReceiveHalfOutcome::Buffered
-        };
         if let Some(stall) = self.active_stall
             && stall.peer == peer
-            && stall.kind == SwiftSyncHalfKind::Spent
+            && stall.kind == kind
             && stall.blocking_height.get() == self.base_height + offset
         {
             self.active_stall = None;
@@ -714,60 +680,68 @@ impl SwiftSyncDownloader {
         outcome
     }
 
+    fn store_received_half(
+        &mut self,
+        offset: usize,
+        peer: crate::p2p_bounds::PeerId,
+        payload: HalfPayload,
+        bytes: usize,
+    ) {
+        let SlotState::Waiting { block, spent, .. } = &mut self.slots[offset] else {
+            unreachable!("matched waiting slot");
+        };
+        match payload {
+            HalfPayload::Block(data) => {
+                *block = HalfSlot::Received { data, peer, bytes };
+                self.waiting_block_bytes = self.waiting_block_bytes.saturating_add(bytes);
+            }
+            HalfPayload::Spent(data) => {
+                *spent = HalfSlot::Received { data, peer, bytes };
+                self.waiting_spent_bytes = self.waiting_spent_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
     pub(crate) fn on_not_found(
         &mut self,
         peer: crate::p2p_bounds::PeerId,
         hash: bitcoin_hashes::sha256d::Hash,
         kind: SwiftSyncHalfKind,
     ) -> bool {
-        let mut matched = false;
-        for (offset, slot) in self.slots.iter_mut().enumerate() {
-            if slot.hash() != hash {
-                continue;
+        let Some(offset) = self.in_flight_slot_offset(peer, hash, kind) else {
+            return false;
+        };
+        let SlotState::Waiting {
+            block,
+            spent,
+            refused_block_peers,
+            refused_spent_peers,
+            ..
+        } = &mut self.slots[offset]
+        else {
+            unreachable!("matched waiting slot");
+        };
+        match kind {
+            SwiftSyncHalfKind::Block => {
+                *block = HalfSlot::Unassigned;
+                refused_block_peers.insert(peer);
             }
-            let SlotState::Waiting {
-                block,
-                spent,
-                refused_block_peers,
-                refused_spent_peers,
-                ..
-            } = slot
-            else {
-                continue;
-            };
-            let (half, refused) = match kind {
-                SwiftSyncHalfKind::Block => (
-                    matches!(block, HalfSlot::InFlight { peer: p, .. } if *p == peer),
-                    refused_block_peers,
-                ),
-                SwiftSyncHalfKind::Spent => (
-                    matches!(spent, HalfSlot::InFlight { peer: p, .. } if *p == peer),
-                    refused_spent_peers,
-                ),
-            };
-            if half {
-                match kind {
-                    SwiftSyncHalfKind::Block => *block = HalfSlot::Unassigned,
-                    SwiftSyncHalfKind::Spent => *spent = HalfSlot::Unassigned,
-                }
-                refused.insert(peer);
-                self.dec_in_flight(peer, kind);
-                if let Some(stall) = self.active_stall
-                    && stall.peer == peer
-                    && stall.kind == kind
-                    && stall.blocking_height.get() == self.base_height + offset
-                {
-                    self.active_stall = None;
-                }
-                matched = true;
-                break;
+            SwiftSyncHalfKind::Spent => {
+                *spent = HalfSlot::Unassigned;
+                refused_spent_peers.insert(peer);
             }
         }
-        if matched {
-            self.trim_trailing_unassigned();
-            self.assert_invariants();
+        self.dec_in_flight(peer, kind);
+        if let Some(stall) = self.active_stall
+            && stall.peer == peer
+            && stall.kind == kind
+            && stall.blocking_height.get() == self.base_height + offset
+        {
+            self.active_stall = None;
         }
-        matched
+        self.trim_trailing_unassigned();
+        self.assert_invariants();
+        true
     }
 
     pub(crate) fn take_next_ready(&mut self) -> Option<ReadySwiftSyncBlock> {
@@ -855,44 +829,7 @@ impl SwiftSyncDownloader {
         height: std::num::NonZeroUsize,
         kept_spent_coins: Vec<crate::swiftsync::SpentCoin>,
     ) -> crate::p2p_bounds::PeerId {
-        let front = self.slots.pop_front().expect("absorbing slot present");
-        let SlotState::Absorbing {
-            height: slot_height,
-            hash,
-            block_peer,
-            spent_peer,
-            mut refused_block_peers,
-            mut refused_spent_peers,
-        } = front
-        else {
-            panic!("front slot must be absorbing");
-        };
-        assert_eq!(slot_height, height);
-        refused_block_peers.insert(block_peer);
-        let spent = if spent_peer == block_peer {
-            refused_spent_peers.insert(spent_peer);
-            HalfSlot::Unassigned
-        } else {
-            let spent_bytes = spent_coins_memory_bytes(&kept_spent_coins);
-            self.shed_tail_for_head(0, spent_bytes);
-            self.waiting_spent_bytes = self.waiting_spent_bytes.saturating_add(spent_bytes);
-            HalfSlot::Received {
-                data: kept_spent_coins,
-                peer: spent_peer,
-                bytes: spent_bytes,
-            }
-        };
-        self.slots.push_front(SlotState::Waiting {
-            height,
-            hash,
-            block: HalfSlot::Unassigned,
-            spent,
-            refused_block_peers,
-            refused_spent_peers,
-        });
-        self.remove_peer(block_peer);
-        self.assert_invariants();
-        block_peer
+        self.fail_absorb_half(height, HalfPayload::Spent(kept_spent_coins))
     }
 
     pub(crate) fn fail_absorb_bad_spent(
@@ -900,38 +837,56 @@ impl SwiftSyncDownloader {
         height: std::num::NonZeroUsize,
         kept_raw_block: Vec<u8>,
     ) -> crate::p2p_bounds::PeerId {
-        let front = self.slots.pop_front().expect("absorbing slot present");
+        self.fail_absorb_half(height, HalfPayload::Block(kept_raw_block))
+    }
+
+    fn fail_absorb_half(
+        &mut self,
+        height: std::num::NonZeroUsize,
+        kept: HalfPayload,
+    ) -> crate::p2p_bounds::PeerId {
         let SlotState::Absorbing {
             height: slot_height,
             hash,
             block_peer,
             spent_peer,
-            refused_block_peers,
+            mut refused_block_peers,
             mut refused_spent_peers,
-        } = front
+        } = self.slots.pop_front().expect("absorbing slot present")
         else {
             panic!("front slot must be absorbing");
         };
         assert_eq!(slot_height, height);
-        refused_spent_peers.insert(spent_peer);
-        let block_bytes = raw_block_memory_bytes(&kept_raw_block);
-        self.shed_tail_for_head(0, block_bytes);
-        self.waiting_block_bytes = self.waiting_block_bytes.saturating_add(block_bytes);
+        let drop_kept = matches!(kept, HalfPayload::Spent(_)) && spent_peer == block_peer;
+        let (blamed_peer, kept_peer) = match kept.kind() {
+            SwiftSyncHalfKind::Spent => {
+                refused_block_peers.insert(block_peer);
+                if drop_kept {
+                    refused_spent_peers.insert(spent_peer);
+                }
+                (block_peer, spent_peer)
+            }
+            SwiftSyncHalfKind::Block => {
+                refused_spent_peers.insert(spent_peer);
+                (spent_peer, block_peer)
+            }
+        };
         self.slots.push_front(SlotState::Waiting {
             height,
             hash,
-            block: HalfSlot::Received {
-                data: kept_raw_block,
-                peer: block_peer,
-                bytes: block_bytes,
-            },
+            block: HalfSlot::Unassigned,
             spent: HalfSlot::Unassigned,
             refused_block_peers,
             refused_spent_peers,
         });
-        self.remove_peer(spent_peer);
+        if !drop_kept {
+            let bytes = kept.memory_bytes();
+            self.shed_tail_for_head(1, bytes);
+            self.store_received_half(0, kept_peer, kept, bytes);
+        }
+        self.remove_peer(blamed_peer);
         self.assert_invariants();
-        spent_peer
+        blamed_peer
     }
 
     pub(crate) fn remove_peer(&mut self, peer: crate::p2p_bounds::PeerId) {
@@ -1662,5 +1617,37 @@ mod tests {
                 SwiftSyncDisconnectReason::WindowStall(std::time::Duration::from_secs(2))
             )]
         );
+    }
+
+    #[test]
+    fn fail_absorb_bad_spent_keeps_raw_block_when_block_and_spent_share_peer() {
+        let mut dl = SwiftSyncDownloader::with_limits(2, 64_000, 2, 4, 2_000, 60_000);
+        let (p1, p2, h1) = (peer(1), peer(2), hash_of(1));
+        let (blk, spt) = (SwiftSyncHalfKind::Block, SwiftSyncHalfKind::Spent);
+        let (buf, rdy) = (
+            ReceiveHalfOutcome::Buffered,
+            ReceiveHalfOutcome::ReadyAtHead,
+        );
+        let c = |peer| SwiftSyncCandidate {
+            peer,
+            best_height: Some(2),
+        };
+        let has = |rs: &[SwiftSyncRequest], k, p| {
+            rs.iter()
+                .any(|r| r.height.get() == 1 && r.kind == k && r.peer == p)
+        };
+        let reqs = dl.assign(2, &[c(p1)], hash_of, 0);
+        assert!(has(&reqs, blk, p1) && has(&reqs, spt, p1));
+        let raw = vec![1, 2, 3];
+        assert_eq!(dl.receive_block(p1, h1, raw.clone()), buf);
+        assert_eq!(dl.receive_spent(p1, h1, vec![dummy_coin(1, 50)]), rdy);
+        let ready = dl.take_next_ready().unwrap();
+        assert_eq!(dl.fail_absorb_bad_spent(ready.height, ready.raw_block), p1);
+        assert_eq!(dl.waiting_bytes(), raw_block_memory_bytes(&raw));
+        let retry = dl.assign(2, &[c(p1), c(p2)], hash_of, 100);
+        assert!(has(&retry, spt, p2) && !has(&retry, blk, p1) && !has(&retry, blk, p2));
+        assert_eq!(dl.receive_spent(p2, h1, vec![dummy_coin(1, 75)]), rdy);
+        let ready2 = dl.take_next_ready().unwrap();
+        assert_eq!((ready2.raw_block, ready2.spent_peer), (raw, p2));
     }
 }
