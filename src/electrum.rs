@@ -919,7 +919,7 @@ impl PeerIpTracker {
     ) -> Option<PeerConnectionGuard> {
         let canonical = peer_ip.to_canonical();
         if self.limits.is_excluded(canonical) {
-            return Some(PeerConnectionGuard::excluded());
+            return Some(PeerConnectionGuard::Excluded);
         }
         let mut counts = self
             .counts
@@ -929,19 +929,17 @@ impl PeerIpTracker {
         let max_connections = self.limits.max_connections_per_ip.get();
         let entry = counts.entry(canonical).or_default();
         if entry.connections >= max_connections {
-            assert!(entry.connections == max_connections);
+            assert_eq!(entry.connections, max_connections);
             return None;
         }
         entry.connections += 1;
         assert!(entry.connections <= max_connections);
         assert!(counts.len() <= CONNECTIONS_MAX);
-        Some(PeerConnectionGuard {
-            tracked: Some(TrackedPeerGuard {
-                tracker: std::sync::Arc::clone(self),
-                ip: canonical,
-                subscriptions: 0,
-            }),
-        })
+        Some(PeerConnectionGuard::Tracked(TrackedPeerGuard {
+            tracker: std::sync::Arc::clone(self),
+            ip: canonical,
+            subscriptions: 0,
+        }))
     }
 
     fn is_subscription_limit_reached(&self, ip: std::net::IpAddr) -> bool {
@@ -1025,26 +1023,30 @@ struct TrackedPeerGuard {
     subscriptions: usize,
 }
 
-#[derive(Debug, Default)]
-struct PeerConnectionGuard {
-    tracked: Option<TrackedPeerGuard>,
+impl Drop for TrackedPeerGuard {
+    fn drop(&mut self) {
+        self.tracker.release_connection(self.ip, self.subscriptions);
+    }
+}
+
+#[derive(Debug)]
+enum PeerConnectionGuard {
+    Excluded,
+    Tracked(TrackedPeerGuard),
 }
 
 impl PeerConnectionGuard {
-    fn excluded() -> Self {
-        Self { tracked: None }
-    }
-
     fn is_subscription_limit_reached(&self) -> bool {
-        match &self.tracked {
-            Some(tracked) => tracked.tracker.is_subscription_limit_reached(tracked.ip),
-            None => false,
+        match self {
+            Self::Excluded => false,
+            Self::Tracked(tracked) => tracked.tracker.is_subscription_limit_reached(tracked.ip),
         }
     }
 
     fn try_acquire_subscription(&mut self) -> bool {
-        match &mut self.tracked {
-            Some(tracked) => {
+        match self {
+            Self::Excluded => true,
+            Self::Tracked(tracked) => {
                 if tracked.tracker.try_acquire_subscription(tracked.ip) {
                     tracked.subscriptions += 1;
                     true
@@ -1052,25 +1054,24 @@ impl PeerConnectionGuard {
                     false
                 }
             }
-            None => true,
         }
     }
 
     fn release_subscription(&mut self) {
-        if let Some(tracked) = &mut self.tracked {
-            assert!(tracked.subscriptions >= 1);
-            tracked.tracker.release_subscription(tracked.ip);
-            tracked.subscriptions -= 1;
+        match self {
+            Self::Excluded => {}
+            Self::Tracked(tracked) => {
+                assert!(tracked.subscriptions >= 1);
+                tracked.tracker.release_subscription(tracked.ip);
+                tracked.subscriptions -= 1;
+            }
         }
     }
-}
 
-impl Drop for PeerConnectionGuard {
-    fn drop(&mut self) {
-        if let Some(tracked) = self.tracked.take() {
-            tracked
-                .tracker
-                .release_connection(tracked.ip, tracked.subscriptions);
+    fn assert_subscription_count(&self, subscription_count: usize) {
+        match self {
+            Self::Excluded => {}
+            Self::Tracked(tracked) => assert_eq!(tracked.subscriptions, subscription_count),
         }
     }
 }
@@ -1572,7 +1573,7 @@ impl ElectrumSnapshotState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ConnectionState {
     protocol: ProtocolNegotiation,
     header_subscription: Option<(usize, bitcoin_hashes::sha256d::Hash)>,
@@ -1586,10 +1587,14 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn with_peer_guard(peer_guard: PeerConnectionGuard) -> Self {
+    fn new(peer_guard: PeerConnectionGuard) -> Self {
         Self {
+            protocol: ProtocolNegotiation::default(),
+            header_subscription: None,
+            last_electrum_state: None,
+            script_subscriptions: std::collections::BTreeMap::new(),
+            dirty_scripts: std::collections::BTreeSet::new(),
             peer_guard,
-            ..Self::default()
         }
     }
 
@@ -2140,7 +2145,7 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> ConnectionClose {
     let mut snapshot_rx = server.chain.watch_receiver();
     let mut deltas_rx: Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>> = None;
-    let mut state = ConnectionState::with_peer_guard(peer_guard);
+    let mut state = ConnectionState::new(peer_guard);
     let mut ws_fragment: Option<Vec<u8>> = None;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
 
@@ -3785,6 +3790,9 @@ fn handle_scripthash_unsubscribe(
     if was_removed {
         state.peer_guard.release_subscription();
     }
+    state
+        .peer_guard
+        .assert_subscription_count(state.script_subscriptions.len());
     state.dirty_scripts.remove(&script_hash);
     if state.script_subscriptions.is_empty() {
         *deltas_rx = None;
@@ -4498,6 +4506,9 @@ async fn handle_scripthash_subscribe(
     }
     assert!(state.script_subscriptions.len() <= server.subscriptions_max);
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+    state
+        .peer_guard
+        .assert_subscription_count(state.script_subscriptions.len());
     Ok(encoded)
 }
 
@@ -5503,7 +5514,7 @@ mod tests {
             )
             .unwrap();
             let server = Server::new(handle, test_clock);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
 
             let mut line = Vec::with_capacity(700_064);
@@ -6772,7 +6783,7 @@ mod tests {
                 .unwrap();
 
             let server = Server::new(handle, test_clock);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
             let Err(ExecuteError::Rpc(error)) = handle_scripthash_subscribe(
                 &server,
@@ -7997,7 +8008,7 @@ mod tests {
             let sh_hash = crate::mempool::ScriptHash::from_byte_array([0x11; 32]);
 
             let server = Server::new(handle.clone(), test_clock).with_limits(16, 16, 250);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
             let batch_a = format!(
                 r#"[{{"id":1,"method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}},{{"id":2,"method":"blockchain.headers.subscribe"}}]"#
@@ -8060,7 +8071,7 @@ mod tests {
             assert!(state.script_subscriptions.contains_key(&sh_hash));
             assert!(deltas_rx.is_some());
 
-            let mut fresh_state = ConnectionState::default();
+            let mut fresh_state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut fresh_deltas_rx = None;
             let batch_sub_overflow = format!(
                 r#"[{{"id":10,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}}]"#
@@ -8122,7 +8133,7 @@ mod tests {
             )
             .unwrap();
             let server = Server::new(handle, test_clock).with_limits(16, 16, 256);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
             let sh_hex = hex_lower_reversed(&[0x22; 32]);
             let batch = format!(
@@ -8345,7 +8356,7 @@ mod tests {
                 r#"[{{"id":1,"method":"blockchain.headers.subscribe"}},{{"id":"{long_id}","method":"blockchain.transaction.broadcast","params":["{spend_hex}"]}}]"#
             );
             let server_tight = Server::new(handle.clone(), test_clock).with_limits(16, 16, 350);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
             let encoded = handle_request_line(
                 &server_tight,
@@ -8439,7 +8450,7 @@ mod tests {
             }
 
             let server = Server::new(handle.clone(), test_clock);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
 
             let over_header_items: Vec<String> = (0..=BATCH_CHECKPOINT_REQUESTS_MAX)
@@ -8634,7 +8645,7 @@ mod tests {
             }
 
             let server = Server::new(handle.clone(), test_clock);
-            let mut state = ConnectionState::default();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
 
             let held_permits = std::sync::Arc::clone(&server.read_slots)
@@ -8726,7 +8737,7 @@ mod tests {
 
             let server_clone = server.clone();
             let mut blocked_task = tokio::spawn(async move {
-                let mut local_state = ConnectionState::default();
+                let mut local_state = ConnectionState::new(PeerConnectionGuard::Excluded);
                 let mut local_deltas = None;
                 handle_request_line(
                     &server_clone,
@@ -10023,7 +10034,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 &mut served,
                 Framing::WebSocket,
                 &mut shutdown_rx,
-                PeerConnectionGuard::excluded(),
+                PeerConnectionGuard::Excluded,
             )
             .await
         });
@@ -10065,7 +10076,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let batch = format!("[{}]", [r#"{"id":1,"method":"server.ping"}"#; 64].join(","));
             let reply = handle_request_line(
                 &server,
-                &mut ConnectionState::default(),
+                &mut ConnectionState::new(PeerConnectionGuard::Excluded),
                 &mut None,
                 batch.as_bytes(),
             )
@@ -10470,11 +10481,9 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let ip_v4: std::net::IpAddr = "198.51.100.10".parse().unwrap();
             let ip_mapped: std::net::IpAddr = "::ffff:198.51.100.10".parse().unwrap();
 
-            let mut state_a =
-                ConnectionState::with_peer_guard(server.try_acquire_peer(ip_v4).unwrap());
+            let mut state_a = ConnectionState::new(server.try_acquire_peer(ip_v4).unwrap());
             let mut deltas_a = None;
-            let mut state_b =
-                ConnectionState::with_peer_guard(server.try_acquire_peer(ip_mapped).unwrap());
+            let mut state_b = ConnectionState::new(server.try_acquire_peer(ip_mapped).unwrap());
             let mut deltas_b = None;
 
             let sh1 = crate::txindex::script_hash(b"script-1");
