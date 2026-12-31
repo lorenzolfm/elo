@@ -10409,31 +10409,33 @@ mod tests {
         let mut config = base_config(nodes.clone());
         config.tick_interval = super::SimDuration::from_secs(5);
         config.block_interval = Some(super::SimDuration::from_mins(10));
-        config.liveness_bound = super::SimDuration::from_mins(45);
+        let duration = super::SimDuration::from_hours(4);
+        let baseline = pm_config
+            .clone()
+            .with_feeler_interval_secs(duration.to_std().as_secs() + 1);
+        for (policy, bound_minutes) in [(baseline, 30), (pm_config, 45)] {
+            config.liveness_bound = super::SimDuration::from_mins(bound_minutes);
+            let run = |seed: u64| {
+                let mut sim = build_peer_manager_sim(seed, config.clone(), policy.clone(), &nodes);
+                let outcome = sim
+                    .run_until(super::SimTime::ZERO.saturating_add(duration), 2_000_000)
+                    .unwrap();
+                let stall_blocks_height = sim.nodes[4].chain_height;
+                (outcome, sim.manager().stall_stats(), stall_blocks_height)
+            };
 
-        let run = |seed: u64| {
-            let mut sim = build_peer_manager_sim(seed, config.clone(), pm_config.clone(), &nodes);
-            let outcome = sim
-                .run_until(
-                    super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(4)),
-                    2_000_000,
-                )
-                .unwrap();
-            let stall_blocks_height = sim.nodes[4].chain_height;
-            (outcome, sim.manager().stall_stats(), stall_blocks_height)
-        };
-
-        let (first, stats, stall_blocks_height) = run(182_005);
-        let (replay, replay_stats, replay_height) = run(182_005);
-        assert_eq!(first, replay);
-        assert_eq!(stats, replay_stats);
-        assert_eq!(stall_blocks_height, replay_height);
-        assert!(first.best_tip_height >= 43);
-        assert_eq!(stall_blocks_height, 44);
-        assert!(stats.headers_timeouts >= 1);
-        assert!(stats.block_timeouts >= 1);
-        assert!(stats.blocks_reassigned >= 1);
-        assert!(first.connections_closed >= stats.headers_timeouts + stats.block_timeouts);
+            let (first, stats, stall_blocks_height) = run(182_005);
+            let (replay, replay_stats, replay_height) = run(182_005);
+            assert_eq!(first, replay);
+            assert_eq!(stats, replay_stats);
+            assert_eq!(stall_blocks_height, replay_height);
+            assert!(first.best_tip_height >= 43);
+            assert_eq!(stall_blocks_height, 44);
+            assert!(stats.headers_timeouts >= 1);
+            assert!(stats.block_timeouts >= 1);
+            assert!(stats.blocks_reassigned >= 1);
+            assert!(first.connections_closed >= stats.headers_timeouts + stats.block_timeouts);
+        }
     }
 
     #[test]

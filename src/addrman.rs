@@ -1797,12 +1797,17 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             _ => &[false, true],
         };
         let both_tables = tables.len() == 2;
+        assert!(!tables.is_empty());
+        assert!(tables.len() <= 2);
 
         let mut ineligible_hits = 0_usize;
         for &initial_table in tables {
             let mut search_tried = initial_table;
             let mut chance_factor_pct = 100_u64;
             for _ in 0..SELECT_ITERS_MAX {
+                if ineligible_hits == SELECT_INELIGIBLE_MAX {
+                    break;
+                }
                 let table = self.table(search_tried);
                 let bucket = pick_index(rng.next_u64(), table.bucket_count());
                 let start_pos = pick_index(rng.next_u64(), BUCKET_SIZE);
@@ -1816,10 +1821,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                             return Some(entry.addr);
                         }
                         ineligible_hits += 1;
-                        if ineligible_hits >= SELECT_INELIGIBLE_MAX {
-                            break;
-                        }
-                        if both_tables {
+                        if both_tables && ineligible_hits < SELECT_INELIGIBLE_MAX {
                             search_tried = (rng.next_u64() & 1) == 0;
                         }
                         chance_factor_pct = 100;
@@ -1828,6 +1830,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                     }
                 }
             }
+            assert!(ineligible_hits <= SELECT_INELIGIBLE_MAX);
 
             let table = self.table(initial_table);
             let bucket_count = table.bucket_count();
@@ -1845,27 +1848,53 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub(crate) fn select_tried_collision(
-        &mut self,
+        &self,
+        now: u64,
         rng: &mut impl AddrRng,
+        allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
     ) -> Option<crate::net::NetSocketAddr> {
         let count = self.tried_collisions.len();
+        assert!(count <= TRIED_COLLISIONS_MAX);
         if count == 0 {
             return None;
         }
-        let count_u64 = u64::try_from(count).unwrap_or(1);
-        let pick = usize::try_from(rng.next_u64() % count_u64).unwrap_or(0);
-        let new_id = *self.tried_collisions.iter().nth(pick)?;
-        let Some(new_record) = self.entries.get(&new_id) else {
-            self.tried_collisions.remove(&new_id);
-            return None;
-        };
-        let new_entry = new_record.entry();
-        let group = self.mapper.group_net(new_entry.addr.addr());
-        let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
-        let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
-        let old_id = self.tried_table.slot(bucket, pos)?;
-        let old_record = self.entries.get(&old_id)?;
-        Some(old_record.entry().addr)
+        let count_u64 = u64::try_from(count).expect("tried collision count fits in u64");
+        let start = usize::try_from(rng.next_u64() % count_u64)
+            .expect("tried collision index fits in usize");
+        assert!(start < count);
+        for &new_id in self
+            .tried_collisions
+            .iter()
+            .skip(start)
+            .chain(self.tried_collisions.iter().take(start))
+        {
+            let new_entry = self
+                .entries
+                .get(&new_id)
+                .expect("tried collision id matches entries")
+                .entry();
+            let group = self.mapper.group_net(new_entry.addr.addr());
+            let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
+            let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
+            let Some(old_id) = self.tried_table.slot(bucket, pos) else {
+                continue;
+            };
+            let old_entry = self
+                .entries
+                .get(&old_id)
+                .expect("tried slot id matches entries")
+                .entry();
+            if old_entry
+                .last_try
+                .is_some_and(|last_try| now.saturating_sub(last_try) <= COLLISION_TRY_GRACE_SECS)
+            {
+                continue;
+            }
+            if allow_socket(old_entry.addr) {
+                return Some(old_entry.addr);
+            }
+        }
+        None
     }
 
     pub fn resolve_collisions(&mut self, now: u64) {
@@ -2807,13 +2836,20 @@ mod tests {
         let src = v4_ip(90, 1, 1, 1);
 
         let mut am_keep = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
-        assert_eq!(am_keep.select_tried_collision(&mut rng), None);
+        assert_eq!(am_keep.select_tried_collision(t0, &mut rng, |_| true), None);
         assert!(am_keep.add(base_addr, 1, t0, src, 0, t0, &mut rng));
         assert!(am_keep.good(base_addr, true, t0));
         assert!(am_keep.add(collider, 1, t0 + 1, src, 0, t0 + 1, &mut rng));
         assert!(!am_keep.good(collider, true, t0 + 2));
         assert_eq!(am_keep.tried_collisions_len(), 1);
-        assert_eq!(am_keep.select_tried_collision(&mut rng), Some(base_addr));
+        assert_eq!(
+            am_keep.select_tried_collision(
+                t0 + super::COLLISION_TRY_GRACE_SECS + 1,
+                &mut rng,
+                |_| true
+            ),
+            Some(base_addr)
+        );
 
         am_keep.resolve_collisions(t0 + super::REPLACEMENT_SECS - 1);
         assert_eq!(am_keep.tried_collisions_len(), 0);
@@ -2909,7 +2945,7 @@ mod tests {
                     }
                 }
                 8 => {
-                    if let Some(pick) = am.select_tried_collision(&mut rng) {
+                    if let Some(pick) = am.select_tried_collision(now, &mut rng, |_| true) {
                         am.attempt(pick, true, now);
                     }
                 }
@@ -4947,6 +4983,111 @@ mod tests {
         assert_eq!(selected, Some(other));
         assert!(calls.get() > super::SELECT_INELIGIBLE_MAX);
         assert!(calls.get() <= super::SELECT_INELIGIBLE_MAX + 2);
+    }
+
+    #[test]
+    fn second_table_skips_random_loop_after_ineligible_limit() {
+        let mapper = TestPrefixMapper;
+        let secret = [0x34_u8; 32];
+        let now = 50_000_000_u64;
+        let tried_addr = v4_addr(44, 1, 1, 1, 8333);
+        let new_addr = v4_addr(45, 2, 2, 2, 8333);
+        let source = v4_ip(70, 1, 1, 1);
+        let mut seed_rng = TestRng::new(34);
+        let mut am = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        assert!(am.add(tried_addr, 1, now, source, 0, now, &mut seed_rng));
+        assert!(am.good(tried_addr, false, now));
+        assert!(am.add(new_addr, 1, now, source, 0, now, &mut seed_rng));
+
+        let tried_bucket = u64::try_from(am.tried_slot(tried_addr).bucket).unwrap();
+        let mut draws = vec![0_u64];
+        for hit in 0..super::SELECT_INELIGIBLE_MAX {
+            draws.push(tried_bucket);
+            draws.push(0);
+            draws.push(0);
+            if hit + 1 < super::SELECT_INELIGIBLE_MAX {
+                draws.push(0);
+            }
+        }
+        draws.push(0);
+        draws.push(0);
+
+        let calls = std::cell::Cell::new(0_usize);
+        let mut rng = SeqRng::new(draws, u64::MAX);
+        let selected = am.select_reachable(
+            crate::net::ProxyConfig::default(),
+            false,
+            now,
+            &mut rng,
+            |candidate| {
+                calls.set(calls.get() + 1);
+                candidate == new_addr
+            },
+        );
+        assert_eq!(selected, Some(new_addr));
+        assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX + 2);
+        assert_eq!(rng.idx, rng.values.len());
+    }
+
+    #[test]
+    fn select_tried_collision_skips_grace_window_and_ineligible_incumbents() {
+        let mapper = TestPrefixMapper;
+        let secret = [0x35_u8; 32];
+        let now = 50_000_000_u64;
+        let source = v4_ip(70, 1, 1, 1);
+        let mut rng = TestRng::new(35);
+        let mut am = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+
+        let incumbent_a = v4_addr(44, 1, 1, 1, 8333);
+        let incumbent_b = v4_addr(44, 2, 1, 1, 8333);
+        assert!(am.add(incumbent_a, 1, now, source, 0, now, &mut rng));
+        assert!(am.good(incumbent_a, false, now));
+        assert!(am.add(incumbent_b, 1, now, source, 0, now, &mut rng));
+        assert!(am.good(incumbent_b, false, now));
+        assert_eq!(am.tried_len(), 2);
+
+        let find_collider = |incumbent: crate::net::NetSocketAddr, second: u8| {
+            let target_slot = am.tried_slot(incumbent);
+            for third in 1..=254_u8 {
+                for fourth in 1..=254_u8 {
+                    let candidate = v4_addr(44, second, third, fourth, 8333);
+                    if candidate != incumbent && am.tried_slot(candidate) == target_slot {
+                        return candidate;
+                    }
+                }
+            }
+            panic!("no collider found");
+        };
+        let collider_a = find_collider(incumbent_a, 1);
+        let collider_b = find_collider(incumbent_b, 2);
+
+        let t1 = now + super::REPLACEMENT_SECS + 10;
+        assert!(am.add(collider_a, 1, t1, source, 0, t1, &mut rng));
+        assert!(!am.good(collider_a, true, t1));
+        assert!(am.add(collider_b, 1, t1, source, 0, t1, &mut rng));
+        assert!(!am.good(collider_b, true, t1));
+        assert_eq!(am.tried_collisions_len(), 2);
+
+        for start_draw in 0..4_u64 {
+            let mut seq = SeqRng::new(vec![start_draw], 0);
+            let picked = am.select_tried_collision(t1, &mut seq, |addr| addr != incumbent_a);
+            assert_eq!(picked, Some(incumbent_b));
+        }
+
+        am.attempt(incumbent_a, false, t1);
+        am.attempt(incumbent_b, false, t1);
+        assert_eq!(
+            am.select_tried_collision(t1 + super::COLLISION_TRY_GRACE_SECS, &mut rng, |_| true,),
+            None
+        );
+        assert!(
+            am.select_tried_collision(
+                t1 + super::COLLISION_TRY_GRACE_SECS + 1,
+                &mut rng,
+                |_| true,
+            )
+            .is_some()
+        );
     }
 
     #[test]

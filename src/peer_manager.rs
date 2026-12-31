@@ -248,6 +248,7 @@ enum ValidatedPolicy {
         manual_peers: Vec<crate::net::NetSocketAddr>,
         named_manual_slots: usize,
         anchors: Vec<crate::net::NetSocketAddr>,
+        feeler_interval_secs: std::num::NonZeroU64,
     },
     ConnectOnly {
         peers: Vec<crate::net::NetSocketAddr>,
@@ -260,7 +261,6 @@ pub struct PeerManagerConfig {
     policy: ValidatedPolicy,
     inbound_slots: usize,
     dial_timeout_secs: std::num::NonZeroU64,
-    feeler_interval_secs: std::num::NonZeroU64,
     proxy: crate::net::ProxyConfig,
     whitelist: Vec<crate::net_permissions::WhitelistEntry>,
 }
@@ -333,20 +333,29 @@ impl PeerManagerConfig {
                 manual_peers: Vec::new(),
                 named_manual_slots: 0,
                 anchors: Vec::new(),
+                feeler_interval_secs: FEELER_INTERVAL_SECS_NON_ZERO,
             },
             inbound_slots: 0,
             dial_timeout_secs: std::num::NonZeroU64::new(DIAL_TIMEOUT_SECS_DEFAULT)
                 .expect("default dial timeout is positive"),
-            feeler_interval_secs: FEELER_INTERVAL_SECS_NON_ZERO,
             proxy: crate::net::ProxyConfig::default(),
             whitelist: Vec::new(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_feeler_interval_secs(mut self, feeler_interval_secs: u64) -> Self {
-        self.feeler_interval_secs =
-            std::num::NonZeroU64::new(feeler_interval_secs).expect("feeler interval is positive");
+    pub(crate) fn with_feeler_interval_secs(mut self, interval_secs: u64) -> Self {
+        let interval =
+            std::num::NonZeroU64::new(interval_secs).expect("feeler interval is positive");
+        match &mut self.policy {
+            ValidatedPolicy::Automatic {
+                feeler_interval_secs,
+                ..
+            } => *feeler_interval_secs = interval,
+            ValidatedPolicy::ConnectOnly { .. } => {
+                panic!("feeler interval is only valid in automatic mode")
+            }
+        }
         self
     }
 
@@ -421,6 +430,7 @@ impl PeerManagerConfig {
                     manual_peers,
                     named_manual_slots,
                     anchors,
+                    feeler_interval_secs: FEELER_INTERVAL_SECS_NON_ZERO,
                 }
             }
             PeerPolicy::ConnectOnly { peers } => {
@@ -457,7 +467,6 @@ impl PeerManagerConfig {
             policy: validated,
             inbound_slots: 0,
             dial_timeout_secs,
-            feeler_interval_secs: FEELER_INTERVAL_SECS_NON_ZERO,
             proxy: crate::net::ProxyConfig::default(),
             whitelist: Vec::new(),
         })
@@ -775,6 +784,27 @@ struct PendingDial {
     started_at_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingFeeler {
+    addr: crate::net::PeerAddress,
+    started_at_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeelerSchedule {
+    Uninitialized,
+    Scheduled {
+        next_at_secs: u64,
+        pending: Option<PendingFeeler>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeelerState {
+    interval_secs: std::num::NonZeroU64,
+    schedule: FeelerSchedule,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RuntimePolicy {
     Automatic {
@@ -783,6 +813,7 @@ enum RuntimePolicy {
         manual_peers: Vec<crate::net::NetSocketAddr>,
         named_manual_slots: usize,
         pending_anchors: std::collections::VecDeque<crate::net::NetSocketAddr>,
+        feeler: FeelerState,
     },
     ConnectOnly {
         peers: Vec<crate::net::NetSocketAddr>,
@@ -806,13 +837,11 @@ pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     policy: RuntimePolicy,
     inbound_slots: usize,
     dial_timeout_secs: std::num::NonZeroU64,
-    feeler_interval_secs: std::num::NonZeroU64,
     proxy: crate::net::ProxyConfig,
     peers: std::collections::BTreeMap<PeerId, ActivePeer>,
     pending_dials: std::collections::BTreeMap<crate::net::NetSocketAddr, PendingDial>,
     paused_manual_dials: std::collections::BTreeSet<crate::net::NetSocketAddr>,
     stale_tip: StaleTipState,
-    next_feeler_secs: Option<u64>,
     addrman: crate::addrman::AddrMan<G>,
     getaddr_cache: crate::addr_relay::GetAddrCache,
     discouraged: crate::misbehavior::Discouraged,
@@ -832,6 +861,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 manual_peers,
                 named_manual_slots,
                 anchors,
+                feeler_interval_secs,
             } => {
                 assert!(full_slots <= OUTBOUND_FULL_MAX);
                 assert!(block_relay_slots <= BLOCK_RELAY_ONLY_MAX);
@@ -843,6 +873,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                     manual_peers,
                     named_manual_slots,
                     pending_anchors: std::collections::VecDeque::from(anchors),
+                    feeler: FeelerState {
+                        interval_secs: feeler_interval_secs,
+                        schedule: FeelerSchedule::Uninitialized,
+                    },
                 }
             }
             ValidatedPolicy::ConnectOnly {
@@ -861,13 +895,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             policy,
             inbound_slots: config.inbound_slots,
             dial_timeout_secs: config.dial_timeout_secs,
-            feeler_interval_secs: config.feeler_interval_secs,
             proxy: config.proxy,
             peers: std::collections::BTreeMap::new(),
             pending_dials: std::collections::BTreeMap::new(),
             paused_manual_dials: std::collections::BTreeSet::new(),
             stale_tip: StaleTipState::default(),
-            next_feeler_secs: None,
             addrman,
             getaddr_cache: crate::addr_relay::GetAddrCache::new(),
             discouraged: crate::misbehavior::Discouraged::new(),
@@ -943,8 +975,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.assert_invariants();
     }
 
-    pub(crate) fn select_feeler_addr(
-        &mut self,
+    fn select_feeler_addr(
+        &self,
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<crate::net::NetSocketAddr> {
@@ -952,10 +984,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if self.is_connect_only() {
             return None;
         }
-        self.addrman.resolve_collisions(now_secs);
-        if let Some(addr) = self.addrman.select_tried_collision(rng)
-            && self.is_feeler_candidate_eligible(addr)
-        {
+        if let Some(addr) = self.addrman.select_tried_collision(now_secs, rng, |addr| {
+            self.is_feeler_candidate_eligible(addr)
+        }) {
             return Some(canonical_socket(addr));
         }
         self.addrman
@@ -1105,7 +1136,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     #[cfg(test)]
     pub(crate) fn pending_dial_count(&self) -> usize {
         assert!(self.pending_dials.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
-        self.pending_dials.len()
+        self.pending_dials.len() + usize::from(self.pending_feeler().is_some())
     }
 
     pub fn pending_automatic_dial_count(&self) -> usize {
@@ -1351,6 +1382,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     pub(crate) fn clear_pending_dials(&mut self) {
         self.pending_dials.clear();
+        self.clear_pending_feeler(None);
         self.assert_invariants();
     }
 
@@ -1485,21 +1517,42 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 .any(|pending| pending.role.is_automatic_outbound() && pending.group == group)
     }
 
-    fn is_feeler_candidate_eligible(&self, addr: crate::net::NetSocketAddr) -> bool {
-        let canonical = canonical_socket(addr);
-        if crate::net::PeerAddress::from_net_socket(canonical).is_none() {
-            return false;
+    fn pending_feeler(&self) -> Option<PendingFeeler> {
+        match &self.policy {
+            RuntimePolicy::Automatic { feeler, .. } => match feeler.schedule {
+                FeelerSchedule::Uninitialized => None,
+                FeelerSchedule::Scheduled { pending, .. } => pending,
+            },
+            RuntimePolicy::ConnectOnly { .. } => None,
         }
-        let network = crate::addr_relay::AddrNetwork::from_net_addr(canonical.addr());
-        self.proxy.is_network_reachable(network)
-            && !self.is_addr_discouraged(canonical.addr())
-            && !self.is_addr_banned(canonical.addr())
-            && !self.is_manual_addr(canonical)
-            && !self.is_addr_connected(canonical)
-            && !self.pending_dials.contains_key(&canonical)
     }
 
-    fn is_automatic_candidate_eligible(&self, addr: crate::net::NetSocketAddr) -> bool {
+    fn clear_pending_feeler(&mut self, expected: Option<crate::net::NetSocketAddr>) -> bool {
+        let RuntimePolicy::Automatic { feeler, .. } = &mut self.policy else {
+            return false;
+        };
+        let FeelerSchedule::Scheduled { pending, .. } = &mut feeler.schedule else {
+            return false;
+        };
+        let should_clear = match (*pending, expected) {
+            (Some(_), None) => true,
+            (Some(active), Some(addr)) => active.addr.net_socket_addr() == addr,
+            (None, _) => false,
+        };
+        if should_clear {
+            *pending = None;
+        }
+        should_clear
+    }
+
+    fn is_addr_pending_dial(&self, addr: crate::net::NetSocketAddr) -> bool {
+        self.pending_dials.contains_key(&addr)
+            || self
+                .pending_feeler()
+                .is_some_and(|feeler| feeler.addr.net_socket_addr() == addr)
+    }
+
+    fn is_feeler_candidate_eligible(&self, addr: crate::net::NetSocketAddr) -> bool {
         let canonical = canonical_socket(addr);
         if crate::net::PeerAddress::from_net_socket(canonical).is_none() {
             return false;
@@ -1514,7 +1567,15 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if self.is_manual_addr(canonical) {
             return false;
         }
-        if self.is_addr_connected(canonical) || self.pending_dials.contains_key(&canonical) {
+        if self.is_addr_connected(canonical) || self.is_addr_pending_dial(canonical) {
+            return false;
+        }
+        true
+    }
+
+    fn is_automatic_candidate_eligible(&self, addr: crate::net::NetSocketAddr) -> bool {
+        let canonical = canonical_socket(addr);
+        if !self.is_feeler_candidate_eligible(canonical) {
             return false;
         }
         let group = self.addrman.group_net(canonical.addr());
@@ -1656,6 +1717,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 if self.is_connect_only() {
                     return Err(DisconnectReason::ConnectOnlyMode);
                 }
+                self.clear_pending_feeler(Some(canonical));
                 if !self.is_addr_discouraged(peer_addr.net_addr())
                     && !self.is_addr_banned(peer_addr.net_addr())
                 {
@@ -1788,6 +1850,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             AdmittedPeer::Automatic { addr, group, role } => {
                 self.cancel_pending_automatic_group(group);
                 let canonical = addr.net_socket_addr();
+                self.clear_pending_feeler(Some(canonical));
                 assert!(!self.pending_dials.contains_key(&canonical));
                 (
                     crate::net::RemoteAddr::Socket(canonical),
@@ -1799,6 +1862,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             AdmittedPeer::Manual { addr, group } => {
                 let canonical = addr.net_socket_addr();
                 assert!(self.is_manual_addr(canonical));
+                self.clear_pending_feeler(Some(canonical));
                 assert!(!self.pending_dials.contains_key(&canonical));
                 (
                     crate::net::RemoteAddr::Socket(canonical),
@@ -1812,6 +1876,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 if let Some(pending) = self.pending_dials.remove(&canonical) {
                     assert!(pending.role.is_automatic_outbound());
                 }
+                self.clear_pending_feeler(Some(canonical));
                 assert!(!self.pending_dials.contains_key(&canonical));
                 (
                     crate::net::RemoteAddr::Socket(canonical),
@@ -1971,7 +2036,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             }
         }
         let remote = crate::net::RemoteAddr::Socket(canonical);
-        if self.is_addr_connected(canonical) || self.pending_dials.contains_key(&canonical) {
+        if self.is_addr_connected(canonical) || self.is_addr_pending_dial(canonical) {
             actions.push(PeerAction::Disconnect {
                 peer,
                 reason: DisconnectReason::DuplicateAddress,
@@ -2029,6 +2094,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 self.addrman.attempt(canonical, true, now_secs);
             }
         } else if role == PeerRole::Feeler && !self.is_connect_only() {
+            self.clear_pending_feeler(Some(canonical));
             self.addrman.attempt(canonical, true, now_secs);
         }
     }
@@ -2301,24 +2367,55 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         rng: &mut impl crate::addrman::AddrRng,
         actions: &mut Vec<PeerAction>,
     ) {
-        assert!(!self.is_connect_only());
-        let interval_secs = self.feeler_interval_secs.get();
-        assert!(interval_secs > 0);
-        let Some(next_secs) = self.next_feeler_secs else {
-            self.next_feeler_secs = Some(now_secs.saturating_add(interval_secs));
-            assert!(self.next_feeler_secs.is_some_and(|next| next >= now_secs));
+        let RuntimePolicy::Automatic { feeler, .. } = &mut self.policy else {
             return;
         };
-        if now_secs < next_secs {
-            return;
+        let interval_secs = feeler.interval_secs.get();
+        assert!(interval_secs > 0);
+        let max_next_secs = now_secs.saturating_add(interval_secs);
+        match &mut feeler.schedule {
+            FeelerSchedule::Uninitialized => {
+                feeler.schedule = FeelerSchedule::Scheduled {
+                    next_at_secs: max_next_secs,
+                    pending: None,
+                };
+                return;
+            }
+            FeelerSchedule::Scheduled {
+                next_at_secs,
+                pending,
+            } => {
+                if now_secs < *next_at_secs {
+                    *next_at_secs = (*next_at_secs).min(max_next_secs);
+                    assert!(*next_at_secs >= now_secs);
+                    assert!(*next_at_secs <= max_next_secs);
+                    return;
+                }
+                if pending.is_some() {
+                    return;
+                }
+                *next_at_secs = max_next_secs;
+                assert!(*next_at_secs >= now_secs);
+            }
         }
-        self.next_feeler_secs = Some(now_secs.saturating_add(interval_secs));
-        assert!(self.next_feeler_secs.is_some_and(|next| next >= now_secs));
         let Some(addr) = self.select_feeler_addr(now_secs, rng) else {
             return;
         };
-        let canonical = canonical_socket(addr);
+        let peer_addr = crate::net::PeerAddress::from_net_socket(addr)
+            .expect("eligible feeler candidate is a valid peer address");
+        let canonical = peer_addr.net_socket_addr();
         assert!(self.is_feeler_candidate_eligible(canonical));
+        let RuntimePolicy::Automatic { feeler, .. } = &mut self.policy else {
+            unreachable!("automatic policy checked above");
+        };
+        let FeelerSchedule::Scheduled { pending, .. } = &mut feeler.schedule else {
+            unreachable!("feeler schedule initialized above");
+        };
+        assert!(pending.is_none());
+        *pending = Some(PendingFeeler {
+            addr: peer_addr,
+            started_at_secs: now_secs,
+        });
         self.addrman.attempt(canonical, false, now_secs);
         actions.push(PeerAction::Dial {
             addr: canonical,
@@ -2343,13 +2440,21 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 self.addrman.attempt(addr, true, now_secs);
             }
         }
+        if let Some(feeler) = self.pending_feeler()
+            && now_secs.saturating_sub(feeler.started_at_secs) >= timeout_secs
+        {
+            let cleared = self.clear_pending_feeler(Some(feeler.addr.net_socket_addr()));
+            assert!(cleared);
+            self.addrman
+                .attempt(feeler.addr.net_socket_addr(), true, now_secs);
+        }
     }
 
     fn dial_manual_peers(&mut self, now_secs: u64, actions: &mut Vec<PeerAction>) {
         let manual_addrs: Vec<crate::net::NetSocketAddr> = self.manual_peers().to_vec();
         for addr in manual_addrs {
             if self.is_addr_connected(addr)
-                || self.pending_dials.contains_key(&addr)
+                || self.is_addr_pending_dial(addr)
                 || self.paused_manual_dials.contains(&addr)
                 || self.is_addr_banned(addr.addr())
             {
@@ -2445,7 +2550,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let group = self.addrman.group_net(canonical.addr());
         assert!(!self.is_automatic_group_in_use(group));
         assert!(!self.is_addr_connected(canonical));
-        assert!(!self.pending_dials.contains_key(&canonical));
+        assert!(!self.is_addr_pending_dial(canonical));
         let previous = self.pending_dials.insert(
             canonical,
             PendingDial {
@@ -2531,7 +2636,6 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             assert_eq!(connected.automatic(), 0);
             assert_eq!(pending.automatic(), 0);
             assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
-            assert!(self.next_feeler_secs.is_none());
         }
 
         let mut seen_addrs: std::collections::BTreeSet<crate::net::RemoteAddr> =
@@ -2582,6 +2686,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             } else {
                 assert!(seen_auto_groups.insert(pending_dial.group));
             }
+        }
+        if let Some(pending_feeler) = self.pending_feeler() {
+            let feeler_addr = pending_feeler.addr.net_socket_addr();
+            assert_eq!(feeler_addr, canonical_socket(feeler_addr));
+            assert!(seen_addrs.insert(crate::net::RemoteAddr::Socket(feeler_addr)));
         }
         assert!(self.paused_manual_dials.len() <= self.manual_peers().len());
         for &addr in &self.paused_manual_dials {
@@ -4149,7 +4258,7 @@ mod tests {
             crate::netgroup::NetGroupManager::disabled(),
         );
         seed_addrs(&mut manual_only_am, &[only_manual], 100, &mut rng);
-        let mut feeler_mgr = super::PeerManager::new(
+        let feeler_mgr = super::PeerManager::new(
             super::PeerManagerConfig::new(
                 super::PeerPolicy::automatic_with_manual(vec![only_manual]),
                 30,
@@ -7096,6 +7205,373 @@ mod tests {
             0,
         ));
         assert!(!mgr.is_feeler_candidate_eligible(zero_port));
+    }
+
+    #[test]
+    fn in_flight_feeler_prevents_duplicate_dials_and_clears_on_completion_failure_or_timeout() {
+        let mut rng = TestRng::new(9_103);
+        let now = 50_000_000_u64;
+        let peer_a = v4(44, 1, 1, 1, 8333);
+        let peer_b = v4(45, 2, 1, 1, 8333);
+        let source = v4(70, 1, 1, 1, 8333).addr();
+        let mut am = crate::addrman::AddrMan::new(
+            [0x94_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        assert!(am.add(peer_a, 1, now, source, 0, now, &mut rng));
+        assert!(am.add(peer_b, 1, now, source, 0, now, &mut rng));
+
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 1,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            30,
+        )
+        .unwrap()
+        .with_inbound_slots(1)
+        .unwrap()
+        .with_feeler_interval_secs(10);
+        let mut mgr = super::PeerManager::new(config, am);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: peer_a,
+                role: super::PeerRole::OutboundFull,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: now },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let t1 = now + 10;
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t1 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: peer_b,
+                role: super::PeerRole::Feeler,
+            }]
+        );
+        assert!(!mgr.is_feeler_candidate_eligible(peer_b));
+        assert!(!mgr.is_automatic_candidate_eligible(peer_b));
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t1 + 10 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(2),
+                addr: peer_b,
+                addr_format: super::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: t1 + 11,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(2),
+                reason: super::DisconnectReason::DuplicateAddress,
+            }]
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer: super::PeerId::new(1),
+                now_secs: t1 + 12,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t1 + 12 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!actions.contains(&super::PeerAction::Dial {
+            addr: peer_b,
+            role: super::PeerRole::OutboundFull,
+        }));
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::DialFailed {
+                addr: peer_b,
+                role: super::PeerRole::Feeler,
+                now_secs: t1 + 13,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_feeler_candidate_eligible(peer_b));
+
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(3),
+                addr: peer_a,
+                role: super::PeerRole::OutboundFull,
+                now_secs: t1 + 14,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+        let t2 = t1 + 20;
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t2 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: peer_b,
+                role: super::PeerRole::Feeler,
+            }]
+        );
+        assert!(!mgr.is_feeler_candidate_eligible(peer_b));
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t2 + 30 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: peer_b,
+                role: super::PeerRole::Feeler,
+            }]
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(4),
+                addr: peer_b,
+                role: super::PeerRole::Feeler,
+                now_secs: t2 + 31,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(4),
+                reason: super::DisconnectReason::FeelerComplete,
+            }]
+        );
+        assert!(mgr.is_feeler_candidate_eligible(peer_b));
+    }
+
+    #[test]
+    fn feeler_schedule_clamps_deadline_on_backward_clock_jump() {
+        let mut rng = TestRng::new(9_104);
+        let source = v4(70, 1, 1, 1, 8333).addr();
+        let peer = v4(45, 2, 1, 1, 8333);
+        let mut am = crate::addrman::AddrMan::new(
+            [0x95_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        assert!(am.add(peer, 1, 10_000, source, 0, 10_000, &mut rng));
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 0,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(config, am);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: 50_000 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: 10_000 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now_secs: 10_000 + super::FEELER_INTERVAL_SECS - 1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now_secs: 10_000 + super::FEELER_INTERVAL_SECS,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: peer,
+                role: super::PeerRole::Feeler,
+            }]
+        );
+    }
+
+    #[test]
+    fn stalling_tried_collision_incumbent_is_evicted_instead_of_looping_forever() {
+        let mut rng = TestRng::new(9_105);
+        let secret = [0x96_u8; 32];
+        let mapper = crate::netgroup::NetGroupManager::disabled();
+        let mut am =
+            crate::addrman::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        let t0 = 50_000_000_u64;
+        let source = v4(70, 1, 1, 1, 8333).addr();
+        let incumbent = v4(44, 1, 1, 1, 8333);
+        let new_peer = v4(45, 2, 1, 1, 8333);
+        assert!(am.add(incumbent, 1, t0, source, 0, t0, &mut rng));
+        assert!(am.good(incumbent, false, t0));
+        let target_slot = am.tried_slot(incumbent);
+        let mut collider = None;
+        for third in 1..=254_u8 {
+            for fourth in 1..=254_u8 {
+                let candidate = v4(44, 1, third, fourth, 8333);
+                if candidate != incumbent && am.tried_slot(candidate) == target_slot {
+                    collider = Some(candidate);
+                    break;
+                }
+            }
+            if collider.is_some() {
+                break;
+            }
+        }
+        let collider = collider.expect("found colliding address in same tried slot");
+        assert!(am.add(new_peer, 1, t0, source, 0, t0, &mut rng));
+
+        let config = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 0,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(config, am);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t0 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let t1 = t0 + crate::addrman::REPLACEMENT_SECS + 10;
+        assert!(mgr.addrman.add(collider, 1, t1, source, 0, t1, &mut rng));
+        assert!(!mgr.addrman.good(collider, true, t1));
+        assert_eq!(mgr.addrman().tried_collisions_len(), 1);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t1 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: incumbent,
+                role: super::PeerRole::Feeler,
+            }]
+        );
+
+        let failed_at = t1 + crate::addrman::COLLISION_TRY_GRACE_SECS;
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::DialFailed {
+                addr: incumbent,
+                role: super::PeerRole::Feeler,
+                now_secs: failed_at,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let t2 = t1 + super::FEELER_INTERVAL_SECS;
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t2 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(actions.len(), 1);
+        assert!(
+            actions[0]
+                == super::PeerAction::Dial {
+                    addr: new_peer,
+                    role: super::PeerRole::Feeler,
+                }
+                || actions[0]
+                    == super::PeerAction::Dial {
+                        addr: collider,
+                        role: super::PeerRole::Feeler,
+                    },
+            "expected feeler dial to new table instead of re-dialing incumbent, got {actions:?}"
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: t2 + 1 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.addrman().tried_collisions_len(), 0);
+        assert_eq!(
+            mgr.addrman().get(collider).unwrap().table,
+            crate::addrman::Table::Tried
+        );
+        assert_ne!(
+            mgr.addrman().get(incumbent).unwrap().table,
+            crate::addrman::Table::Tried
+        );
     }
 
     #[test]

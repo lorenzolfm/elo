@@ -14917,10 +14917,29 @@ mod tests {
                 super::DriveDialsOutcome::NoDrop
             );
             assert!(!node.peer_manager.is_trying_extra_outbound());
+            assert_eq!(node.peer_manager.pending_automatic_dial_count(), 0);
+            assert_eq!(node.peer_manager.pending_dial_count(), 1);
+            assert_eq!(node.pending_dials.len(), 1);
+            let (&feeler_id, feeler) = node.pending_dials.first_key_value().unwrap();
+            feeler.handle.abort();
+            let destination = feeler.destination.clone();
+            node.handle_conn_event(
+                crate::net::ConnToOwner::DialFailed {
+                    peer_id: feeler_id,
+                    destination,
+                    role: crate::peer_manager::PeerRole::Feeler,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::Io(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
             assert_eq!(node.peer_manager.pending_dial_count(), 0);
-            for (_, pending) in std::mem::take(&mut node.pending_dials) {
-                pending.handle.abort();
-            }
+            assert!(node.pending_dials.is_empty());
 
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
             assert_eq!(
