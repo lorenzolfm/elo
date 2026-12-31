@@ -4212,3 +4212,53 @@ fn bspent_pruned_block_refused_with_notfound_distinct_from_stall() {
 
     node.stop();
 }
+
+#[test]
+fn descriptor_rpc_diagnostics_redact_keys_and_document_scan_ranges() {
+    let datadir = TempDir::new("descriptor-diag");
+    let elo = Elo::start(&datadir, &[]);
+
+    let mistyped_wif = "L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENX";
+    let wif_reply = elo.call("getdescriptorinfo", &format!(r#"["wpkh({mistyped_wif})"]"#));
+    assert!(wif_reply.contains("\"code\":-5"), "{wif_reply}");
+    assert!(!wif_reply.contains(mistyped_wif), "{wif_reply}");
+
+    let sample_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let info_reply = elo.result("getdescriptorinfo", &format!(r#"["wpkh({sample_pk})"]"#));
+    let expected_checksum = text(&info_reply, "checksum");
+    let bad_csum_reply = elo.call(
+        "getdescriptorinfo",
+        &format!(r#"["wpkh({sample_pk})#aaaaaaaa"]"#),
+    );
+    assert!(bad_csum_reply.contains("\"code\":-5"), "{bad_csum_reply}");
+    assert!(bad_csum_reply.contains("aaaaaaaa"), "{bad_csum_reply}");
+    assert!(
+        bad_csum_reply.contains(expected_checksum),
+        "{bad_csum_reply}"
+    );
+
+    let empty_ms_reply = elo.call("createmultisig", "[1,[]]");
+    assert!(empty_ms_reply.contains("\"code\":-8"), "{empty_ms_reply}");
+    assert!(empty_ms_reply.contains("At least one"), "{empty_ms_reply}");
+    assert!(!empty_ms_reply.contains("> 20"), "{empty_ms_reply}");
+
+    let bad_type_reply = elo.call(
+        "createmultisig",
+        &format!(r#"[1,["{sample_pk}"],"taproot"]"#),
+    );
+    assert!(bad_type_reply.contains("\"code\":-5"), "{bad_type_reply}");
+    assert!(bad_type_reply.contains("legacy"), "{bad_type_reply}");
+    assert!(bad_type_reply.contains("p2sh-segwit"), "{bad_type_reply}");
+    assert!(bad_type_reply.contains("bech32"), "{bad_type_reply}");
+
+    for method in ["scantxoutset", "scanblocks", "getdescriptoractivity"] {
+        let help_reply = elo.result("help", &format!(r#"["{method}"]"#));
+        assert!(help_reply.contains("0 to 1000"), "{method}: {help_reply}");
+        assert!(
+            help_reply.contains("end or [begin, end]"),
+            "{method}: {help_reply}"
+        );
+    }
+
+    elo.stop();
+}
