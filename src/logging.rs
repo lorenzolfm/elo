@@ -222,7 +222,7 @@ pub enum Event<'a> {
     },
     Zmq {
         topic: crate::zmq::Topic,
-        address: std::net::SocketAddr,
+        address: &'a crate::zmq::EndpointAddress,
     },
     ZmqExposed {
         address: std::net::SocketAddr,
@@ -1648,6 +1648,25 @@ mod tests {
                     kind: crate::rpc::Failure::Busy,
                 },
                 "level=warn event=rpc_failure kind=busy",
+            ),
+            (
+                super::Event::Zmq {
+                    topic: crate::zmq::Topic::RawBlock,
+                    address: &crate::zmq::EndpointAddress::Tcp(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        28332,
+                    ))),
+                },
+                "level=info event=zmq topic=rawblock address=127.0.0.1:28332",
+            ),
+            (
+                super::Event::Zmq {
+                    topic: crate::zmq::Topic::RawTx,
+                    address: &crate::zmq::EndpointAddress::Ipc(
+                        crate::zmq::IpcPath::new("/run/elo/rawtx.sock").unwrap(),
+                    ),
+                },
+                "level=info event=zmq topic=rawtx address=ipc:///run/elo/rawtx.sock",
             ),
             (
                 super::Event::ZmqExposed {
