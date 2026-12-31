@@ -41,6 +41,7 @@ pub mod metrics;
 mod mining;
 mod misbehavior;
 pub mod net;
+pub mod net_permissions;
 mod net_processing;
 pub mod netgroup;
 pub mod node;

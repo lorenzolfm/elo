@@ -150,6 +150,12 @@ pub(crate) struct AddrBucket {
     updated: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddrRateLimit {
+    Enforced,
+    Bypassed,
+}
+
 impl AddrBucket {
     pub(crate) fn new(now: u64) -> AddrBucket {
         AddrBucket {
@@ -165,17 +171,35 @@ impl AddrBucket {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn receive_payload(
         &mut self,
         format: AddrFormat,
         payload: &[u8],
         now: u64,
     ) -> Result<Received, AddrError> {
+        self.receive_payload_with_limit(format, payload, now, AddrRateLimit::Enforced)
+    }
+
+    pub(crate) fn receive_payload_with_limit(
+        &mut self,
+        format: AddrFormat,
+        payload: &[u8],
+        now: u64,
+        rate_limit: AddrRateLimit,
+    ) -> Result<Received, AddrError> {
         assert!(self.tokens_tenths <= ADDRESS_COST_TENTHS + TOKENS_TENTHS_MAX);
         let mut input = payload;
         let mut accepted = decode(format, &mut input)?;
         let decoded_count = accepted.len();
         assert!(decoded_count <= crate::p2p_bounds::ADDR_COUNT_MAX);
+
+        if rate_limit == AddrRateLimit::Bypassed {
+            return Ok(Received {
+                accepted,
+                rate_limited: 0,
+            });
+        }
 
         let elapsed = now.saturating_sub(self.updated);
         let refilled = self
@@ -319,6 +343,10 @@ enum InboundGetAddr {
         format: AddrFormat,
     },
     Replied,
+    Repeatable {
+        peer_network: AddrNetwork,
+        format: AddrFormat,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,26 +363,52 @@ enum PeerAddrKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PeerAddrRelay {
     kind: PeerAddrKind,
+    rate_limit: AddrRateLimit,
 }
 
 impl PeerAddrRelay {
+    #[cfg(test)]
     pub(crate) fn outbound_full(now: u64) -> Self {
+        Self::outbound_full_with_limit(now, AddrRateLimit::Enforced)
+    }
+
+    pub(crate) fn outbound_full_with_limit(now: u64, rate_limit: AddrRateLimit) -> Self {
         Self {
             kind: PeerAddrKind::Outbound {
                 bucket: AddrBucket::getaddr_sent(now),
             },
+            rate_limit,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn inbound(peer_addr: crate::net::NetAddr, format: AddrFormat, now: u64) -> Self {
+        Self::inbound_with_limit(peer_addr, format, now, AddrRateLimit::Enforced)
+    }
+
+    pub(crate) fn inbound_with_limit(
+        peer_addr: crate::net::NetAddr,
+        format: AddrFormat,
+        now: u64,
+        rate_limit: AddrRateLimit,
+    ) -> Self {
+        let peer_network = AddrNetwork::from_net_addr(peer_addr);
+        let getaddr = match rate_limit {
+            AddrRateLimit::Enforced => InboundGetAddr::Ready {
+                peer_network,
+                format,
+            },
+            AddrRateLimit::Bypassed => InboundGetAddr::Repeatable {
+                peer_network,
+                format,
+            },
+        };
         Self {
             kind: PeerAddrKind::Inbound {
                 bucket: AddrBucket::new(now),
-                getaddr: InboundGetAddr::Ready {
-                    peer_network: AddrNetwork::from_net_addr(peer_addr),
-                    format,
-                },
+                getaddr,
             },
+            rate_limit,
         }
     }
 
@@ -364,9 +418,10 @@ impl PeerAddrRelay {
         payload: &[u8],
         now: u64,
     ) -> Result<Received, AddrError> {
+        let rate_limit = self.rate_limit;
         match &mut self.kind {
             PeerAddrKind::Outbound { bucket } | PeerAddrKind::Inbound { bucket, .. } => {
-                bucket.receive_payload(format, payload, now)
+                bucket.receive_payload_with_limit(format, payload, now, rate_limit)
             }
         }
     }
@@ -381,12 +436,26 @@ impl PeerAddrRelay {
         let PeerAddrKind::Inbound { getaddr, .. } = &mut self.kind else {
             return None;
         };
-        let InboundGetAddr::Ready {
-            peer_network,
-            format,
-        } = std::mem::replace(getaddr, InboundGetAddr::Replied)
-        else {
-            return None;
+        let (peer_network, format) = match *getaddr {
+            InboundGetAddr::Repeatable {
+                peer_network,
+                format,
+            } => {
+                assert_eq!(self.rate_limit, AddrRateLimit::Bypassed);
+                (peer_network, format)
+            }
+            InboundGetAddr::Ready {
+                peer_network,
+                format,
+            } => {
+                assert_eq!(self.rate_limit, AddrRateLimit::Enforced);
+                *getaddr = InboundGetAddr::Replied;
+                (peer_network, format)
+            }
+            InboundGetAddr::Replied => {
+                assert_eq!(self.rate_limit, AddrRateLimit::Enforced);
+                return None;
+            }
         };
         let mut addresses = cache.reply(peer_network, addrman, now, rng);
         if format == AddrFormat::V1 {

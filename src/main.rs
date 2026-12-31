@@ -197,7 +197,7 @@ Options:
       Use BIP324 v2 P2P transport with v1 fallback (overrides config).
       Mutually exclusive with --v1.
   --listen
-      Accept inbound P2P connections. Default: off unless --listen or --bind is set.
+      Accept inbound P2P connections. Default: off unless --listen, --bind, or --whitebind is set.
       Mutually exclusive with --no-listen.
   --no-listen
       Disable inbound P2P connections (overrides config).
@@ -205,13 +205,35 @@ Options:
   --bind <ip>[:<port>]
       Bind address for inbound P2P connections (implies --listen unless --no-listen).
       Default: 0.0.0.0:<port>.
+  --whitelist [permissions@]<ip|cidr>
+      Grant P2P permissions to peers matching the given IPv4/IPv6 address, CIDR
+      prefix, or netmask. Repeatable up to 64 times. Permissions are a
+      comma-separated list of bloomfilter, noban, forcerelay, relay, mempool,
+      download, addr, or all (omitting permissions@ grants implicit defaults:
+      noban, mempool, relay, download, addr). forcerelay lifts the IBD relay
+      hold and sends feefilter 0 while keeping standard mempool validation;
+      bloomfilter and mempool are accepted and reported in getpeerinfo for
+      bitcoind compatibility and are currently no-ops.
+      Mutually exclusive with --no-whitelist.
+  --no-whitelist
+      Clear the configured P2P whitelist rules (overrides config).
+      Mutually exclusive with --whitelist.
+  --whitebind [permissions@]<ip>[:<port>]
+      Bind an inbound P2P listener that grants the given permissions to every
+      accepted connection (implies --listen; replaces default 0.0.0.0:<port>
+      unless --bind is also set; cannot be used with --no-listen).
+      Repeatable up to 16 times. Uses the same permission syntax as --whitelist.
+      Mutually exclusive with --no-whitebind.
+  --no-whitebind
+      Clear the configured P2P whitebind listeners (overrides config).
+      Mutually exclusive with --whitebind.
   --port <port>
       Default TCP port for inbound P2P connections (1..=65535).
-      Default: network default port. Requires --listen or --bind.
+      Default: network default port. Requires --listen, --bind, or --whitebind.
   --maxconnections <count>
       Maximum total P2P connections including inbound slots (1..=135; at least 20
       in automatic mode, or 9 with --connect or standalone regtest).
-      Default: 135. Requires --listen or --bind.
+      Default: 135. Requires --listen, --bind, or --whitebind.
   --script-threads <count>
       Number of script verification threads (1..=64).
       Default: CPUs - 1 clamped to 1..=64.
@@ -300,10 +322,10 @@ no-metrics, rpc, no-rpc, rpc-cookie, no-rpc-cookie, rpc-auth, no-rpc-auth,
 rpc-allowip, rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum,
 zmqpubrawblock, no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock,
 zmqpubrawtx, no-zmqpubrawtx, zmqpubhashtx, no-zmqpubhashtx, zmqpubsequence,
-no-zmqpubsequence, v1, listen, bind, port, maxconnections, script-threads,
-asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet, peer, connect,
-signetchallenge, signetseednode). Set no-asmap = false to restore the embedded
-ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
+no-zmqpubsequence, v1, listen, bind, port, maxconnections, whitelist, whitebind,
+script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
+peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
+the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
 no-rpc = true, no-rpc-cookie = true, no-proxy = true, no-onion = true,
 no-rpc-auth = true, no-electrum = true, no-zmqpubrawblock = true,
 no-zmqpubhashblock = true, no-zmqpubrawtx = true, no-zmqpubhashtx = true, or
@@ -312,16 +334,17 @@ no-zmqpubsequence = true to clear an inherited metrics address, rpc address
 onion address, rpc-auth list, electrum address, or ZMQ endpoint (false is an
 error). Use a single-line or multi-line string array for onlynet (distinct ipv4,
 ipv6, or onion values; an empty array clears inherited restrictions), for
-rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (up to 64 entries;
-an empty array clears inherited entries), and for peer or connect (up to 8
-targets per section). An empty peer or connect array clears inherited targets;
-on regtest, elo then runs standalone and requires rpc, listen, or bind.
-signetchallenge and signetseednode (a string array) go under [signet], or at
-top level when the network is signet. An empty signetseednode array clears inherited seed nodes,
-and changing signetchallenge in [signet] or on the CLI clears inherited seed
-nodes. CLI flags override the active network section, then global settings,
-then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist, onlynet,
-peer, connect, or signetseednode setting replaces the inherited list.
+rpc-auth (1 to 16 entries), for rpc-allowip, rpc-whitelist, or whitelist (up to
+64 entries; an empty array clears inherited entries), for whitebind (up to 16
+entries; an empty array clears inherited entries), and for peer or connect (up
+to 8 targets per section). An empty peer or connect array clears inherited
+targets; on regtest, elo then runs standalone and requires rpc, listen, bind, or whitebind.
+signetchallenge and signetseednode (a string array) go under [signet], or at top
+level when the network is signet. An empty signetseednode array clears inherited seed nodes, and changing signetchallenge in [signet] or
+on the CLI clears inherited seed nodes. CLI flags override the active network
+section, then global settings, then built-in defaults. Each rpc-auth,
+rpc-allowip, rpc-whitelist, whitelist, whitebind, onlynet, peer, connect, or
+signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -418,9 +441,45 @@ struct ConfigFile {
     source: elo::logging::ConfigSource,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListenBindings {
+    Bind(std::net::SocketAddr),
+    Whitebinds(
+        non_empty_vec::NonEmptyVec<(std::net::SocketAddr, elo::net_permissions::NetPermissions)>,
+    ),
+    BindAndWhitebinds {
+        bind: std::net::SocketAddr,
+        whitebinds: non_empty_vec::NonEmptyVec<(
+            std::net::SocketAddr,
+            elo::net_permissions::NetPermissions,
+        )>,
+    },
+}
+
+impl ListenBindings {
+    fn targets(&self) -> Vec<(std::net::SocketAddr, elo::net_permissions::NetPermissions)> {
+        let mut targets = Vec::new();
+        match self {
+            Self::Bind(addr) => {
+                targets.push((*addr, elo::net_permissions::NetPermissions::NONE));
+            }
+            Self::Whitebinds(whitebinds) => {
+                targets.extend(whitebinds.as_slice().iter().copied());
+            }
+            Self::BindAndWhitebinds { bind, whitebinds } => {
+                targets.push((*bind, elo::net_permissions::NetPermissions::NONE));
+                targets.extend(whitebinds.as_slice().iter().copied());
+            }
+        }
+        assert!(!targets.is_empty());
+        assert!(targets.len() <= elo::net_permissions::P2P_LISTENERS_MAX);
+        targets
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ListenOptions {
-    bind: std::net::SocketAddr,
+    bindings: ListenBindings,
     max_connections: std::num::NonZeroUsize,
     inbound_slots: std::num::NonZeroUsize,
 }
@@ -438,6 +497,7 @@ struct BoundTcpListener {
 
 struct BoundP2pListener {
     tcp: BoundTcpListener,
+    permissions: elo::net_permissions::NetPermissions,
     inbound_slots: std::num::NonZeroUsize,
     max_connections: std::num::NonZeroUsize,
 }
@@ -448,7 +508,7 @@ struct BoundRpcListener<'a> {
 }
 
 struct BoundListeners<'a> {
-    p2p: Option<BoundP2pListener>,
+    p2p: Vec<BoundP2pListener>,
     metrics: Option<BoundTcpListener>,
     electrum: Option<BoundTcpListener>,
     zmq: Option<(elo::zmq::MessageSender, elo::zmq::Publisher)>,
@@ -456,22 +516,30 @@ struct BoundListeners<'a> {
 }
 
 fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
-    let p2p = options
-        .listen
-        .map(|listen| {
-            let listener = elo::net::listen_p2p(listen.bind)
-                .map_err(|error| format!("p2p: {}: {error}", listen.bind))?;
-            let address = listener
-                .local_addr()
-                .map_err(|error| format!("p2p: {}: {error}", listen.bind))?;
-            assert_ne!(address.port(), 0);
-            Ok::<_, String>(BoundP2pListener {
-                tcp: BoundTcpListener { listener, address },
-                inbound_slots: listen.inbound_slots,
-                max_connections: listen.max_connections,
-            })
-        })
-        .transpose()?;
+    let p2p = match &options.listen {
+        Some(listen) => {
+            let mut bound = Vec::new();
+            let targets = listen.bindings.targets();
+            assert!(!targets.is_empty());
+            assert!(targets.len() <= elo::net_permissions::P2P_LISTENERS_MAX);
+            for (target, permissions) in targets {
+                let listener = elo::net::listen_p2p(target)
+                    .map_err(|error| format!("p2p: {target}: {error}"))?;
+                let address = listener
+                    .local_addr()
+                    .map_err(|error| format!("p2p: {target}: {error}"))?;
+                assert_ne!(address.port(), 0);
+                bound.push(BoundP2pListener {
+                    tcp: BoundTcpListener { listener, address },
+                    permissions,
+                    inbound_slots: listen.inbound_slots,
+                    max_connections: listen.max_connections,
+                });
+            }
+            bound
+        }
+        None => Vec::new(),
+    };
     let metrics = options
         .metrics
         .map(|address| {
@@ -516,7 +584,7 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
             })
         })
         .transpose()?;
-    assert_eq!(p2p.is_some(), options.listen.is_some());
+    assert_eq!(!p2p.is_empty(), options.listen.is_some());
     assert_eq!(metrics.is_some(), options.metrics.is_some());
     assert_eq!(electrum.is_some(), options.electrum.is_some());
     assert_eq!(zmq.is_some(), zmq_configured);
@@ -537,6 +605,7 @@ struct Options {
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     listen: Option<ListenOptions>,
+    whitelist: Vec<elo::net_permissions::WhitelistEntry>,
     storage: Option<StorageOptions>,
     mempool_bytes: std::num::NonZeroUsize,
     config: Option<ConfigFile>,
@@ -866,7 +935,7 @@ async fn run_opened(
         }
     }
     if options.peers.is_standalone() {
-        assert!(bound_listeners.rpc.is_some() || bound_listeners.p2p.is_some());
+        assert!(bound_listeners.rpc.is_some() || !bound_listeners.p2p.is_empty());
         chain
             .drop_unconnected_headers()
             .await
@@ -1010,9 +1079,10 @@ async fn run_opened(
         .peers
         .build_policy(anchors)
         .map_err(|error| RunFailure::Startup(format!("peer manager: {error}")))?
-        .with_proxy(options.proxy);
-    let p2p_listener = bound_listeners.p2p;
-    if let Some(bound) = &p2p_listener {
+        .with_proxy(options.proxy)
+        .with_whitelist(options.whitelist.clone());
+    let p2p_listeners = bound_listeners.p2p;
+    if let Some(bound) = p2p_listeners.first() {
         peer_config = peer_config.with_max_connections(bound.max_connections.get());
     }
     let bans = match &network_dir {
@@ -1032,7 +1102,7 @@ async fn run_opened(
         None => elo::ban::BanList::default(),
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman).with_bans(bans);
-    let local_services = if p2p_listener.is_some() {
+    let local_services = if !p2p_listeners.is_empty() {
         let mut services = if options
             .storage
             .as_ref()
@@ -1063,16 +1133,16 @@ async fn run_opened(
     } else {
         elo::net::ServiceFlags::NONE
     };
-    if let Some(bound) = &p2p_listener {
+    if let Some(bound) = p2p_listeners.first() {
         assert_eq!(
             peer_manager.inbound_slots_limit(),
             bound.inbound_slots.get()
         );
     }
-    let local_addresses: Vec<std::net::SocketAddr> = p2p_listener
-        .as_ref()
-        .map(|bound| vec![bound.tcp.address])
-        .unwrap_or_default();
+    let local_addresses: Vec<std::net::SocketAddr> = p2p_listeners
+        .iter()
+        .map(|bound| bound.tcp.address)
+        .collect();
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
         let stopped = Stopped::Signal(signal);
@@ -1206,7 +1276,7 @@ async fn run_opened(
             Some(server.into_runner(listener))
         }
     };
-    if let Some(bound) = &p2p_listener {
+    for bound in &p2p_listeners {
         log(&elo::logging::Event::P2pListen {
             address: bound.tcp.address,
             inbound_slots: bound.inbound_slots,
@@ -1351,8 +1421,8 @@ async fn run_opened(
             options.network.magic(),
         ));
     }
-    if let Some(bound) = p2p_listener {
-        node = node.with_p2p_listener(bound.tcp.listener);
+    for bound in p2p_listeners {
+        node = node.with_p2p_listener_with_permissions(bound.tcp.listener, bound.permissions);
     }
     if let Some(handle) = utreexo_bridge_handle {
         node = node.with_utreexo_bridge(handle);
@@ -2756,6 +2826,7 @@ enum SignetChallengeOption {
 }
 
 mod non_empty_vec {
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct NonEmptyVec<T>(Vec<T>);
 
     impl<T> NonEmptyVec<T> {
@@ -2902,6 +2973,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut force_v1 = None;
     let mut listen = None;
     let mut bind = None;
+    let mut whitelist: Option<ListOption<elo::net_permissions::WhitelistEntry>> = None;
+    let mut whitebind: Option<ListOption<elo::net_permissions::WhitebindEntry>> = None;
     let mut port = None;
     let mut maxconnections = None;
     let mut script_threads = None;
@@ -3308,6 +3381,82 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--bind", inline, args, &mut index)?;
                         bind = Some(parse_p2p_bind(value)?);
                     }
+                    b"--whitelist" | b"--no-whitelist" => {
+                        whitelist = Some(parse_list_option(
+                            name,
+                            inline,
+                            whitelist.take(),
+                            ListOptionSpec {
+                                positive: "--whitelist",
+                                negative: "--no-whitelist",
+                                values_max: elo::net_permissions::P2P_WHITELIST_MAX,
+                                too_many: elo::config::SettingError::TooManyWhitelists,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                let text = value.to_str().ok_or_else(|| {
+                                    ParseError::Setting(
+                                        elo::config::SettingError::InvalidWhitelist {
+                                            value: value.to_string_lossy().into_owned(),
+                                            reason:
+                                                elo::net_permissions::PermissionParseError::InvalidTarget(
+                                                    value.to_string_lossy().into_owned(),
+                                                ),
+                                        },
+                                    )
+                                })?;
+                                elo::net_permissions::WhitelistEntry::parse(text).map_err(
+                                    |reason| {
+                                        ParseError::Setting(
+                                            elo::config::SettingError::InvalidWhitelist {
+                                                value: text.to_owned(),
+                                                reason,
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )?);
+                    }
+                    b"--whitebind" | b"--no-whitebind" => {
+                        whitebind = Some(parse_list_option(
+                            name,
+                            inline,
+                            whitebind.take(),
+                            ListOptionSpec {
+                                positive: "--whitebind",
+                                negative: "--no-whitebind",
+                                values_max: elo::net_permissions::P2P_WHITEBIND_MAX,
+                                too_many: elo::config::SettingError::TooManyWhitebinds,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                let text = value.to_str().ok_or_else(|| {
+                                    ParseError::Setting(
+                                        elo::config::SettingError::InvalidWhitebind {
+                                            value: value.to_string_lossy().into_owned(),
+                                            reason:
+                                                elo::net_permissions::PermissionParseError::InvalidTarget(
+                                                    value.to_string_lossy().into_owned(),
+                                                ),
+                                        },
+                                    )
+                                })?;
+                                elo::net_permissions::WhitebindEntry::parse(text).map_err(
+                                    |reason| {
+                                        ParseError::Setting(
+                                            elo::config::SettingError::InvalidWhitebind {
+                                                value: text.to_owned(),
+                                                reason,
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )?);
+                    }
                     b"--port" => {
                         if port.is_some() {
                             return Err(ParseError::DuplicateFlag("--port"));
@@ -3597,6 +3746,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrum = electrum.map(|setting| (setting, OptionSource::Cli));
     let mut listen = listen.map(|flag| (flag, OptionSource::Cli));
     let mut bind = bind.map(|addr| (addr, OptionSource::Cli));
+    let mut whitelist = whitelist.map(|entries| (entries, OptionSource::Cli));
+    let mut whitebind = whitebind.map(|entries| (entries, OptionSource::Cli));
     let mut port = port.map(|value| (value, OptionSource::Cli));
     let mut maxconnections = maxconnections.map(|count| (count, OptionSource::Cli));
     let mut onlynet = onlynet.map(|option| {
@@ -3731,6 +3882,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         bind = bind.or_else(|| section.bind.map(|entry| (entry.value, source(entry.line))));
+        whitelist = whitelist.or_else(|| {
+            section
+                .whitelist
+                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+        });
+        whitebind = whitebind.or_else(|| {
+            section
+                .whitebind
+                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+        });
         port = port.or_else(|| section.port.map(|entry| (entry.value, source(entry.line))));
         maxconnections = maxconnections.or_else(|| {
             section
@@ -4072,69 +4233,115 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.setting_error(elo::config::SettingError::NoReachableNetwork));
     }
-    let listening = match (listen, bind) {
-        (Some((enabled, OptionSource::Cli)), _) => enabled,
-        (_, Some((_, OptionSource::Cli))) => true,
-        (Some((enabled, OptionSource::Config(..))), _) => enabled,
-        (None, Some((_, OptionSource::Config(..)))) => true,
-        (None, None) => false,
+    let whitelist_entries = match whitelist {
+        Some((ListOption::Values(entries), _)) => {
+            assert!(entries.len() <= elo::net_permissions::P2P_WHITELIST_MAX);
+            entries.into_vec()
+        }
+        Some((ListOption::Cleared, _)) | None => Vec::new(),
     };
-    let listen_options = if listening {
-        let default_port = port.map_or_else(|| network.default_port(), |(value, _)| value);
-        let bind_addr = bind.map_or_else(
-            || {
-                std::net::SocketAddr::new(
+    let whitebind_active = match whitebind {
+        Some((ListOption::Values(entries), source)) => {
+            assert!(entries.len() <= elo::net_permissions::P2P_WHITEBIND_MAX);
+            Some((entries.into_vec(), source))
+        }
+        Some((ListOption::Cleared, _)) | None => None,
+    };
+    let listening = match (&listen, &bind, &whitebind_active) {
+        (Some((enabled, OptionSource::Cli)), _, _) => *enabled,
+        (_, Some((_, OptionSource::Cli)), _) => true,
+        (_, _, Some((_, OptionSource::Cli))) => true,
+        (Some((enabled, OptionSource::Config(..))), _, _) => *enabled,
+        (None, Some((_, OptionSource::Config(..))), _) => true,
+        (None, None, Some((_, OptionSource::Config(..)))) => true,
+        (None, None, None) => false,
+    };
+    let listen_options =
+        if listening {
+            let default_port = port.map_or_else(|| network.default_port(), |(value, _)| value);
+            let mut seen_addrs = std::collections::BTreeSet::new();
+            let explicit_bind = bind.map(|(entry, _)| {
+                let addr = entry.resolve(default_port);
+                assert!(seen_addrs.insert(addr));
+                addr
+            });
+            let mut whitebinds = Vec::new();
+            if let Some((entries, source)) = whitebind_active {
+                for entry in entries {
+                    let (addr, perms) = entry.resolve(default_port);
+                    if !seen_addrs.insert(addr) {
+                        return Err(source
+                            .setting_error(elo::config::SettingError::DuplicateWhitebind(addr)));
+                    }
+                    whitebinds.push((addr, perms));
+                }
+            }
+            let bindings = match (
+                explicit_bind,
+                non_empty_vec::NonEmptyVec::from_vec(whitebinds),
+            ) {
+                (Some(bind), Some(whitebinds)) => {
+                    ListenBindings::BindAndWhitebinds { bind, whitebinds }
+                }
+                (Some(bind), None) => ListenBindings::Bind(bind),
+                (None, Some(whitebinds)) => ListenBindings::Whitebinds(whitebinds),
+                (None, None) => ListenBindings::Bind(std::net::SocketAddr::new(
                     std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                     default_port.get(),
-                )
-            },
-            |(entry, _)| entry.resolve(default_port),
-        );
-        let reserved = peers.reserved_outbound_slots();
-        let min_connections = reserved + 1;
-        assert!(reserved < elo::peer_manager::PEERS_COUNT_MAX);
-        assert!(min_connections <= elo::peer_manager::PEERS_COUNT_MAX);
-        let max_connections = match maxconnections {
-            Some((count, source)) => {
-                if count.get() < min_connections {
-                    return Err(source.setting_error(
-                        elo::config::SettingError::MaxConnectionsTooLow {
-                            value: count.get(),
-                            min: min_connections,
-                        },
-                    ));
+                )),
+            };
+            let reserved = peers.reserved_outbound_slots();
+            let min_connections = reserved + 1;
+            assert!(reserved < elo::peer_manager::PEERS_COUNT_MAX);
+            assert!(min_connections <= elo::peer_manager::PEERS_COUNT_MAX);
+            let max_connections = match maxconnections {
+                Some((count, source)) => {
+                    if count.get() < min_connections {
+                        return Err(source.setting_error(
+                            elo::config::SettingError::MaxConnectionsTooLow {
+                                value: count.get(),
+                                min: min_connections,
+                            },
+                        ));
+                    }
+                    count
                 }
-                count
-            }
-            None => std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
-                .expect("PEERS_COUNT_MAX is non-zero"),
-        };
-        assert!(max_connections.get() <= elo::peer_manager::PEERS_COUNT_MAX);
-        let inbound_slots = std::num::NonZeroUsize::new(max_connections.get() - reserved)
-            .expect("validated max_connections leaves at least one inbound slot");
-        assert_eq!(inbound_slots.get() + reserved, max_connections.get());
-        Some(ListenOptions {
-            bind: bind_addr,
-            max_connections,
-            inbound_slots,
-        })
-    } else {
-        let cli_disabled = matches!(listen, Some((false, OptionSource::Cli)));
-        for (setting, source) in [
-            ("port", port.map(|(_, source)| source)),
-            ("maxconnections", maxconnections.map(|(_, source)| source)),
-        ] {
-            if let Some(source) = source {
+                None => std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
+                    .expect("PEERS_COUNT_MAX is non-zero"),
+            };
+            assert!(max_connections.get() <= elo::peer_manager::PEERS_COUNT_MAX);
+            let inbound_slots = std::num::NonZeroUsize::new(max_connections.get() - reserved)
+                .expect("validated max_connections leaves at least one inbound slot");
+            assert_eq!(inbound_slots.get() + reserved, max_connections.get());
+            Some(ListenOptions {
+                bindings,
+                max_connections,
+                inbound_slots,
+            })
+        } else {
+            let cli_disabled = matches!(listen, Some((false, OptionSource::Cli)));
+            if let Some((_, source)) = whitebind_active {
                 let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
                 if !suppressed {
                     return Err(
-                        source.setting_error(elo::config::SettingError::RequiresListen(setting))
+                        source.setting_error(elo::config::SettingError::WhitebindRequiresListen)
                     );
                 }
             }
-        }
-        None
-    };
+            for (setting, source) in [
+                ("port", port.map(|(_, source)| source)),
+                ("maxconnections", maxconnections.map(|(_, source)| source)),
+            ] {
+                if let Some(source) = source {
+                    let suppressed = cli_disabled && matches!(source, OptionSource::Config(..));
+                    if !suppressed {
+                        return Err(source
+                            .setting_error(elo::config::SettingError::RequiresListen(setting)));
+                    }
+                }
+            }
+            None
+        };
     if peers.is_standalone() && rpc.is_none() && listen_options.is_none() {
         return Err(peers_source.setting_error(elo::config::SettingError::StandaloneRequiresRpc));
     }
@@ -4153,6 +4360,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         peers,
         transport,
         listen: listen_options,
+        whitelist: whitelist_entries,
         storage,
         mempool_bytes: mempool_bytes.unwrap_or(elo::chain::DEFAULT_MEMPOOL_BYTES),
         config,
@@ -9216,7 +9424,7 @@ rpc-whitelist-default = true
         assert_eq!(
             listen_mainnet.listen,
             Some(super::ListenOptions {
-                bind: "0.0.0.0:8333".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("0.0.0.0:8333".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
                     .unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(elo::peer_manager::INBOUND_PEERS_MAX)
@@ -9228,7 +9436,7 @@ rpc-whitelist-default = true
         assert_eq!(
             bind_only.listen,
             Some(super::ListenOptions {
-                bind: "127.0.0.1:48333".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("127.0.0.1:48333".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
                     .unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(elo::peer_manager::INBOUND_PEERS_MAX)
@@ -9250,7 +9458,7 @@ rpc-whitelist-default = true
         assert_eq!(
             regtest_listen.listen,
             Some(super::ListenOptions {
-                bind: "0.0.0.0:19444".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("0.0.0.0:19444".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(32).unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(24).unwrap(),
             })
@@ -9288,7 +9496,7 @@ rpc-whitelist-default = true
         assert_eq!(
             from_conf.listen,
             Some(super::ListenOptions {
-                bind: "127.0.0.1:18445".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("127.0.0.1:18445".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(40).unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(32).unwrap(),
             })
@@ -9392,7 +9600,7 @@ rpc-whitelist-default = true
         assert_eq!(
             cli_reenable_regtest.listen,
             Some(super::ListenOptions {
-                bind: "0.0.0.0:18444".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("0.0.0.0:18444".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(elo::peer_manager::PEERS_COUNT_MAX)
                     .unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(
@@ -9415,7 +9623,7 @@ rpc-whitelist-default = true
         assert_eq!(
             cli_bind_over_section_false.listen,
             Some(super::ListenOptions {
-                bind: "127.0.0.1:18445".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("127.0.0.1:18445".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(40).unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(32).unwrap(),
             })
@@ -9436,7 +9644,7 @@ rpc-whitelist-default = true
         assert_eq!(
             section_bind_enabled.listen,
             Some(super::ListenOptions {
-                bind: "127.0.0.1:48333".parse().unwrap(),
+                bindings: super::ListenBindings::Bind("127.0.0.1:48333".parse().unwrap()),
                 max_connections: std::num::NonZeroUsize::new(40).unwrap(),
                 inbound_slots: std::num::NonZeroUsize::new(21).unwrap(),
             })
@@ -10171,6 +10379,149 @@ no-rpc-auth = true
         })
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn whitelist_and_whitebind_cli_flags_and_config_validation() {
+        let opts = parse_options(&[
+            "--whitelist=noban,download@127.0.0.1",
+            "--whitelist=10.0.0.0/8",
+            "--whitebind=relay,addr@127.0.0.1:18445",
+            "regtest",
+        ])
+        .unwrap();
+        assert_eq!(opts.whitelist.len(), 2);
+        let listen = opts.listen.expect("whitebind implies listen");
+        let super::ListenBindings::Whitebinds(ref whitebinds) = listen.bindings else {
+            panic!("expected whitebinds only");
+        };
+        assert_eq!(whitebinds.len(), 1);
+        assert_eq!(
+            whitebinds.as_slice()[0].0,
+            "127.0.0.1:18445".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert!(
+            whitebinds.as_slice()[0]
+                .1
+                .has(elo::net_permissions::NetPermissions::RELAY)
+        );
+        assert!(
+            whitebinds.as_slice()[0]
+                .1
+                .has(elo::net_permissions::NetPermissions::ADDR)
+        );
+        assert!(
+            !whitebinds.as_slice()[0]
+                .1
+                .has(elo::net_permissions::NetPermissions::NO_BAN)
+        );
+
+        let with_bind = parse_options(&[
+            "--bind=127.0.0.1:18444",
+            "--whitebind=127.0.0.1:18446",
+            "regtest",
+        ])
+        .unwrap();
+        let listen_both = with_bind.listen.unwrap();
+        let super::ListenBindings::BindAndWhitebinds {
+            bind,
+            ref whitebinds,
+        } = listen_both.bindings
+        else {
+            panic!("expected bind and whitebinds");
+        };
+        assert_eq!(
+            bind,
+            "127.0.0.1:18444".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(whitebinds.len(), 1);
+        assert_eq!(
+            whitebinds.as_slice()[0].1,
+            elo::net_permissions::NetPermissions::IMPLICIT_DEFAULT
+        );
+
+        assert!(matches!(
+            parse_result(&["--whitebind=127.0.0.1:18445", "--no-listen", "regtest"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::WhitebindRequiresListen
+            ))
+        ));
+        assert!(matches!(
+            parse_result(&[
+                "--whitebind=127.0.0.1:18445",
+                "--whitebind=noban@127.0.0.1:18445",
+                "regtest"
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::DuplicateWhitebind(_)
+            ))
+        ));
+        assert!(matches!(
+            parse_result(&[
+                "--bind=127.0.0.1:18445",
+                "--whitebind=noban@127.0.0.1:18445",
+                "regtest"
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::DuplicateWhitebind(_)
+            ))
+        ));
+        assert!(matches!(
+            parse_result(&["--whitelist=unknown@127.0.0.1", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidWhitelist { .. }
+            ))
+        ));
+        assert!(matches!(
+            parse_result(&["--whitelist", "127.0.0.1", "--no-whitelist", "mainnet"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--whitelist",
+                "--no-whitelist"
+            ))
+        ));
+        assert!(matches!(
+            parse_result(&["--whitebind", "127.0.0.1:8335", "--no-whitebind", "mainnet"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--whitebind",
+                "--no-whitebind"
+            ))
+        ));
+
+        let dir = temp_dir("whitelist-cli-override");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "whitelist = [\"noban@127.0.0.1\"]\nwhitebind = [\"download@127.0.0.1:18447\"]\n",
+        )
+        .unwrap();
+        let conf_arg = format!("--conf={}", conf_path.display());
+        let cleared = parse_options(&[
+            &conf_arg,
+            "--no-whitelist",
+            "--no-whitebind",
+            "--listen",
+            "regtest",
+        ])
+        .unwrap();
+        assert!(cleared.whitelist.is_empty());
+        assert!(matches!(
+            cleared.listen.unwrap().bindings,
+            super::ListenBindings::Bind(_)
+        ));
+
+        let bind_conf_path = dir.join("bind-collision.toml");
+        std::fs::write(&bind_conf_path, "bind = \"127.0.0.1:18448\"\n").unwrap();
+        let bind_conf_arg = format!("--conf={}", bind_conf_path.display());
+        assert!(matches!(
+            parse_result(&[
+                &bind_conf_arg,
+                "--whitebind=noban@127.0.0.1:18448",
+                "regtest"
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::DuplicateWhitebind(_)
+            ))
+        ));
     }
 
     #[test]

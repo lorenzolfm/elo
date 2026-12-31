@@ -363,6 +363,8 @@ pub struct Section {
     pub v1: Option<Spanned<bool>>,
     pub listen: Option<Spanned<bool>>,
     pub bind: Option<Spanned<P2pBindAddr>>,
+    pub whitelist: Option<Spanned<Vec<crate::net_permissions::WhitelistEntry>>>,
+    pub whitebind: Option<Spanned<Vec<crate::net_permissions::WhitebindEntry>>>,
     pub port: Option<Spanned<std::num::NonZeroU16>>,
     pub maxconnections: Option<Spanned<NonZeroUsize>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
@@ -537,6 +539,18 @@ pub enum SettingError {
         value: String,
     },
     InvalidBind(String),
+    InvalidWhitelist {
+        value: String,
+        reason: crate::net_permissions::PermissionParseError,
+    },
+    TooManyWhitelists,
+    InvalidWhitebind {
+        value: String,
+        reason: crate::net_permissions::PermissionParseError,
+    },
+    TooManyWhitebinds,
+    DuplicateWhitebind(std::net::SocketAddr),
+    WhitebindRequiresListen,
     InvalidPort(String),
     InvalidMaxConnections(String),
     RequiresListen(&'static str),
@@ -666,6 +680,37 @@ impl SettingError {
                 "invalid bind address '{}' for '{prefix}bind' (expected <ip>[:<port>] or localhost[:<port>])",
                 style.escape(value)
             ),
+            SettingError::InvalidWhitelist { value, reason } => write!(
+                f,
+                "invalid {} '{}' for '{prefix}whitelist': {reason} (expected [permissions@]<ip|cidr>)",
+                style.item_noun(),
+                style.escape(value)
+            ),
+            SettingError::TooManyWhitelists => style.fmt_limit(
+                "whitelist",
+                crate::net_permissions::P2P_WHITELIST_MAX,
+                "entries",
+                f,
+            ),
+            SettingError::InvalidWhitebind { value, reason } => write!(
+                f,
+                "invalid {} '{}' for '{prefix}whitebind': {reason} (expected [permissions@]<ip>[:<port>])",
+                style.item_noun(),
+                style.escape(value)
+            ),
+            SettingError::TooManyWhitebinds => style.fmt_limit(
+                "whitebind",
+                crate::net_permissions::P2P_WHITEBIND_MAX,
+                "entries",
+                f,
+            ),
+            SettingError::DuplicateWhitebind(addr) => {
+                write!(f, "duplicate bind address '{addr}' for '{prefix}whitebind'")
+            }
+            SettingError::WhitebindRequiresListen => match style {
+                ErrorStyle::Cli => write!(f, "'--whitebind' cannot be used with '--no-listen'"),
+                ErrorStyle::Config => write!(f, "'whitebind' cannot be used with 'listen = false'"),
+            },
             SettingError::InvalidPort(value) => write!(
                 f,
                 "invalid port '{value}' for '{prefix}port' (expected 1..=65535)"
@@ -984,6 +1029,8 @@ enum TomlValue {
     RpcAuth(Vec<crate::rpc::RpcAuth>),
     RpcAllowIp(Vec<crate::rpc::RpcAllowIp>),
     RpcWhitelist(Vec<crate::rpc::RpcWhitelistEntry>),
+    Whitelist(Vec<crate::net_permissions::WhitelistEntry>),
+    Whitebind(Vec<crate::net_permissions::WhitebindEntry>),
 }
 
 impl Config {
@@ -1137,6 +1184,44 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::RpcWhitelist(entries)
+                } else if key == "whitelist" {
+                    let mut entries = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if entries.len() == crate::net_permissions::P2P_WHITELIST_MAX {
+                            return Err(ConfigErrorKind::Setting(SettingError::TooManyWhitelists));
+                        }
+                        let entry = crate::net_permissions::WhitelistEntry::parse(&item).map_err(
+                            |reason| {
+                                ConfigErrorKind::Setting(SettingError::InvalidWhitelist {
+                                    value: item,
+                                    reason,
+                                })
+                            },
+                        )?;
+                        entries.push(entry);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::Whitelist(entries)
+                } else if key == "whitebind" {
+                    let mut entries = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if entries.len() == crate::net_permissions::P2P_WHITEBIND_MAX {
+                            return Err(ConfigErrorKind::Setting(SettingError::TooManyWhitebinds));
+                        }
+                        let entry = crate::net_permissions::WhitebindEntry::parse(&item).map_err(
+                            |reason| {
+                                ConfigErrorKind::Setting(SettingError::InvalidWhitebind {
+                                    value: item,
+                                    reason,
+                                })
+                            },
+                        )?;
+                        entries.push(entry);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::Whitebind(entries)
                 } else {
                     let peer_key = match key {
                         "peer" => Some("peer"),
@@ -1344,7 +1429,12 @@ impl Config {
             assert_eq!(rest, specific.rest);
         }
         let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
-        let section_enables_via_bind = specific.listen.is_none() && specific.bind.is_some();
+        let section_has_whitebind = specific
+            .whitebind
+            .as_ref()
+            .is_some_and(|entry| !entry.value.is_empty());
+        let section_enables_via_bind =
+            specific.listen.is_none() && (specific.bind.is_some() || section_has_whitebind);
         let listen =
             if section_enables_via_bind && self.global.listen.is_some_and(|entry| !entry.value) {
                 None
@@ -1355,6 +1445,14 @@ impl Config {
             specific.bind
         } else {
             specific.bind.or(self.global.bind)
+        };
+        let whitebind = if section_disables_listen {
+            specific.whitebind.clone()
+        } else {
+            specific
+                .whitebind
+                .clone()
+                .or_else(|| self.global.whitebind.clone())
         };
         let port = if section_disables_listen {
             specific.port
@@ -1368,6 +1466,7 @@ impl Config {
         };
         if section_disables_listen {
             assert_eq!(bind, specific.bind);
+            assert_eq!(whitebind, specific.whitebind);
             assert_eq!(port, specific.port);
             assert_eq!(maxconnections, specific.maxconnections);
         }
@@ -1415,6 +1514,11 @@ impl Config {
             v1: specific.v1.or(self.global.v1),
             listen,
             bind,
+            whitelist: specific
+                .whitelist
+                .clone()
+                .or_else(|| self.global.whitelist.clone()),
+            whitebind,
             port,
             maxconnections,
             script_threads: specific.script_threads.or(self.global.script_threads),
@@ -1650,7 +1754,9 @@ fn expect_string_or_integer(
         | TomlValue::SeedNodes(_)
         | TomlValue::RpcAuth(_)
         | TomlValue::RpcAllowIp(_)
-        | TomlValue::RpcWhitelist(_) => Err(ConfigErrorKind::InvalidType {
+        | TomlValue::RpcWhitelist(_)
+        | TomlValue::Whitelist(_)
+        | TomlValue::Whitebind(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
@@ -1913,6 +2019,36 @@ fn expect_rpc_whitelist(
         }
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-whitelist",
+            expected: "array of strings",
+        }),
+    }
+}
+
+fn expect_whitelist(
+    value: TomlValue,
+) -> Result<Vec<crate::net_permissions::WhitelistEntry>, ConfigErrorKind> {
+    match value {
+        TomlValue::Whitelist(entries) => {
+            assert!(entries.len() <= crate::net_permissions::P2P_WHITELIST_MAX);
+            Ok(entries)
+        }
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "whitelist",
+            expected: "array of strings",
+        }),
+    }
+}
+
+fn expect_whitebind(
+    value: TomlValue,
+) -> Result<Vec<crate::net_permissions::WhitebindEntry>, ConfigErrorKind> {
+    match value {
+        TomlValue::Whitebind(entries) => {
+            assert!(entries.len() <= crate::net_permissions::P2P_WHITEBIND_MAX);
+            Ok(entries)
+        }
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "whitebind",
             expected: "array of strings",
         }),
     }
@@ -2365,6 +2501,14 @@ fn apply_key(
                 .ok_or(ConfigErrorKind::Setting(SettingError::InvalidBind(text)))?;
             set_once(&mut section.bind, "bind", addr, line)
         }
+        "whitelist" => {
+            let entries = expect_whitelist(value)?;
+            set_once(&mut section.whitelist, "whitelist", entries, line)
+        }
+        "whitebind" => {
+            let entries = expect_whitebind(value)?;
+            set_once(&mut section.whitebind, "whitebind", entries, line)
+        }
         "port" => {
             let digits = expect_integer("port", value)?;
             let port = digits
@@ -2507,6 +2651,8 @@ pub(crate) mod fuzz {
             v1,
             listen,
             bind,
+            whitelist,
+            whitebind,
             port,
             maxconnections,
             script_threads,
@@ -2523,6 +2669,14 @@ pub(crate) mod fuzz {
         }
         if let Some(bind) = bind {
             assert!(bind.line.get() <= line_count);
+        }
+        if let Some(whitelist) = whitelist {
+            assert!(whitelist.line.get() <= line_count);
+            assert!(whitelist.value.len() <= crate::net_permissions::P2P_WHITELIST_MAX);
+        }
+        if let Some(whitebind) = whitebind {
+            assert!(whitebind.line.get() <= line_count);
+            assert!(whitebind.value.len() <= crate::net_permissions::P2P_WHITEBIND_MAX);
         }
         if let Some(port) = port {
             assert!(port.line.get() <= line_count);
@@ -2695,6 +2849,8 @@ pub(crate) mod fuzz {
             v1,
             listen,
             bind,
+            whitelist,
+            whitebind,
             port,
             maxconnections,
             script_threads,
@@ -2736,6 +2892,8 @@ pub(crate) mod fuzz {
         assert_eq!(value(v1), value(&right.v1));
         assert_eq!(value(listen), value(&right.listen));
         assert_eq!(value(bind), value(&right.bind));
+        assert_eq!(value(whitelist), value(&right.whitelist));
+        assert_eq!(value(whitebind), value(&right.whitebind));
         assert_eq!(value(port), value(&right.port));
         assert_eq!(value(maxconnections), value(&right.maxconnections));
         assert_eq!(value(script_threads), value(&right.script_threads));
@@ -2911,6 +3069,8 @@ pub(crate) mod fuzz {
             v1,
             listen,
             bind,
+            whitelist,
+            whitebind,
             port,
             maxconnections,
             script_threads,
@@ -2939,6 +3099,26 @@ pub(crate) mod fuzz {
             };
             push_escaped_string(out, &text);
             out.push('\n');
+        }
+        if let Some(whitelist) = whitelist {
+            out.push_str("whitelist = [");
+            for (index, entry) in whitelist.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &entry.to_string());
+            }
+            out.push_str("]\n");
+        }
+        if let Some(whitebind) = whitebind {
+            out.push_str("whitebind = [");
+            for (index, entry) in whitebind.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &entry.to_string());
+            }
+            out.push_str("]\n");
         }
         if let Some(port) = port {
             out.push_str(&format!("port = {}\n", port.value));
@@ -3360,8 +3540,12 @@ pub(crate) mod fuzz {
                     );
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
                     let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
-                    let section_enables_via_bind =
-                        specific.listen.is_none() && specific.bind.is_some();
+                    let section_has_whitebind = specific
+                        .whitebind
+                        .as_ref()
+                        .is_some_and(|entry| !entry.value.is_empty());
+                    let section_enables_via_bind = specific.listen.is_none()
+                        && (specific.bind.is_some() || section_has_whitebind);
                     let expected_listen = if section_enables_via_bind
                         && config.global.listen.is_some_and(|entry| !entry.value)
                     {
@@ -3376,6 +3560,24 @@ pub(crate) mod fuzz {
                             specific.bind
                         } else {
                             specific.bind.or(config.global.bind)
+                        }
+                    );
+                    assert_eq!(
+                        resolved.whitelist,
+                        specific
+                            .whitelist
+                            .clone()
+                            .or_else(|| config.global.whitelist.clone())
+                    );
+                    assert_eq!(
+                        resolved.whitebind,
+                        if section_disables_listen {
+                            specific.whitebind.clone()
+                        } else {
+                            specific
+                                .whitebind
+                                .clone()
+                                .or_else(|| config.global.whitebind.clone())
                         }
                     );
                     assert_eq!(
@@ -6048,5 +6250,55 @@ rpc-whitelist = ['alice:uptime']
                 .unwrap(),
             crate::node::PeerMode::Standalone
         );
+    }
+
+    #[test]
+    fn whitelist_and_whitebind_parse_inherit_clear_and_validate_bounds() {
+        let parsed = parse(
+            "whitelist = [\"noban@127.0.0.1\", \"10.0.0.0/8\"]\nwhitebind = [\"download,relay@127.0.0.1:18445\"]\n\n[regtest]\nlisten = false\nwhitelist = []\n\n[testnet4]\nwhitebind = []\nwhitelist = [\"all@::1\"]\n",
+        )
+        .unwrap();
+
+        let mainnet = parsed.for_network(crate::chainparams::Network::Mainnet);
+        assert_eq!(mainnet.whitelist.as_ref().unwrap().value.len(), 2);
+        assert_eq!(mainnet.whitebind.as_ref().unwrap().value.len(), 1);
+
+        let regtest = parsed.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(regtest.listen.map(|s| s.value), Some(false));
+        assert!(regtest.whitelist.as_ref().unwrap().value.is_empty());
+        assert_eq!(regtest.whitebind, None);
+
+        let testnet4 = parsed.for_network(crate::chainparams::Network::Testnet4);
+        assert_eq!(testnet4.whitelist.as_ref().unwrap().value.len(), 1);
+        assert!(testnet4.whitebind.as_ref().unwrap().value.is_empty());
+
+        let whitebind_overrides_global_false = parse(
+            "listen = false\n\n[testnet4]\nwhitebind = [\"noban@127.0.0.1:48335\"]\nmaxconnections = 40\n",
+        )
+        .unwrap();
+        let t4 =
+            whitebind_overrides_global_false.for_network(crate::chainparams::Network::Testnet4);
+        assert_eq!(t4.listen, None);
+        assert_eq!(t4.whitebind.as_ref().unwrap().value.len(), 1);
+        assert_eq!(t4.maxconnections.map(|s| s.value.get()), Some(40));
+
+        assert!(parse("whitelist = [\"bogus@127.0.0.1\"]\n").is_err());
+        assert!(parse("whitelist = [\"@127.0.0.1\"]\n").is_err());
+        assert!(parse("whitelist = [\"not-a-cidr\"]\n").is_err());
+        assert!(parse("whitebind = [\"noban@not-an-ip\"]\n").is_err());
+
+        let mut too_many_whitelist = String::from("whitelist = [\n");
+        for i in 0..=crate::net_permissions::P2P_WHITELIST_MAX {
+            too_many_whitelist.push_str(&format!("  \"10.0.0.{}\",\n", i % 256));
+        }
+        too_many_whitelist.push_str("]\n");
+        assert!(parse(&too_many_whitelist).is_err());
+
+        let mut too_many_whitebind = String::from("whitebind = [\n");
+        for i in 0..=crate::net_permissions::P2P_WHITEBIND_MAX {
+            too_many_whitebind.push_str(&format!("  \"127.0.0.1:{}\",\n", 20_000 + i));
+        }
+        too_many_whitebind.push_str("]\n");
+        assert!(parse(&too_many_whitebind).is_err());
     }
 }

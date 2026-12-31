@@ -193,7 +193,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -272,18 +272,29 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
-`--listen` enables inbound P2P connections (off by default unless `--listen` or `--bind` is set),
+`--listen` enables inbound P2P connections (off by default unless `--listen`, `--bind`, or `--whitebind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
-and suppresses inherited `bind`, `port`, and `maxconnections` from configuration. `--bind <ip>[:<port>]` sets
+and suppresses inherited `bind`, `port`, `maxconnections`, and `whitebind` from configuration. `--bind <ip>[:<port>]` sets
 the bind address for inbound P2P connections (implies `--listen` unless `--no-listen` is set; default
 `0.0.0.0:<port>`). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
 defaults to the network port: `8333` on `mainnet`, `48333` on `testnet4`, `38333` on `signet`, and
 `18444` on `regtest`) and `--maxconnections <count>` sets the maximum total P2P connections including
-inbound slots (`1..=135`, default `135`); both require `--listen` or `--bind`. Inbound slots equal
+inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or `--whitebind`. Inbound slots equal
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
-`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--serve-bspent`, `--swiftsync <hintsfile>`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--blockfilterindex` advertises `NODE_COMPACT_FILTERS` and serves BIP157 compact filters over P2P only when `--listen` or `--bind` is active (otherwise it serves RPC `getblockfilter` and REST `blockfilter`/`blockfilterheaders` endpoints only). `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
+`--whitelist [permissions@]<ip|cidr>` grants P2P permissions to peers matching the given IPv4/IPv6 host,
+CIDR prefix, or netmask (repeatable up to 64 times), while `--no-whitelist` clears `whitelist` set in
+configuration. `--whitebind [permissions@]<ip>[:<port>]` binds an inbound P2P listener
+(repeatable up to 16 times, distinct from `--bind` and other `--whitebind` addresses; implies `--listen`,
+replaces the default `0.0.0.0:<port>` bind unless `--bind` is also set, and cannot be combined with `--no-listen`)
+and grants the configured permissions to peers accepted on that socket, while `--no-whitebind` clears
+`whitebind` set in configuration. Supported `permissions` are `noban`, `relay`, `forcerelay`, `download`,
+`mempool`, `addr`, `bloomfilter`, and `all` (`forcerelay` lifts the IBD relay hold and sends `feefilter`
+`0` while keeping standard mempool validation; `bloomfilter` and `mempool` are accepted and reported in
+`getpeerinfo` as no-ops until BIP37 and P2P `mempool` support are implemented); omitting `permissions@`
+grants `noban,mempool,relay,download,addr`.
+`--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--serve-bspent`, `--swiftsync <hintsfile>`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--blockfilterindex` advertises `NODE_COMPACT_FILTERS` and serves BIP157 compact filters over P2P only when `--listen`, `--bind`, or `--whitebind` is active (otherwise it serves RPC `getblockfilter` and REST `blockfilter`/`blockfilterheaders` endpoints only). `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex`, `--no-txindex`, `--no-electrumindex`, `--no-utreexobridge`, and `--no-serve-bspent` disable those features when enabled in
@@ -413,13 +424,13 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 51 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 53 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
-`listen`, `bind`, `port`, `maxconnections`,
+`listen`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -479,11 +490,15 @@ or `--no-onlynet` replaces or clears the configured set.
 
 `listen` takes a boolean, `bind` takes a quoted `<ip>[:<port>]` or `localhost[:<port>]`
 string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
-(`1..=135`). `port` and `maxconnections` require `listen = true` or `bind` (or CLI
-`--listen`/`--bind`), and `maxconnections` must be at least `20` in automatic mode or
+(`1..=135`). `whitelist` takes an array of up to 64 `[permissions@]<ip|cidr>` strings
+(`whitelist = []` clears inherited rules, the TOML equivalent of `--no-whitelist`), and
+`whitebind` takes an array of up to 16 `[permissions@]<ip>[:<port>]` strings
+(`whitebind = []` clears inherited listeners, the TOML equivalent of `--no-whitebind`).
+`port` and `maxconnections` require `listen = true`, `bind`, or non-empty `whitebind` (or CLI
+`--listen`/`--bind`/`--whitebind`), and `maxconnections` must be at least `20` in automatic mode or
 `9` with `connect` or standalone regtest. Setting `listen = false` in a network section
 (or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
-global `bind`, `port`, and `maxconnections` keys.
+global `bind`, `port`, `maxconnections`, and `whitebind` keys.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every
