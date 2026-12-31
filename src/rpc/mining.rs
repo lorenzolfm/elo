@@ -615,6 +615,10 @@ impl super::Server {
                 crate::mempool::PrioritiseError::FeeOutOfRange => {
                     super::RpcError::new(super::RPC_INVALID_PARAMETER, "Fee delta out of range")
                 }
+                crate::mempool::PrioritiseError::DustOutputs => super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    "Priority is not supported for transactions with dust outputs.",
+                ),
                 crate::mempool::PrioritiseError::TooManyDeltas => super::RpcError::new(
                     super::RPC_MISC_ERROR,
                     format!(
@@ -1740,6 +1744,129 @@ mod tests {
             rpc_err.message,
             format!("Failed to update mempool fee delta: {graph_err}")
         );
+    }
+
+    #[test]
+    fn prioritisetransaction_rejects_in_mempool_dust_transaction() {
+        let witness_script = vec![0x51];
+        let output_script = crate::mempool_accept::support::witness_script_hash(&witness_script);
+        let anchor_script = vec![0x51, 0x02, 0x4e, 0x73];
+        let fund_outpoint = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        let value = 100_000_i64;
+        let inner = crate::mempool_accept::support::chain_at(
+            &[1_800_000_000],
+            vec![(
+                fund_outpoint,
+                crate::mempool_accept::support::coin(output_script.clone(), value, 1, false),
+            )],
+        );
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(inner);
+        let server = start_server(&chain, temp_cookie("prioritise-dust")).unwrap();
+
+        let dust_parent = crate::transaction::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: fund_outpoint,
+                script_sig: vec![],
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(std::slice::from_ref(
+                    &witness_script,
+                )),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value,
+                    script_pubkey: output_script.clone(),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: anchor_script,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let child = crate::transaction::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: dust_parent.txid(),
+                        vout: 0,
+                    },
+                    script_sig: vec![],
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[witness_script]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: dust_parent.txid(),
+                        vout: 1,
+                    },
+                    script_sig: vec![],
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: value - 5_000,
+                script_pubkey: output_script,
+            }],
+            0,
+        )
+        .unwrap();
+
+        let encode_hex = |tx: &crate::transaction::Transaction| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(tx, &mut raw);
+            super::hex_lower(&raw)
+        };
+        let parent_hex = encode_hex(&dust_parent);
+        let child_hex = encode_hex(&child);
+        let submitted = rpc_result(
+            &server,
+            "submitpackage",
+            &format!(r#"[["{parent_hex}","{child_hex}"]]"#),
+        );
+        assert_eq!(field(&submitted, "package_msg").as_str(), Some("success"));
+
+        let dust_txid_hex = crate::chain::hash_display(dust_parent.txid()).to_string();
+        for delta in [1_000_i64, -1_000, 0] {
+            let (code, message) = rpc_error(
+                &server,
+                "prioritisetransaction",
+                &format!(r#"["{dust_txid_hex}", 0, {delta}]"#),
+            );
+            assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(
+                message,
+                "Priority is not supported for transactions with dust outputs."
+            );
+        }
+
+        let child_txid_hex = crate::chain::hash_display(child.txid()).to_string();
+        let child_ok = rpc_result(
+            &server,
+            "prioritisetransaction",
+            &format!(r#"["{child_txid_hex}", 0, 500]"#),
+        );
+        assert_eq!(child_ok.as_bool(), Some(true));
+
+        let unknown_txid_hex = "22".repeat(32);
+        let unknown_ok = rpc_result(
+            &server,
+            "prioritisetransaction",
+            &format!(r#"["{unknown_txid_hex}", 0, 700]"#),
+        );
+        assert_eq!(unknown_ok.as_bool(), Some(true));
+
+        let prioritised = rpc_result(&server, "getprioritisedtransactions", "[]");
+        assert!(!has_field(&prioritised, &dust_txid_hex));
+        assert!(has_field(&prioritised, &child_txid_hex));
+        assert!(has_field(&prioritised, &unknown_txid_hex));
     }
 
     #[test]

@@ -721,13 +721,13 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
     match &result.outcome {
         PackageTxOutcome::Accepted {
             tested,
-            effective_fee,
+            effective_fee_sats,
             effective_vsize,
             effective_includes,
         } => {
             assert!(*effective_vsize > 0);
             assert!(!effective_includes.is_empty());
-            let effective_rate = crate::mempool::sat_per_kvb(*effective_fee, *effective_vsize);
+            let effective_rate = crate::mempool::sat_per_kvb(*effective_fee_sats, *effective_vsize);
             let fees = super::object([
                 (
                     "base",
@@ -892,16 +892,8 @@ fn orphan_json(
 }
 
 fn fee_too_high_details(fee_too_high: crate::mempool_accept::FeeTooHigh) -> String {
-    let tested = fee_too_high.tested();
-    let sat_per_kvb_max = fee_too_high.sat_per_kvb_max();
-    assert!(tested.virtual_size > 0);
-    assert!(crate::mempool_accept::exceeds_fee_rate(
-        tested.fee,
-        tested.virtual_size,
-        sat_per_kvb_max,
-    ));
-    let actual = rate_value(tested.sat_per_kvb()).to_json();
-    let max = rate_value(sat_per_kvb_max.get()).to_json();
+    let actual = rate_value(fee_too_high.sat_per_kvb()).to_json();
+    let max = rate_value(fee_too_high.sat_per_kvb_max().get()).to_json();
     format!(
         "Fee rate {actual} BTC/kvB exceeds maximum configured by user (maxfeerate: {max} BTC/kvB)"
     )
@@ -938,9 +930,10 @@ fn test_json(
             return refused(reject.reason(), Some(reject.to_string()));
         }
     };
-    if let Err(fee_too_high) =
-        crate::mempool_accept::FeeTooHigh::check(tested, std::num::NonZeroU64::new(sat_per_kvb_max))
-    {
+    if let Err(fee_too_high) = crate::mempool_accept::FeeTooHigh::check_base(
+        tested,
+        std::num::NonZeroU64::new(sat_per_kvb_max),
+    ) {
         return refused(
             String::from("max-fee-exceeded"),
             Some(fee_too_high_details(fee_too_high)),
@@ -951,7 +944,10 @@ fn test_json(
             "base",
             crate::json::Value::btc_amount(tested.fee.satoshis()),
         ),
-        ("effective-feerate", rate_value(tested.sat_per_kvb())),
+        (
+            "effective-feerate",
+            rate_value(tested.effective_sat_per_kvb()),
+        ),
         ("effective-includes", hashes_value([wtxid])),
     ]);
     vec![
@@ -2105,6 +2101,63 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn base_fee_limits_sends_and_modified_fee_limits_packages() {
+        let rpc = Rpc::new();
+        let delta = 50_000_000_i64;
+        let boosted = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let (raw, id) = (hex(&boosted), txid(&boosted));
+        let vsize = boosted.weight().div_ceil(4);
+        let boosted_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(1_000 + delta, vsize)).to_json();
+        assert_eq!(
+            rpc.result("prioritisetransaction", &format!(r#"["{id}",0,{delta}]"#)),
+            "true"
+        );
+        let tested = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
+        assert!(tested.contains(r#""allowed":true"#), "{tested}");
+        assert!(tested.contains(r#""base":0.00001000"#), "{tested}");
+        assert!(
+            tested.contains(&format!(r#""effective-feerate":{boosted_rate},"#)),
+            "{tested}"
+        );
+        let capped = rpc.result("submitpackage", &format!(r#"[["{raw}"]]"#));
+        assert!(
+            capped.contains(&format!("Fee rate {boosted_rate} BTC/kvB exceeds maximum")),
+            "{capped}"
+        );
+        let uncapped = rpc.result("submitpackage", &format!(r#"[["{raw}"],0]"#));
+        assert!(uncapped.contains(r#""base":0.00001000"#), "{uncapped}");
+        assert!(
+            uncapped.contains(&format!(r#""effective-feerate":{boosted_rate},"#)),
+            "{uncapped}"
+        );
+
+        let penalized = spend(&[coin(1)], vec![output(COIN_VALUE / 2)]);
+        let (raw, id) = (hex(&penalized), txid(&penalized));
+        let base_rate = super::rate_value(crate::mempool::sat_per_kvb(
+            COIN_VALUE / 2,
+            penalized.weight().div_ceil(4),
+        ))
+        .to_json();
+        let delta = 1_000 - COIN_VALUE / 2;
+        assert_eq!(
+            rpc.result("prioritisetransaction", &format!(r#"["{id}",0,{delta}]"#)),
+            "true"
+        );
+        let tested = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
+        assert!(
+            tested.contains(r#""reject-reason":"max-fee-exceeded""#),
+            "{tested}"
+        );
+        assert!(
+            tested.contains(&format!("Fee rate {base_rate} BTC/kvB exceeds maximum")),
+            "{tested}"
+        );
+        let mempool = rpc.result("getrawmempool", "[]");
+        assert!(!mempool.contains(&id), "{mempool}");
+    }
+
+    #[test]
     fn a_test_leaves_the_mempool_empty_and_a_send_fills_it() {
         let rpc = Rpc::new();
         let transaction = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
@@ -2271,11 +2324,8 @@ pub(super) mod tests {
         let rpc = Rpc::new();
         let costly_tx = spend(&[coin(0)], vec![output(COIN_VALUE / 2)]);
         let costly_vsize = costly_tx.weight().div_ceil(4);
-        let costly_rate = super::rate_value(crate::mempool::sat_per_kvb(
-            crate::transaction::Amount::from_satoshis(COIN_VALUE / 2).unwrap(),
-            costly_vsize,
-        ))
-        .to_json();
+        let costly_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(COIN_VALUE / 2, costly_vsize)).to_json();
         let costly_message = format!(
             "Fee rate {costly_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.10000000 BTC/kvB)"
         );
@@ -2532,7 +2582,7 @@ pub(super) mod tests {
         for (reject, reason, details) in [
             (
                 Reject::Detailed(RejectDetail::BelowMempoolMinFee {
-                    fee: crate::transaction::Amount::from_satoshis(100).unwrap(),
+                    fee_sats: 100,
                     fee_sats_min: 250,
                 }),
                 "mempool min fee not met",
@@ -3004,11 +3054,8 @@ pub(super) mod tests {
 
         let too_high_fee = spend(&[coin(1)], vec![output(COIN_VALUE - 500_000)]);
         let high_fee_vsize = too_high_fee.weight().div_ceil(4);
-        let high_fee_rate = super::rate_value(crate::mempool::sat_per_kvb(
-            crate::transaction::Amount::from_satoshis(500_000).unwrap(),
-            high_fee_vsize,
-        ))
-        .to_json();
+        let high_fee_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(500_000, high_fee_vsize)).to_json();
         let high_fee_message = format!(
             "Fee rate {high_fee_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
         );
@@ -3264,11 +3311,8 @@ pub(super) mod tests {
         let parent_min_fee = crate::policy::min_relay_fee(parent_vsize);
         let expected_parent_error = format!("min relay fee not met, 0 < {parent_min_fee}");
         let child_vsize = child.weight().div_ceil(4);
-        let child_rate = super::rate_value(crate::mempool::sat_per_kvb(
-            crate::transaction::Amount::from_satoshis(500_000).unwrap(),
-            child_vsize,
-        ))
-        .to_json();
+        let child_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(500_000, child_vsize)).to_json();
         let expected_fee_error = format!(
             "Fee rate {child_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
         );
