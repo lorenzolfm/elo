@@ -3464,6 +3464,97 @@ fn check_live_stage_focusability(html: &str, css: &str, js: &str) -> Result<(), 
     Ok(())
 }
 
+fn check_live_canvas_density_and_pace(js: &str) -> Result<(), String> {
+    assert!(!js.is_empty());
+
+    let sharpness_min = parse_js_positive_const(js, "SHARPNESS_MIN")?;
+    if !(sharpness_min > 0.0 && sharpness_min < 1.0) {
+        return Err(format!(
+            "site/app.js SHARPNESS_MIN must be in (0, 1), got {sharpness_min}"
+        ));
+    }
+
+    let paint_mark_body = js_section_between(
+        js,
+        "\nconst paintMark =",
+        "\nconst viewOf =",
+        "paintMark()",
+        "viewOf()",
+    )?;
+    if !paint_mark_body.contains("sheet.width = Math.max(1, Math.min(4096, Math.ceil(width)));") {
+        return Err("site/app.js paintMark() must clamp sheet.width to at least 1".to_owned());
+    }
+
+    let watch_pace_body = js_section_between(
+        js,
+        "\nconst watchPace =",
+        "\nconst markPace =",
+        "watchPace()",
+        "markPace()",
+    )?;
+    for needle in [
+        "if (sharpness <= SHARPNESS_MIN)",
+        "goStill();",
+        "const prevWidth = canvas.width;",
+        "const prevHeight = canvas.height;",
+        "sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);",
+        "measure();",
+        "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
+    ] {
+        if !watch_pace_body.contains(needle) {
+            return Err(format!("site/app.js watchPace() is missing '{needle}'"));
+        }
+    }
+    let prev_width_pos = watch_pace_body
+        .find("const prevWidth = canvas.width;")
+        .ok_or("site/app.js watchPace() is missing prevWidth capture")?;
+    let prev_height_pos = watch_pace_body
+        .find("const prevHeight = canvas.height;")
+        .ok_or("site/app.js watchPace() is missing prevHeight capture")?;
+    let measure_pos = watch_pace_body
+        .find("measure();")
+        .ok_or("site/app.js watchPace() is missing measure() call")?;
+    let fallback_pos = watch_pace_body
+        .find("if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();")
+        .ok_or("site/app.js watchPace() is missing non-shrinking fallback")?;
+    if !(prev_width_pos < measure_pos
+        && prev_height_pos < measure_pos
+        && measure_pos < fallback_pos)
+    {
+        return Err(
+            "site/app.js watchPace() must record canvas dimensions before measure() and fall back after"
+                .to_owned(),
+        );
+    }
+
+    let measure_body = js_section_between(
+        js,
+        "\nconst measure =",
+        "\nconst around = (",
+        "measure()",
+        "around()",
+    )?;
+    if measure_body.contains("Math.max(1, Math.min(devicePixelRatio") {
+        return Err(
+            "site/app.js measure() must not clamp density to 1 instead of SHARPNESS_MIN".to_owned(),
+        );
+    }
+    for needle in [
+        "const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
+        "const [w, h] = [Math.max(1, Math.round(innerWidth * density)), Math.max(1, Math.round(canvas.clientHeight * density))];",
+        "if (canvas.width !== w || canvas.height !== h)",
+        "canvas.width = w;",
+        "canvas.height = h;",
+        "paintMark(forge, wordmark.getBoundingClientRect().width * density);",
+    ] {
+        if !measure_body.contains(needle) {
+            return Err(format!("site/app.js measure() is missing '{needle}'"));
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -4670,6 +4761,65 @@ fn site_live_blocks_chain_clearance_detects_drift() {
         let drifted = mutated(&js, from, to);
         assert!(
             check_live_blocks_chain_clearance(&drifted).is_err(),
+            "js '{from}' to '{to}'"
+        );
+    }
+}
+
+#[test]
+fn site_live_canvas_density_scales_sub_1x_and_fast_falls_back() {
+    let js = manifest_file("site/app.js");
+    check_live_canvas_density_and_pace(&js).unwrap();
+}
+
+#[test]
+fn site_live_canvas_density_and_pace_detects_drift() {
+    let js = manifest_file("site/app.js");
+    check_live_canvas_density_and_pace(&js).unwrap();
+
+    for (from, to) in [
+        ("const SHARPNESS_MIN = 0.4;", ""),
+        ("const SHARPNESS_MIN = 0.4;", "const SHARPNESS_MIN = 0;"),
+        ("const SHARPNESS_MIN = 0.4;", "const SHARPNESS_MIN = 1;"),
+        (
+            "sheet.width = Math.max(1, Math.min(4096, Math.ceil(width)));",
+            "sheet.width = Math.min(4096, Math.ceil(width));",
+        ),
+        (
+            "const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
+            "const density = Math.max(1, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
+        ),
+        (
+            "Math.max(1, Math.round(innerWidth * density))",
+            "Math.round(innerWidth * density)",
+        ),
+        (
+            "Math.max(1, Math.round(canvas.clientHeight * density))",
+            "Math.round(canvas.clientHeight * density)",
+        ),
+        ("if (sharpness <= SHARPNESS_MIN)", "if (false)"),
+        ("const prevWidth = canvas.width;", ""),
+        ("const prevHeight = canvas.height;", ""),
+        (
+            "const prevWidth = canvas.width;\n  const prevHeight = canvas.height;\n  sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);\n  measure();",
+            "sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);\n  measure();\n  const prevWidth = canvas.width;\n  const prevHeight = canvas.height;",
+        ),
+        (
+            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
+            "",
+        ),
+        (
+            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
+            "if (canvas.width > prevWidth && canvas.height > prevHeight) goStill();",
+        ),
+        (
+            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
+            "if (canvas.width >= prevWidth || canvas.height >= prevHeight) goStill();",
+        ),
+    ] {
+        let drifted = mutated(&js, from, to);
+        assert!(
+            check_live_canvas_density_and_pace(&drifted).is_err(),
             "js '{from}' to '{to}'"
         );
     }

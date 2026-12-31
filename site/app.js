@@ -369,7 +369,7 @@ const paintMark = (forge, width) => {
   const { gl } = forge;
   const box = wordmark.viewBox.baseVal;
   const sheet = document.createElement("canvas");
-  sheet.width = Math.min(4096, Math.ceil(width));
+  sheet.width = Math.max(1, Math.min(4096, Math.ceil(width)));
   sheet.height = Math.ceil((sheet.width * box.height) / box.width);
   const pen = sheet.getContext("2d");
   pen.scale(sheet.width / box.width, sheet.width / box.width);
@@ -501,8 +501,11 @@ const watchPace = () => {
     goStill();
     return;
   }
+  const prevWidth = canvas.width;
+  const prevHeight = canvas.height;
   sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);
   measure();
+  if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();
 };
 
 const markPace = () => {
@@ -608,8 +611,8 @@ const measure = () => {
     }),
   );
   layout = { width: innerWidth, height, portrait, spans, keys, marks };
-  const density = Math.max(1, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);
-  const [w, h] = [Math.round(innerWidth * density), Math.round(canvas.clientHeight * density)];
+  const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);
+  const [w, h] = [Math.max(1, Math.round(innerWidth * density)), Math.max(1, Math.round(canvas.clientHeight * density))];
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
