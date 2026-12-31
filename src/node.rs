@@ -2150,101 +2150,92 @@ impl NodeClock {
 
 #[derive(Debug)]
 struct UploadTargetTracker {
-    target_bytes: u64,
+    limit: crate::peer_control::UploadTargetLimit,
     cycle_start_secs: u64,
     bytes_sent_in_cycle: u64,
 }
 
 impl UploadTargetTracker {
-    fn new(target: crate::peer_control::UploadTarget, start_secs: u64) -> Self {
+    fn new(limit: crate::peer_control::UploadTargetLimit, start_secs: u64) -> Self {
         Self {
-            target_bytes: target.target_bytes(),
+            limit,
             cycle_start_secs: start_secs,
             bytes_sent_in_cycle: 0,
         }
     }
 
     fn rollover_if_needed(&mut self, now_secs: u64) {
-        if self.target_bytes == 0 {
-            return;
-        }
-        if now_secs.saturating_sub(self.cycle_start_secs)
-            >= crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS
-        {
+        let is_in_cycle = now_secs
+            .checked_sub(self.cycle_start_secs)
+            .is_some_and(|elapsed| elapsed < crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS);
+        if !is_in_cycle {
             self.cycle_start_secs = now_secs;
             self.bytes_sent_in_cycle = 0;
         }
+        assert!(self.cycle_start_secs <= now_secs);
     }
 
     fn record_bytes_sent(&mut self, bytes: u64, now_secs: u64) {
-        if self.target_bytes == 0 || bytes == 0 {
-            return;
-        }
         self.rollover_if_needed(now_secs);
         self.bytes_sent_in_cycle = self.bytes_sent_in_cycle.saturating_add(bytes);
     }
 
     fn stats(&mut self, now_secs: u64) -> crate::peer_control::UploadTargetStats {
-        if self.target_bytes == 0 {
-            return crate::peer_control::UploadTargetStats::unlimited();
-        }
         self.rollover_if_needed(now_secs);
-        let elapsed = now_secs.saturating_sub(self.cycle_start_secs);
+        let elapsed = now_secs - self.cycle_start_secs;
         assert!(elapsed < crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS);
         let time_left_in_cycle = crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS - elapsed;
-        let bytes_left_in_cycle = self.target_bytes.saturating_sub(self.bytes_sent_in_cycle);
-        let target_reached = bytes_left_in_cycle == 0;
+        let target = self.limit.bytes();
+        let bytes_left_in_cycle = target.saturating_sub(self.bytes_sent_in_cycle);
         let reserve = (time_left_in_cycle / UPLOAD_TARGET_BLOCK_INTERVAL_SECS)
             .saturating_mul(crate::transaction::BLOCK_WEIGHT_MAX as u64);
-        let serve_historical_blocks = bytes_left_in_cycle > reserve;
         crate::peer_control::UploadTargetStats {
             timeframe: crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS,
-            target: self.target_bytes,
-            target_reached,
-            serve_historical_blocks,
+            target,
+            target_reached: bytes_left_in_cycle == 0,
+            serve_historical_blocks: bytes_left_in_cycle > reserve,
             bytes_left_in_cycle,
             time_left_in_cycle,
         }
     }
-
-    fn serve_historical_blocks(&mut self, now_secs: u64) -> bool {
-        self.stats(now_secs).serve_historical_blocks
-    }
 }
 
 #[derive(Clone, Debug)]
-struct UploadTargetPolicy {
-    inner: std::sync::Arc<std::sync::Mutex<UploadTargetTracker>>,
+enum UploadTargetPolicy {
+    Unlimited,
+    Limited(std::sync::Arc<std::sync::Mutex<UploadTargetTracker>>),
 }
 
 impl UploadTargetPolicy {
     fn new(target: crate::peer_control::UploadTarget, start_secs: u64) -> Self {
-        Self {
-            inner: std::sync::Arc::new(std::sync::Mutex::new(UploadTargetTracker::new(
-                target, start_secs,
-            ))),
+        match target {
+            crate::peer_control::UploadTarget::Unlimited => Self::Unlimited,
+            crate::peer_control::UploadTarget::Limited(limit) => {
+                Self::Limited(std::sync::Arc::new(std::sync::Mutex::new(
+                    UploadTargetTracker::new(limit, start_secs),
+                )))
+            }
         }
     }
 
-    fn record_bytes_sent(&self, bytes: u64, now_secs: u64) {
-        self.inner
+    fn record_bytes_sent(&self, bytes: usize, now_secs: u64) {
+        let Self::Limited(tracker) = self else {
+            return;
+        };
+        tracker
             .lock()
             .expect("upload target lock poisoned")
-            .record_bytes_sent(bytes, now_secs);
+            .record_bytes_sent(u64::try_from(bytes).unwrap_or(u64::MAX), now_secs);
     }
 
     fn stats(&self, now_secs: u64) -> crate::peer_control::UploadTargetStats {
-        self.inner
-            .lock()
-            .expect("upload target lock poisoned")
-            .stats(now_secs)
-    }
-
-    fn serve_historical_blocks(&self, now_secs: u64) -> bool {
-        self.inner
-            .lock()
-            .expect("upload target lock poisoned")
-            .serve_historical_blocks(now_secs)
+        match self {
+            Self::Unlimited => crate::peer_control::UploadTargetStats::unlimited(),
+            Self::Limited(tracker) => tracker
+                .lock()
+                .expect("upload target lock poisoned")
+                .stats(now_secs),
+        }
     }
 }
 
@@ -2294,7 +2285,6 @@ enum BlockServeRead<T> {
 async fn read_block_for_serve<T: Send + 'static>(
     config: &BlockServeWorkerConfig,
     block_hash: bitcoin_hashes::sha256d::Hash,
-    enforce_upload_target: bool,
     blocking_read: impl FnOnce(crate::chain::BlockReadPlan) -> T + Send + 'static,
 ) -> BlockServeRead<T> {
     let Some(read_permit) = acquire_block_read_slot(&config.read_slots, &config.peer_tx).await
@@ -2312,13 +2302,14 @@ async fn read_block_for_serve<T: Send + 'static>(
         )) => return BlockServeRead::Unavailable,
         Err(crate::chain_owner::ChainCallError::Closed) => return BlockServeRead::Closed,
     };
-    if enforce_upload_target && !config.upload_target_exempt {
-        let now_secs = config.clock.now_secs(tokio::time::Instant::now());
-        let block_time = u64::from(plan.info().header.time);
-        let is_historical = now_secs.saturating_sub(block_time)
-            > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS;
-        if is_historical && !config.upload_target.serve_historical_blocks(now_secs) {
-            return BlockServeRead::UploadTargetReached;
+    if !config.upload_target_exempt {
+        let best_header_time = config.chain.snapshot().tip_time();
+        let block_age_secs = u64::from(best_header_time.saturating_sub(plan.info().header.time));
+        if block_age_secs > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS {
+            let now_secs = config.clock.now_secs(tokio::time::Instant::now());
+            if !config.upload_target.stats(now_secs).serve_historical_blocks {
+                return BlockServeRead::UploadTargetReached;
+            }
         }
     }
     if config.peer_tx.is_closed() {
@@ -2342,6 +2333,16 @@ async fn read_block_for_serve<T: Send + 'static>(
     }
 }
 
+async fn disconnect_for_upload_target(config: &BlockServeWorkerConfig) {
+    let _ = config
+        .inbox_tx
+        .send(crate::net::ConnToOwner::DisconnectPolicy {
+            peer_id: config.peer_id,
+            reason: crate::peer_manager::DisconnectReason::UploadTarget,
+        })
+        .await;
+}
+
 async fn run_block_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<BlockServeJob>,
     config: BlockServeWorkerConfig,
@@ -2359,7 +2360,7 @@ async fn run_block_serve_worker(
                 assert!(block_requests.len() <= GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX);
                 for request in block_requests {
                     let kind = request.kind;
-                    let read = read_block_for_serve(&config, request.hash, true, move |plan| {
+                    let read = read_block_for_serve(&config, request.hash, move |plan| {
                         read_block_outbound_for_peer(plan, kind)
                     })
                     .await;
@@ -2378,13 +2379,7 @@ async fn run_block_serve_worker(
                             not_found.push(request.inv_item());
                         }
                         BlockServeRead::UploadTargetReached => {
-                            let _ = config
-                                .inbox_tx
-                                .send(crate::net::ConnToOwner::DisconnectPolicy {
-                                    peer_id: config.peer_id,
-                                    reason: crate::peer_manager::DisconnectReason::UploadTarget,
-                                })
-                                .await;
+                            disconnect_for_upload_target(&config).await;
                             return;
                         }
                         BlockServeRead::Closed => return,
@@ -2407,11 +2402,10 @@ async fn run_block_serve_worker(
                 }
             }
             BlockServeJob::GetBlockTxn { request } => {
-                let read =
-                    read_block_for_serve(&config, request.block_hash(), false, move |plan| {
-                        read_block_txn_for_peer(plan, &request)
-                    })
-                    .await;
+                let read = read_block_for_serve(&config, request.block_hash(), move |plan| {
+                    read_block_txn_for_peer(plan, &request)
+                })
+                .await;
                 match read {
                     BlockServeRead::Ready(BlockTxnReadOutcome::Ready(block_txn)) => {
                         if config
@@ -2441,7 +2435,10 @@ async fn run_block_serve_worker(
                             .await;
                         return;
                     }
-                    BlockServeRead::UploadTargetReached => unreachable!(),
+                    BlockServeRead::UploadTargetReached => {
+                        disconnect_for_upload_target(&config).await;
+                        return;
+                    }
                     BlockServeRead::Closed => return,
                 }
             }
@@ -2827,7 +2824,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             inbox_rx,
             receive_budget,
             upload_target: UploadTargetPolicy::new(
-                crate::peer_control::UploadTarget::UNLIMITED,
+                crate::peer_control::UploadTarget::Unlimited,
                 now_secs,
             ),
             block_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -6125,10 +6122,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let now_instant = tokio::time::Instant::now();
                 self.metrics.received(crate::protocol::PING, ping_bytes);
                 self.metrics.sent(crate::protocol::PONG, pong_bytes);
-                self.upload_target.record_bytes_sent(
-                    u64::try_from(pong_bytes).unwrap_or(u64::MAX),
-                    self.now_secs(now_instant),
-                );
+                self.upload_target
+                    .record_bytes_sent(pong_bytes, self.now_secs(now_instant));
                 if let Some(session) = self.connected.get_mut(&peer_id) {
                     session.meta.traffic = traffic;
                     self.update_rpc_stats(peer_id, now_instant.into_std());
@@ -6142,10 +6137,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             } => {
                 let now_instant = tokio::time::Instant::now();
                 self.metrics.sent(msg_type, wire_length);
-                self.upload_target.record_bytes_sent(
-                    u64::try_from(wire_length).unwrap_or(u64::MAX),
-                    self.now_secs(now_instant),
-                );
+                self.upload_target
+                    .record_bytes_sent(wire_length, self.now_secs(now_instant));
                 if let Some(session) = self.connected.get_mut(&peer_id) {
                     session.meta.traffic = traffic;
                     self.update_rpc_stats(peer_id, now_instant.into_std());
@@ -6242,8 +6235,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let now_secs = self.now_secs(tokio::time::Instant::now());
         for &(msg_type, wire_length) in sent {
             self.metrics.sent(msg_type, wire_length);
-            self.upload_target
-                .record_bytes_sent(u64::try_from(wire_length).unwrap_or(u64::MAX), now_secs);
+            self.upload_target.record_bytes_sent(wire_length, now_secs);
         }
         for &(msg_type, wire_length) in received {
             self.metrics.received(msg_type, wire_length);
@@ -17806,7 +17798,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_peer_actions_maps_all_fourteen_disconnect_reasons_and_updates_metrics() {
+    fn execute_peer_actions_maps_all_fifteen_disconnect_reasons_and_updates_metrics() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
@@ -17886,15 +17878,15 @@ mod tests {
                 )
                 .unwrap();
             }
-            assert_eq!(logged_reasons.len(), 14);
+            assert_eq!(logged_reasons.len(), 15);
             let unique: std::collections::BTreeSet<&str> =
                 logged_reasons.iter().map(String::as_str).collect();
-            assert_eq!(unique.len(), 14);
+            assert_eq!(unique.len(), 15);
             for text in &logged_reasons {
                 assert_ne!(text, "the peer closed the connection");
             }
             let scraped = metrics.render_for_test();
-            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"policy\"} 10\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"policy\"} 11\n"));
             assert!(scraped.contains("elo_peer_disconnects_total{cause=\"feeler_complete\"} 1\n"));
             assert!(
                 scraped.contains("elo_peer_disconnects_total{cause=\"stale_tip_eviction\"} 1\n")
@@ -31452,20 +31444,20 @@ mod tests {
 
     #[test]
     fn upload_target_tracker_accounts_reserve_and_rolls_over() {
-        let mut unlimited =
-            super::UploadTargetTracker::new(crate::peer_control::UploadTarget::UNLIMITED, 1_000);
+        let unlimited =
+            super::UploadTargetPolicy::new(crate::peer_control::UploadTarget::Unlimited, 1_000);
         unlimited.record_bytes_sent(10_000_000, 1_010);
         assert_eq!(
             unlimited.stats(1_010),
             crate::peer_control::UploadTargetStats::unlimited()
         );
 
-        let target = crate::peer_control::UploadTarget::from_mib(5000).unwrap();
-        let target_bytes = target.target_bytes();
+        let limit = crate::peer_control::UploadTargetLimit::from_mib(5000).unwrap();
+        let target_bytes = limit.bytes();
         assert_eq!(target_bytes, 5000 * 1024 * 1024);
 
         let start = 1_700_000_000_u64;
-        let mut tracker = super::UploadTargetTracker::new(target, start);
+        let mut tracker = super::UploadTargetTracker::new(limit, start);
         let initial = tracker.stats(start);
         assert_eq!(
             initial.timeframe,
@@ -31519,6 +31511,27 @@ mod tests {
     }
 
     #[test]
+    fn upload_target_tracker_starts_a_new_cycle_when_the_clock_steps_back() {
+        let limit = crate::peer_control::UploadTargetLimit::from_mib(5000).unwrap();
+        let start = 1_700_000_000_u64;
+        let mut tracker = super::UploadTargetTracker::new(limit, start);
+
+        let ahead = start + 100 * crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS;
+        tracker.record_bytes_sent(limit.bytes(), ahead);
+        assert!(tracker.stats(ahead).target_reached);
+
+        let corrected = start + 60;
+        let restarted = tracker.stats(corrected);
+        assert!(!restarted.target_reached);
+        assert_eq!(restarted.bytes_left_in_cycle, limit.bytes());
+        assert_eq!(
+            restarted.time_left_in_cycle,
+            crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS
+        );
+        assert_eq!(tracker.stats(corrected + 10).time_left_in_cycle, 86_390);
+    }
+
+    #[test]
     fn getnettotals_tracks_sent_and_pong_wire_bytes_and_rolls_over() {
         static TEST_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fn test_clock() -> u64 {
@@ -31533,7 +31546,8 @@ mod tests {
             let state = ControlState::default();
             let mode = super::PeerMode::Standalone;
             let v1 = crate::net::Transport::V1Only;
-            let target = crate::peer_control::UploadTarget::from_mib(5000).unwrap();
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(5000).unwrap();
+            let target = crate::peer_control::UploadTarget::Limited(limit);
             let mut node = controlled_node(&chain, &metrics, &state, &mode, v1);
             let base_secs = node.start_unix_secs + 1_000;
             TEST_CLOCK.store(base_secs, std::sync::atomic::Ordering::Relaxed);
@@ -31569,10 +31583,10 @@ mod tests {
                 crate::peer_control::Command::NetTotals { reply }
             })
             .await;
-            assert_eq!(totals.upload_target.target, target.target_bytes());
+            assert_eq!(totals.upload_target.target, limit.bytes());
             assert_eq!(
                 totals.upload_target.bytes_left_in_cycle,
-                target.target_bytes() - 100_032
+                limit.bytes() - 100_032
             );
             assert!(totals.upload_target.serve_historical_blocks);
             assert!(!totals.upload_target.target_reached);
@@ -31585,10 +31599,7 @@ mod tests {
                 crate::peer_control::Command::NetTotals { reply }
             })
             .await;
-            assert_eq!(
-                rolled.upload_target.bytes_left_in_cycle,
-                target.target_bytes()
-            );
+            assert_eq!(rolled.upload_target.bytes_left_in_cycle, limit.bytes());
             assert_eq!(
                 rolled.upload_target.time_left_in_cycle,
                 crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS
@@ -31675,7 +31686,8 @@ mod tests {
                     crate::net::PeerAddress::new(manual_addr).unwrap(),
                 )],
             };
-            let target = crate::peer_control::UploadTarget::from_mib(144).unwrap();
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(144).unwrap();
+            let target = crate::peer_control::UploadTarget::Limited(limit);
             let mut node = new_test_node(
                 &chain,
                 peer_manager,
@@ -31689,7 +31701,7 @@ mod tests {
             )
             .with_max_upload_target(target);
             node.upload_target.record_bytes_sent(
-                target.target_bytes(),
+                usize::try_from(limit.bytes()).unwrap(),
                 node.now_secs(tokio::time::Instant::now()),
             );
             let stats = node
@@ -31872,6 +31884,163 @@ mod tests {
             assert!(node.connected.contains_key(&download_id));
 
             node.abort_all_tasks();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn upload_target_ages_blocks_from_the_best_header_and_covers_getblocktxn() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "elo-upload-target-age-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                &dir,
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+            let old_block = mine_regtest_block(1, network.genesis(), 111);
+            let old_hash = old_block.header.hash();
+            assert!(
+                now_secs - u64::from(old_block.header.time)
+                    > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS
+            );
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&old_block), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let mut recent_block = mine_regtest_block(2, old_block.header, 112);
+            recent_block.header.time = u32::try_from(now_secs).unwrap();
+            recent_block.header = crate::pow::mined_for_regtest(recent_block.header);
+            let recent_hash = recent_block.header.hash();
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(144).unwrap();
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let mut getdata = Vec::new();
+            crate::serialize::write_compact_size(&mut getdata, 1);
+            0x4000_0002_u32.encode(&mut getdata);
+            old_hash.encode(&mut getdata);
+            let make_getblocktxn = |hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::protocol::GetBlockTxn::new(hash, vec![0]).encode(&mut payload);
+                test_message(crate::protocol::GETBLOCKTXN, &payload)
+            };
+
+            for has_recent_tip in [false, true] {
+                if has_recent_tip {
+                    assert!(
+                        chain
+                            .handle
+                            .submit_block(encode_block_payload(&recent_block), now_secs)
+                            .await
+                            .unwrap()
+                            .is_ok()
+                    );
+                }
+                let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+                let state = ControlState::default();
+                let mut node = controlled_node(
+                    &chain,
+                    &metrics,
+                    &state,
+                    &mode,
+                    crate::net::Transport::V1Only,
+                )
+                .with_max_upload_target(crate::peer_control::UploadTarget::Limited(limit));
+                node.upload_target.record_bytes_sent(
+                    usize::try_from(limit.bytes()).unwrap(),
+                    node.now_secs(tokio::time::Instant::now()),
+                );
+                let synced = make_synced_on_handle(
+                    &node.chain,
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([1, 2], 0),
+                    now_secs,
+                    tokio::time::Instant::now().into_std(),
+                )
+                .await;
+                let mut peer_rx = insert_synthetic_peer(
+                    &mut node,
+                    peer_id,
+                    "127.0.0.204:18444".parse().unwrap(),
+                    crate::peer_manager::PeerRole::OutboundFull,
+                    None,
+                    super::PeerSync::Synced(synced),
+                );
+                while peer_rx.try_recv().is_ok() {}
+                let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+                let served_request = if has_recent_tip {
+                    make_getblocktxn(recent_hash)
+                } else {
+                    test_message(crate::protocol::GETDATA, &getdata)
+                };
+                node.handle_peer_message(peer_id, served_request, &mut on_log)
+                    .await
+                    .unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                    .await
+                    .expect("block response timed out")
+                    .expect("peer outbox closed unexpectedly");
+                let crate::net::OwnerToConn::Send(outbound) = reply else {
+                    panic!("expected an outbound message");
+                };
+                if has_recent_tip {
+                    assert!(matches!(
+                        outbound,
+                        crate::net_processing::PeerOutbound::BlockTxn(block_txn)
+                            if block_txn.block_hash() == recent_hash
+                    ));
+                    node.handle_peer_message(peer_id, make_getblocktxn(old_hash), &mut on_log)
+                        .await
+                        .unwrap();
+                    let event = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        node.inbox_rx.recv(),
+                    )
+                    .await
+                    .expect("upload target disconnect event timed out")
+                    .expect("inbox closed unexpectedly");
+                    assert!(matches!(
+                        event,
+                        crate::net::ConnToOwner::DisconnectPolicy {
+                            reason: crate::peer_manager::DisconnectReason::UploadTarget,
+                            ..
+                        }
+                    ));
+                    node.handle_conn_event(event, &mut on_log).await.unwrap();
+                    assert!(!node.connected.contains_key(&peer_id));
+                } else {
+                    assert!(matches!(
+                        outbound,
+                        crate::net_processing::PeerOutbound::Block(_)
+                    ));
+                    assert!(node.connected.contains_key(&peer_id));
+                }
+                node.abort_all_tasks();
+            }
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

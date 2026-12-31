@@ -5276,7 +5276,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         onion_bind: resolved_onion_bind,
         tor_onion: resolved_tor_onion,
         externalip: externalip_entries,
-        max_upload_target: maxuploadtarget.unwrap_or(elo::peer_control::UploadTarget::UNLIMITED),
+        max_upload_target: maxuploadtarget.unwrap_or(elo::peer_control::UploadTarget::Unlimited),
         whitelist: whitelist_entries,
         storage,
         mempool_bytes: mempool_bytes.unwrap_or(elo::chain::DEFAULT_MEMPOOL_BYTES),
@@ -12892,7 +12892,7 @@ no-rpc-auth = true
         let default_options = parse_options(&["mainnet"]).unwrap();
         assert_eq!(
             default_options.max_upload_target,
-            elo::peer_control::UploadTarget::UNLIMITED
+            elo::peer_control::UploadTarget::Unlimited
         );
 
         let cli_options = parse_options(&["--maxuploadtarget", "5000", "mainnet"]).unwrap();
@@ -12910,7 +12910,7 @@ no-rpc-auth = true
         let zero_options = parse_options(&["--maxuploadtarget=0", "mainnet"]).unwrap();
         assert_eq!(
             zero_options.max_upload_target,
-            elo::peer_control::UploadTarget::UNLIMITED
+            elo::peer_control::UploadTarget::Unlimited
         );
 
         for invalid in ["-1", "1", "143", "abc", "17592186044416"] {
@@ -12959,14 +12959,14 @@ no-rpc-auth = true
         let signet_conf = parse_options(&["--conf", conf_str, "signet"]).unwrap();
         assert_eq!(
             signet_conf.max_upload_target,
-            elo::peer_control::UploadTarget::UNLIMITED
+            elo::peer_control::UploadTarget::Unlimited
         );
 
         let cli_override =
             parse_options(&["--conf", conf_str, "--maxuploadtarget", "0", "testnet4"]).unwrap();
         assert_eq!(
             cli_override.max_upload_target,
-            elo::peer_control::UploadTarget::UNLIMITED
+            elo::peer_control::UploadTarget::Unlimited
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -332,12 +332,16 @@ inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or 
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
-`--maxuploadtarget <MiB>` tries to keep outbound P2P traffic under `<MiB>` per 24-hour rolling
+`--maxuploadtarget <MiB>` tries to keep outbound P2P traffic under `<MiB>` per 24-hour
 cycle (`0` for unlimited, default, or an integer `>= 144` MiB). When the target is approached
 (remaining bytes in the cycle are at or below the recent-block relay reserve), elo stops serving
-historical blocks older than one week (`604,800` seconds) over `getdata` and disconnects
-unprivileged peers requesting them, while continuing to serve recent blocks, compact-block
-`getblocktxn` replies, headers, and transactions; manual peers (`--peer`, `--connect`, `addnode`)
+historical blocks, whose header time is more than one week (`604,800` seconds) before the best
+header time, over `getdata` and `getblocktxn`, and disconnects unprivileged peers requesting them,
+while continuing to serve recent blocks, compact-block `getblocktxn` replies for recent blocks,
+headers, and transactions. The reserve is 4,000,000 bytes for each full 10 minutes left in the
+cycle, so a target below 550 MiB refuses historical blocks from the start of each cycle.
+Replies to `getbspent`, `getuproof`, and the BIP157 filter requests count towards the target but
+are not refused. Manual peers (`--peer`, `--connect`, `addnode`)
 and peers with the `download` permission are exempt from disconnection. Live budget and cycle
 reset fields are reported by `getnettotals`.
 `--whitelist [permissions@]<ip|cidr>` grants P2P permissions to peers matching the given IPv4/IPv6 host,

@@ -51,8 +51,7 @@ pub(crate) struct Bans {
 
 pub const UPLOAD_TARGET_TIMEFRAME_SECS: u64 = 86_400;
 pub const UPLOAD_TARGET_MIN_MIB: u64 = 144;
-pub const UPLOAD_TARGET_BYTES_PER_MIB: u64 = 1024 * 1024;
-pub const UPLOAD_TARGET_MAX_MIB: u64 = u64::MAX / UPLOAD_TARGET_BYTES_PER_MIB;
+pub const UPLOAD_TARGET_MAX_MIB: u64 = u64::MAX / crate::storage::MIB_BYTES;
 pub const UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS: u64 = 7 * UPLOAD_TARGET_TIMEFRAME_SECS;
 
 const _: () = assert!(UPLOAD_TARGET_TIMEFRAME_SECS == 86_400);
@@ -60,37 +59,59 @@ const _: () = assert!(UPLOAD_TARGET_MIN_MIB == 144);
 const _: () = assert!(UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS == 604_800);
 const _: () = assert!(
     UPLOAD_TARGET_MAX_MIB
-        .checked_mul(UPLOAD_TARGET_BYTES_PER_MIB)
+        .checked_mul(crate::storage::MIB_BYTES)
         .is_some()
 );
 const _: () = assert!(UPLOAD_TARGET_MIN_MIB < UPLOAD_TARGET_MAX_MIB);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UploadTarget(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadTargetLimit(u64);
 
-impl UploadTarget {
-    pub const UNLIMITED: Self = Self(0);
-
+impl UploadTargetLimit {
     pub const fn from_mib(mib: u64) -> Option<Self> {
-        if mib == 0 {
-            return Some(Self::UNLIMITED);
-        }
-        if mib < UPLOAD_TARGET_MIN_MIB || mib > UPLOAD_TARGET_MAX_MIB {
+        if mib < UPLOAD_TARGET_MIN_MIB {
             return None;
         }
-        Some(Self(mib))
+        match mib.checked_mul(crate::storage::MIB_BYTES) {
+            Some(bytes) => Some(Self(bytes)),
+            None => None,
+        }
     }
 
     pub const fn mib(self) -> u64 {
+        assert!(self.0.is_multiple_of(crate::storage::MIB_BYTES));
+        self.0 / crate::storage::MIB_BYTES
+    }
+
+    pub const fn bytes(self) -> u64 {
+        assert!(self.0 >= UPLOAD_TARGET_MIN_MIB * crate::storage::MIB_BYTES);
         self.0
     }
+}
 
-    pub const fn target_bytes(self) -> u64 {
-        self.0 * UPLOAD_TARGET_BYTES_PER_MIB
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadTarget {
+    #[default]
+    Unlimited,
+    Limited(UploadTargetLimit),
+}
+
+impl UploadTarget {
+    pub const fn from_mib(mib: u64) -> Option<Self> {
+        if mib == 0 {
+            return Some(Self::Unlimited);
+        }
+        match UploadTargetLimit::from_mib(mib) {
+            Some(limit) => Some(Self::Limited(limit)),
+            None => None,
+        }
     }
 
-    pub const fn is_unlimited(self) -> bool {
-        self.0 == 0
+    pub const fn mib(self) -> u64 {
+        match self {
+            Self::Unlimited => 0,
+            Self::Limited(limit) => limit.mib(),
+        }
     }
 }
 

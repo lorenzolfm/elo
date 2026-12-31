@@ -7814,7 +7814,7 @@ electrum-wss = '0.0.0.0:60604'
                 .for_network(crate::chainparams::Network::Testnet4)
                 .maxuploadtarget
                 .map(|entry| entry.value),
-            Some(crate::peer_control::UploadTarget::UNLIMITED)
+            Some(crate::peer_control::UploadTarget::Unlimited)
         );
         assert_eq!(
             parsed
