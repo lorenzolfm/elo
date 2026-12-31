@@ -12375,18 +12375,18 @@ mod tests {
                 now,
             );
 
+            let tx_list: Vec<crate::transaction::Transaction> =
+                (0..100_u32).map(|tag| make_tx(1, tag)).collect();
+            let entries: Vec<crate::protocol::TxEntry> = tx_list
+                .iter()
+                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+                .collect();
             let txs: std::collections::HashMap<
                 crate::protocol::TxHash,
                 crate::transaction::Transaction,
-            > = (0..100_u32)
-                .map(|tag| {
-                    let tx = make_tx(1, tag);
-                    (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx)
-                })
-                .collect();
-            let entries: Vec<crate::protocol::TxEntry> = txs
-                .values()
-                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+            > = tx_list
+                .into_iter()
+                .map(|tx| (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx))
                 .collect();
             relay.receive_inv(hostile, &entries, now);
             relay.receive_inv(honest, &entries, now);
@@ -12490,18 +12490,18 @@ mod tests {
                 now,
             );
 
+            let tx_list: Vec<crate::transaction::Transaction> =
+                (0..60_u32).map(|tag| make_tx(2, tag)).collect();
+            let entries: Vec<crate::protocol::TxEntry> = tx_list
+                .iter()
+                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+                .collect();
             let txs: std::collections::HashMap<
                 crate::protocol::TxHash,
                 crate::transaction::Transaction,
-            > = (0..60_u32)
-                .map(|tag| {
-                    let tx = make_tx(2, tag);
-                    (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx)
-                })
-                .collect();
-            let entries: Vec<crate::protocol::TxEntry> = txs
-                .values()
-                .map(|tx| crate::protocol::TxEntry::Wtxid(tx.wtxid()))
+            > = tx_list
+                .into_iter()
+                .map(|tx| (crate::protocol::TxHash::Wtxid(tx.wtxid()), tx))
                 .collect();
             relay.receive_inv(hostile, &entries, now);
             relay.receive_inv(honest, &entries, now);
