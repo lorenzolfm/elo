@@ -13693,4 +13693,179 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn segwit_orphan_parent_txid_request_survives_rejected_witness_variant() {
+        let mut coin_bytes = [0_u8; 32];
+        coin_bytes[0] = 0x55;
+        let coin_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(coin_bytes);
+        let coin_value = 10_000_000_i64;
+        let witness_script = vec![crate::mempool_accept::support::OP_TRUE];
+        let p2wsh = crate::mempool_accept::support::witness_script_hash(&witness_script);
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::chain_at(
+                &[1],
+                vec![(
+                    crate::transaction::OutPoint {
+                        txid: coin_txid,
+                        vout: 0,
+                    },
+                    crate::mempool_accept::support::coin(p2wsh.clone(), coin_value, 1, false),
+                )],
+            ),
+        );
+        let handle = chain.handle.clone();
+        let now = std::time::Instant::now();
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        let honest = crate::p2p_bounds::PeerId::new(1);
+        let other = crate::p2p_bounds::PeerId::new(2);
+        for peer in [honest, other] {
+            relay.add_peer(
+                peer,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Outbound,
+                now,
+            );
+        }
+
+        let parent = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: coin_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(std::slice::from_ref(
+                    &witness_script,
+                )),
+            }],
+            vec![crate::transaction::TxOut {
+                value: coin_value - 1_000,
+                script_pubkey: p2wsh.clone(),
+            }],
+            0,
+        )
+        .unwrap();
+        let mut bad_inputs = parent.inputs().to_vec();
+        bad_inputs[0].witness = crate::mempool_accept::support::witness(&[vec![0x00]]);
+        let parent_bad =
+            crate::transaction::Transaction::new(2, bad_inputs, parent.outputs().to_vec(), 0)
+                .unwrap();
+        assert_eq!(parent_bad.txid(), parent.txid());
+        assert_ne!(parent_bad.wtxid(), parent.wtxid());
+
+        let child = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: parent.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(&[witness_script]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: coin_value - 2_000,
+                script_pubkey: p2wsh,
+            }],
+            0,
+        )
+        .unwrap();
+
+        let conditions = crate::tx_relay::Conditions {
+            now,
+            is_initial_download: false,
+            min_sat_per_kvb: 0,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let child_entry = crate::protocol::TxEntry::Wtxid(child.wtxid());
+            relay.receive_inv(honest, &[child_entry], now);
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            let outbounds = relay.finish_job(done, now).unwrap();
+            assert_eq!(
+                outbounds,
+                vec![(
+                    honest,
+                    crate::tx_relay::Outbound::GetData(crate::protocol::TxEntries::request(
+                        [crate::protocol::TxHash::Wtxid(child.wtxid())].into_iter(),
+                    )),
+                )]
+            );
+
+            assert!(
+                relay
+                    .receive_transaction(honest, child.clone(), None)
+                    .is_some()
+            );
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            relay.finish_job(done, now).unwrap();
+            assert_eq!(relay.orphan_count(), 1);
+
+            let parent_txid_hash = crate::protocol::TxHash::Txid(parent.txid());
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            let outbounds = relay.finish_job(done, now).unwrap();
+            assert_eq!(
+                outbounds,
+                vec![(
+                    honest,
+                    crate::tx_relay::Outbound::GetData(crate::protocol::TxEntries::request(
+                        [parent_txid_hash].into_iter(),
+                    )),
+                )]
+            );
+            assert!(relay.peer_has_in_flight(honest, parent_txid_hash));
+
+            let bad_entry = crate::protocol::TxEntry::Wtxid(parent_bad.wtxid());
+            relay.receive_inv(other, &[bad_entry], now);
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            let outbounds = relay.finish_job(done, now).unwrap();
+            assert_eq!(
+                outbounds,
+                vec![(
+                    other,
+                    crate::tx_relay::Outbound::GetData(crate::protocol::TxEntries::request(
+                        [crate::protocol::TxHash::Wtxid(parent_bad.wtxid())].into_iter(),
+                    )),
+                )]
+            );
+
+            assert!(
+                relay
+                    .receive_transaction(other, parent_bad.clone(), None)
+                    .is_some()
+            );
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            relay.finish_job(done, now).unwrap();
+
+            assert!(relay.peer_has_in_flight(honest, parent_txid_hash));
+            assert!(
+                relay
+                    .receive_transaction(honest, parent.clone(), None)
+                    .is_some()
+            );
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            relay.finish_job(done, now).unwrap();
+
+            let job = relay.next_job(&conditions, |_| true).unwrap();
+            let done = job.run(handle.clone(), 0).await.unwrap();
+            relay.finish_job(done, now).unwrap();
+
+            let txids = handle.mempool_txids().await.unwrap().unwrap();
+            assert!(txids.contains(&parent.txid()));
+            assert!(txids.contains(&child.txid()));
+            assert_eq!(relay.orphan_count(), 0);
+        });
+    }
 }
