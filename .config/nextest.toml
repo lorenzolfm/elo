@@ -27,6 +27,11 @@ test-group = "posix-io"
 fail-fast = { max-fail = 1, terminate = "immediate" }
 
 [[profile.mutants.overrides]]
+filter = 'kind(lib) and test(=zmq::tests::ready_needs_a_subscriber_socket_type)'
+priority = 100
+slow-timeout = { period = "2s", terminate-after = 1 }
+
+[[profile.mutants.overrides]]
 filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|index|net_processing|storage|utreexo|utxo|utxo_forest)::/)'
 priority = -50
 
