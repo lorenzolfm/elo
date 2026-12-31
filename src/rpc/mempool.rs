@@ -3083,6 +3083,9 @@ pub(super) mod tests {
             0,
         )
         .unwrap();
+        let parent_vsize = parent.weight().div_ceil(4);
+        let parent_min_fee = crate::policy::min_relay_fee(parent_vsize);
+        let expected_parent_error = format!("min relay fee not met, 0 < {parent_min_fee}");
         let child_vsize = child.weight().div_ceil(4);
         let child_rate = super::rate_value(crate::mempool::sat_per_kvb(
             crate::transaction::Amount::from_satoshis(500_000).unwrap(),
@@ -3106,7 +3109,7 @@ pub(super) mod tests {
         let child_wtxid = crate::chain::hash_display(child.wtxid()).to_string();
         assert_eq!(
             field(field(tx_results, &parent_wtxid), "error").as_str(),
-            Some(expected_fee_error.as_str())
+            Some(expected_parent_error.as_str())
         );
         assert_eq!(
             field(field(tx_results, &child_wtxid), "error").as_str(),
