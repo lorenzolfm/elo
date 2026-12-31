@@ -100,18 +100,14 @@ impl PeerRole {
         }
     }
 
-    pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
-        match self.tx_relay_direction() {
-            Some(_) => crate::tx_relay::Relay::Transactions,
-            None => crate::tx_relay::Relay::BlocksOnly,
-        }
-    }
-
-    pub(crate) const fn relay_for(self, blocksonly: bool) -> crate::tx_relay::Relay {
-        if blocksonly {
-            crate::tx_relay::Relay::BlocksOnly
-        } else {
-            self.relay()
+    pub(crate) const fn relay_for(
+        self,
+        local_relay: crate::tx_relay::Relay,
+    ) -> crate::tx_relay::Relay {
+        match (local_relay, self.tx_relay_direction()) {
+            (crate::tx_relay::Relay::Transactions, Some(_)) => crate::tx_relay::Relay::Transactions,
+            (crate::tx_relay::Relay::Transactions, None)
+            | (crate::tx_relay::Relay::BlocksOnly, _) => crate::tx_relay::Relay::BlocksOnly,
         }
     }
 }
@@ -8232,10 +8228,21 @@ mod tests {
     }
 
     #[test]
-    fn peer_role_relay_for_respects_blocksonly() {
-        for role in super::PeerRole::ALL {
-            assert_eq!(role.relay_for(false), role.relay());
-            assert_eq!(role.relay_for(true), crate::tx_relay::Relay::BlocksOnly);
+    fn peer_role_relays_transactions_only_when_the_role_and_the_node_do() {
+        use crate::tx_relay::Relay;
+
+        for (role, relay) in [
+            (super::PeerRole::OutboundFull, Relay::Transactions),
+            (super::PeerRole::Manual, Relay::Transactions),
+            (super::PeerRole::Inbound, Relay::Transactions),
+            (super::PeerRole::BlockRelayOnly, Relay::BlocksOnly),
+            (super::PeerRole::Feeler, Relay::BlocksOnly),
+        ] {
+            assert_eq!(role.relay_for(Relay::from_blocksonly(false)), relay);
+            assert_eq!(
+                role.relay_for(Relay::from_blocksonly(true)),
+                Relay::BlocksOnly
+            );
         }
     }
 

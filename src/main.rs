@@ -261,8 +261,9 @@ Options:
       Use BIP324 v2 P2P transport with v1 fallback (overrides config).
       Mutually exclusive with --v1.
   --blocksonly
-      Disable P2P transaction relay for all peers while continuing to sync
-      blocks and accept local RPC transactions. Default: off.
+      Disable P2P transaction relay for all peers, also those with the relay or
+      forcerelay permission, while continuing to sync blocks. Transactions
+      submitted locally enter the mempool but are not sent to peers. Default: off.
       Mutually exclusive with --no-blocksonly.
   --no-blocksonly
       Enable P2P transaction relay (overrides config).
@@ -1467,7 +1468,7 @@ async fn run_opened(
                 .with_rest(rpc_options.rest)
                 .with_standalone(options.peers.is_standalone())
                 .with_local_services(local_services)
-                .with_local_relay(!options.blocksonly)
+                .with_blocksonly(options.blocksonly)
                 .with_local_addresses(local_addresses.clone());
             if let Some(storage) = &options.storage {
                 server = server.with_snapshot_dir(storage.datadir.clone());

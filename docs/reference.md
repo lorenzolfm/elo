@@ -298,9 +298,12 @@ elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blocksonly` disables P2P transaction relay for all peers while continuing to
-sync blocks and accept local RPC `sendrawtransaction` submissions, while
-`--no-blocksonly` re-enables P2P transaction relay when `blocksonly = true` is
-set in configuration.
+sync blocks, while `--no-blocksonly` re-enables P2P transaction relay when
+`blocksonly = true` is set in configuration. With `--blocksonly`, elo differs from
+Bitcoin Core in two ways: a transaction that you submit locally, such as with
+`sendrawtransaction`, enters the mempool but elo does not announce it to any peer, and
+the `relay` and `forcerelay` permissions do not lift the restriction. Because the mempool
+lacks the transactions of new blocks, elo asks for full blocks, not compact blocks.
 `--listen` enables inbound P2P connections (off by default unless `--listen`, `--bind`, or `--whitebind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
 and suppresses inherited `bind`, `port`, `maxconnections`, `whitebind`, `listenonion`, `torcontrol`, and `torpassword` from configuration.
@@ -1487,7 +1490,8 @@ These operational limits are fixed at compile time:
 
 elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
 exchanges them with the full outbound, manual, and inbound peers that ask for relay in their
-`version`. The 2 block-relay-only connections and the feelers carry no transactions.
+`version`. The 2 block-relay-only connections and the feelers carry no transactions, and with
+`--blocksonly` no connection does.
 
 elo names a transaction by its `wtxid` when the peer also sent `wtxidrelay` (BIP339), or else by its
 `txid`. It asks for an announced transaction with `getdata`, from one peer at a time, applying a
