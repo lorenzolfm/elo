@@ -138,6 +138,76 @@ impl V2PacketLimit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum V2ContentsLimit {
+    Handshake,
+    App(V2PacketLimit),
+}
+
+impl V2ContentsLimit {
+    const fn contents_len_max(self) -> usize {
+        match self {
+            V2ContentsLimit::Handshake => V2_HANDSHAKE_CONTENTS_LEN_MAX,
+            V2ContentsLimit::App(limit) => limit.contents_len_max(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct V2HandshakeDecoys {
+    count: usize,
+    bytes: usize,
+}
+
+impl V2HandshakeDecoys {
+    fn new() -> Self {
+        Self { count: 0, bytes: 0 }
+    }
+
+    fn record(&mut self, contents_len: usize) -> Result<(), Error> {
+        assert!(self.count <= V2_HANDSHAKE_DECOY_COUNT_MAX);
+        assert!(self.bytes <= V2_HANDSHAKE_DECOY_BYTES_MAX);
+        assert!(self.bytes <= self.count * V2_HANDSHAKE_CONTENTS_LEN_MAX);
+        assert!(contents_len <= V2_HANDSHAKE_CONTENTS_LEN_MAX);
+        let next_count = self.count + 1;
+        let next_bytes = self.bytes + contents_len;
+        if next_count > V2_HANDSHAKE_DECOY_COUNT_MAX || next_bytes > V2_HANDSHAKE_DECOY_BYTES_MAX {
+            return Err(Error::TooManyDecoys);
+        }
+        self.count = next_count;
+        self.bytes = next_bytes;
+        assert!(self.count <= V2_HANDSHAKE_DECOY_COUNT_MAX);
+        assert!(self.bytes <= V2_HANDSHAKE_DECOY_BYTES_MAX);
+        assert!(self.bytes <= self.count * V2_HANDSHAKE_CONTENTS_LEN_MAX);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct V2ConsecutiveDecoys(usize);
+
+impl V2ConsecutiveDecoys {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn reset(&mut self) {
+        assert!(self.0 <= V2_CONSECUTIVE_DECOYS_MAX);
+        self.0 = 0;
+    }
+
+    fn record(&mut self) -> Result<(), Error> {
+        assert!(self.0 <= V2_CONSECUTIVE_DECOYS_MAX);
+        let next = self.0 + 1;
+        if next > V2_CONSECUTIVE_DECOYS_MAX {
+            return Err(Error::TooManyDecoys);
+        }
+        self.0 = next;
+        assert!(self.0 <= V2_CONSECUTIVE_DECOYS_MAX);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireVersion {
     V1,
     V2,
@@ -190,7 +260,10 @@ pub enum Error {
     TooLarge(u32),
     BadChecksum,
     MissingGarbageTerminator,
-    PacketTooLarge(u32),
+    PacketTooLarge {
+        length: u32,
+        max: u32,
+    },
     TooManyDecoys,
     DecryptionFailed,
     MalformedV2Message,
@@ -231,10 +304,10 @@ impl std::fmt::Display for Error {
                     "no garbage terminator within {V2_GARBAGE_BUFFER_MAX} bytes"
                 )
             }
-            Error::PacketTooLarge(length) => {
+            Error::PacketTooLarge { length, max } => {
                 write!(
                     f,
-                    "v2 packet contents of {length} bytes is longer than {V2_CONTENTS_LEN_MAX}"
+                    "v2 packet contents of {length} bytes is longer than {max}"
                 )
             }
             Error::TooManyDecoys => write!(f, "too many v2 decoy packets"),
@@ -611,16 +684,22 @@ impl PartialV2Packet {
     fn finish_length(
         &mut self,
         recv: &mut crate::bip324::Bip324RecvCipher,
-        contents_len_max: usize,
+        limit: V2ContentsLimit,
     ) -> Result<(), Error> {
+        let contents_len_max = limit.contents_len_max();
+        assert!(contents_len_max > 0);
+        assert!(contents_len_max <= crate::bip324::PACKET_CONTENTS_MAX);
         if let Self::Length { bytes, filled } = self
             && *filled == crate::bip324::LENGTH_LEN
         {
             let contents_len = recv.decrypt_length(bytes);
             if contents_len > contents_len_max {
-                return Err(Error::PacketTooLarge(
-                    u32::try_from(contents_len).expect("v2 packet contents length fits in u32"),
-                ));
+                return Err(Error::PacketTooLarge {
+                    length: u32::try_from(contents_len)
+                        .expect("v2 packet contents length fits in u32"),
+                    max: u32::try_from(contents_len_max)
+                        .expect("v2 packet contents limit fits in u32"),
+                });
             }
             *self = Self::PendingPayload {
                 ciphertext_len: contents_len + V2_CIPHERTEXT_OVERHEAD,
@@ -647,17 +726,21 @@ impl PartialV2Packet {
         &mut self,
         recv: &mut crate::bip324::Bip324RecvCipher,
         aad: &[u8],
-        contents_len_max: usize,
+        limit: V2ContentsLimit,
         input: &mut &[u8],
     ) -> Result<Option<(crate::bip324::PacketKind, Vec<u8>)>, Error> {
         while !input.is_empty() {
+            let before = input.len();
             self.read_target().fill(input);
-            self.finish_length(recv, contents_len_max)?;
+            assert!(input.len() < before);
+            self.finish_length(recv, limit)?;
             if let Some(mut buffer) = self.take_ready_ciphertext() {
+                assert!(buffer.len() >= V2_CIPHERTEXT_OVERHEAD);
                 let kind = recv
                     .decrypt_in_place(&mut buffer, aad)
                     .map_err(|_| Error::DecryptionFailed)?;
                 buffer.truncate(buffer.len() - crate::bip324::TAG_LEN);
+                assert!(buffer.len() >= crate::bip324::HEADER_LEN);
                 return Ok(Some((kind, buffer)));
             }
         }
@@ -721,8 +804,7 @@ pub(crate) struct V2VersionRecv {
     recv: crate::bip324::Bip324RecvCipher,
     aad: Vec<u8>,
     packet: PartialV2Packet,
-    decoy_count: usize,
-    decoy_bytes: usize,
+    decoys: V2HandshakeDecoys,
 }
 
 #[derive(Debug)]
@@ -742,31 +824,24 @@ pub(crate) enum V2HandshakeStep {
 impl V2VersionRecv {
     fn feed(mut self: Box<Self>, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
         assert!(self.aad.len() <= GARBAGE_LEN_MAX);
-        assert!(self.decoy_count <= V2_HANDSHAKE_DECOY_COUNT_MAX);
-        assert!(self.decoy_bytes <= V2_HANDSHAKE_DECOY_BYTES_MAX);
         while !input.is_empty() {
-            if let Some((kind, buffer)) = self.packet.feed(
-                &mut self.recv,
-                &self.aad,
-                V2_HANDSHAKE_CONTENTS_LEN_MAX,
-                input,
-            )? {
+            let before = input.len();
+            if let Some((kind, buffer)) =
+                self.packet
+                    .feed(&mut self.recv, &self.aad, V2ContentsLimit::Handshake, input)?
+            {
+                assert!(input.len() < before);
                 self.aad = Vec::new();
                 if kind == crate::bip324::PacketKind::Genuine {
                     return Ok(V2HandshakeStep::Ready(Box::new(V2Transport::from_halves(
                         self.send, self.recv,
                     ))));
                 }
+                assert!(buffer.len() >= crate::bip324::HEADER_LEN);
                 let contents_len = buffer.len() - crate::bip324::HEADER_LEN;
-                let next_count = self.decoy_count + 1;
-                let next_bytes = self.decoy_bytes + contents_len;
-                if next_count > V2_HANDSHAKE_DECOY_COUNT_MAX
-                    || next_bytes > V2_HANDSHAKE_DECOY_BYTES_MAX
-                {
-                    return Err(Error::TooManyDecoys);
-                }
-                self.decoy_count = next_count;
-                self.decoy_bytes = next_bytes;
+                self.decoys.record(contents_len)?;
+            } else {
+                assert!(input.is_empty());
             }
         }
         Ok(V2HandshakeStep::NeedMore(V2Handshake::Version(self)))
@@ -870,8 +945,7 @@ impl V2Handshake {
                         recv,
                         aad: buffer,
                         packet: PartialV2Packet::new(),
-                        decoy_count: 0,
-                        decoy_bytes: 0,
+                        decoys: V2HandshakeDecoys::new(),
                     })
                     .feed(input)
                 } else {
@@ -930,7 +1004,7 @@ pub(crate) struct V2Transport {
     unread: Unread,
     send_limit: V2PacketLimit,
     recv_limit: V2PacketLimit,
-    consecutive_decoys: usize,
+    consecutive_decoys: V2ConsecutiveDecoys,
 }
 
 impl V2Transport {
@@ -945,7 +1019,7 @@ impl V2Transport {
             unread: Unread::Empty,
             send_limit: V2PacketLimit::Standard,
             recv_limit: V2PacketLimit::Standard,
-            consecutive_decoys: 0,
+            consecutive_decoys: V2ConsecutiveDecoys::new(),
         }
     }
 
@@ -969,7 +1043,7 @@ impl V2Transport {
             unread: Unread::Empty,
             send_limit: V2PacketLimit::Utreexo,
             recv_limit: V2PacketLimit::Utreexo,
-            consecutive_decoys: 0,
+            consecutive_decoys: V2ConsecutiveDecoys::new(),
         }
     }
 
@@ -1041,7 +1115,7 @@ impl V2Transport {
             unreachable!("v2 receive cipher must be present when reading length");
         };
         self.packet
-            .finish_length(recv, self.recv_limit.contents_len_max())
+            .finish_length(recv, V2ContentsLimit::App(self.recv_limit))
     }
 
     pub(crate) fn take_ready_decrypt_job(&mut self) -> Option<V2DecryptJob> {
@@ -1062,11 +1136,11 @@ impl V2Transport {
         self.recv = Some(done.recv);
         match done.decrypted {
             Ok(Some(message)) => {
-                self.consecutive_decoys = 0;
+                self.consecutive_decoys.reset();
                 Ok(Some(message))
             }
             Ok(None) => {
-                record_post_handshake_decoy(&mut self.consecutive_decoys)?;
+                self.consecutive_decoys.record()?;
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -1142,31 +1216,26 @@ impl V2Transport {
     }
 }
 
-fn record_post_handshake_decoy(consecutive_decoys: &mut usize) -> Result<(), Error> {
-    assert!(*consecutive_decoys <= V2_CONSECUTIVE_DECOYS_MAX);
-    let next = *consecutive_decoys + 1;
-    if next > V2_CONSECUTIVE_DECOYS_MAX {
-        return Err(Error::TooManyDecoys);
-    }
-    *consecutive_decoys = next;
-    Ok(())
-}
-
 fn feed_app(
     recv: &mut crate::bip324::Bip324RecvCipher,
     packet: &mut PartialV2Packet,
     limit: V2PacketLimit,
-    consecutive_decoys: &mut usize,
+    consecutive_decoys: &mut V2ConsecutiveDecoys,
     input: &mut &[u8],
 ) -> Result<Option<Message>, Error> {
-    let contents_len_max = limit.contents_len_max();
+    assert!(consecutive_decoys.0 <= V2_CONSECUTIVE_DECOYS_MAX);
     while !input.is_empty() {
-        if let Some((kind, buffer)) = packet.feed(recv, &[], contents_len_max, input)? {
+        let before = input.len();
+        if let Some((kind, buffer)) = packet.feed(recv, &[], V2ContentsLimit::App(limit), input)? {
+            assert!(input.len() < before);
             if kind == crate::bip324::PacketKind::Genuine {
-                *consecutive_decoys = 0;
-                return decode_v2_contents(buffer, limit).map(Some);
+                let message = decode_v2_contents(buffer, limit)?;
+                consecutive_decoys.reset();
+                return Ok(Some(message));
             }
-            record_post_handshake_decoy(consecutive_decoys)?;
+            consecutive_decoys.record()?;
+        } else {
+            assert!(input.is_empty());
         }
     }
     Ok(None)
@@ -1892,12 +1961,14 @@ pub(crate) mod fuzz {
     fn end_after_changed_length(
         changed: usize,
         after_length_count: usize,
-        contents_len_max: usize,
+        limit: super::V2ContentsLimit,
     ) -> V2End {
+        let contents_len_max = limit.contents_len_max();
         if changed > contents_len_max {
             let length = u32::try_from(changed).expect("a changed length has 24 bits");
+            let max = u32::try_from(contents_len_max).expect("a contents limit fits in u32");
             return V2End::Refused {
-                error: super::Error::PacketTooLarge(length),
+                error: super::Error::PacketTooLarge { length, max },
                 unread_count: after_length_count,
             };
         }
@@ -2021,7 +2092,7 @@ pub(crate) mod fuzz {
                 planted = Some(end_after_changed_length(
                     changed,
                     frames_count - LENGTH_LEN,
-                    super::V2_HANDSHAKE_CONTENTS_LEN_MAX,
+                    super::V2ContentsLimit::Handshake,
                 ));
             }
             3 => {
@@ -2228,7 +2299,7 @@ pub(crate) mod fuzz {
                 end = Some(end_after_changed_length(
                     changed_length,
                     changed.len() - LENGTH_LEN + after_count,
-                    super::V2_CONTENTS_LEN_MAX,
+                    super::V2ContentsLimit::App(super::V2PacketLimit::Standard),
                 ));
             }
             5 => {
@@ -3023,9 +3094,10 @@ mod tests {
         let mut len_only = &pkt[..crate::bip324::LENGTH_LEN];
         assert_eq!(
             transport.feed(&mut len_only),
-            Err(super::Error::PacketTooLarge(
-                u32::try_from(super::V2_CONTENTS_LEN_MAX + 1).unwrap()
-            ))
+            Err(super::Error::PacketTooLarge {
+                length: u32::try_from(super::V2_CONTENTS_LEN_MAX + 1).unwrap(),
+                max: u32::try_from(super::V2_CONTENTS_LEN_MAX).unwrap(),
+            })
         );
 
         let (mut transport, mut resp_cipher) =
@@ -3307,13 +3379,28 @@ mod tests {
     fn error_display_covers_v2_variants() {
         for err in [
             super::Error::MissingGarbageTerminator,
-            super::Error::PacketTooLarge(5_000_000),
+            super::Error::PacketTooLarge {
+                length: 5_000_000,
+                max: u32::try_from(super::V2_CONTENTS_LEN_MAX).unwrap(),
+            },
             super::Error::TooManyDecoys,
             super::Error::DecryptionFailed,
             super::Error::MalformedV2Message,
         ] {
             assert!(!format!("{err}").is_empty());
         }
+        let handshake_oversized = super::Error::PacketTooLarge {
+            length: u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1).unwrap(),
+            max: u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX).unwrap(),
+        };
+        assert_eq!(
+            handshake_oversized.to_string(),
+            format!(
+                "v2 packet contents of {} bytes is longer than {}",
+                super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1,
+                super::V2_HANDSHAKE_CONTENTS_LEN_MAX
+            )
+        );
     }
 
     fn enter_v2_version_recv(garbage: &[u8]) -> (super::V2Handshake, crate::bip324::Bip324Cipher) {
@@ -3395,6 +3482,7 @@ mod tests {
         );
 
         let chunk = vec![0xaa; super::V2_HANDSHAKE_CONTENTS_LEN_MAX];
+        assert_eq!(super::V2_HANDSHAKE_DECOY_BYTES_MAX % chunk.len(), 0);
         let full_chunks = super::V2_HANDSHAKE_DECOY_BYTES_MAX / chunk.len();
         let (mut at_bytes_cap, mut resp_cipher) = enter_v2_version_recv(&[]);
         for _ in 0..full_chunks {
@@ -3459,10 +3547,20 @@ mod tests {
             .encrypt(&too_big, &[], crate::bip324::PacketKind::Genuine, &mut pkt)
             .unwrap();
         let mut len_only = &pkt[..crate::bip324::LENGTH_LEN];
+        let oversized_err = oversized_version.feed(&mut len_only).unwrap_err();
         assert_eq!(
-            oversized_version.feed(&mut len_only).unwrap_err(),
-            super::Error::PacketTooLarge(
-                u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1).unwrap()
+            oversized_err,
+            super::Error::PacketTooLarge {
+                length: u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1).unwrap(),
+                max: u32::try_from(super::V2_HANDSHAKE_CONTENTS_LEN_MAX).unwrap(),
+            }
+        );
+        assert_eq!(
+            oversized_err.to_string(),
+            format!(
+                "v2 packet contents of {} bytes is longer than {}",
+                super::V2_HANDSHAKE_CONTENTS_LEN_MAX + 1,
+                super::V2_HANDSHAKE_CONTENTS_LEN_MAX
             )
         );
     }

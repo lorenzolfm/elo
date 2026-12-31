@@ -8055,12 +8055,35 @@ mod tests {
                     .unwrap();
                 wire.extend_from_slice(&packet);
             }
-            let mut resp_transport = crate::transport::V2Transport::new(resp_cipher);
-            let verack = resp_transport.encode(crate::protocol::VERACK, &[]);
+            let mut verack_contents = Vec::with_capacity(1 + crate::protocol::MESSAGE_TYPE_SIZE);
+            verack_contents.push(0);
+            verack_contents.extend_from_slice(crate::protocol::VERACK.as_bytes());
+            let mut verack = vec![0u8; verack_contents.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&verack_contents, &[], PacketKind::Genuine, &mut verack)
+                .unwrap();
             wire.extend_from_slice(&verack);
 
+            let mut post_reset_decoy = vec![0u8; 16 + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[0xde; 16], &[], PacketKind::Decoy, &mut post_reset_decoy)
+                .unwrap();
+            wire.extend_from_slice(&post_reset_decoy);
+
+            let mut second_verack =
+                vec![0u8; verack_contents.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(
+                    &verack_contents,
+                    &[],
+                    PacketKind::Genuine,
+                    &mut second_verack,
+                )
+                .unwrap();
+            wire.extend_from_slice(&second_verack);
+
             let mut flood = Vec::new();
-            let resp_cipher_for_flood = Bip324Cipher::from_shared_secret(
+            let mut resp_cipher_for_flood = Bip324Cipher::from_shared_secret(
                 &[0x77u8; crate::bip324::KEY_LEN],
                 network,
                 Role::Responder,
@@ -8070,13 +8093,13 @@ mod tests {
                 network,
                 Role::Initiator,
             );
-            let mut resp_cipher_for_flood = resp_cipher_for_flood;
             for index in 0..=crate::transport::V2_CONSECUTIVE_DECOYS_MAX {
-                let payload_len = if index == 0 {
-                    super::OFFLOAD_PAYLOAD_BYTES_MIN
-                } else {
-                    16
-                };
+                let payload_len =
+                    if index == 0 || index == crate::transport::V2_CONSECUTIVE_DECOYS_MAX {
+                        super::OFFLOAD_PAYLOAD_BYTES_MIN
+                    } else {
+                        16
+                    };
                 let contents = vec![0xcc; payload_len];
                 let mut packet = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
                 resp_cipher_for_flood
@@ -8103,6 +8126,9 @@ mod tests {
                 stream,
                 Box::new(crate::transport::V2Transport::new(init_cipher)),
             );
+            let (msg, permit) = socket.receive_bounded(&peer_budget).await.unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::VERACK);
+            drop(permit);
             let (msg, permit) = socket.receive_bounded(&peer_budget).await.unwrap();
             assert_eq!(msg.msg_type(), crate::protocol::VERACK);
             drop(permit);

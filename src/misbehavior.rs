@@ -126,9 +126,8 @@ impl Violation {
 
     fn of_transport(error: crate::transport::Error) -> Option<Violation> {
         match error {
-            crate::transport::Error::TooLarge(_) | crate::transport::Error::PacketTooLarge(_) => {
-                Some(Violation::OversizedMessage)
-            }
+            crate::transport::Error::TooLarge(_)
+            | crate::transport::Error::PacketTooLarge { .. } => Some(Violation::OversizedMessage),
             crate::transport::Error::WrongMagic { .. }
             | crate::transport::Error::InvalidMessageType(_)
             | crate::transport::Error::BadChecksum
@@ -633,7 +632,10 @@ mod tests {
         );
         assert_eq!(
             super::Violation::of_handshake(&crate::net::HandshakeError::Transport(
-                crate::transport::Error::PacketTooLarge(4_000_001)
+                crate::transport::Error::PacketTooLarge {
+                    length: 4_000_014,
+                    max: 4_000_013,
+                }
             )),
             Some(super::Violation::OversizedMessage)
         );
