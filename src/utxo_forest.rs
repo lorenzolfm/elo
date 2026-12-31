@@ -2758,6 +2758,78 @@ fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorrup
     Ok(entries)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedRawTableDataBlock {
+    entry_count: usize,
+    entries_start: usize,
+    entries_end: usize,
+    bounds: Option<(
+        crate::transaction::NonNullOutPoint,
+        crate::transaction::NonNullOutPoint,
+    )>,
+}
+
+fn validate_raw_table_data_block(
+    bytes: &[u8],
+) -> Result<ValidatedRawTableDataBlock, ForestCorruptReason> {
+    let parsed = parse_table_data_header(bytes)?;
+    let entries_start_slice = parsed.entries_bytes;
+    let mut rest = entries_start_slice;
+    let mut first_key: Option<crate::transaction::NonNullOutPoint> = None;
+    let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
+    for entry_index in 0..parsed.entry_count {
+        if let TableDataLayout::V2(restarts) = parsed.layout
+            && entry_index.is_multiple_of(TABLE_DATA_RESTART_INTERVAL)
+        {
+            let restart_index = entry_index / TABLE_DATA_RESTART_INTERVAL;
+            let actual_offset = entries_start_slice.len() - rest.len();
+            if actual_offset != restarts.offset(restart_index) {
+                return Err(ForestCorruptReason::TableDataHeader);
+            }
+        }
+        let outpoint = decode_outpoint(
+            &mut rest,
+            ForestCorruptReason::TableDataTruncated,
+            ForestCorruptReason::TableDecode(TableError::NullOutPoint),
+        )?;
+        if let Some(prev) = previous
+            && outpoint <= prev
+        {
+            return Err(ForestCorruptReason::TableDataUnsorted);
+        }
+        if first_key.is_none() {
+            first_key = Some(outpoint);
+        }
+        previous = Some(outpoint);
+        let tag = decode_u8_byte(&mut rest, ForestCorruptReason::TableDataTruncated)?;
+        match tag {
+            TABLE_TAG_TOMBSTONE => {}
+            TABLE_TAG_COIN => {
+                ForestCoin::skip_coin(&mut rest).map_err(ForestCorruptReason::TableDecode)?;
+            }
+            other => {
+                return Err(ForestCorruptReason::TableDecode(
+                    TableError::InvalidEntryTag(other),
+                ));
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err(ForestCorruptReason::TableDataTrailingBytes);
+    }
+    let entries_start = TABLE_DATA_HEADER_SIZE;
+    let entries_end = entries_start + entries_start_slice.len();
+    assert!(entries_end <= bytes.len());
+    assert_eq!(parsed.entry_count == 0, first_key.is_none());
+    assert_eq!(parsed.entry_count == 0, previous.is_none());
+    Ok(ValidatedRawTableDataBlock {
+        entry_count: parsed.entry_count,
+        entries_start,
+        entries_end,
+        bounds: first_key.zip(previous),
+    })
+}
+
 fn decode_restart_key(
     entries_bytes: &[u8],
     offset: usize,
@@ -4464,6 +4536,84 @@ fn decode_verified_indexed_chunk_payload(
         ));
     }
     Ok(entries)
+}
+
+fn read_verified_raw_single_block<G: GridBlockReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    expected_entry_count: usize,
+    expected_min_key: crate::transaction::NonNullOutPoint,
+    expected_max_key: crate::transaction::NonNullOutPoint,
+    scratch: &mut crate::grid::RunScratch,
+) -> Result<(Vec<u8>, ValidatedRawTableDataBlock), ForestError> {
+    assert!(expected_entry_count >= 1);
+    assert!(expected_entry_count <= TABLE_DATA_ENTRIES_MAX);
+    let valid_expected_bounds = if expected_entry_count == 1 {
+        expected_min_key == expected_max_key
+    } else {
+        expected_min_key < expected_max_key
+    };
+    if !valid_expected_bounds {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
+    let payload = scratch.read_block(grid, root, crate::grid::UserBlockKind::TableData)?;
+    let validated = validate_raw_table_data_block(payload).map_err(ForestError::Corrupt)?;
+    let Some((first_key, last_key)) = validated.bounds else {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    };
+    if validated.entry_count != expected_entry_count {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataCountMismatch,
+        ));
+    }
+    if first_key != expected_min_key || last_key != expected_max_key {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
+    assert_eq!(validated.entry_count, expected_entry_count);
+    assert_eq!(first_key, expected_min_key);
+    assert_eq!(last_key, expected_max_key);
+    Ok((payload.to_vec(), validated))
+}
+
+fn validate_verified_indexed_chunk_payload(
+    index: &TableIndex,
+    chunk_index: usize,
+    chunk_payload: &[u8],
+) -> Result<ValidatedRawTableDataBlock, ForestError> {
+    assert!(index.chunks.len() >= 2);
+    assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+    assert!(chunk_index < index.chunks.len());
+    let chunk = &index.chunks[chunk_index];
+    let validated = validate_raw_table_data_block(chunk_payload).map_err(ForestError::Corrupt)?;
+    let Some((first_key, last_key)) = validated.bounds else {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    };
+    if chunk_index == 0 {
+        if first_key != index.min_key {
+            return Err(ForestError::Corrupt(
+                ForestCorruptReason::TableDataBoundsMismatch,
+            ));
+        }
+    } else {
+        let previous_chunk = &index.chunks[chunk_index - 1];
+        if first_key <= previous_chunk.last_key {
+            return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
+        }
+    }
+    if last_key != chunk.last_key {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
+    Ok(validated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6935,6 +7085,7 @@ struct StreamingTableReader<'a> {
     max_key: crate::transaction::NonNullOutPoint,
     decoded_entries_total: usize,
     yielded_entries: usize,
+    #[cfg(test)]
     yielded_bytes: u64,
     max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     current_iter: std::vec::IntoIter<TableEntry>,
@@ -6983,6 +7134,7 @@ impl<'a> StreamingTableReader<'a> {
             max_key: table.max_key,
             decoded_entries_total: 0,
             yielded_entries: 0,
+            #[cfg(test)]
             yielded_bytes: 0,
             max_key_limit,
             current_iter: Vec::new().into_iter(),
@@ -6990,6 +7142,7 @@ impl<'a> StreamingTableReader<'a> {
         }
     }
 
+    #[cfg(test)]
     fn new(
         table: &'a PreparedInputTable,
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
@@ -7008,6 +7161,7 @@ impl<'a> StreamingTableReader<'a> {
         self.entry_count
     }
 
+    #[cfg(test)]
     fn clear_max_key_limit(&mut self) {
         self.max_key_limit = None;
     }
@@ -7016,6 +7170,7 @@ impl<'a> StreamingTableReader<'a> {
         self.yielded_entries
     }
 
+    #[cfg(test)]
     fn yielded_bytes(&self) -> u64 {
         self.yielded_bytes
     }
@@ -7048,7 +7203,10 @@ impl<'a> StreamingTableReader<'a> {
         let entry_bytes = encoded_table_entry_size(&entry);
         assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
         self.yielded_entries += 1;
-        self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
+        #[cfg(test)]
+        {
+            self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
+        }
         assert_eq!(
             self.yielded_entries + self.current_iter.len(),
             self.decoded_entries_total
@@ -7204,6 +7362,7 @@ impl<'a> StreamingTableReader<'a> {
         }
     }
 
+    #[cfg(test)]
     fn peek_outpoint<G: GridBlockReader>(
         &mut self,
         grid: &G,
@@ -7223,6 +7382,7 @@ impl<'a> StreamingTableReader<'a> {
         Ok(Some(outpoint))
     }
 
+    #[cfg(test)]
     fn take_entry<G: GridBlockReader>(
         &mut self,
         grid: &G,
@@ -7246,6 +7406,7 @@ impl<'a> StreamingTableReader<'a> {
         }
     }
 
+    #[cfg(test)]
     fn verify_exhausted<G: GridBlockReader>(
         &mut self,
         grid: &G,
@@ -7254,6 +7415,357 @@ impl<'a> StreamingTableReader<'a> {
         self.clear_max_key_limit();
         self.fill_next_entry(grid, read_scratch)?;
         assert!(self.peeked.is_none());
+        assert_eq!(self.yielded_entries, self.entry_count);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawEntryKind {
+    Coin,
+    Tombstone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeekedRawEntry {
+    outpoint: crate::transaction::NonNullOutPoint,
+    kind: RawEntryKind,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawTableEntry<'a> {
+    outpoint: crate::transaction::NonNullOutPoint,
+    kind: RawEntryKind,
+    raw_bytes: &'a [u8],
+}
+
+struct StreamingRawTableReader<'a> {
+    state: StreamingTableState<'a>,
+    entry_count: usize,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
+    validated_entries_total: usize,
+    yielded_entries: usize,
+    yielded_bytes: u64,
+    max_key_limit: Option<crate::transaction::NonNullOutPoint>,
+    active_payload: Vec<u8>,
+    entries_cursor: usize,
+    entries_end: usize,
+    block_remaining_entries: usize,
+    peeked: Option<PeekedRawEntry>,
+}
+
+impl<'a> StreamingRawTableReader<'a> {
+    fn from_source(
+        table: StreamingTableSource<'a>,
+        max_key_limit: Option<crate::transaction::NonNullOutPoint>,
+    ) -> StreamingRawTableReader<'a> {
+        assert!(table.entry_count >= 1);
+        if table.entry_count == 1 {
+            assert_eq!(table.min_key, table.max_key);
+        } else {
+            assert!(table.min_key < table.max_key);
+        }
+        let state = match table.storage {
+            StreamingTableStorage::SingleBlock { root } => {
+                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
+                StreamingTableState::SingleBlock {
+                    root,
+                    loaded: false,
+                }
+            }
+            StreamingTableStorage::Indexed { index } => {
+                assert!(index.chunks.len() >= 2);
+                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
+                let queue_capacity = index
+                    .chunks
+                    .len()
+                    .min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+                StreamingTableState::Indexed {
+                    index,
+                    next_read_chunk: 0,
+                    next_decode_chunk: 0,
+                    pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
+                }
+            }
+        };
+        StreamingRawTableReader {
+            state,
+            entry_count: table.entry_count,
+            min_key: table.min_key,
+            max_key: table.max_key,
+            validated_entries_total: 0,
+            yielded_entries: 0,
+            yielded_bytes: 0,
+            max_key_limit,
+            active_payload: Vec::new(),
+            entries_cursor: 0,
+            entries_end: 0,
+            block_remaining_entries: 0,
+            peeked: None,
+        }
+    }
+
+    fn new(
+        table: &'a PreparedInputTable,
+        max_key_limit: Option<crate::transaction::NonNullOutPoint>,
+    ) -> StreamingRawTableReader<'a> {
+        Self::from_source(StreamingTableSource::from_prepared(table), max_key_limit)
+    }
+
+    fn clear_max_key_limit(&mut self) {
+        self.max_key_limit = None;
+    }
+
+    fn yielded_entries(&self) -> usize {
+        self.yielded_entries
+    }
+
+    fn yielded_bytes(&self) -> u64 {
+        self.yielded_bytes
+    }
+
+    fn next_validated_entry(&mut self) -> PeekedRawEntry {
+        assert!(self.block_remaining_entries >= 1);
+        assert!(self.entries_cursor < self.entries_end);
+        let start = self.entries_cursor;
+        let mut slice = &self.active_payload[start..self.entries_end];
+        let outpoint = decode_outpoint(
+            &mut slice,
+            ForestCorruptReason::TableDataTruncated,
+            ForestCorruptReason::TableDecode(TableError::NullOutPoint),
+        )
+        .expect("validated raw block outpoint");
+        let tag = decode_u8_byte(&mut slice, ForestCorruptReason::TableDataTruncated)
+            .expect("validated raw block tag");
+        let kind = match tag {
+            TABLE_TAG_TOMBSTONE => RawEntryKind::Tombstone,
+            TABLE_TAG_COIN => {
+                let (_, after_fixed) = slice
+                    .split_at_checked(COIN_FIXED_ENCODED_SIZE)
+                    .expect("validated raw coin fixed fields");
+                slice = after_fixed;
+                let script_len = crate::serialize::read_compact_size(&mut slice)
+                    .expect("validated raw coin script length");
+                let (_, after_script) = slice
+                    .split_at_checked(script_len)
+                    .expect("validated raw coin script");
+                slice = after_script;
+                RawEntryKind::Coin
+            }
+            other => unreachable!("validated raw entry tag {other}"),
+        };
+        let end = self.entries_end - slice.len();
+        assert!(end > start);
+        assert!(end - start >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        assert!(end - start <= TABLE_ENTRY_ENCODED_SIZE_MAX);
+        self.entries_cursor = end;
+        self.block_remaining_entries -= 1;
+        if self.block_remaining_entries == 0 {
+            assert_eq!(self.entries_cursor, self.entries_end);
+        }
+        PeekedRawEntry {
+            outpoint,
+            kind,
+            start,
+            end,
+        }
+    }
+
+    fn fill_next_entry<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
+        assert_eq!(
+            self.yielded_entries
+                + self.block_remaining_entries
+                + usize::from(self.peeked.is_some()),
+            self.validated_entries_total
+        );
+        if self.peeked.is_some() {
+            return Ok(());
+        }
+        if self.block_remaining_entries > 0 {
+            let entry = self.next_validated_entry();
+            assert!(entry.outpoint >= self.min_key);
+            assert!(entry.outpoint <= self.max_key);
+            self.peeked = Some(entry);
+            return Ok(());
+        }
+        assert_eq!(self.entries_cursor, self.entries_end);
+        match &mut self.state {
+            StreamingTableState::SingleBlock { root, loaded } => {
+                if *loaded {
+                    assert_eq!(self.validated_entries_total, self.entry_count);
+                    return Ok(());
+                }
+                let root = *root;
+                *loaded = true;
+                let (payload, validated) = read_verified_raw_single_block(
+                    grid,
+                    root,
+                    self.entry_count,
+                    self.min_key,
+                    self.max_key,
+                    read_scratch,
+                )?;
+                self.validated_entries_total = validated.entry_count;
+                assert_eq!(self.validated_entries_total, self.entry_count);
+                self.active_payload = payload;
+                self.entries_cursor = validated.entries_start;
+                self.entries_end = validated.entries_end;
+                self.block_remaining_entries = validated.entry_count;
+                let first = self.next_validated_entry();
+                assert_eq!(first.outpoint, self.min_key);
+                assert!(first.outpoint <= self.max_key);
+                self.peeked = Some(first);
+                Ok(())
+            }
+            StreamingTableState::Indexed {
+                index,
+                next_read_chunk,
+                next_decode_chunk,
+                pending_payloads,
+            } => {
+                let chunk_count = index.chunks.len();
+                assert!(chunk_count >= 2);
+                assert!(chunk_count <= TABLE_INDEX_CHUNKS_MAX);
+                assert!(*next_decode_chunk <= *next_read_chunk);
+                assert!(*next_read_chunk <= chunk_count);
+                assert_eq!(
+                    *next_decode_chunk + pending_payloads.len(),
+                    *next_read_chunk
+                );
+                if *next_decode_chunk == chunk_count {
+                    assert!(pending_payloads.is_empty());
+                    assert_eq!(self.validated_entries_total, self.entry_count);
+                    return Ok(());
+                }
+                if pending_payloads.is_empty() {
+                    assert_eq!(*next_read_chunk, *next_decode_chunk);
+                    let batch_end =
+                        (*next_read_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
+                    let batch_len = batch_end - *next_read_chunk;
+                    assert!(batch_len >= 1);
+                    assert!(batch_len <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+                    let mut pointers = [index.chunks[*next_read_chunk].pointer;
+                        crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
+                    for (slot, chunk) in pointers[..batch_len]
+                        .iter_mut()
+                        .zip(&index.chunks[*next_read_chunk..batch_end])
+                    {
+                        *slot = chunk.pointer;
+                    }
+                    let payloads = grid.read_blocks_into(
+                        &pointers[..batch_len],
+                        crate::grid::UserBlockKind::TableData,
+                        read_scratch,
+                    )?;
+                    assert_eq!(payloads.len(), batch_len);
+                    *next_read_chunk = batch_end;
+                    pending_payloads.extend(payloads);
+                }
+                let payload = pending_payloads
+                    .pop_front()
+                    .expect("non-empty batch produces payload");
+                let chunk_index = *next_decode_chunk;
+                *next_decode_chunk += 1;
+                let validated =
+                    validate_verified_indexed_chunk_payload(index, chunk_index, &payload)?;
+                self.validated_entries_total = self
+                    .validated_entries_total
+                    .checked_add(validated.entry_count)
+                    .expect("validated entry count fits in usize");
+                let expected_total = u32_to_usize(index.total_entries);
+                assert_eq!(expected_total, self.entry_count);
+                let remaining_chunks = chunk_count - *next_decode_chunk;
+                let min_final_total = self
+                    .validated_entries_total
+                    .checked_add(remaining_chunks)
+                    .expect("minimum final entry count fits in usize");
+                let max_final_total = self
+                    .validated_entries_total
+                    .checked_add(remaining_chunks * TABLE_DATA_ENTRIES_MAX)
+                    .expect("maximum final entry count fits in usize");
+                if min_final_total > expected_total || max_final_total < expected_total {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataCountMismatch,
+                    ));
+                }
+                self.active_payload = payload;
+                self.entries_cursor = validated.entries_start;
+                self.entries_end = validated.entries_end;
+                self.block_remaining_entries = validated.entry_count;
+                let first = self.next_validated_entry();
+                assert!(first.outpoint >= self.min_key);
+                assert!(first.outpoint <= self.max_key);
+                self.peeked = Some(first);
+                Ok(())
+            }
+        }
+    }
+
+    fn peek_outpoint<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
+        self.fill_next_entry(grid, read_scratch)?;
+        let Some(outpoint) = self.peeked.map(|entry| entry.outpoint) else {
+            return Ok(None);
+        };
+        assert!(outpoint >= self.min_key);
+        assert!(outpoint <= self.max_key);
+        if let Some(limit) = self.max_key_limit
+            && outpoint > limit
+        {
+            return Ok(None);
+        }
+        Ok(Some(outpoint))
+    }
+
+    fn take_raw_entry<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<Option<RawTableEntry<'_>>, ForestError> {
+        let Some(outpoint) = self.peek_outpoint(grid, read_scratch)? else {
+            return Ok(None);
+        };
+        let entry = self.peeked.take().expect("peeked raw entry present");
+        assert_eq!(entry.outpoint, outpoint);
+        assert!(self.yielded_entries < self.entry_count);
+        let raw_bytes = &self.active_payload[entry.start..entry.end];
+        assert!(raw_bytes.len() >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        self.yielded_entries += 1;
+        self.yielded_bytes = self
+            .yielded_bytes
+            .saturating_add(usize_to_u64(raw_bytes.len()));
+        assert_eq!(
+            self.yielded_entries + self.block_remaining_entries,
+            self.validated_entries_total
+        );
+        Ok(Some(RawTableEntry {
+            outpoint,
+            kind: entry.kind,
+            raw_bytes,
+        }))
+    }
+
+    fn verify_exhausted<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
+        self.clear_max_key_limit();
+        self.fill_next_entry(grid, read_scratch)?;
+        assert!(self.peeked.is_none());
+        assert_eq!(self.block_remaining_entries, 0);
+        assert_eq!(self.entries_cursor, self.entries_end);
         assert_eq!(self.yielded_entries, self.entry_count);
         Ok(())
     }
@@ -7442,21 +7954,14 @@ impl StreamingTableWriter {
         Ok(())
     }
 
-    fn push_entry<G: GridWriter>(
-        &mut self,
-        grid: &mut G,
-        entry: TableEntry,
-    ) -> Result<(), ForestError> {
-        self.push_entry_ref(grid, entry.outpoint, entry.value.as_ref())
-    }
-
-    fn push_entry_ref<G: GridWriter>(
+    fn prepare_entry_slot<G: GridWriter>(
         &mut self,
         grid: &mut G,
         outpoint: crate::transaction::NonNullOutPoint,
-        value: TableValueRef<'_>,
+        entry_bytes: usize,
     ) -> Result<(), ForestError> {
-        let entry_bytes = encoded_table_entry_ref_size(value);
+        assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        assert!(entry_bytes <= TABLE_ENTRY_ENCODED_SIZE_MAX);
         if self.table_entries > 0
             && self.table_bytes.saturating_add(entry_bytes) > self.target_table_bytes
         {
@@ -7487,9 +7992,14 @@ impl StreamingTableWriter {
                 .expect("table data restart offset fits in u16");
             self.active_block_restarts.push(offset);
         }
-        let start_len = self.active_block.len();
-        encode_table_entry_ref(outpoint, value, &mut self.active_block);
-        assert_eq!(self.active_block.len() - start_len, entry_bytes);
+        Ok(())
+    }
+
+    fn record_pushed_entry(
+        &mut self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        entry_bytes: usize,
+    ) {
         self.active_block_entries = self
             .active_block_entries
             .checked_add(1)
@@ -7504,6 +8014,62 @@ impl StreamingTableWriter {
         self.table_entries += 1;
         self.table_bytes = self.table_bytes.saturating_add(entry_bytes);
         self.filter_keys.push(outpoint_key_hash(outpoint));
+    }
+
+    fn push_entry<G: GridWriter>(
+        &mut self,
+        grid: &mut G,
+        entry: TableEntry,
+    ) -> Result<(), ForestError> {
+        self.push_entry_ref(grid, entry.outpoint, entry.value.as_ref())
+    }
+
+    fn push_entry_ref<G: GridWriter>(
+        &mut self,
+        grid: &mut G,
+        outpoint: crate::transaction::NonNullOutPoint,
+        value: TableValueRef<'_>,
+    ) -> Result<(), ForestError> {
+        let entry_bytes = encoded_table_entry_ref_size(value);
+        self.prepare_entry_slot(grid, outpoint, entry_bytes)?;
+        let start_len = self.active_block.len();
+        encode_table_entry_ref(outpoint, value, &mut self.active_block);
+        assert_eq!(self.active_block.len() - start_len, entry_bytes);
+        self.record_pushed_entry(outpoint, entry_bytes);
+        Ok(())
+    }
+
+    fn push_raw_entry<G: GridWriter>(
+        &mut self,
+        grid: &mut G,
+        entry: RawTableEntry<'_>,
+    ) -> Result<(), ForestError> {
+        let RawTableEntry {
+            outpoint,
+            kind,
+            raw_bytes: raw_entry_bytes,
+        } = entry;
+        let entry_bytes = raw_entry_bytes.len();
+        assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        assert!(entry_bytes <= TABLE_ENTRY_ENCODED_SIZE_MAX);
+        assert_eq!(
+            &raw_entry_bytes[..32],
+            outpoint.outpoint().txid.as_byte_array()
+        );
+        assert_eq!(
+            &raw_entry_bytes[32..OUTPOINT_ENCODED_SIZE],
+            &outpoint.outpoint().vout.to_le_bytes()
+        );
+        let tag = match kind {
+            RawEntryKind::Coin => TABLE_TAG_COIN,
+            RawEntryKind::Tombstone => TABLE_TAG_TOMBSTONE,
+        };
+        assert_eq!(raw_entry_bytes[OUTPOINT_ENCODED_SIZE], tag);
+        self.prepare_entry_slot(grid, outpoint, entry_bytes)?;
+        let start_len = self.active_block.len();
+        self.active_block.extend_from_slice(raw_entry_bytes);
+        assert_eq!(self.active_block.len() - start_len, entry_bytes);
+        self.record_pushed_entry(outpoint, entry_bytes);
         Ok(())
     }
 
@@ -7695,9 +8261,16 @@ struct KwayMergeOutcome {
     coins_annihilated: u64,
 }
 
+fn validate_merged_entry_count(count: usize) -> Result<(), TableError> {
+    if count > u32_to_usize(TABLE_ENTRIES_MAX) {
+        return Err(TableError::TooManyEntries(count));
+    }
+    Ok(())
+}
+
 fn stream_kway_merge<G: GridReader + GridWriter>(
     grid: &mut G,
-    readers: &mut [StreamingTableReader<'_>],
+    readers: &mut [StreamingRawTableReader<'_>],
     max_input_entries: usize,
     mode: CompactionMode,
     writer: &mut StreamingTableWriter,
@@ -7707,7 +8280,6 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     for reader in readers.iter() {
         assert_eq!(reader.yielded_entries(), 0);
     }
-    let entries_max_usize = u32_to_usize(TABLE_ENTRIES_MAX);
     let mut heap: std::collections::BinaryHeap<
         std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
     > = std::collections::BinaryHeap::with_capacity(readers.len());
@@ -7727,18 +8299,27 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
         let Some(std::cmp::Reverse((outpoint, winner_index))) = heap.pop() else {
             break;
         };
-        popped += 1;
         let winner_entry = readers[winner_index]
-            .take_entry(&*grid, read_scratch)?
+            .take_raw_entry(&*grid, read_scratch)?
             .expect("heap reader has winning entry");
-        assert_eq!(winner_entry.outpoint(), outpoint);
+        assert_eq!(winner_entry.outpoint, outpoint);
+        let winner_is_tombstone = winner_entry.kind == RawEntryKind::Tombstone;
+        if winner_is_tombstone && matches!(mode, CompactionMode::BottomLevel) {
+            #[cfg(test)]
+            {
+                tombstones_dropped = tombstones_dropped.saturating_add(1);
+            }
+        } else {
+            merged_entries += 1;
+            validate_merged_entry_count(merged_entries)?;
+            writer.push_raw_entry(grid, winner_entry)?;
+        }
+        popped += 1;
         if let Some(next_outpoint) = readers[winner_index].peek_outpoint(&*grid, read_scratch)? {
             assert!(next_outpoint > outpoint);
             heap.push(std::cmp::Reverse((next_outpoint, winner_index)));
         }
 
-        #[cfg(test)]
-        let winner_is_tombstone = matches!(winner_entry.value, TableValue::Tombstone);
         for _ in 0..readers.len() {
             let Some(std::cmp::Reverse((peek_outpoint, dup_index))) = heap.peek().copied() else {
                 break;
@@ -7751,46 +8332,17 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
             assert!(popped_dup.is_some());
             popped += 1;
             let discarded = readers[dup_index]
-                .take_entry(&*grid, read_scratch)?
+                .take_raw_entry(&*grid, read_scratch)?
                 .expect("heap reader has duplicate entry");
-            assert_eq!(discarded.outpoint(), outpoint);
+            assert_eq!(discarded.outpoint, outpoint);
             #[cfg(test)]
-            if winner_is_tombstone && matches!(discarded.value, TableValue::Coin(_)) {
+            if winner_is_tombstone && discarded.kind == RawEntryKind::Coin {
                 coins_annihilated = coins_annihilated.saturating_add(1);
             }
             if let Some(next_outpoint) = readers[dup_index].peek_outpoint(&*grid, read_scratch)? {
                 assert!(next_outpoint > outpoint);
                 heap.push(std::cmp::Reverse((next_outpoint, dup_index)));
             }
-        }
-
-        match &winner_entry.value {
-            TableValue::Coin(_) => {
-                if merged_entries == entries_max_usize {
-                    return Err(ForestError::Table(TableError::TooManyEntries(
-                        entries_max_usize + 1,
-                    )));
-                }
-                merged_entries += 1;
-                writer.push_entry(grid, winner_entry)?;
-            }
-            TableValue::Tombstone => match mode {
-                CompactionMode::Intermediate => {
-                    if merged_entries == entries_max_usize {
-                        return Err(ForestError::Table(TableError::TooManyEntries(
-                            entries_max_usize + 1,
-                        )));
-                    }
-                    merged_entries += 1;
-                    writer.push_entry(grid, winner_entry)?;
-                }
-                CompactionMode::BottomLevel => {
-                    #[cfg(test)]
-                    {
-                        tombstones_dropped = tombstones_dropped.saturating_add(1);
-                    }
-                }
-            },
         }
     }
 
@@ -7803,6 +8355,13 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     assert!(popped <= max_input_entries);
     #[cfg(test)]
     {
+        let written_entries = writer
+            .emitted_metas
+            .iter()
+            .map(|meta| u32_to_usize(meta.entry_count.get()))
+            .sum::<usize>()
+            + u32_to_usize(writer.table_entries);
+        assert_eq!(merged_entries, written_entries);
         assert!(tombstones_dropped <= usize_to_u64(popped));
         assert!(coins_annihilated <= usize_to_u64(popped));
         if matches!(mode, CompactionMode::Intermediate) {
@@ -8658,7 +9217,7 @@ impl ForestWriter {
                     CompactionMode::Intermediate
                 };
 
-                let mut readers: Vec<StreamingTableReader<'_>> =
+                let mut readers: Vec<StreamingRawTableReader<'_>> =
                     Vec::with_capacity(input_tables_count);
                 for (index, prepared) in prepared_sources.iter().enumerate() {
                     let limit = if index == 0 {
@@ -8666,10 +9225,10 @@ impl ForestWriter {
                     } else {
                         None
                     };
-                    readers.push(StreamingTableReader::new(prepared, limit));
+                    readers.push(StreamingRawTableReader::new(prepared, limit));
                 }
                 for prepared in &prepared_dests {
-                    readers.push(StreamingTableReader::new(prepared, None));
+                    readers.push(StreamingRawTableReader::new(prepared, None));
                 }
 
                 let mut grid_io = self.grid.as_writer(storage);
@@ -8721,10 +9280,12 @@ impl ForestWriter {
                     if remaining_source_entries > 0 {
                         let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
                         for _ in 0..remaining_source_entries {
-                            let entry = source_reader.take_entry(&grid_io, read_scratch)?.ok_or(
-                                ForestError::Corrupt(ForestCorruptReason::TableDataCountMismatch),
-                            )?;
-                            rem_writer.push_entry(&mut grid_io, entry)?;
+                            let entry = source_reader
+                                .take_raw_entry(&grid_io, read_scratch)?
+                                .ok_or(ForestError::Corrupt(
+                                    ForestCorruptReason::TableDataCountMismatch,
+                                ))?;
+                            rem_writer.push_raw_entry(&mut grid_io, entry)?;
                         }
                         source_reader.verify_exhausted(&grid_io, read_scratch)?;
                         let (mut rem_metas, updated_next_id, rem_bytes) =
@@ -9034,37 +9595,52 @@ pub(crate) mod fuzz {
             check_table_bytes(&stamped);
         }
 
-        if let Ok(entries) = super::decode_table_data_block(data) {
-            assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
-            assert!(entries.is_sorted_by(|a, b| a.outpoint < b.outpoint));
-            check_table_data_scan(data, &entries);
-            let parsed = super::parse_table_data_header(data)
-                .expect("decoded table data block has valid header");
-            match parsed.layout {
-                super::TableDataLayout::V2(_) => {
-                    if data.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
-                        assert_eq!(super::encode_table_data_block(&entries), Ok(data.to_vec()));
-                    } else {
-                        assert_eq!(
-                            super::encode_table_data_block(&entries),
-                            Err(super::ForestError::TableTooLarge)
-                        );
+        let raw_validated = super::validate_raw_table_data_block(data);
+        match super::decode_table_data_block(data) {
+            Ok(entries) => {
+                let validated = raw_validated.expect("raw validation matches decoded block");
+                assert_eq!(validated.entry_count, entries.len());
+                assert_eq!(
+                    validated.bounds,
+                    entries
+                        .first()
+                        .zip(entries.last())
+                        .map(|(first, last)| (first.outpoint(), last.outpoint()))
+                );
+                assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
+                assert!(entries.is_sorted_by(|a, b| a.outpoint < b.outpoint));
+                check_table_data_scan(data, &entries);
+                let parsed = super::parse_table_data_header(data)
+                    .expect("decoded table data block has valid header");
+                match parsed.layout {
+                    super::TableDataLayout::V2(_) => {
+                        if data.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
+                            assert_eq!(super::encode_table_data_block(&entries), Ok(data.to_vec()));
+                        } else {
+                            assert_eq!(
+                                super::encode_table_data_block(&entries),
+                                Err(super::ForestError::TableTooLarge)
+                            );
+                        }
                     }
+                    super::TableDataLayout::V1 => match super::encode_table_data_block(&entries) {
+                        Ok(reencoded) => {
+                            assert_eq!(super::decode_table_data_block(&reencoded), Ok(entries));
+                        }
+                        Err(super::ForestError::TableTooLarge) => {
+                            assert!(
+                                super::table_data_v2_block_len(
+                                    parsed.entries_bytes.len(),
+                                    entries.len()
+                                ) > crate::grid::BLOCK_PAYLOAD_MAX
+                            );
+                        }
+                        Err(other) => panic!("unexpected re-encode error for v1 block: {other:?}"),
+                    },
                 }
-                super::TableDataLayout::V1 => match super::encode_table_data_block(&entries) {
-                    Ok(reencoded) => {
-                        assert_eq!(super::decode_table_data_block(&reencoded), Ok(entries));
-                    }
-                    Err(super::ForestError::TableTooLarge) => {
-                        assert!(
-                            super::table_data_v2_block_len(
-                                parsed.entries_bytes.len(),
-                                entries.len()
-                            ) > crate::grid::BLOCK_PAYLOAD_MAX
-                        );
-                    }
-                    Err(other) => panic!("unexpected re-encode error for v1 block: {other:?}"),
-                },
+            }
+            Err(reason) => {
+                assert_eq!(raw_validated, Err(reason));
             }
         }
 
@@ -21382,6 +21958,770 @@ mod tests {
         let report = forest.finish_compact_step(compact_prep);
         assert!(report.compacted);
         assert_eq!(report.steps, 1);
+    }
+
+    #[test]
+    fn raw_compaction_accepts_the_entry_limit_and_rejects_the_next_entry() {
+        let limit = super::u32_to_usize(super::TABLE_ENTRIES_MAX);
+        assert_eq!(super::validate_merged_entry_count(limit - 1), Ok(()));
+        assert_eq!(super::validate_merged_entry_count(limit), Ok(()));
+        assert_eq!(
+            super::validate_merged_entry_count(limit + 1),
+            Err(super::TableError::TooManyEntries(limit + 1))
+        );
+    }
+
+    #[test]
+    fn raw_compaction_matches_decoded_compaction_across_v1_v2_shadows_tombstones_and_split_remainders()
+     {
+        fn encode_v1_block(entries: &[super::TableEntry]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            super::TABLE_DATA_MAGIC.encode(&mut buf);
+            super::GRID_FORMAT_VERSION.encode(&mut buf);
+            u32::try_from(entries.len()).unwrap().encode(&mut buf);
+            for entry in entries {
+                super::encode_table_entry(entry, &mut buf);
+            }
+            buf
+        }
+
+        fn write_v1_table_meta(
+            grid: &mut crate::grid::Grid<crate::grid::sim::SimStorage>,
+            id: u64,
+            entries: &[super::TableEntry],
+            max_entries_per_chunk: usize,
+        ) -> std::sync::Arc<super::TableMeta> {
+            assert!(!entries.is_empty());
+            let mut chunks = Vec::new();
+            for slice in entries.chunks(max_entries_per_chunk) {
+                let payload = encode_v1_block(slice);
+                assert!(payload.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
+                let pointer = grid
+                    .write_block(crate::grid::UserBlockKind::TableData, &payload)
+                    .unwrap();
+                chunks.push(super::TableIndexChunk {
+                    last_key: slice.last().unwrap().outpoint(),
+                    pointer,
+                });
+            }
+            let min_key = entries.first().unwrap().outpoint();
+            let max_key = entries.last().unwrap().outpoint();
+            let entry_count = std::num::NonZeroU32::new(u32::try_from(entries.len()).unwrap())
+                .expect("non-empty entries");
+            let byte_size: u64 = entries
+                .iter()
+                .map(|e| u64::try_from(super::encoded_table_entry_size(e)).unwrap())
+                .sum();
+            let storage = if chunks.len() == 1 {
+                super::TableMetaStorage::SingleBlock {
+                    root: chunks[0].pointer,
+                }
+            } else {
+                let index = super::TableIndex {
+                    total_entries: entry_count.get(),
+                    min_key,
+                    chunks,
+                };
+                let index_payload = index.encode().unwrap();
+                let index_root = grid
+                    .write_block(crate::grid::UserBlockKind::TableIndex, &index_payload)
+                    .unwrap();
+                super::TableMetaStorage::Indexed {
+                    index_root,
+                    index: std::sync::Arc::new(index),
+                }
+            };
+            let filter_keys: Vec<u64> = entries
+                .iter()
+                .map(|e| super::outpoint_key_hash(e.outpoint()))
+                .collect();
+            let filter = super::BinaryFuse8::build(&filter_keys).unwrap();
+            let (filter_len, filter_blocks) = super::write_filter_to_grid(grid, &filter).unwrap();
+            std::sync::Arc::new(super::TableMeta {
+                id,
+                storage,
+                entry_count,
+                byte_size,
+                min_key,
+                max_key,
+                filter_len,
+                filter_blocks,
+                filter,
+            })
+        }
+
+        fn assert_metas_and_blocks_identical(
+            grid_raw: &crate::grid::Grid<crate::grid::sim::SimStorage>,
+            metas_raw: &[std::sync::Arc<super::TableMeta>],
+            grid_dec: &crate::grid::Grid<crate::grid::sim::SimStorage>,
+            metas_dec: &[std::sync::Arc<super::TableMeta>],
+        ) {
+            assert_eq!(metas_raw.len(), metas_dec.len());
+            for (raw_meta, dec_meta) in metas_raw.iter().zip(metas_dec.iter()) {
+                assert_eq!(raw_meta.id, dec_meta.id);
+                assert_eq!(raw_meta.entry_count, dec_meta.entry_count);
+                assert_eq!(raw_meta.byte_size, dec_meta.byte_size);
+                assert_eq!(raw_meta.min_key, dec_meta.min_key);
+                assert_eq!(raw_meta.max_key, dec_meta.max_key);
+                assert_eq!(raw_meta.filter_len, dec_meta.filter_len);
+                assert_eq!(raw_meta.filter, dec_meta.filter);
+                assert_eq!(raw_meta.filter_blocks.len(), dec_meta.filter_blocks.len());
+                for (rf, df) in raw_meta
+                    .filter_blocks
+                    .iter()
+                    .zip(dec_meta.filter_blocks.iter())
+                {
+                    assert_eq!(rf.checksum, df.checksum);
+                }
+                match (&raw_meta.storage, &dec_meta.storage) {
+                    (
+                        super::TableMetaStorage::SingleBlock { root: raw_root },
+                        super::TableMetaStorage::SingleBlock { root: dec_root },
+                    ) => {
+                        assert_eq!(raw_root.checksum, dec_root.checksum);
+                        let raw_bytes = grid_raw
+                            .read_block(*raw_root, crate::grid::UserBlockKind::TableData)
+                            .unwrap();
+                        let dec_bytes = grid_dec
+                            .read_block(*dec_root, crate::grid::UserBlockKind::TableData)
+                            .unwrap();
+                        assert_eq!(raw_bytes, dec_bytes);
+                    }
+                    (
+                        super::TableMetaStorage::Indexed {
+                            index_root: raw_idx_root,
+                            index: raw_idx,
+                        },
+                        super::TableMetaStorage::Indexed {
+                            index_root: dec_idx_root,
+                            index: dec_idx,
+                        },
+                    ) => {
+                        assert_eq!(raw_idx_root.checksum, dec_idx_root.checksum);
+                        assert_eq!(raw_idx.total_entries, dec_idx.total_entries);
+                        assert_eq!(raw_idx.min_key, dec_idx.min_key);
+                        assert_eq!(raw_idx.chunks.len(), dec_idx.chunks.len());
+                        for (rc, dc) in raw_idx.chunks.iter().zip(dec_idx.chunks.iter()) {
+                            assert_eq!(rc.last_key, dc.last_key);
+                            assert_eq!(rc.pointer.checksum, dc.pointer.checksum);
+                            let raw_bytes = grid_raw
+                                .read_block(rc.pointer, crate::grid::UserBlockKind::TableData)
+                                .unwrap();
+                            let dec_bytes = grid_dec
+                                .read_block(dc.pointer, crate::grid::UserBlockKind::TableData)
+                                .unwrap();
+                            assert_eq!(raw_bytes, dec_bytes);
+                        }
+                    }
+                    _ => panic!("mismatched storage variants between raw and decoded compaction"),
+                }
+            }
+        }
+
+        fn run_decoded_reference(
+            grid: &mut crate::grid::Grid<crate::grid::sim::SimStorage>,
+            prepared: &[super::PreparedInputTable],
+            first_limit: Option<crate::transaction::NonNullOutPoint>,
+            mode: super::CompactionMode,
+            target_table_bytes: usize,
+        ) -> (
+            Vec<std::sync::Arc<super::TableMeta>>,
+            Option<std::sync::Arc<super::TableMeta>>,
+            usize,
+            u64,
+        ) {
+            let mut readers: Vec<super::StreamingTableReader<'_>> = prepared
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    super::StreamingTableReader::new(p, if i == 0 { first_limit } else { None })
+                })
+                .collect();
+            let mut writer = super::StreamingTableWriter::new(target_table_bytes, 100);
+            let mut read_scratch = crate::grid::RunScratch::new();
+            let mut heap: std::collections::BinaryHeap<
+                std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
+            > = std::collections::BinaryHeap::new();
+            for (i, r) in readers.iter_mut().enumerate() {
+                if let Some(op) = r.peek_outpoint(&*grid, &mut read_scratch).unwrap() {
+                    heap.push(std::cmp::Reverse((op, i)));
+                }
+            }
+            let mut popped = 0usize;
+            while let Some(std::cmp::Reverse((op, winner))) = heap.pop() {
+                popped += 1;
+                let entry = readers[winner]
+                    .take_entry(&*grid, &mut read_scratch)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(entry.outpoint(), op);
+                if let Some(next) = readers[winner]
+                    .peek_outpoint(&*grid, &mut read_scratch)
+                    .unwrap()
+                {
+                    heap.push(std::cmp::Reverse((next, winner)));
+                }
+                while let Some(std::cmp::Reverse((peek_op, dup))) = heap.peek().copied() {
+                    if peek_op != op {
+                        break;
+                    }
+                    heap.pop();
+                    popped += 1;
+                    let discarded = readers[dup]
+                        .take_entry(&*grid, &mut read_scratch)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(discarded.outpoint(), op);
+                    if let Some(next) = readers[dup]
+                        .peek_outpoint(&*grid, &mut read_scratch)
+                        .unwrap()
+                    {
+                        heap.push(std::cmp::Reverse((next, dup)));
+                    }
+                }
+                match &entry.value {
+                    super::TableValue::Coin(_) => writer.push_entry(grid, entry).unwrap(),
+                    super::TableValue::Tombstone => {
+                        if matches!(mode, super::CompactionMode::Intermediate) {
+                            writer.push_entry(grid, entry).unwrap();
+                        }
+                    }
+                }
+            }
+            let first_yielded_bytes = readers[0].yielded_bytes();
+            let (metas, next_id, _) = writer.finish(grid).unwrap();
+            for r in readers.iter_mut().skip(1) {
+                r.verify_exhausted(&*grid, &mut read_scratch).unwrap();
+            }
+            let remainder = if first_limit.is_some() {
+                readers[0].clear_max_key_limit();
+                let mut rem_writer = super::StreamingTableWriter::new(usize::MAX, next_id);
+                let mut has_rem = false;
+                while let Some(entry) = readers[0].take_entry(&*grid, &mut read_scratch).unwrap() {
+                    has_rem = true;
+                    rem_writer.push_entry(grid, entry).unwrap();
+                }
+                readers[0]
+                    .verify_exhausted(&*grid, &mut read_scratch)
+                    .unwrap();
+                if has_rem {
+                    let (mut rem_metas, _, _) = rem_writer.finish(grid).unwrap();
+                    assert_eq!(rem_metas.len(), 1);
+                    rem_metas.pop()
+                } else {
+                    None
+                }
+            } else {
+                readers[0]
+                    .verify_exhausted(&*grid, &mut read_scratch)
+                    .unwrap();
+                None
+            };
+            (metas, remainder, popped, first_yielded_bytes)
+        }
+
+        let file = crate::storage::FileId::UtxoGrid;
+        let script_a = vec![0x51; 22];
+        let script_b = vec![0x52; 34];
+        let script_big = vec![0x53; 4_500];
+
+        let mut source_entries = Vec::new();
+        let mut dest_a_entries = Vec::new();
+        let mut dest_b_entries = Vec::new();
+        const GROUPS: u32 = 20;
+        for i in 0..6 * GROUPS {
+            let op = make_outpoint(0, i * 2 + 1);
+            let coin_src = make_coin(
+                10_000 + i64::from(i),
+                if i % 3 == 0 {
+                    script_big.clone()
+                } else {
+                    script_a.clone()
+                },
+                10 + i,
+                i % 7 == 0,
+                u64::from(i),
+            );
+            let coin_dst = make_coin(
+                5_000 + i64::from(i),
+                script_b.clone(),
+                5 + i,
+                false,
+                1_000 + u64::from(i),
+            );
+            match i % 6 {
+                0 => {
+                    source_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_src),
+                    ));
+                    dest_a_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_dst),
+                    ));
+                }
+                1 => {
+                    source_entries.push(super::TableEntry::new(op, super::TableValue::Tombstone));
+                    dest_a_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_dst.clone()),
+                    ));
+                    dest_b_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_dst),
+                    ));
+                }
+                2 => {
+                    source_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_src),
+                    ));
+                    dest_b_entries.push(super::TableEntry::new(op, super::TableValue::Tombstone));
+                }
+                3 => {
+                    source_entries.push(super::TableEntry::new(op, super::TableValue::Tombstone));
+                    dest_b_entries.push(super::TableEntry::new(op, super::TableValue::Tombstone));
+                }
+                4 => {
+                    source_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_src),
+                    ));
+                }
+                _ => {
+                    dest_a_entries.push(super::TableEntry::new(
+                        op,
+                        super::TableValue::Coin(coin_dst),
+                    ));
+                }
+            }
+        }
+        source_entries.sort_by_key(super::TableEntry::outpoint);
+        dest_a_entries.sort_by_key(super::TableEntry::outpoint);
+        dest_b_entries.sort_by_key(super::TableEntry::outpoint);
+
+        let split_limit = source_entries[source_entries.len() / 2].outpoint();
+
+        for use_v1 in [false, true] {
+            for mode in [
+                super::CompactionMode::Intermediate,
+                super::CompactionMode::BottomLevel,
+            ] {
+                for first_limit in [None, Some(split_limit)] {
+                    let mut grid_raw =
+                        crate::grid::Grid::open(crate::grid::sim::SimStorage::new(), file, 512)
+                            .unwrap();
+                    let mut grid_dec =
+                        crate::grid::Grid::open(crate::grid::sim::SimStorage::new(), file, 512)
+                            .unwrap();
+
+                    let (raw_metas_in, dec_metas_in) = if use_v1 {
+                        let r0 = write_v1_table_meta(&mut grid_raw, 1, &source_entries, 10);
+                        let r1 = write_v1_table_meta(&mut grid_raw, 2, &dest_a_entries, 64);
+                        let r2 = write_v1_table_meta(&mut grid_raw, 3, &dest_b_entries, 5);
+                        let d0 = write_v1_table_meta(&mut grid_dec, 1, &source_entries, 10);
+                        let d1 = write_v1_table_meta(&mut grid_dec, 2, &dest_a_entries, 64);
+                        let d2 = write_v1_table_meta(&mut grid_dec, 3, &dest_b_entries, 5);
+                        (vec![r0, r1, r2], vec![d0, d1, d2])
+                    } else {
+                        let t0 = super::Table::build(source_entries.clone()).unwrap();
+                        let t1 = super::Table::build(dest_a_entries.clone()).unwrap();
+                        let t2 = super::Table::build(dest_b_entries.clone()).unwrap();
+                        let r0 = super::write_table_meta_to_grid(&mut grid_raw, 1, &t0).unwrap();
+                        let r1 = super::write_table_meta_to_grid(&mut grid_raw, 2, &t1).unwrap();
+                        let r2 = super::write_table_meta_to_grid(&mut grid_raw, 3, &t2).unwrap();
+                        let d0 = super::write_table_meta_to_grid(&mut grid_dec, 1, &t0).unwrap();
+                        let d1 = super::write_table_meta_to_grid(&mut grid_dec, 2, &t1).unwrap();
+                        let d2 = super::write_table_meta_to_grid(&mut grid_dec, 3, &t2).unwrap();
+                        (vec![r0, r1, r2], vec![d0, d1, d2])
+                    };
+
+                    let raw_prepared: Vec<super::PreparedInputTable> = raw_metas_in
+                        .iter()
+                        .map(|m| super::prepare_input_table(m).unwrap())
+                        .collect();
+                    let dec_prepared: Vec<super::PreparedInputTable> = dec_metas_in
+                        .iter()
+                        .map(|m| super::prepare_input_table(m).unwrap())
+                        .collect();
+
+                    let target_table_bytes = 80 * 1024;
+                    let (dec_out, dec_rem, dec_popped, dec_first_bytes) = run_decoded_reference(
+                        &mut grid_dec,
+                        &dec_prepared,
+                        first_limit,
+                        mode,
+                        target_table_bytes,
+                    );
+
+                    let max_entries: usize = raw_prepared.iter().map(|p| p.entry_count).sum();
+                    let mut raw_readers: Vec<super::StreamingRawTableReader<'_>> = raw_prepared
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            super::StreamingRawTableReader::new(
+                                p,
+                                if i == 0 { first_limit } else { None },
+                            )
+                        })
+                        .collect();
+                    let mut read_scratch = crate::grid::RunScratch::new();
+                    let mut raw_writer = super::StreamingTableWriter::new(target_table_bytes, 100);
+                    let raw_outcome = super::stream_kway_merge(
+                        &mut grid_raw,
+                        &mut raw_readers,
+                        max_entries,
+                        mode,
+                        &mut raw_writer,
+                        &mut read_scratch,
+                    )
+                    .unwrap();
+                    let raw_popped = raw_outcome.popped;
+                    let raw_first_bytes = raw_readers[0].yielded_bytes();
+                    let (raw_out, raw_next_id, _) = raw_writer.finish(&mut grid_raw).unwrap();
+                    for r in raw_readers.iter_mut().skip(1) {
+                        r.verify_exhausted(&grid_raw, &mut read_scratch).unwrap();
+                    }
+                    let raw_rem = if first_limit.is_some() {
+                        raw_readers[0].clear_max_key_limit();
+                        let mut rem_writer =
+                            super::StreamingTableWriter::new(usize::MAX, raw_next_id);
+                        let remaining =
+                            raw_prepared[0].entry_count - raw_readers[0].yielded_entries();
+                        for _ in 0..remaining {
+                            let entry = raw_readers[0]
+                                .take_raw_entry(&grid_raw, &mut read_scratch)
+                                .unwrap()
+                                .unwrap();
+                            rem_writer.push_raw_entry(&mut grid_raw, entry).unwrap();
+                        }
+                        raw_readers[0]
+                            .verify_exhausted(&grid_raw, &mut read_scratch)
+                            .unwrap();
+                        if remaining > 0 {
+                            let (mut rem_metas, _, _) = rem_writer.finish(&mut grid_raw).unwrap();
+                            assert_eq!(rem_metas.len(), 1);
+                            rem_metas.pop()
+                        } else {
+                            None
+                        }
+                    } else {
+                        raw_readers[0]
+                            .verify_exhausted(&grid_raw, &mut read_scratch)
+                            .unwrap();
+                        None
+                    };
+
+                    if first_limit.is_none() {
+                        assert_eq!(raw_outcome.coins_annihilated, 2 * u64::from(GROUPS));
+                        let dropped = match mode {
+                            super::CompactionMode::Intermediate => 0,
+                            super::CompactionMode::BottomLevel => 2 * u64::from(GROUPS),
+                        };
+                        assert_eq!(raw_outcome.tombstones_dropped, dropped);
+                        assert!(raw_out.iter().any(|meta| meta.is_indexed()));
+                        assert!(raw_out.iter().any(|meta| !meta.is_indexed()));
+                    }
+                    assert_eq!(raw_popped, dec_popped);
+                    assert_eq!(raw_first_bytes, dec_first_bytes);
+                    assert_metas_and_blocks_identical(&grid_raw, &raw_out, &grid_dec, &dec_out);
+                    match (raw_rem, dec_rem) {
+                        (Some(r), Some(d)) => {
+                            assert_metas_and_blocks_identical(&grid_raw, &[r], &grid_dec, &[d]);
+                        }
+                        (None, None) => {}
+                        _ => panic!("mismatched remainder presence"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_table_data_validator_matches_decode_on_every_corrupt_case() {
+        let mut ops = [
+            make_outpoint(1, 0),
+            make_outpoint(2, 0),
+            make_outpoint(3, 0),
+        ];
+        ops.sort();
+
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        cases.push(vec![0u8; 11]);
+
+        let mut bad_magic = Vec::new();
+        (*b"XXXX").encode(&mut bad_magic);
+        super::GRID_FORMAT_VERSION.encode(&mut bad_magic);
+        0u32.encode(&mut bad_magic);
+        cases.push(bad_magic);
+
+        let mut bad_ver = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut bad_ver);
+        (super::TABLE_DATA_FORMAT_VERSION_V2 + 1).encode(&mut bad_ver);
+        0u32.encode(&mut bad_ver);
+        cases.push(bad_ver);
+
+        let mut too_many = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut too_many);
+        super::GRID_FORMAT_VERSION.encode(&mut too_many);
+        (super::TABLE_ENTRIES_MAX + 1).encode(&mut too_many);
+        cases.push(too_many);
+
+        let mut truncated_entry = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut truncated_entry);
+        super::GRID_FORMAT_VERSION.encode(&mut truncated_entry);
+        1u32.encode(&mut truncated_entry);
+        truncated_entry.extend_from_slice(&[0u8; 10]);
+        cases.push(truncated_entry);
+
+        let mut null_entry = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut null_entry);
+        super::GRID_FORMAT_VERSION.encode(&mut null_entry);
+        1u32.encode(&mut null_entry);
+        let null_op = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+            vout: u32::MAX,
+        };
+        null_op.encode(&mut null_entry);
+        super::TABLE_TAG_TOMBSTONE.encode(&mut null_entry);
+        cases.push(null_entry);
+
+        let mut unsorted = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut unsorted);
+        super::GRID_FORMAT_VERSION.encode(&mut unsorted);
+        2u32.encode(&mut unsorted);
+        ops[1].encode(&mut unsorted);
+        super::TABLE_TAG_TOMBSTONE.encode(&mut unsorted);
+        ops[0].encode(&mut unsorted);
+        super::TABLE_TAG_TOMBSTONE.encode(&mut unsorted);
+        cases.push(unsorted);
+
+        let mut duplicate = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut duplicate);
+        super::GRID_FORMAT_VERSION.encode(&mut duplicate);
+        2u32.encode(&mut duplicate);
+        ops[0].encode(&mut duplicate);
+        super::TABLE_TAG_TOMBSTONE.encode(&mut duplicate);
+        ops[0].encode(&mut duplicate);
+        super::TABLE_TAG_TOMBSTONE.encode(&mut duplicate);
+        cases.push(duplicate);
+
+        let mut missing_tag = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut missing_tag);
+        super::GRID_FORMAT_VERSION.encode(&mut missing_tag);
+        1u32.encode(&mut missing_tag);
+        ops[0].encode(&mut missing_tag);
+        cases.push(missing_tag);
+
+        let mut bad_tag = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut bad_tag);
+        super::GRID_FORMAT_VERSION.encode(&mut bad_tag);
+        1u32.encode(&mut bad_tag);
+        ops[0].encode(&mut bad_tag);
+        9u8.encode(&mut bad_tag);
+        cases.push(bad_tag);
+
+        let mut bad_amount = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut bad_amount);
+        super::GRID_FORMAT_VERSION.encode(&mut bad_amount);
+        1u32.encode(&mut bad_amount);
+        ops[0].encode(&mut bad_amount);
+        super::TABLE_TAG_COIN.encode(&mut bad_amount);
+        (-1i64).encode(&mut bad_amount);
+        cases.push(bad_amount);
+
+        let mut zero_height = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut zero_height);
+        super::GRID_FORMAT_VERSION.encode(&mut zero_height);
+        1u32.encode(&mut zero_height);
+        ops[0].encode(&mut zero_height);
+        super::TABLE_TAG_COIN.encode(&mut zero_height);
+        100i64.encode(&mut zero_height);
+        0u32.encode(&mut zero_height);
+        cases.push(zero_height);
+
+        let mut bad_coinbase = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut bad_coinbase);
+        super::GRID_FORMAT_VERSION.encode(&mut bad_coinbase);
+        1u32.encode(&mut bad_coinbase);
+        ops[0].encode(&mut bad_coinbase);
+        super::TABLE_TAG_COIN.encode(&mut bad_coinbase);
+        100i64.encode(&mut bad_coinbase);
+        1u32.encode(&mut bad_coinbase);
+        2u8.encode(&mut bad_coinbase);
+        cases.push(bad_coinbase);
+
+        let mut unspendable_script = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut unspendable_script);
+        super::GRID_FORMAT_VERSION.encode(&mut unspendable_script);
+        1u32.encode(&mut unspendable_script);
+        ops[0].encode(&mut unspendable_script);
+        super::TABLE_TAG_COIN.encode(&mut unspendable_script);
+        100i64.encode(&mut unspendable_script);
+        1u32.encode(&mut unspendable_script);
+        0u8.encode(&mut unspendable_script);
+        [0u8; super::OUT_NUM_BYTES].encode(&mut unspendable_script);
+        crate::serialize::write_compact_size(&mut unspendable_script, 1);
+        unspendable_script.push(0x6a);
+        cases.push(unspendable_script);
+
+        let mut trailing_v1 = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut trailing_v1);
+        super::GRID_FORMAT_VERSION.encode(&mut trailing_v1);
+        0u32.encode(&mut trailing_v1);
+        trailing_v1.push(0xff);
+        cases.push(trailing_v1);
+
+        let mut valid_entries = Vec::new();
+        for i in 0..20u32 {
+            valid_entries.push(super::TableEntry::new(
+                make_outpoint(10, i),
+                super::TableValue::Tombstone,
+            ));
+        }
+        valid_entries.sort_by_key(super::TableEntry::outpoint);
+        let valid_v2 = super::encode_table_data_block(&valid_entries).unwrap();
+        let validated_ok = super::validate_raw_table_data_block(&valid_v2).unwrap();
+        assert_eq!(validated_ok.entry_count, valid_entries.len());
+        assert_eq!(
+            validated_ok.bounds,
+            Some((
+                valid_entries.first().unwrap().outpoint(),
+                valid_entries.last().unwrap().outpoint()
+            ))
+        );
+
+        let mut bad_restart_count = valid_v2.clone();
+        let len = bad_restart_count.len();
+        bad_restart_count[len - 2..len].copy_from_slice(&99u16.to_le_bytes());
+        cases.push(bad_restart_count);
+
+        let mut nonzero_first_restart = valid_v2.clone();
+        let first_restart_pos = len - 2 - 2 * 2;
+        nonzero_first_restart[first_restart_pos..first_restart_pos + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        cases.push(nonzero_first_restart);
+
+        let mut shifted_second_restart = valid_v2.clone();
+        let second_restart_pos = len - 2 - 2;
+        let orig_second = u16::from_le_bytes([
+            shifted_second_restart[second_restart_pos],
+            shifted_second_restart[second_restart_pos + 1],
+        ]);
+        shifted_second_restart[second_restart_pos..second_restart_pos + 2]
+            .copy_from_slice(&(orig_second + 1).to_le_bytes());
+        cases.push(shifted_second_restart);
+
+        let mut oob_restart = valid_v2.clone();
+        oob_restart[second_restart_pos..second_restart_pos + 2]
+            .copy_from_slice(&u16::MAX.to_le_bytes());
+        cases.push(oob_restart);
+
+        let mut trailing_v2 = valid_v2.clone();
+        trailing_v2.insert(len - 6, 0xaa);
+        cases.push(trailing_v2);
+
+        for case in &cases {
+            let expected_err = super::decode_table_data_block(case)
+                .expect_err("corrupt test case must fail decode_table_data_block");
+            assert_eq!(
+                super::validate_raw_table_data_block(case),
+                Err(expected_err)
+            );
+        }
+
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut grid =
+            crate::grid::Grid::open(crate::grid::sim::SimStorage::new(), file, 64).unwrap();
+        let ptr = grid
+            .write_block(crate::grid::UserBlockKind::TableData, &valid_v2)
+            .unwrap();
+        let first_key = valid_entries.first().unwrap().outpoint();
+        let last_key = valid_entries.last().unwrap().outpoint();
+        let mut scratch = crate::grid::RunScratch::new();
+        assert_eq!(
+            super::read_verified_raw_single_block(
+                &grid,
+                ptr,
+                valid_entries.len() - 1,
+                first_key,
+                last_key,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            super::read_verified_single_block(
+                &grid,
+                ptr,
+                valid_entries.len() - 1,
+                first_key,
+                last_key,
+                &mut scratch,
+            )
+            .unwrap_err()
+        );
+        assert_eq!(
+            super::read_verified_raw_single_block(
+                &grid,
+                ptr,
+                valid_entries.len(),
+                last_key,
+                first_key,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            super::read_verified_single_block(
+                &grid,
+                ptr,
+                valid_entries.len(),
+                last_key,
+                first_key,
+                &mut scratch,
+            )
+            .unwrap_err()
+        );
+        assert_eq!(
+            super::read_verified_raw_single_block(
+                &grid,
+                ptr,
+                valid_entries.len(),
+                first_key,
+                ops[0],
+                &mut scratch,
+            )
+            .unwrap_err(),
+            super::read_verified_single_block(
+                &grid,
+                ptr,
+                valid_entries.len(),
+                first_key,
+                ops[0],
+                &mut scratch,
+            )
+            .unwrap_err()
+        );
+
+        let bad_index = super::TableIndex {
+            total_entries: u32::try_from(valid_entries.len() * 2).unwrap(),
+            min_key: ops[0],
+            chunks: vec![
+                super::TableIndexChunk {
+                    last_key,
+                    pointer: ptr,
+                },
+                super::TableIndexChunk {
+                    last_key,
+                    pointer: ptr,
+                },
+            ],
+        };
+        assert_eq!(
+            super::validate_verified_indexed_chunk_payload(&bad_index, 0, &valid_v2).unwrap_err(),
+            super::decode_verified_indexed_chunk_payload(&bad_index, 0, &valid_v2).unwrap_err()
+        );
+        assert_eq!(
+            super::validate_verified_indexed_chunk_payload(&bad_index, 1, &valid_v2).unwrap_err(),
+            super::decode_verified_indexed_chunk_payload(&bad_index, 1, &valid_v2).unwrap_err()
+        );
     }
 
     #[test]
