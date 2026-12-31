@@ -1652,9 +1652,28 @@ The target runs two jobs on 16 CPUs with 16 GiB of memory. Each job reuses incre
 between mutants. Both build directories live on the memory-backed `/tmp`, so increasing the job
 count costs memory for the build cache as well as the compilers.
 
+At commit `9c16bb6`, the filters leave 24,840 mutants, or 828 per shard. Recheck the
+size after large changes with `nix develop -c cargo mutants --package elo --list | wc -l`.
+The 30-night estimate assumes every run finishes and the inventory stays fixed. A missed
+shard waits for the next pass.
+
+### Check a shard report
+
 The entrypoint writes `mutants.json`, `outcomes.json` and the diffs under
-`/data/projects/elo/reports/$GARIMPO_RUN_ID`. Garimpo reports
-survivors as findings. A completed scheduled run with survivors still succeeds.
+`/data/projects/elo/reports/$GARIMPO_RUN_ID`. An interrupted run can also leave a report.
+From that directory, check that the baseline passed and every listed mutant has an outcome,
+then print the survivors with their file, line and change.
+
+```sh
+jq -e --slurpfile inventory mutants.json '
+  .end_time != null and .outcomes[0].summary == "Success" and
+  ([.outcomes[1:][].scenario.Mutant.name] | sort) == ($inventory[0] | map(.name) | sort)
+' outcomes.json
+jq -r '.outcomes[] | select(.summary == "MissedMutant") | .scenario.Mutant.name' outcomes.json
+```
+
+With survivors, cargo-mutants exits with code 2. Garimpo reports them as findings and
+marks a completed scheduled run successful.
 
 ## Sync benchmark
 
