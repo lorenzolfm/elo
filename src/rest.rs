@@ -46,6 +46,13 @@ impl Failure {
             message: message.into(),
         }
     }
+
+    fn service_unavailable(message: impl Into<String>) -> Failure {
+        Failure {
+            status: ErrorStatus::ServiceUnavailable,
+            message: message.into(),
+        }
+    }
 }
 
 impl From<Failure> for Response {
@@ -59,7 +66,7 @@ impl From<Failure> for Response {
 
 impl From<crate::chain_owner::ChainCallError> for Failure {
     fn from(_: crate::chain_owner::ChainCallError) -> Failure {
-        Failure::internal("Chain service unavailable")
+        Failure::service_unavailable("Chain service unavailable. Try again.")
     }
 }
 
@@ -431,8 +438,12 @@ fn read_index_failure(error: crate::chain::ReadIndexError, name: &str) -> Failur
         | ReadIndexError::BlockNotConnected
         | ReadIndexError::FilterNotFound
         | ReadIndexError::TransactionNotFound => Failure::not_found(format!("{name} not found")),
-        ReadIndexError::CommitInFlight => Failure::internal("Storage commit in flight"),
-        ReadIndexError::ElectrumIndexSyncing => Failure::internal("Electrum index is syncing"),
+        ReadIndexError::CommitInFlight => {
+            Failure::service_unavailable("Node storage is busy. Try again.")
+        }
+        ReadIndexError::ElectrumIndexSyncing => {
+            Failure::service_unavailable("Electrum index is syncing. Try again.")
+        }
         ReadIndexError::Index(error) => Failure::internal(error.to_string()),
     }
 }
@@ -440,12 +451,14 @@ fn read_index_failure(error: crate::chain::ReadIndexError, name: &str) -> Failur
 fn read_utxo_failure(error: crate::chain::ReadUtxoError) -> Failure {
     use crate::chain::ReadUtxoError;
     match error {
-        ReadUtxoError::CommitInFlight => Failure::internal("Storage commit in flight"),
+        ReadUtxoError::CommitInFlight => {
+            Failure::service_unavailable("Node storage is busy. Try again.")
+        }
         ReadUtxoError::ChangedDuringScan => {
-            Failure::internal("The UTXO set on disk changed during the scan. Try again.")
+            Failure::service_unavailable("The UTXO set on disk changed during the scan. Try again.")
         }
         ReadUtxoError::ScanTaskFailed => Failure::internal("Unable to read UTXO set"),
-        ReadUtxoError::MissingDuringReorg => Failure::internal(
+        ReadUtxoError::MissingDuringReorg => Failure::service_unavailable(
             "An output is not available during a chain reorganization. Try again.",
         ),
         ReadUtxoError::Storage(error) => {
@@ -1032,6 +1045,112 @@ mod tests {
                     status,
                     body: String::from(body),
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn chain_call_error_maps_to_service_unavailable() {
+        assert_eq!(
+            crate::http::Response::from(super::Failure::from(
+                crate::chain_owner::ChainCallError::Closed
+            )),
+            crate::http::Response::TextError {
+                status: crate::http::ErrorStatus::ServiceUnavailable,
+                body: String::from("Chain service unavailable. Try again.\r\n"),
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_index_read_has_a_status_and_a_reason() {
+        use crate::chain::ReadIndexError;
+        use crate::http::ErrorStatus;
+        let storage_error = crate::storage::StorageError::NeedsRecovery;
+        let index_error = crate::index::IndexError::from(storage_error);
+        let index_body = format!("{index_error}\r\n");
+        for (error, status, body) in [
+            (
+                ReadIndexError::BlockNotFound,
+                ErrorStatus::NotFound,
+                String::from("ab not found\r\n"),
+            ),
+            (
+                ReadIndexError::BlockNotConnected,
+                ErrorStatus::NotFound,
+                String::from("ab not found\r\n"),
+            ),
+            (
+                ReadIndexError::FilterNotFound,
+                ErrorStatus::NotFound,
+                String::from("ab not found\r\n"),
+            ),
+            (
+                ReadIndexError::TransactionNotFound,
+                ErrorStatus::NotFound,
+                String::from("ab not found\r\n"),
+            ),
+            (
+                ReadIndexError::CommitInFlight,
+                ErrorStatus::ServiceUnavailable,
+                String::from("Node storage is busy. Try again.\r\n"),
+            ),
+            (
+                ReadIndexError::ElectrumIndexSyncing,
+                ErrorStatus::ServiceUnavailable,
+                String::from("Electrum index is syncing. Try again.\r\n"),
+            ),
+            (
+                ReadIndexError::Index(index_error),
+                ErrorStatus::InternalServerError,
+                index_body,
+            ),
+        ] {
+            assert_eq!(
+                crate::http::Response::from(super::read_index_failure(error, "ab")),
+                crate::http::Response::TextError { status, body }
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_utxo_read_has_a_status_and_a_reason() {
+        use crate::chain::ReadUtxoError;
+        use crate::http::ErrorStatus;
+        let storage_error = crate::storage::StorageError::NeedsRecovery;
+        let storage_body = format!("Unable to read UTXO set: {storage_error}\r\n");
+        for (error, status, body) in [
+            (
+                ReadUtxoError::CommitInFlight,
+                ErrorStatus::ServiceUnavailable,
+                String::from("Node storage is busy. Try again.\r\n"),
+            ),
+            (
+                ReadUtxoError::ChangedDuringScan,
+                ErrorStatus::ServiceUnavailable,
+                String::from("The UTXO set on disk changed during the scan. Try again.\r\n"),
+            ),
+            (
+                ReadUtxoError::MissingDuringReorg,
+                ErrorStatus::ServiceUnavailable,
+                String::from(
+                    "An output is not available during a chain reorganization. Try again.\r\n",
+                ),
+            ),
+            (
+                ReadUtxoError::ScanTaskFailed,
+                ErrorStatus::InternalServerError,
+                String::from("Unable to read UTXO set\r\n"),
+            ),
+            (
+                ReadUtxoError::Storage(storage_error),
+                ErrorStatus::InternalServerError,
+                storage_body,
+            ),
+        ] {
+            assert_eq!(
+                crate::http::Response::from(super::read_utxo_failure(error)),
+                crate::http::Response::TextError { status, body }
             );
         }
     }
