@@ -2763,8 +2763,10 @@ struct ValidatedRawTableDataBlock {
     entry_count: usize,
     entries_start: usize,
     entries_end: usize,
-    first_key: Option<crate::transaction::NonNullOutPoint>,
-    last_key: Option<crate::transaction::NonNullOutPoint>,
+    bounds: Option<(
+        crate::transaction::NonNullOutPoint,
+        crate::transaction::NonNullOutPoint,
+    )>,
 }
 
 fn validate_raw_table_data_block(
@@ -2824,8 +2826,7 @@ fn validate_raw_table_data_block(
         entry_count: parsed.entry_count,
         entries_start,
         entries_end,
-        first_key,
-        last_key: previous,
+        bounds: first_key.zip(previous),
     })
 }
 
@@ -4559,7 +4560,7 @@ fn read_verified_raw_single_block<G: GridBlockReader>(
     }
     let payload = scratch.read_block(grid, root, crate::grid::UserBlockKind::TableData)?;
     let validated = validate_raw_table_data_block(payload).map_err(ForestError::Corrupt)?;
-    let (Some(first_key), Some(last_key)) = (validated.first_key, validated.last_key) else {
+    let Some((first_key, last_key)) = validated.bounds else {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
@@ -4590,7 +4591,7 @@ fn validate_verified_indexed_chunk_payload(
     assert!(chunk_index < index.chunks.len());
     let chunk = &index.chunks[chunk_index];
     let validated = validate_raw_table_data_block(chunk_payload).map_err(ForestError::Corrupt)?;
-    let (Some(first_key), Some(last_key)) = (validated.first_key, validated.last_key) else {
+    let Some((first_key, last_key)) = validated.bounds else {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
@@ -7420,9 +7421,15 @@ impl<'a> StreamingTableReader<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawEntryKind {
+    Coin,
+    Tombstone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PeekedRawEntry {
     outpoint: crate::transaction::NonNullOutPoint,
-    tag: u8,
+    kind: RawEntryKind,
     start: usize,
     end: usize,
 }
@@ -7430,7 +7437,7 @@ struct PeekedRawEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RawTableEntry<'a> {
     outpoint: crate::transaction::NonNullOutPoint,
-    tag: u8,
+    kind: RawEntryKind,
     raw_bytes: &'a [u8],
 }
 
@@ -7534,8 +7541,8 @@ impl<'a> StreamingRawTableReader<'a> {
         .expect("validated raw block outpoint");
         let tag = decode_u8_byte(&mut slice, ForestCorruptReason::TableDataTruncated)
             .expect("validated raw block tag");
-        match tag {
-            TABLE_TAG_TOMBSTONE => {}
+        let kind = match tag {
+            TABLE_TAG_TOMBSTONE => RawEntryKind::Tombstone,
             TABLE_TAG_COIN => {
                 let (_, after_fixed) = slice
                     .split_at_checked(COIN_FIXED_ENCODED_SIZE)
@@ -7547,9 +7554,10 @@ impl<'a> StreamingRawTableReader<'a> {
                     .split_at_checked(script_len)
                     .expect("validated raw coin script");
                 slice = after_script;
+                RawEntryKind::Coin
             }
             other => unreachable!("validated raw entry tag {other}"),
-        }
+        };
         let end = self.entries_end - slice.len();
         assert!(end > start);
         assert!(end - start >= TABLE_ENTRY_ENCODED_SIZE_MIN);
@@ -7561,26 +7569,10 @@ impl<'a> StreamingRawTableReader<'a> {
         }
         PeekedRawEntry {
             outpoint,
-            tag,
+            kind,
             start,
             end,
         }
-    }
-
-    fn consume_peeked(&mut self) -> crate::transaction::NonNullOutPoint {
-        let entry = self.peeked.take().expect("peeked raw entry present");
-        assert!(self.yielded_entries < self.entry_count);
-        assert!(entry.outpoint >= self.min_key);
-        assert!(entry.outpoint <= self.max_key);
-        let entry_bytes = entry.end - entry.start;
-        assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
-        self.yielded_entries += 1;
-        self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
-        assert_eq!(
-            self.yielded_entries + self.block_remaining_entries,
-            self.validated_entries_total
-        );
-        entry.outpoint
     }
 
     fn fill_next_entry<G: GridBlockReader>(
@@ -7736,50 +7728,32 @@ impl<'a> StreamingRawTableReader<'a> {
         Ok(Some(outpoint))
     }
 
-    fn peek_raw_entry<G: GridBlockReader>(
+    fn take_raw_entry<G: GridBlockReader>(
         &mut self,
         grid: &G,
         read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<RawTableEntry<'_>>, ForestError> {
-        self.fill_next_entry(grid, read_scratch)?;
-        let Some(entry) = self.peeked else {
+        let Some(outpoint) = self.peek_outpoint(grid, read_scratch)? else {
             return Ok(None);
         };
-        assert!(entry.outpoint >= self.min_key);
-        assert!(entry.outpoint <= self.max_key);
-        if let Some(limit) = self.max_key_limit
-            && entry.outpoint > limit
-        {
-            return Ok(None);
-        }
+        let entry = self.peeked.take().expect("peeked raw entry present");
+        assert_eq!(entry.outpoint, outpoint);
+        assert!(self.yielded_entries < self.entry_count);
+        let raw_bytes = &self.active_payload[entry.start..entry.end];
+        assert!(raw_bytes.len() >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        self.yielded_entries += 1;
+        self.yielded_bytes = self
+            .yielded_bytes
+            .saturating_add(usize_to_u64(raw_bytes.len()));
+        assert_eq!(
+            self.yielded_entries + self.block_remaining_entries,
+            self.validated_entries_total
+        );
         Ok(Some(RawTableEntry {
-            outpoint: entry.outpoint,
-            tag: entry.tag,
-            raw_bytes: &self.active_payload[entry.start..entry.end],
+            outpoint,
+            kind: entry.kind,
+            raw_bytes,
         }))
-    }
-
-    fn skip_entry<G: GridBlockReader>(
-        &mut self,
-        grid: &G,
-        read_scratch: &mut crate::grid::RunScratch,
-    ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
-        self.fill_next_entry(grid, read_scratch)?;
-        if let Some(limit) = self.max_key_limit
-            && let Some(entry) = self.peeked
-            && entry.outpoint > limit
-        {
-            return Ok(None);
-        }
-        if self.peeked.is_some() {
-            let outpoint = self.consume_peeked();
-            if let Some(limit) = self.max_key_limit {
-                assert!(outpoint <= limit);
-            }
-            Ok(Some(outpoint))
-        } else {
-            Ok(None)
-        }
     }
 
     fn verify_exhausted<G: GridBlockReader>(
@@ -8068,9 +8042,13 @@ impl StreamingTableWriter {
     fn push_raw_entry<G: GridWriter>(
         &mut self,
         grid: &mut G,
-        outpoint: crate::transaction::NonNullOutPoint,
-        raw_entry_bytes: &[u8],
+        entry: RawTableEntry<'_>,
     ) -> Result<(), ForestError> {
+        let RawTableEntry {
+            outpoint,
+            kind,
+            raw_bytes: raw_entry_bytes,
+        } = entry;
         let entry_bytes = raw_entry_bytes.len();
         assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
         assert!(entry_bytes <= TABLE_ENTRY_ENCODED_SIZE_MAX);
@@ -8082,8 +8060,11 @@ impl StreamingTableWriter {
             &raw_entry_bytes[32..OUTPOINT_ENCODED_SIZE],
             &outpoint.outpoint().vout.to_le_bytes()
         );
-        let tag = raw_entry_bytes[OUTPOINT_ENCODED_SIZE];
-        assert!(tag == TABLE_TAG_COIN || tag == TABLE_TAG_TOMBSTONE);
+        let tag = match kind {
+            RawEntryKind::Coin => TABLE_TAG_COIN,
+            RawEntryKind::Tombstone => TABLE_TAG_TOMBSTONE,
+        };
+        assert_eq!(raw_entry_bytes[OUTPOINT_ENCODED_SIZE], tag);
         self.prepare_entry_slot(grid, outpoint, entry_bytes)?;
         let start_len = self.active_block.len();
         self.active_block.extend_from_slice(raw_entry_bytes);
@@ -8280,6 +8261,13 @@ struct KwayMergeOutcome {
     coins_annihilated: u64,
 }
 
+fn validate_merged_entry_count(count: usize) -> Result<(), TableError> {
+    if count > u32_to_usize(TABLE_ENTRIES_MAX) {
+        return Err(TableError::TooManyEntries(count));
+    }
+    Ok(())
+}
+
 fn stream_kway_merge<G: GridReader + GridWriter>(
     grid: &mut G,
     readers: &mut [StreamingRawTableReader<'_>],
@@ -8292,7 +8280,6 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     for reader in readers.iter() {
         assert_eq!(reader.yielded_entries(), 0);
     }
-    let entries_max_usize = u32_to_usize(TABLE_ENTRIES_MAX);
     let mut heap: std::collections::BinaryHeap<
         std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
     > = std::collections::BinaryHeap::with_capacity(readers.len());
@@ -8312,45 +8299,21 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
         let Some(std::cmp::Reverse((outpoint, winner_index))) = heap.pop() else {
             break;
         };
-        #[cfg(test)]
-        let winner_is_tombstone;
-        {
-            let winner_entry = readers[winner_index]
-                .peek_raw_entry(&*grid, read_scratch)?
-                .expect("heap reader has winning entry");
-            assert_eq!(winner_entry.outpoint, outpoint);
+        let winner_entry = readers[winner_index]
+            .take_raw_entry(&*grid, read_scratch)?
+            .expect("heap reader has winning entry");
+        assert_eq!(winner_entry.outpoint, outpoint);
+        let winner_is_tombstone = winner_entry.kind == RawEntryKind::Tombstone;
+        if winner_is_tombstone && matches!(mode, CompactionMode::BottomLevel) {
             #[cfg(test)]
             {
-                winner_is_tombstone = winner_entry.tag == TABLE_TAG_TOMBSTONE;
+                tombstones_dropped = tombstones_dropped.saturating_add(1);
             }
-            let should_emit = match winner_entry.tag {
-                TABLE_TAG_COIN => true,
-                TABLE_TAG_TOMBSTONE => match mode {
-                    CompactionMode::Intermediate => true,
-                    CompactionMode::BottomLevel => {
-                        #[cfg(test)]
-                        {
-                            tombstones_dropped = tombstones_dropped.saturating_add(1);
-                        }
-                        false
-                    }
-                },
-                other => unreachable!("validated raw entry tag {other}"),
-            };
-            if should_emit {
-                if merged_entries == entries_max_usize {
-                    return Err(ForestError::Table(TableError::TooManyEntries(
-                        entries_max_usize + 1,
-                    )));
-                }
-                merged_entries += 1;
-                writer.push_raw_entry(grid, winner_entry.outpoint, winner_entry.raw_bytes)?;
-            }
+        } else {
+            merged_entries += 1;
+            validate_merged_entry_count(merged_entries)?;
+            writer.push_raw_entry(grid, winner_entry)?;
         }
-        let consumed_outpoint = readers[winner_index]
-            .skip_entry(&*grid, read_scratch)?
-            .expect("heap reader has winning entry");
-        assert_eq!(consumed_outpoint, outpoint);
         popped += 1;
         if let Some(next_outpoint) = readers[winner_index].peek_outpoint(&*grid, read_scratch)? {
             assert!(next_outpoint > outpoint);
@@ -8368,20 +8331,14 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
             let popped_dup = heap.pop();
             assert!(popped_dup.is_some());
             popped += 1;
-            #[cfg(test)]
-            if winner_is_tombstone {
-                let discarded = readers[dup_index]
-                    .peek_raw_entry(&*grid, read_scratch)?
-                    .expect("heap reader has duplicate entry");
-                assert_eq!(discarded.outpoint, outpoint);
-                if discarded.tag == TABLE_TAG_COIN {
-                    coins_annihilated = coins_annihilated.saturating_add(1);
-                }
-            }
-            let discarded_outpoint = readers[dup_index]
-                .skip_entry(&*grid, read_scratch)?
+            let discarded = readers[dup_index]
+                .take_raw_entry(&*grid, read_scratch)?
                 .expect("heap reader has duplicate entry");
-            assert_eq!(discarded_outpoint, outpoint);
+            assert_eq!(discarded.outpoint, outpoint);
+            #[cfg(test)]
+            if winner_is_tombstone && discarded.kind == RawEntryKind::Coin {
+                coins_annihilated = coins_annihilated.saturating_add(1);
+            }
             if let Some(next_outpoint) = readers[dup_index].peek_outpoint(&*grid, read_scratch)? {
                 assert!(next_outpoint > outpoint);
                 heap.push(std::cmp::Reverse((next_outpoint, dup_index)));
@@ -8398,6 +8355,13 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     assert!(popped <= max_input_entries);
     #[cfg(test)]
     {
+        let written_entries = writer
+            .emitted_metas
+            .iter()
+            .map(|meta| u32_to_usize(meta.entry_count.get()))
+            .sum::<usize>()
+            + u32_to_usize(writer.table_entries);
+        assert_eq!(merged_entries, written_entries);
         assert!(tombstones_dropped <= usize_to_u64(popped));
         assert!(coins_annihilated <= usize_to_u64(popped));
         if matches!(mode, CompactionMode::Intermediate) {
@@ -9316,23 +9280,12 @@ impl ForestWriter {
                     if remaining_source_entries > 0 {
                         let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
                         for _ in 0..remaining_source_entries {
-                            let outpoint = {
-                                let raw_entry = source_reader
-                                    .peek_raw_entry(&grid_io, read_scratch)?
-                                    .ok_or(ForestError::Corrupt(
-                                        ForestCorruptReason::TableDataCountMismatch,
-                                    ))?;
-                                rem_writer.push_raw_entry(
-                                    &mut grid_io,
-                                    raw_entry.outpoint,
-                                    raw_entry.raw_bytes,
-                                )?;
-                                raw_entry.outpoint
-                            };
-                            let consumed_outpoint = source_reader
-                                .skip_entry(&grid_io, read_scratch)?
-                                .expect("peeked remainder entry present");
-                            assert_eq!(consumed_outpoint, outpoint);
+                            let entry = source_reader
+                                .take_raw_entry(&grid_io, read_scratch)?
+                                .ok_or(ForestError::Corrupt(
+                                    ForestCorruptReason::TableDataCountMismatch,
+                                ))?;
+                            rem_writer.push_raw_entry(&mut grid_io, entry)?;
                         }
                         source_reader.verify_exhausted(&grid_io, read_scratch)?;
                         let (mut rem_metas, updated_next_id, rem_bytes) =
@@ -9648,12 +9601,11 @@ pub(crate) mod fuzz {
                 let validated = raw_validated.expect("raw validation matches decoded block");
                 assert_eq!(validated.entry_count, entries.len());
                 assert_eq!(
-                    validated.first_key,
-                    entries.first().map(super::TableEntry::outpoint)
-                );
-                assert_eq!(
-                    validated.last_key,
-                    entries.last().map(super::TableEntry::outpoint)
+                    validated.bounds,
+                    entries
+                        .first()
+                        .zip(entries.last())
+                        .map(|(first, last)| (first.outpoint(), last.outpoint()))
                 );
                 assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
                 assert!(entries.is_sorted_by(|a, b| a.outpoint < b.outpoint));
@@ -22009,6 +21961,17 @@ mod tests {
     }
 
     #[test]
+    fn raw_compaction_accepts_the_entry_limit_and_rejects_the_next_entry() {
+        let limit = super::u32_to_usize(super::TABLE_ENTRIES_MAX);
+        assert_eq!(super::validate_merged_entry_count(limit - 1), Ok(()));
+        assert_eq!(super::validate_merged_entry_count(limit), Ok(()));
+        assert_eq!(
+            super::validate_merged_entry_count(limit + 1),
+            Err(super::TableError::TooManyEntries(limit + 1))
+        );
+    }
+
+    #[test]
     fn raw_compaction_matches_decoded_compaction_across_v1_v2_shadows_tombstones_and_split_remainders()
      {
         fn encode_v1_block(entries: &[super::TableEntry]) -> Vec<u8> {
@@ -22030,10 +21993,7 @@ mod tests {
         ) -> std::sync::Arc<super::TableMeta> {
             assert!(!entries.is_empty());
             let mut chunks = Vec::new();
-            let mut offset = 0usize;
-            while offset < entries.len() {
-                let end = (offset + max_entries_per_chunk).min(entries.len());
-                let slice = &entries[offset..end];
+            for slice in entries.chunks(max_entries_per_chunk) {
                 let payload = encode_v1_block(slice);
                 assert!(payload.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
                 let pointer = grid
@@ -22043,7 +22003,6 @@ mod tests {
                     last_key: slice.last().unwrap().outpoint(),
                     pointer,
                 });
-                offset = end;
             }
             let min_key = entries.first().unwrap().outpoint();
             let max_key = entries.last().unwrap().outpoint();
@@ -22269,7 +22228,8 @@ mod tests {
         let mut source_entries = Vec::new();
         let mut dest_a_entries = Vec::new();
         let mut dest_b_entries = Vec::new();
-        for i in 0..48u32 {
+        const GROUPS: u32 = 20;
+        for i in 0..6 * GROUPS {
             let op = make_outpoint(0, i * 2 + 1);
             let coin_src = make_coin(
                 10_000 + i64::from(i),
@@ -22381,7 +22341,7 @@ mod tests {
                         .map(|m| super::prepare_input_table(m).unwrap())
                         .collect();
 
-                    let target_table_bytes = 24 * 1024;
+                    let target_table_bytes = 80 * 1024;
                     let (dec_out, dec_rem, dec_popped, dec_first_bytes) = run_decoded_reference(
                         &mut grid_dec,
                         &dec_prepared,
@@ -22422,35 +22382,19 @@ mod tests {
                         raw_readers[0].clear_max_key_limit();
                         let mut rem_writer =
                             super::StreamingTableWriter::new(usize::MAX, raw_next_id);
-                        let mut has_rem = false;
-                        while let Some(outpoint) = {
-                            if let Some(raw_entry) = raw_readers[0]
-                                .peek_raw_entry(&grid_raw, &mut read_scratch)
-                                .unwrap()
-                            {
-                                has_rem = true;
-                                rem_writer
-                                    .push_raw_entry(
-                                        &mut grid_raw,
-                                        raw_entry.outpoint,
-                                        raw_entry.raw_bytes,
-                                    )
-                                    .unwrap();
-                                Some(raw_entry.outpoint)
-                            } else {
-                                None
-                            }
-                        } {
-                            let consumed = raw_readers[0]
-                                .skip_entry(&grid_raw, &mut read_scratch)
+                        let remaining =
+                            raw_prepared[0].entry_count - raw_readers[0].yielded_entries();
+                        for _ in 0..remaining {
+                            let entry = raw_readers[0]
+                                .take_raw_entry(&grid_raw, &mut read_scratch)
                                 .unwrap()
                                 .unwrap();
-                            assert_eq!(consumed, outpoint);
+                            rem_writer.push_raw_entry(&mut grid_raw, entry).unwrap();
                         }
                         raw_readers[0]
                             .verify_exhausted(&grid_raw, &mut read_scratch)
                             .unwrap();
-                        if has_rem {
+                        if remaining > 0 {
                             let (mut rem_metas, _, _) = rem_writer.finish(&mut grid_raw).unwrap();
                             assert_eq!(rem_metas.len(), 1);
                             rem_metas.pop()
@@ -22464,6 +22408,16 @@ mod tests {
                         None
                     };
 
+                    if first_limit.is_none() {
+                        assert_eq!(raw_outcome.coins_annihilated, u64::from(GROUPS));
+                        let dropped = match mode {
+                            super::CompactionMode::Intermediate => 0,
+                            super::CompactionMode::BottomLevel => 2 * u64::from(GROUPS),
+                        };
+                        assert_eq!(raw_outcome.tombstones_dropped, dropped);
+                        assert!(raw_out.iter().any(|meta| meta.is_indexed()));
+                        assert!(raw_out.iter().any(|meta| !meta.is_indexed()));
+                    }
                     assert_eq!(raw_popped, dec_popped);
                     assert_eq!(raw_first_bytes, dec_first_bytes);
                     assert_metas_and_blocks_identical(&grid_raw, &raw_out, &grid_dec, &dec_out);
@@ -22626,12 +22580,11 @@ mod tests {
         let validated_ok = super::validate_raw_table_data_block(&valid_v2).unwrap();
         assert_eq!(validated_ok.entry_count, valid_entries.len());
         assert_eq!(
-            validated_ok.first_key,
-            Some(valid_entries.first().unwrap().outpoint())
-        );
-        assert_eq!(
-            validated_ok.last_key,
-            Some(valid_entries.last().unwrap().outpoint())
+            validated_ok.bounds,
+            Some((
+                valid_entries.first().unwrap().outpoint(),
+                valid_entries.last().unwrap().outpoint()
+            ))
         );
 
         let mut bad_restart_count = valid_v2.clone();
