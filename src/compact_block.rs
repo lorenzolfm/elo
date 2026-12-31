@@ -320,6 +320,44 @@ impl CompactBlockManager {
         self.recent_txs.assert_invariants();
     }
 
+    fn remove_partial(
+        &mut self,
+        key: &(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash),
+    ) -> Option<PartiallyDownloadedBlock> {
+        let removed = self.partials.remove(key)?;
+        self.partial_bytes = self
+            .partial_bytes
+            .checked_sub(removed.bytes)
+            .expect("partial byte accounting matches entries");
+        Some(removed)
+    }
+
+    fn remove_partials_where<F>(
+        &mut self,
+        mut predicate: F,
+    ) -> Vec<(crate::p2p_bounds::PeerId, crate::chain::BlockPosition)>
+    where
+        F: FnMut(
+            &(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash),
+            &PartiallyDownloadedBlock,
+        ) -> bool,
+    {
+        let keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
+            .partials
+            .iter()
+            .filter(|(key, partial)| predicate(key, partial))
+            .map(|(&key, _)| key)
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            let partial = self
+                .remove_partial(&key)
+                .expect("filtered key exists in partials");
+            removed.push((key.0, partial.position));
+        }
+        removed
+    }
+
     pub(crate) fn clear(&mut self) {
         self.assert_invariants();
         self.partials.clear();
@@ -329,22 +367,9 @@ impl CompactBlockManager {
 
     pub(crate) fn prune_connected(&mut self, connected_height: usize) {
         self.assert_invariants();
-        let keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
-            .partials
-            .iter()
-            .filter(|(_, partial)| partial.position.height().get() <= connected_height)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in keys {
-            let removed = self
-                .partials
-                .remove(&key)
-                .expect("connected key exists in partials");
-            self.partial_bytes = self
-                .partial_bytes
-                .checked_sub(removed.bytes)
-                .expect("partial byte accounting matches entries");
-        }
+        let _ = self.remove_partials_where(|_, partial| {
+            partial.position.height().get() <= connected_height
+        });
         self.assert_invariants();
     }
 
@@ -386,12 +411,7 @@ impl CompactBlockManager {
         assert_eq!(block_hash, position.hash());
 
         let key = (peer, block_hash);
-        if let Some(previous) = self.partials.remove(&key) {
-            self.partial_bytes = self
-                .partial_bytes
-                .checked_sub(previous.bytes)
-                .expect("partial byte accounting matches entries");
-        }
+        let _ = self.remove_partial(&key);
 
         let mempool_matches = match mempool_outcome {
             MempoolMatchOutcome::Matched(matches) => matches,
@@ -531,13 +551,9 @@ impl CompactBlockManager {
     ) -> Result<FillOutcome, crate::protocol::BlockTxnError> {
         self.assert_invariants();
         let key = (peer, block_txn.block_hash());
-        let Some(mut partial) = self.partials.remove(&key) else {
+        let Some(mut partial) = self.remove_partial(&key) else {
             return Ok(FillOutcome::Unknown);
         };
-        self.partial_bytes = self
-            .partial_bytes
-            .checked_sub(partial.bytes)
-            .expect("partial byte accounting matches entries");
         self.assert_invariants();
 
         if block_txn.transactions().len() != partial.missing_indices.len() {
@@ -581,27 +597,10 @@ impl CompactBlockManager {
         now: std::time::Instant,
     ) -> Vec<(crate::p2p_bounds::PeerId, crate::chain::BlockPosition)> {
         self.assert_invariants();
-        let expired_keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
-            .partials
-            .iter()
-            .filter(|(_, partial)| {
-                now.saturating_duration_since(partial.requested_at)
-                    >= crate::p2p_bounds::COMPACT_BLOCK_TXN_TIMEOUT
-            })
-            .map(|(&key, _)| key)
-            .collect();
-        let mut timed_out = Vec::with_capacity(expired_keys.len());
-        for key in expired_keys {
-            let partial = self
-                .partials
-                .remove(&key)
-                .expect("expired key exists in partials");
-            self.partial_bytes = self
-                .partial_bytes
-                .checked_sub(partial.bytes)
-                .expect("partial byte accounting matches entries");
-            timed_out.push((key.0, partial.position));
-        }
+        let timed_out = self.remove_partials_where(|_, partial| {
+            now.saturating_duration_since(partial.requested_at)
+                >= crate::p2p_bounds::COMPACT_BLOCK_TXN_TIMEOUT
+        });
         self.assert_invariants();
         timed_out
     }
@@ -612,54 +611,21 @@ impl CompactBlockManager {
         block_hash: bitcoin_hashes::sha256d::Hash,
     ) -> Option<crate::chain::BlockPosition> {
         self.assert_invariants();
-        let removed = self.partials.remove(&(peer, block_hash))?;
-        self.partial_bytes = self
-            .partial_bytes
-            .checked_sub(removed.bytes)
-            .expect("partial byte accounting matches entries");
+        let removed = self.remove_partial(&(peer, block_hash))?;
         self.assert_invariants();
         Some(removed.position)
     }
 
     pub(crate) fn remove_peer(&mut self, peer: crate::p2p_bounds::PeerId) {
         self.assert_invariants();
-        let keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
-            .partials
-            .keys()
-            .copied()
-            .filter(|(p, _)| *p == peer)
-            .collect();
-        for key in keys {
-            let removed = self
-                .partials
-                .remove(&key)
-                .expect("peer key exists in partials");
-            self.partial_bytes = self
-                .partial_bytes
-                .checked_sub(removed.bytes)
-                .expect("partial byte accounting matches entries");
-        }
+        let _ = self.remove_partials_where(|(p, _), _| *p == peer);
         self.assert_invariants();
     }
 
     pub(crate) fn reorg(&mut self, fork_height: usize) {
         self.assert_invariants();
-        let keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
-            .partials
-            .iter()
-            .filter(|(_, partial)| partial.position.height().get() > fork_height)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in keys {
-            let removed = self
-                .partials
-                .remove(&key)
-                .expect("reorged key exists in partials");
-            self.partial_bytes = self
-                .partial_bytes
-                .checked_sub(removed.bytes)
-                .expect("partial byte accounting matches entries");
-        }
+        let _ =
+            self.remove_partials_where(|_, partial| partial.position.height().get() > fork_height);
         self.assert_invariants();
     }
 }
@@ -1401,5 +1367,233 @@ mod tests {
             super::build_block_txn(&header, &transactions, &out_of_range_high),
             None
         );
+    }
+
+    fn sample_incomplete_cmpct(
+        header: crate::block::BlockHeader,
+        tag: u8,
+    ) -> crate::protocol::CmpctBlock {
+        crate::protocol::CmpctBlock::new(
+            header,
+            u64::from(tag),
+            vec![crate::protocol::ShortTxId::from_bytes([tag, 2, 3, 4, 5, 6])],
+            vec![crate::protocol::PrefilledTransaction::new(
+                0,
+                sample_coinbase(tag),
+            )],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn remove_block_handles_absent_and_present_entries() {
+        let header_a = sample_header(41);
+        let header_b = sample_header(42);
+        let pos_a = sample_position(&header_a, 20);
+        let pos_b = sample_position(&header_b, 21);
+        let cmpct_a = sample_incomplete_cmpct(header_a, 1);
+        let cmpct_b = sample_incomplete_cmpct(header_b, 2);
+        let peer_a = crate::p2p_bounds::PeerId::new(1);
+        let peer_b = crate::p2p_bounds::PeerId::new(2);
+        let now = std::time::Instant::now();
+
+        let mut manager = super::CompactBlockManager::new();
+        assert_eq!(manager.remove_block(peer_a, header_a.hash()), None);
+        assert_eq!(manager.partial_count(), 0);
+
+        let unknown_txn = crate::protocol::BlockTxn::new(header_a.hash(), Vec::new());
+        assert_eq!(
+            manager.fill_block_txn(peer_a, &unknown_txn),
+            Ok(super::FillOutcome::Unknown)
+        );
+        assert_eq!(manager.partial_count(), 0);
+
+        assert!(matches!(
+            manager.init_compact_block(
+                peer_a,
+                pos_a,
+                &cmpct_a,
+                super::MempoolMatchOutcome::Matched(Vec::new()),
+                now,
+            ),
+            super::InitOutcome::NeedTransactions(_)
+        ));
+        assert!(matches!(
+            manager.init_compact_block(
+                peer_b,
+                pos_b,
+                &cmpct_b,
+                super::MempoolMatchOutcome::Matched(Vec::new()),
+                now,
+            ),
+            super::InitOutcome::NeedTransactions(_)
+        ));
+        assert_eq!(manager.partial_count(), 2);
+
+        assert_eq!(manager.remove_block(peer_a, header_b.hash()), None);
+        assert_eq!(manager.partial_count(), 2);
+
+        assert_eq!(manager.remove_block(peer_a, header_a.hash()), Some(pos_a));
+        assert_eq!(manager.partial_count(), 1);
+        assert_eq!(manager.remove_block(peer_a, header_a.hash()), None);
+        assert_eq!(manager.partial_count(), 1);
+
+        assert_eq!(manager.remove_block(peer_b, header_b.hash()), Some(pos_b));
+        assert_eq!(manager.partial_count(), 0);
+    }
+
+    #[test]
+    fn remove_peer_only_removes_target_peer_partials() {
+        let header_1 = sample_header(51);
+        let header_2 = sample_header(52);
+        let header_3 = sample_header(53);
+        let pos_1 = sample_position(&header_1, 30);
+        let pos_2 = sample_position(&header_2, 31);
+        let pos_3 = sample_position(&header_3, 32);
+        let cmpct_1 = sample_incomplete_cmpct(header_1, 1);
+        let cmpct_2 = sample_incomplete_cmpct(header_2, 2);
+        let cmpct_3 = sample_incomplete_cmpct(header_3, 3);
+        let peer_1 = crate::p2p_bounds::PeerId::new(10);
+        let peer_2 = crate::p2p_bounds::PeerId::new(20);
+        let peer_3 = crate::p2p_bounds::PeerId::new(30);
+        let now = std::time::Instant::now();
+
+        let mut manager = super::CompactBlockManager::new();
+        for (peer, pos, cmpct) in [
+            (peer_1, pos_1, &cmpct_1),
+            (peer_1, pos_2, &cmpct_2),
+            (peer_2, pos_3, &cmpct_3),
+        ] {
+            assert!(matches!(
+                manager.init_compact_block(
+                    peer,
+                    pos,
+                    cmpct,
+                    super::MempoolMatchOutcome::Matched(Vec::new()),
+                    now,
+                ),
+                super::InitOutcome::NeedTransactions(_)
+            ));
+        }
+        assert_eq!(manager.partial_count(), 3);
+
+        manager.remove_peer(peer_3);
+        assert_eq!(manager.partial_count(), 3);
+
+        manager.remove_peer(peer_1);
+        assert_eq!(manager.partial_count(), 1);
+        assert_eq!(manager.remove_block(peer_1, header_1.hash()), None);
+        assert_eq!(manager.remove_block(peer_1, header_2.hash()), None);
+        assert_eq!(manager.remove_block(peer_2, header_3.hash()), Some(pos_3));
+        assert_eq!(manager.partial_count(), 0);
+    }
+
+    #[test]
+    fn reorg_removes_only_partials_above_fork_height() {
+        let header_below = sample_header(61);
+        let header_at = sample_header(62);
+        let header_above = sample_header(63);
+        let pos_below = sample_position(&header_below, 40);
+        let pos_at = sample_position(&header_at, 41);
+        let pos_above = sample_position(&header_above, 42);
+        let cmpct_below = sample_incomplete_cmpct(header_below, 1);
+        let cmpct_at = sample_incomplete_cmpct(header_at, 2);
+        let cmpct_above = sample_incomplete_cmpct(header_above, 3);
+        let peer = crate::p2p_bounds::PeerId::new(4);
+        let now = std::time::Instant::now();
+
+        let mut manager = super::CompactBlockManager::new();
+        for (pos, cmpct) in [
+            (pos_below, &cmpct_below),
+            (pos_at, &cmpct_at),
+            (pos_above, &cmpct_above),
+        ] {
+            assert!(matches!(
+                manager.init_compact_block(
+                    peer,
+                    pos,
+                    cmpct,
+                    super::MempoolMatchOutcome::Matched(Vec::new()),
+                    now,
+                ),
+                super::InitOutcome::NeedTransactions(_)
+            ));
+        }
+        assert_eq!(manager.partial_count(), 3);
+
+        manager.reorg(42);
+        assert_eq!(manager.partial_count(), 3);
+
+        manager.reorg(41);
+        assert_eq!(manager.partial_count(), 2);
+        assert_eq!(manager.remove_block(peer, header_above.hash()), None);
+        assert_eq!(manager.remove_block(peer, header_at.hash()), Some(pos_at));
+        assert_eq!(
+            manager.remove_block(peer, header_below.hash()),
+            Some(pos_below)
+        );
+        assert_eq!(manager.partial_count(), 0);
+    }
+
+    #[test]
+    fn take_timeouts_returns_expired_entries_in_btreemap_key_order() {
+        let header_a = sample_header(71);
+        let header_b = sample_header(72);
+        let header_c = sample_header(73);
+        let header_fresh = sample_header(74);
+        let pos_a = sample_position(&header_a, 50);
+        let pos_b = sample_position(&header_b, 51);
+        let pos_c = sample_position(&header_c, 52);
+        let pos_fresh = sample_position(&header_fresh, 53);
+        let cmpct_a = sample_incomplete_cmpct(header_a, 1);
+        let cmpct_b = sample_incomplete_cmpct(header_b, 2);
+        let cmpct_c = sample_incomplete_cmpct(header_c, 3);
+        let cmpct_fresh = sample_incomplete_cmpct(header_fresh, 4);
+
+        let peer_low = crate::p2p_bounds::PeerId::new(1);
+        let peer_high = crate::p2p_bounds::PeerId::new(5);
+        let start = std::time::Instant::now();
+        let fresh_at = start + std::time::Duration::from_secs(1);
+
+        let mut manager = super::CompactBlockManager::new();
+        for (peer, pos, cmpct, requested_at) in [
+            (peer_high, pos_c, &cmpct_c, start),
+            (peer_low, pos_b, &cmpct_b, start),
+            (peer_low, pos_a, &cmpct_a, start),
+            (peer_high, pos_fresh, &cmpct_fresh, fresh_at),
+        ] {
+            assert!(matches!(
+                manager.init_compact_block(
+                    peer,
+                    pos,
+                    cmpct,
+                    super::MempoolMatchOutcome::Matched(Vec::new()),
+                    requested_at,
+                ),
+                super::InitOutcome::NeedTransactions(_)
+            ));
+        }
+        assert_eq!(manager.partial_count(), 4);
+
+        let mut expected = vec![
+            ((peer_high, header_c.hash()), pos_c),
+            ((peer_low, header_b.hash()), pos_b),
+            ((peer_low, header_a.hash()), pos_a),
+        ];
+        expected.sort_by_key(|(key, _)| *key);
+        let expected_pairs: Vec<(crate::p2p_bounds::PeerId, crate::chain::BlockPosition)> =
+            expected
+                .into_iter()
+                .map(|((peer, _), pos)| (peer, pos))
+                .collect();
+
+        let timed_out = manager.take_timeouts(start + crate::p2p_bounds::COMPACT_BLOCK_TXN_TIMEOUT);
+        assert_eq!(timed_out, expected_pairs);
+        assert_eq!(manager.partial_count(), 1);
+        assert_eq!(
+            manager.remove_block(peer_high, header_fresh.hash()),
+            Some(pos_fresh)
+        );
+        assert_eq!(manager.partial_count(), 0);
     }
 }
