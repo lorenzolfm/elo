@@ -4718,9 +4718,7 @@ impl Server {
         assert!(count <= crate::zmq::ENDPOINTS_MAX);
         let mut items = Vec::with_capacity(count);
         for notification in notifications.iter() {
-            assert!(notification.address().is_bound());
-            assert!(notification.hwm() >= crate::zmq::HWM_MIN);
-            assert!(notification.hwm() <= crate::zmq::HWM_MAX);
+            assert!(!notification.address().is_ephemeral());
             items.push(crate::json::Value::Object(vec![
                 (
                     String::from("type"),
@@ -4734,7 +4732,7 @@ impl Server {
                 ),
                 (
                     String::from("hwm"),
-                    crate::json::Value::unsigned(u64::from(notification.hwm())),
+                    crate::json::Value::unsigned(u64::from(notification.hwm().get())),
                 ),
             ]));
         }
@@ -16353,7 +16351,7 @@ mod tests {
             .with_zmq_notifications(crate::zmq::Notifications::new().with(
                 crate::zmq::Topic::RawBlock,
                 single_addr,
-                crate::zmq::DEFAULT_HWM,
+                crate::zmq::HighWaterMark::DEFAULT,
             ));
         assert!(format!("{single:?}").contains("zmq_notifications"));
         let single_auth = basic_auth(&single);
@@ -16374,15 +16372,22 @@ mod tests {
         assert_eq!(field(&items[0], "hwm").as_i64(), Some(1_000));
 
         let shared_ipv6 = crate::zmq::EndpointAddress::Tcp("[::1]:28333".parse().unwrap());
-        let ipc_addr =
-            crate::zmq::EndpointAddress::Ipc(std::path::PathBuf::from("/run/elo/rawblock.sock"));
+        let ipc_addr = crate::zmq::EndpointAddress::Ipc(
+            crate::zmq::IpcPath::new("/run/elo/rawblock.sock").unwrap(),
+        );
+        let hashblock_hwm = crate::zmq::HighWaterMark::new(2_500).unwrap();
+        let rawblock_hwm = crate::zmq::HighWaterMark::new(10_000).unwrap();
         let shared = start_server(&chain, temp_cookie("zmq-shared"))
             .unwrap()
             .with_zmq_notifications(
                 crate::zmq::Notifications::new()
-                    .with(crate::zmq::Topic::HashBlock, shared_ipv6.clone(), 2_500)
-                    .with(crate::zmq::Topic::RawBlock, shared_ipv6, 10_000)
-                    .with(crate::zmq::Topic::RawBlock, ipc_addr, 10_000),
+                    .with(
+                        crate::zmq::Topic::HashBlock,
+                        shared_ipv6.clone(),
+                        hashblock_hwm,
+                    )
+                    .with(crate::zmq::Topic::RawBlock, shared_ipv6, rawblock_hwm)
+                    .with(crate::zmq::Topic::RawBlock, ipc_addr, rawblock_hwm),
             );
         let shared_auth = basic_auth(&shared);
         let shared_reply = ok_json(post(
@@ -16458,7 +16463,7 @@ mod tests {
                 "pubsequence",
             ])
             .map(|(notification, expected_type)| {
-                assert!(notification.address().is_bound());
+                assert!(!notification.address().is_ephemeral());
                 (expected_type, notification.address().uri())
             })
             .collect();

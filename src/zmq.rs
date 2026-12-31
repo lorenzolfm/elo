@@ -1,9 +1,3 @@
-pub const DEFAULT_HWM: u32 = 1_000;
-
-pub const HWM_MIN: u32 = 1;
-
-pub const HWM_MAX: u32 = 100_000;
-
 pub const ENDPOINTS_PER_TOPIC_MAX: usize = 16;
 
 pub const ENDPOINTS_MAX: usize = Topic::ALL.len() * ENDPOINTS_PER_TOPIC_MAX;
@@ -77,13 +71,11 @@ const SEQUENCE_BLOCK_BODY_LENGTH: usize = 33;
 
 const SEQUENCE_MEMPOOL_BODY_LENGTH: usize = 41;
 
-const _: () = assert!(HWM_MIN == 1);
-const _: () = assert!(DEFAULT_HWM >= HWM_MIN);
-const _: () = assert!(DEFAULT_HWM <= HWM_MAX);
-const _: () = assert!(DEFAULT_HWM == 1_000);
+const _: () = assert!(HighWaterMark::MIN.get() > 0);
+const _: () = assert!(HighWaterMark::DEFAULT.get() >= HighWaterMark::MIN.get());
+const _: () = assert!(HighWaterMark::DEFAULT.get() <= HighWaterMark::MAX.get());
+const _: () = assert!(HighWaterMark::MAX.get() as usize <= usize::MAX / Topic::ALL.len());
 const _: () = assert!(ENDPOINTS_PER_TOPIC_MAX > 0);
-const _: () = assert!(ENDPOINTS_MAX == Topic::ALL.len() * ENDPOINTS_PER_TOPIC_MAX);
-const _: () = assert!((HWM_MAX as usize) <= usize::MAX / Topic::ALL.len());
 const _: () = assert!(VALID_TRANSACTION_SIZE_MIN == 60);
 const _: () = assert!(BLOCK_VALID_TRANSACTIONS_MAX == 16_665);
 const _: () = assert!(
@@ -706,24 +698,59 @@ impl MessageReceiver {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpcPath(std::path::PathBuf);
+
+impl IpcPath {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Option<IpcPath> {
+        let path = path.into();
+        let raw = path.as_os_str().as_encoded_bytes();
+        let file_name = path.file_name()?.as_encoded_bytes();
+        let names_a_file = raw.ends_with(file_name) && !raw.contains(&0);
+        let has_libzmq_meaning = raw.starts_with(b"@") || raw.starts_with(b"*");
+        (names_a_file && !has_libzmq_meaning).then_some(IpcPath(path))
+    }
+
+    pub fn as_path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn canonicalize(&self) -> Result<IpcPath, std::io::Error> {
+        let file_name = self.0.file_name().expect("an IPC path names a file");
+        let parent = match self.0.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            Some(_) | None => std::path::Path::new("."),
+        };
+        let canonical = std::fs::canonicalize(parent)?.join(file_name);
+        assert!(canonical.is_absolute());
+        Ok(IpcPath(canonical))
+    }
+}
+
+impl std::fmt::Display for IpcPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ipc://{}", self.0.display())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointAddress {
     Tcp(std::net::SocketAddr),
-    Ipc(std::path::PathBuf),
+    Ipc(IpcPath),
 }
 
 impl EndpointAddress {
     pub fn uri(&self) -> String {
         match self {
             EndpointAddress::Tcp(address) => format!("tcp://{address}"),
-            EndpointAddress::Ipc(path) => format!("ipc://{}", path.display()),
+            EndpointAddress::Ipc(path) => path.to_string(),
         }
     }
 
-    pub fn is_bound(&self) -> bool {
+    pub fn is_ephemeral(&self) -> bool {
         match self {
-            EndpointAddress::Tcp(address) => address.port() != 0,
-            EndpointAddress::Ipc(path) => is_valid_ipc_path(path),
+            EndpointAddress::Tcp(address) => address.port() == 0,
+            EndpointAddress::Ipc(_) => false,
         }
     }
 
@@ -734,10 +761,10 @@ impl EndpointAddress {
         }
     }
 
-    fn is_shareable(&self) -> bool {
+    fn canonicalize(&self) -> Result<EndpointAddress, std::io::Error> {
         match self {
-            EndpointAddress::Tcp(address) => address.port() != 0,
-            EndpointAddress::Ipc(_) => true,
+            EndpointAddress::Tcp(address) => Ok(EndpointAddress::Tcp(*address)),
+            EndpointAddress::Ipc(path) => path.canonicalize().map(EndpointAddress::Ipc),
         }
     }
 }
@@ -746,66 +773,51 @@ impl std::fmt::Display for EndpointAddress {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EndpointAddress::Tcp(address) => write!(formatter, "{address}"),
-            EndpointAddress::Ipc(path) => write!(formatter, "ipc://{}", path.display()),
+            EndpointAddress::Ipc(path) => write!(formatter, "{path}"),
         }
-    }
-}
-
-pub(crate) fn is_valid_ipc_path(path: &std::path::Path) -> bool {
-    let raw = path.as_os_str().as_encoded_bytes();
-    if raw.is_empty() || raw.contains(&0) || raw.ends_with(b"/") {
-        return false;
-    }
-    matches!(
-        path.components().next_back(),
-        Some(std::path::Component::Normal(_))
-    )
-}
-
-fn canonicalize_endpoint(address: EndpointAddress) -> EndpointAddress {
-    match address {
-        EndpointAddress::Tcp(addr) => EndpointAddress::Tcp(addr),
-        EndpointAddress::Ipc(path) => EndpointAddress::Ipc(canonical_ipc_path(path)),
-    }
-}
-
-fn canonical_ipc_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    let Some(file_name) = path.file_name().map(std::ffi::OsStr::to_os_string) else {
-        return path;
-    };
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => std::path::Path::new("."),
-    };
-    match std::fs::canonicalize(parent) {
-        Ok(canonical_parent) => canonical_parent.join(file_name),
-        Err(_) => path,
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TopicHwm {
-    pub rawblock: u32,
-    pub hashblock: u32,
-    pub rawtx: u32,
-    pub hashtx: u32,
-    pub sequence: u32,
-}
+pub struct HighWaterMark(u32);
 
-impl Default for TopicHwm {
-    fn default() -> Self {
-        Self {
-            rawblock: DEFAULT_HWM,
-            hashblock: DEFAULT_HWM,
-            rawtx: DEFAULT_HWM,
-            hashtx: DEFAULT_HWM,
-            sequence: DEFAULT_HWM,
+impl HighWaterMark {
+    pub const MIN: HighWaterMark = HighWaterMark(1);
+
+    pub const MAX: HighWaterMark = HighWaterMark(100_000);
+
+    pub const DEFAULT: HighWaterMark = HighWaterMark(1_000);
+
+    pub const fn new(count: u32) -> Option<HighWaterMark> {
+        if count >= HighWaterMark::MIN.0 && count <= HighWaterMark::MAX.0 {
+            Some(HighWaterMark(count))
+        } else {
+            None
         }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
     }
 }
 
+impl Default for HighWaterMark {
+    fn default() -> Self {
+        HighWaterMark::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopicHwm {
+    pub rawblock: HighWaterMark,
+    pub hashblock: HighWaterMark,
+    pub rawtx: HighWaterMark,
+    pub hashtx: HighWaterMark,
+    pub sequence: HighWaterMark,
+}
+
 impl TopicHwm {
-    pub const fn get(self, topic: Topic) -> u32 {
+    pub const fn get(self, topic: Topic) -> HighWaterMark {
         match topic {
             Topic::RawBlock => self.rawblock,
             Topic::HashBlock => self.hashblock,
@@ -814,21 +826,13 @@ impl TopicHwm {
             Topic::Sequence => self.sequence,
         }
     }
-
-    fn assert_valid(self) {
-        for topic in Topic::ALL {
-            let hwm = self.get(topic);
-            assert!(hwm >= HWM_MIN);
-            assert!(hwm <= HWM_MAX);
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     topic: Topic,
     address: EndpointAddress,
-    hwm: u32,
+    hwm: HighWaterMark,
 }
 
 impl Notification {
@@ -840,7 +844,7 @@ impl Notification {
         &self.address
     }
 
-    pub const fn hwm(&self) -> u32 {
+    pub const fn hwm(&self) -> HighWaterMark {
         self.hwm
     }
 }
@@ -858,10 +862,8 @@ impl Notifications {
     }
 
     #[must_use]
-    pub fn with(mut self, topic: Topic, address: EndpointAddress, hwm: u32) -> Self {
-        assert!(address.is_bound());
-        assert!(hwm >= HWM_MIN);
-        assert!(hwm <= HWM_MAX);
+    pub fn with(mut self, topic: Topic, address: EndpointAddress, hwm: HighWaterMark) -> Self {
+        assert!(!address.is_ephemeral());
         assert!(self.entries.len() < ENDPOINTS_MAX);
         assert!(
             !self
@@ -922,26 +924,27 @@ impl Addresses {
     }
 }
 
-fn plan_endpoints(addresses: &Addresses) -> Vec<(EndpointAddress, TopicSet)> {
+fn plan_endpoints(addresses: &Addresses) -> Result<Vec<(EndpointAddress, TopicSet)>, BindError> {
     let mut endpoints: Vec<(EndpointAddress, TopicSet)> = Vec::new();
     for topic in Topic::ALL {
         let topic_addresses = addresses.for_topic(topic);
         assert!(topic_addresses.len() <= ENDPOINTS_PER_TOPIC_MAX);
         for address in topic_addresses {
-            let normalized = canonicalize_endpoint(address.clone());
-            let shared = normalized.is_shareable().then(|| {
-                endpoints
-                    .iter_mut()
-                    .find(|(planned, _)| *planned == normalized)
-            });
-            match shared.flatten() {
+            let canonical = address.canonicalize().map_err(|error| BindError {
+                address: address.clone(),
+                error,
+            })?;
+            let shared = endpoints
+                .iter_mut()
+                .find(|(planned, _)| *planned == canonical && !canonical.is_ephemeral());
+            match shared {
                 Some((_, topics)) => *topics = topics.with(topic),
-                None => endpoints.push((normalized, TopicSet::only(topic))),
+                None => endpoints.push((canonical, TopicSet::only(topic))),
             }
         }
     }
     assert!(endpoints.len() <= ENDPOINTS_MAX);
-    endpoints
+    Ok(endpoints)
 }
 
 #[derive(Debug)]
@@ -958,73 +961,34 @@ impl std::fmt::Display for BindError {
 
 enum EndpointListener {
     Tcp(tokio::net::TcpListener),
-    #[cfg(unix)]
-    Unix {
-        listener: tokio::net::UnixListener,
-        path: std::path::PathBuf,
-    },
+    Unix(tokio::net::UnixListener),
 }
 
-impl Drop for EndpointListener {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let EndpointListener::Unix { path, .. } = self {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn prepare_unix_socket_path(path: &std::path::Path) -> Result<(), std::io::Error> {
+fn remove_stale_socket(path: &std::path::Path) -> Result<(), std::io::Error> {
     use std::os::unix::fs::FileTypeExt;
 
-    if !is_valid_ipc_path(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid unix socket path",
-        ));
-    }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => std::path::Path::new("."),
-    };
-    let parent_meta = std::fs::metadata(parent)?;
-    if !parent_meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "unix socket parent directory does not exist",
-        ));
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "path exists and is not a unix socket",
-                ));
-            }
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        "unix socket is already in use",
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    std::fs::remove_file(path)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path exists and is not a unix socket",
+        ));
     }
-    Ok(())
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "unix socket is already in use",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 struct Endpoint {
@@ -1050,30 +1014,22 @@ impl Endpoint {
                 })
             }
             EndpointAddress::Ipc(path) => {
-                #[cfg(unix)]
-                {
-                    prepare_unix_socket_path(&path)?;
-                    let listener = tokio::net::UnixListener::bind(&path)?;
-                    let bound_path = canonical_ipc_path(path);
-                    assert!(is_valid_ipc_path(&bound_path));
-                    Ok(Self {
-                        listener: EndpointListener::Unix {
-                            listener,
-                            path: bound_path.clone(),
-                        },
-                        address: EndpointAddress::Ipc(bound_path),
-                        topics,
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = path;
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "ipc:// endpoints are only supported on Unix",
-                    ))
-                }
+                remove_stale_socket(path.as_path())?;
+                let listener = tokio::net::UnixListener::bind(path.as_path())?;
+                Ok(Self {
+                    listener: EndpointListener::Unix(listener),
+                    address: EndpointAddress::Ipc(path),
+                    topics,
+                })
             }
+        }
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let EndpointAddress::Ipc(path) = &self.address {
+            let _ = std::fs::remove_file(path.as_path());
         }
     }
 }
@@ -1082,10 +1038,9 @@ pub fn bind(
     addresses: Addresses,
     clock: fn() -> u64,
 ) -> Result<Option<(MessageSender, Publisher)>, BindError> {
-    addresses.hwm.assert_valid();
     let mut endpoints = Vec::new();
     let mut topics: Option<TopicSet> = None;
-    for (address, endpoint_topics) in plan_endpoints(&addresses) {
+    for (address, endpoint_topics) in plan_endpoints(&addresses)? {
         let endpoint = Endpoint::bind(address.clone(), endpoint_topics)
             .map_err(|error| BindError { address, error })?;
         endpoints.push(endpoint);
@@ -1115,7 +1070,6 @@ pub struct Publisher {
 
 impl Publisher {
     fn new(endpoints: Vec<Endpoint>, messages: MessageReceiver, hwm: TopicHwm) -> Self {
-        hwm.assert_valid();
         assert!(endpoints.len() <= ENDPOINTS_MAX);
         Self {
             endpoints,
@@ -1142,7 +1096,6 @@ impl Publisher {
     }
 
     pub fn notifications(&self) -> Notifications {
-        self.hwm.assert_valid();
         let mut notifications = Notifications::new();
         for (topic, address) in self.addresses() {
             notifications = notifications.with(topic, address.clone(), self.hwm.get(topic));
@@ -1252,20 +1205,17 @@ impl Publisher {
                         }
                         std::task::Poll::Pending => break,
                     },
-                    #[cfg(unix)]
-                    EndpointListener::Unix { listener, .. } => {
-                        match listener.poll_accept(context) {
-                            std::task::Poll::Ready(accepted) => {
-                                attempts += 1;
-                                let (stream, _) = accepted?;
-                                self.subscribers.push(Subscriber::new(
-                                    SubscriberStream::Unix(stream),
-                                    endpoint.topics,
-                                ));
-                            }
-                            std::task::Poll::Pending => break,
+                    EndpointListener::Unix(listener) => match listener.poll_accept(context) {
+                        std::task::Poll::Ready(accepted) => {
+                            attempts += 1;
+                            let (stream, _) = accepted?;
+                            self.subscribers.push(Subscriber::new(
+                                SubscriberStream::Unix(stream),
+                                endpoint.topics,
+                            ));
                         }
-                    }
+                        std::task::Poll::Pending => break,
+                    },
                 }
             }
         }
@@ -1327,9 +1277,7 @@ impl Publisher {
     ) -> Result<(), E> {
         assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
         let message = &received.message;
-        let topic_hwm = self.hwm.get(message.topic);
-        assert!(topic_hwm >= HWM_MIN);
-        assert!(topic_hwm <= HWM_MAX);
+        let topic_hwm = self.hwm.get(message.topic).get();
         let mut channel_dropped = 0u64;
         let mut queue_dropped = 0u64;
         for subscriber in &mut self.subscribers {
@@ -1496,7 +1444,6 @@ struct Write {
 
 enum SubscriberStream {
     Tcp(tokio::net::TcpStream),
-    #[cfg(unix)]
     Unix(tokio::net::UnixStream),
 }
 
@@ -1508,7 +1455,6 @@ impl tokio::io::AsyncRead for SubscriberStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             SubscriberStream::Tcp(stream) => std::pin::Pin::new(stream).poll_read(context, buffer),
-            #[cfg(unix)]
             SubscriberStream::Unix(stream) => std::pin::Pin::new(stream).poll_read(context, buffer),
         }
     }
@@ -1522,7 +1468,6 @@ impl tokio::io::AsyncWrite for SubscriberStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.get_mut() {
             SubscriberStream::Tcp(stream) => std::pin::Pin::new(stream).poll_write(context, buffer),
-            #[cfg(unix)]
             SubscriberStream::Unix(stream) => {
                 std::pin::Pin::new(stream).poll_write(context, buffer)
             }
@@ -1535,7 +1480,6 @@ impl tokio::io::AsyncWrite for SubscriberStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             SubscriberStream::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(context),
-            #[cfg(unix)]
             SubscriberStream::Unix(stream) => std::pin::Pin::new(stream).poll_flush(context),
         }
     }
@@ -1546,7 +1490,6 @@ impl tokio::io::AsyncWrite for SubscriberStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             SubscriberStream::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(context),
-            #[cfg(unix)]
             SubscriberStream::Unix(stream) => std::pin::Pin::new(stream).poll_shutdown(context),
         }
     }
@@ -1582,7 +1525,7 @@ impl Subscriber {
 
     fn push_message(&mut self, message: Message) {
         let count = &mut self.queued_by_topic[message.topic.index()];
-        assert!(*count < HWM_MAX);
+        assert!(*count < HighWaterMark::MAX.get());
         *count += 1;
         self.queue.push_back(message);
         debug_assert_eq!(
@@ -2266,7 +2209,7 @@ mod tests {
         stream
     }
 
-    async fn read_frame(stream: &mut tokio::net::TcpStream) -> super::Frame {
+    async fn read_frame(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> super::Frame {
         let mut bytes = vec![stream.read_u8().await.unwrap()];
         let length = if bytes[0] & super::FLAG_LONG == 0 {
             usize::from(stream.read_u8().await.unwrap())
@@ -2284,7 +2227,9 @@ mod tests {
         super::Frame { kind, body: bytes }
     }
 
-    async fn read_message(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>, u32) {
+    async fn read_message(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> (String, Vec<u8>, u32) {
         let topic = read_frame(stream).await;
         let body = read_frame(stream).await;
         let sequence = read_frame(stream).await;
@@ -2296,7 +2241,7 @@ mod tests {
         )
     }
 
-    async fn ping(stream: &mut tokio::net::TcpStream) {
+    async fn ping(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin)) {
         stream
             .write_all(&command(b"\x04PING", b"\0\0barrier"))
             .await
@@ -2310,21 +2255,34 @@ mod tests {
     async fn subscribe(address: std::net::SocketAddr, prefix: &[u8]) -> tokio::net::TcpStream {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.set_nodelay(true).unwrap();
+        subscribe_stream(&mut stream, prefix).await;
+        stream
+    }
+
+    async fn subscribe_ipc(path: &std::path::Path, prefix: &[u8]) -> tokio::net::UnixStream {
+        let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+        subscribe_stream(&mut stream, prefix).await;
+        stream
+    }
+
+    async fn subscribe_stream(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        prefix: &[u8],
+    ) {
         let mut greeting = [0; super::GREETING_LENGTH];
         stream.read_exact(&mut greeting).await.unwrap();
         assert_eq!(super::parse_greeting(&greeting), Ok(()));
         stream.write_all(&super::encode_greeting()).await.unwrap();
         stream.write_all(READY_SUB).await.unwrap();
         assert_eq!(
-            read_frame(&mut stream).await,
+            read_frame(stream).await,
             ready_with(b"\x0bSocket-Type\0\0\0\x03PUB")
         );
         stream
             .write_all(&command(b"\x09SUBSCRIBE", prefix))
             .await
             .unwrap();
-        ping(&mut stream).await;
-        stream
+        ping(stream).await;
     }
 
     fn body(byte: u8, length: usize) -> std::sync::Arc<[u8]> {
@@ -2627,7 +2585,8 @@ mod tests {
                     hashtx: to_vec(hashtx),
                     sequence: to_vec(seq),
                     hwm: super::TopicHwm::default(),
-                }),
+                })
+                .unwrap(),
                 expected
             );
         }
@@ -2710,8 +2669,8 @@ mod tests {
             ]) {
                 assert_eq!(item.topic(), topic);
                 assert_eq!(item.topic().notification_type(), expected_type);
-                assert_eq!(item.hwm(), super::DEFAULT_HWM);
-                assert!(item.address().is_bound());
+                assert_eq!(item.hwm(), super::HighWaterMark::DEFAULT);
+                assert!(!item.address().is_ephemeral());
             }
 
             let empty = super::Notifications::new();
@@ -2723,27 +2682,27 @@ mod tests {
                 .with(
                     super::Topic::Sequence,
                     items[4].address().clone(),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 )
                 .with(
                     super::Topic::HashTx,
                     items[3].address().clone(),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 )
                 .with(
                     super::Topic::RawTx,
                     items[2].address().clone(),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 )
                 .with(
                     super::Topic::HashBlock,
                     items[1].address().clone(),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 )
                 .with(
                     super::Topic::RawBlock,
                     items[0].address().clone(),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 );
             assert_eq!(ordered, notifications);
 
@@ -2751,7 +2710,7 @@ mod tests {
                 let _ = super::Notifications::new().with(
                     super::Topic::RawBlock,
                     super::EndpointAddress::Tcp(LOCALHOST),
-                    super::DEFAULT_HWM,
+                    super::HighWaterMark::DEFAULT,
                 );
             });
             assert!(zero_port.is_err());
@@ -2761,12 +2720,12 @@ mod tests {
                     .with(
                         super::Topic::RawBlock,
                         items[0].address().clone(),
-                        super::DEFAULT_HWM,
+                        super::HighWaterMark::DEFAULT,
                     )
                     .with(
                         super::Topic::RawBlock,
                         items[0].address().clone(),
-                        super::DEFAULT_HWM,
+                        super::HighWaterMark::DEFAULT,
                     );
             });
             assert!(duplicate_entry.is_err());
@@ -2941,7 +2900,7 @@ mod tests {
                 let kept = count - 25;
                 let sent = metric(metrics, "messages_sent_total", "rawblock");
                 let unsent = usize::try_from(u64::from(kept) - sent).unwrap();
-                assert_eq!(unsent, (super::DEFAULT_HWM as usize) + 1);
+                assert_eq!(unsent, (super::HighWaterMark::DEFAULT.get() as usize) + 1);
                 for sequence in 0..kept {
                     assert_eq!(read_message(&mut subscriber).await.2, sequence);
                 }
@@ -3622,7 +3581,9 @@ mod tests {
             assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 10);
 
             for subscriber in &mut publisher.subscribers[..2] {
-                while subscriber.queued_count(super::Topic::HashBlock) < super::DEFAULT_HWM {
+                while subscriber.queued_count(super::Topic::HashBlock)
+                    < super::HighWaterMark::DEFAULT.get()
+                {
                     subscriber.push_message(super::Message {
                         topic: super::Topic::HashBlock,
                         body: body(0x01, 32),
@@ -4051,7 +4012,6 @@ mod tests {
         }));
     }
 
-    #[cfg(unix)]
     fn temp_ipc_dir(name: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4059,78 +4019,52 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("elo-zmq-{name}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::canonicalize(dir).unwrap()
     }
 
-    #[cfg(unix)]
-    async fn subscribe_unix(path: &std::path::Path, prefix: &[u8]) -> tokio::net::UnixStream {
-        let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
-        let mut greeting = [0; super::GREETING_LENGTH];
-        stream.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(super::parse_greeting(&greeting), Ok(()));
-        stream.write_all(&super::encode_greeting()).await.unwrap();
-        stream.write_all(READY_SUB).await.unwrap();
-        let mut header = [0u8; 2];
-        stream.read_exact(&mut header).await.unwrap();
-        assert_eq!(header[0], 0x04);
-        let mut server_ready = vec![0u8; usize::from(header[1])];
-        stream.read_exact(&mut server_ready).await.unwrap();
-        stream
-            .write_all(&command(b"\x09SUBSCRIBE", prefix))
-            .await
-            .unwrap();
-        let ping_frame = command(b"\x04PING", &[0, 0]);
-        stream.write_all(&ping_frame).await.unwrap();
-        let mut pong_header = [0u8; 2];
-        stream.read_exact(&mut pong_header).await.unwrap();
-        assert_eq!(pong_header[0], 0x04);
-        let mut pong_body = vec![0u8; usize::from(pong_header[1])];
-        stream.read_exact(&mut pong_body).await.unwrap();
-        assert_eq!(pong_body, b"\x04PONG");
-        stream
+    fn ipc(path: &std::path::Path) -> super::EndpointAddress {
+        super::EndpointAddress::Ipc(super::IpcPath::new(path).unwrap())
     }
 
-    #[cfg(unix)]
-    async fn read_message_from<S: tokio::io::AsyncRead + Unpin>(
-        stream: &mut S,
-    ) -> (Vec<u8>, Vec<u8>, u32) {
-        use tokio::io::AsyncReadExt;
-
-        async fn read_frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
-            let mut flags = [0u8; 1];
-            stream.read_exact(&mut flags).await.unwrap();
-            let length = if flags[0] & 0x02 == 0 {
-                let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await.unwrap();
-                usize::from(len[0])
-            } else {
-                let mut len = [0u8; 8];
-                stream.read_exact(&mut len).await.unwrap();
-                usize::try_from(u64::from_be_bytes(len)).unwrap()
-            };
-            let mut payload = vec![0u8; length];
-            stream.read_exact(&mut payload).await.unwrap();
-            (flags[0], payload)
+    #[test]
+    fn ipc_paths_name_a_file_and_exclude_libzmq_abstract_and_wildcard_names() {
+        for good in [
+            "/run/elo.sock",
+            "elo.sock",
+            "../elo.sock",
+            "./@elo",
+            "./*",
+            "/run/@elo",
+        ] {
+            let path = super::IpcPath::new(good).unwrap();
+            assert_eq!(path.as_path(), std::path::Path::new(good));
+            assert_eq!(path.to_string(), format!("ipc://{good}"));
         }
-
-        let (f1, topic) = read_frame(stream).await;
-        assert_ne!(f1 & 0x01, 0);
-        let (f2, payload) = read_frame(stream).await;
-        assert_ne!(f2 & 0x01, 0);
-        let (f3, seq) = read_frame(stream).await;
-        assert_eq!(f3 & 0x01, 0);
-        assert_eq!(seq.len(), 4);
-        (topic, payload, u32::from_le_bytes(seq.try_into().unwrap()))
+        for bad in [
+            "",
+            "/",
+            ".",
+            "..",
+            "/run/",
+            "/run/.",
+            "/run/..",
+            "/run/e\0lo",
+            "@elo",
+            "@",
+            "*",
+            "*.sock",
+        ] {
+            assert_eq!(super::IpcPath::new(bad), None, "{bad:?}");
+        }
     }
 
-    #[cfg(unix)]
     #[test]
     fn ipc_socket_bind_publish_and_cleanup_on_drop() {
         run(with_metrics(async |metrics| {
             let dir = temp_ipc_dir("bind-publish");
             let sock = dir.join("hashblock.sock");
             let addresses = super::Addresses {
-                hashblock: vec![super::EndpointAddress::Ipc(sock.clone())],
+                hashblock: vec![ipc(&sock)],
                 ..super::Addresses::default()
             };
             let (mut sender, publisher) = super::bind(addresses, || 0).unwrap().unwrap();
@@ -4140,10 +4074,10 @@ mod tests {
             let first = &notifications.entries[0];
             assert_eq!(first.topic(), super::Topic::HashBlock);
             assert_eq!(first.address().uri(), format!("ipc://{}", sock.display()));
-            assert_eq!(first.hwm(), super::DEFAULT_HWM);
+            assert_eq!(first.hwm(), super::HighWaterMark::DEFAULT);
 
             serve_during(publisher, metrics, async {
-                let mut subscriber = subscribe_unix(&sock, b"hashblock").await;
+                let mut subscriber = subscribe_ipc(&sock, b"hashblock").await;
                 let expected_body = body(0xab, 32);
                 for _ in 0..4 {
                     tokio::task::yield_now().await;
@@ -4152,8 +4086,8 @@ mod tests {
                     super::Topic::HashBlock,
                     std::sync::Arc::clone(&expected_body),
                 );
-                let (topic, payload, seq) = read_message_from(&mut subscriber).await;
-                assert_eq!(topic, b"hashblock");
+                let (topic, payload, seq) = read_message(&mut subscriber).await;
+                assert_eq!(topic, "hashblock");
                 assert_eq!(payload, expected_body.as_ref());
                 assert_eq!(seq, 0);
             })
@@ -4164,7 +4098,6 @@ mod tests {
         }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn ipc_socket_lifecycle_stale_live_regular_file_and_missing_parent() {
         run(async {
@@ -4176,7 +4109,7 @@ mod tests {
             }
             assert!(stale.exists());
             let addresses = super::Addresses {
-                hashblock: vec![super::EndpointAddress::Ipc(stale.clone())],
+                hashblock: vec![ipc(&stale)],
                 ..super::Addresses::default()
             };
             let (_sender, publisher) = super::bind(addresses.clone(), || 0).unwrap().unwrap();
@@ -4193,7 +4126,7 @@ mod tests {
             let regular = dir.join("not-a-socket.txt");
             std::fs::write(&regular, b"keep me").unwrap();
             let regular_addresses = super::Addresses {
-                hashblock: vec![super::EndpointAddress::Ipc(regular.clone())],
+                hashblock: vec![ipc(&regular)],
                 ..super::Addresses::default()
             };
             let Err(regular_err) = super::bind(regular_addresses, || 0) else {
@@ -4204,19 +4137,28 @@ mod tests {
 
             let missing = dir.join("nonexistent-subdir").join("elo.sock");
             let missing_addresses = super::Addresses {
-                hashblock: vec![super::EndpointAddress::Ipc(missing)],
+                hashblock: vec![ipc(&missing)],
                 ..super::Addresses::default()
             };
             let Err(missing_err) = super::bind(missing_addresses, || 0) else {
                 panic!("expected missing parent bind to fail");
             };
             assert_eq!(missing_err.error.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(missing_err.address, ipc(&missing));
+
+            let bound_first = dir.join("bound-first.sock");
+            let partial_addresses = super::Addresses {
+                rawblock: vec![ipc(&bound_first)],
+                hashblock: vec![ipc(&regular)],
+                ..super::Addresses::default()
+            };
+            assert!(super::bind(partial_addresses, || 0).is_err());
+            assert!(!bound_first.exists());
 
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn shared_ipc_listener_canonical_path_and_deduplication() {
         run(async {
@@ -4227,11 +4169,8 @@ mod tests {
             let alias = sub.join("..").join("shared.sock");
 
             let addresses = super::Addresses {
-                rawblock: vec![
-                    super::EndpointAddress::Ipc(direct.clone()),
-                    super::EndpointAddress::Ipc(alias.clone()),
-                ],
-                hashblock: vec![super::EndpointAddress::Ipc(alias)],
+                rawblock: vec![ipc(&direct), ipc(&alias)],
+                hashblock: vec![ipc(&alias)],
                 ..super::Addresses::default()
             };
             let (_sender, publisher) = super::bind(addresses, || 0).unwrap().unwrap();
@@ -4246,7 +4185,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn repeatable_endpoints_fan_out_across_tcp_and_ipc() {
         run(with_metrics(async |metrics| {
@@ -4255,7 +4193,7 @@ mod tests {
             let addresses = super::Addresses {
                 hashblock: vec![
                     super::EndpointAddress::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
-                    super::EndpointAddress::Ipc(sock.clone()),
+                    ipc(&sock),
                 ],
                 ..super::Addresses::default()
             };
@@ -4269,7 +4207,7 @@ mod tests {
 
             serve_during(publisher, metrics, async {
                 let mut tcp_sub = subscribe(tcp_addr, b"hashblock").await;
-                let mut ipc_sub = subscribe_unix(&sock, b"hashblock").await;
+                let mut ipc_sub = subscribe_ipc(&sock, b"hashblock").await;
                 for _ in 0..4 {
                     tokio::task::yield_now().await;
                 }
@@ -4278,11 +4216,11 @@ mod tests {
                 sender.send(super::Topic::HashBlock, std::sync::Arc::clone(&expected));
 
                 let (t1, p1, s1) = read_message(&mut tcp_sub).await;
-                let (t2, p2, s2) = read_message_from(&mut ipc_sub).await;
+                let (t2, p2, s2) = read_message(&mut ipc_sub).await;
                 assert_eq!(t1, "hashblock");
                 assert_eq!(p1, expected.as_ref());
                 assert_eq!(s1, 0);
-                assert_eq!(t2, b"hashblock");
+                assert_eq!(t2, "hashblock");
                 assert_eq!(p2, expected.as_ref());
                 assert_eq!(s2, 0);
             })
@@ -4295,23 +4233,12 @@ mod tests {
     #[test]
     fn per_topic_hwm_is_enforced_independently_on_shared_listener() {
         run(with_metrics(async |metrics| {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let shared_addr = probe.local_addr().unwrap();
-            drop(probe);
-            let shared = super::EndpointAddress::Tcp(shared_addr);
-            let addresses = super::Addresses {
-                hashblock: vec![shared.clone()],
-                rawblock: vec![shared],
-                hwm: super::TopicHwm {
-                    hashblock: 2,
-                    rawblock: 4,
-                    ..super::TopicHwm::default()
-                },
-                ..super::Addresses::default()
+            let (_sender, mut publisher, tcp_addr) = bind_both();
+            publisher.hwm = super::TopicHwm {
+                hashblock: super::HighWaterMark::new(2).unwrap(),
+                rawblock: super::HighWaterMark::new(4).unwrap(),
+                ..super::TopicHwm::default()
             };
-            let (_sender, mut publisher) = super::bind(addresses, || 0).unwrap().unwrap();
-            assert_eq!(publisher.endpoints.len(), 1);
-            let tcp_addr = publisher.endpoints[0].address.tcp().unwrap();
 
             let _client = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
             let super::EndpointListener::Tcp(ref listener) = publisher.endpoints[0].listener else {

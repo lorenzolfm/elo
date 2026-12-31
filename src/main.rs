@@ -2384,7 +2384,10 @@ fn parse_zmq_address(
     elo::config::parse_zmq_address_setting(setting, text).map_err(ParseError::Setting)
 }
 
-fn parse_zmq_hwm(setting: &'static str, value: &std::ffi::OsStr) -> Result<u32, ParseError> {
+fn parse_zmq_hwm(
+    setting: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<elo::zmq::HighWaterMark, ParseError> {
     assert!(setting.starts_with("zmqpub"));
     assert!(setting.ends_with("hwm"));
     value
@@ -3233,11 +3236,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut zmqpubrawtx: Option<ListOption<elo::zmq::EndpointAddress>> = None;
     let mut zmqpubhashtx: Option<ListOption<elo::zmq::EndpointAddress>> = None;
     let mut zmqpubsequence: Option<ListOption<elo::zmq::EndpointAddress>> = None;
-    let mut zmqpubrawblockhwm: Option<u32> = None;
-    let mut zmqpubhashblockhwm: Option<u32> = None;
-    let mut zmqpubrawtxhwm: Option<u32> = None;
-    let mut zmqpubhashtxhwm: Option<u32> = None;
-    let mut zmqpubsequencehwm: Option<u32> = None;
+    let mut zmqpubrawblockhwm = None;
+    let mut zmqpubhashblockhwm = None;
+    let mut zmqpubrawtxhwm = None;
+    let mut zmqpubhashtxhwm = None;
+    let mut zmqpubsequencehwm = None;
     let mut force_v1 = None;
     let mut listen = None;
     let mut bind = None;
@@ -5004,11 +5007,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             .map(ZmqEndpointSetting::addresses)
             .unwrap_or_default(),
         zmq_hwm: elo::zmq::TopicHwm {
-            rawblock: zmqpubrawblockhwm.unwrap_or(elo::zmq::DEFAULT_HWM),
-            hashblock: zmqpubhashblockhwm.unwrap_or(elo::zmq::DEFAULT_HWM),
-            rawtx: zmqpubrawtxhwm.unwrap_or(elo::zmq::DEFAULT_HWM),
-            hashtx: zmqpubhashtxhwm.unwrap_or(elo::zmq::DEFAULT_HWM),
-            sequence: zmqpubsequencehwm.unwrap_or(elo::zmq::DEFAULT_HWM),
+            rawblock: zmqpubrawblockhwm.unwrap_or_default(),
+            hashblock: zmqpubhashblockhwm.unwrap_or_default(),
+            rawtx: zmqpubrawtxhwm.unwrap_or_default(),
+            hashtx: zmqpubhashtxhwm.unwrap_or_default(),
+            sequence: zmqpubsequencehwm.unwrap_or_default(),
         },
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
@@ -6406,7 +6409,7 @@ mod tests {
             tcp("127.0.0.1:28332"),
             tcp("[::1]:28332"),
             tcp("[::ffff:127.0.0.1]:28332"),
-            elo::zmq::EndpointAddress::Ipc(std::path::PathBuf::from("/tmp/elo-zmq.sock")),
+            elo::zmq::EndpointAddress::Ipc(elo::zmq::IpcPath::new("/tmp/elo-zmq.sock").unwrap()),
         ];
         assert!(super::zmq_exposed_events(loopbacks.iter()).is_empty());
 
@@ -9546,7 +9549,8 @@ peer = [
     #[test]
     fn zmq_ipc_repeatable_endpoints_and_hwm_cli() {
         let tcp = |address: &str| elo::zmq::EndpointAddress::Tcp(address.parse().unwrap());
-        let ipc = |path: &str| elo::zmq::EndpointAddress::Ipc(std::path::PathBuf::from(path));
+        let ipc =
+            |path: &str| elo::zmq::EndpointAddress::Ipc(elo::zmq::IpcPath::new(path).unwrap());
 
         let parsed = parse_options(&[
             "--zmqpubrawblock",
@@ -9573,11 +9577,11 @@ peer = [
                 ipc("/tmp/elo-b.sock"),
             ]
         );
-        assert_eq!(parsed.zmq_hwm.rawblock, 2500);
-        assert_eq!(parsed.zmq_hwm.hashblock, 1);
-        assert_eq!(parsed.zmq_hwm.rawtx, 100_000);
-        assert_eq!(parsed.zmq_hwm.hashtx, 500);
-        assert_eq!(parsed.zmq_hwm.sequence, 750);
+        assert_eq!(parsed.zmq_hwm.rawblock.get(), 2500);
+        assert_eq!(parsed.zmq_hwm.hashblock.get(), 1);
+        assert_eq!(parsed.zmq_hwm.rawtx.get(), 100_000);
+        assert_eq!(parsed.zmq_hwm.hashtx.get(), 500);
+        assert_eq!(parsed.zmq_hwm.sequence.get(), 750);
 
         let defaults = parse_options(&["mainnet"]).unwrap();
         assert_eq!(defaults.zmq_hwm, elo::zmq::TopicHwm::default());
@@ -9600,9 +9604,9 @@ peer = [
             inherited.zmqpubrawblock,
             vec![tcp("127.0.0.1:28332"), ipc("/tmp/from-conf.sock")]
         );
-        assert_eq!(inherited.zmq_hwm.rawblock, 42);
-        assert_eq!(inherited.zmq_hwm.hashblock, 99);
-        assert_eq!(inherited.zmq_hwm.rawtx, elo::zmq::DEFAULT_HWM);
+        assert_eq!(inherited.zmq_hwm.rawblock.get(), 42);
+        assert_eq!(inherited.zmq_hwm.hashblock.get(), 99);
+        assert_eq!(inherited.zmq_hwm.rawtx, elo::zmq::HighWaterMark::DEFAULT);
 
         let overridden = parse_options(&[
             "--conf",
@@ -9615,8 +9619,8 @@ peer = [
         ])
         .unwrap();
         assert_eq!(overridden.zmqpubrawblock, vec![ipc("/tmp/cli-only.sock")]);
-        assert_eq!(overridden.zmq_hwm.rawblock, 333);
-        assert_eq!(overridden.zmq_hwm.hashblock, 99);
+        assert_eq!(overridden.zmq_hwm.rawblock.get(), 333);
+        assert_eq!(overridden.zmq_hwm.hashblock.get(), 99);
 
         let cleared = parse_options(&["--conf", conf, "--no-zmqpubrawblock", "mainnet"]).unwrap();
         assert!(cleared.zmqpubrawblock.is_empty());

@@ -274,9 +274,10 @@ removals carry a 41-byte body (reversed 32-byte txid, `A` or `R`, and an 8-byte 
 monotonic mempool sequence number starting at 1).
 All five flags accept `[[tcp://]<ip>:]<port>`, `tcp://localhost:<port>`, `ipc://<path>`, and
 `unix:<path>` endpoints (normalized to `ipc://<path>` in logs and `getzmqnotifications`; bare ports after
-`tcp://` and empty or directory IPC paths are rejected; IPC sockets require Unix and are unlinked on
-clean shutdown). Each flag is repeatable up to 16 times per topic, deduplicating identical
-`(topic, endpoint)` bindings. `--no-zmqpubrawblock`,
+`tcp://`, empty or directory IPC paths, and IPC paths that start with `@` or `*`, which libzmq does
+not read as file names, are rejected; IPC sockets are unlinked on clean shutdown). Each flag is
+repeatable up to 16 times per topic, deduplicating identical `(topic, endpoint)` bindings.
+`--no-zmqpubrawblock`,
 `--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and `--no-zmqpubsequence` clear all
 ZMQ endpoints set in configuration for that topic (each mutually exclusive with its positive flag).
 `--zmqpubrawblockhwm <count>`, `--zmqpubhashblockhwm <count>`, `--zmqpubrawtxhwm <count>`,

@@ -1662,9 +1662,9 @@ mod tests {
             (
                 super::Event::Zmq {
                     topic: crate::zmq::Topic::RawTx,
-                    address: &crate::zmq::EndpointAddress::Ipc(std::path::PathBuf::from(
-                        "/run/elo/rawtx.sock",
-                    )),
+                    address: &crate::zmq::EndpointAddress::Ipc(
+                        crate::zmq::IpcPath::new("/run/elo/rawtx.sock").unwrap(),
+                    ),
                 },
                 "level=info event=zmq topic=rawtx address=ipc:///run/elo/rawtx.sock",
             ),

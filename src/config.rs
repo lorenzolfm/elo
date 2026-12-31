@@ -69,12 +69,6 @@ pub enum ElectrumPublicHostSetting {
     Disabled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZmqAddressError {
-    Invalid,
-    UnsupportedIpc,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZmqEndpointSetting {
     Addresses(Vec<crate::zmq::EndpointAddress>),
@@ -398,11 +392,11 @@ pub struct Section {
     pub zmqpubrawtx: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubhashtx: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubsequence: Option<Spanned<ZmqEndpointSetting>>,
-    pub zmqpubrawblockhwm: Option<Spanned<u32>>,
-    pub zmqpubhashblockhwm: Option<Spanned<u32>>,
-    pub zmqpubrawtxhwm: Option<Spanned<u32>>,
-    pub zmqpubhashtxhwm: Option<Spanned<u32>>,
-    pub zmqpubsequencehwm: Option<Spanned<u32>>,
+    pub zmqpubrawblockhwm: Option<Spanned<crate::zmq::HighWaterMark>>,
+    pub zmqpubhashblockhwm: Option<Spanned<crate::zmq::HighWaterMark>>,
+    pub zmqpubrawtxhwm: Option<Spanned<crate::zmq::HighWaterMark>>,
+    pub zmqpubhashtxhwm: Option<Spanned<crate::zmq::HighWaterMark>>,
+    pub zmqpubsequencehwm: Option<Spanned<crate::zmq::HighWaterMark>>,
     pub v1: Option<Spanned<bool>>,
     pub listen: Option<Spanned<bool>>,
     pub bind: Option<Spanned<P2pBindAddr>>,
@@ -552,9 +546,6 @@ pub enum SettingError {
         setting: &'static str,
         value: String,
     },
-    UnsupportedZmqIpc {
-        setting: &'static str,
-    },
     TooManyZmqEndpoints(&'static str),
     InvalidZmqHwm {
         setting: &'static str,
@@ -674,11 +665,6 @@ impl SettingError {
                 style.escape(value),
                 style.setting(setting)
             ),
-            SettingError::UnsupportedZmqIpc { setting } => write!(
-                f,
-                "ipc:// and unix: endpoints for '{}' are only supported on Unix",
-                style.setting(setting)
-            ),
             SettingError::TooManyZmqEndpoints(setting) => {
                 style.fmt_limit(setting, crate::zmq::ENDPOINTS_PER_TOPIC_MAX, "endpoints", f)
             }
@@ -687,8 +673,8 @@ impl SettingError {
                 "invalid HWM '{}' for '{}' (expected integer in {}..={})",
                 style.escape(value),
                 style.setting(setting),
-                crate::zmq::HWM_MIN,
-                crate::zmq::HWM_MAX
+                crate::zmq::HighWaterMark::MIN.get(),
+                crate::zmq::HighWaterMark::MAX.get()
             ),
             SettingError::InvalidProxyAddress { setting, value } => write!(
                 f,
@@ -2347,34 +2333,18 @@ fn zmq_endpoint_key(key: &str) -> Option<&'static str> {
     }
 }
 
-pub fn zmq_bind_address(text: &str) -> Result<crate::zmq::EndpointAddress, ZmqAddressError> {
+pub fn zmq_bind_address(text: &str) -> Option<crate::zmq::EndpointAddress> {
     if let Some(path) = text
         .strip_prefix("ipc://")
         .or_else(|| text.strip_prefix("unix:"))
     {
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            return Err(ZmqAddressError::UnsupportedIpc);
-        }
-        #[cfg(unix)]
-        {
-            let path_buf = std::path::PathBuf::from(path);
-            if !crate::zmq::is_valid_ipc_path(&path_buf) {
-                return Err(ZmqAddressError::Invalid);
-            }
-            return Ok(crate::zmq::EndpointAddress::Ipc(path_buf));
-        }
+        return crate::zmq::IpcPath::new(path).map(crate::zmq::EndpointAddress::Ipc);
     }
-    if let Some(rest) = text.strip_prefix("tcp://") {
-        return localhost_address(rest)
-            .or_else(|| rest.parse().ok())
-            .map(crate::zmq::EndpointAddress::Tcp)
-            .ok_or(ZmqAddressError::Invalid);
-    }
-    bind_address(text)
-        .map(crate::zmq::EndpointAddress::Tcp)
-        .ok_or(ZmqAddressError::Invalid)
+    let address = match text.strip_prefix("tcp://") {
+        Some(rest) => localhost_address(rest).or_else(|| rest.parse().ok()),
+        None => bind_address(text),
+    };
+    address.map(crate::zmq::EndpointAddress::Tcp)
 }
 
 pub fn parse_zmq_address_setting(
@@ -2382,20 +2352,14 @@ pub fn parse_zmq_address_setting(
     text: &str,
 ) -> Result<crate::zmq::EndpointAddress, SettingError> {
     assert!(setting.starts_with("zmqpub"));
-    zmq_bind_address(text).map_err(|error| match error {
-        ZmqAddressError::Invalid => SettingError::InvalidZmqAddress {
-            setting,
-            value: text.to_owned(),
-        },
-        ZmqAddressError::UnsupportedIpc => SettingError::UnsupportedZmqIpc { setting },
+    zmq_bind_address(text).ok_or_else(|| SettingError::InvalidZmqAddress {
+        setting,
+        value: text.to_owned(),
     })
 }
 
-pub fn zmq_hwm(text: &str) -> Option<u32> {
-    let value: u32 = text.parse().ok()?;
-    (crate::zmq::HWM_MIN..=crate::zmq::HWM_MAX)
-        .contains(&value)
-        .then_some(value)
+pub fn zmq_hwm(text: &str) -> Option<crate::zmq::HighWaterMark> {
+    crate::zmq::HighWaterMark::new(text.parse().ok()?)
 }
 
 pub fn proxy_address(text: &str) -> Option<std::net::SocketAddr> {
@@ -2457,7 +2421,10 @@ fn expect_zmq_address(
     }
 }
 
-fn expect_zmq_hwm(key: &'static str, value: TomlValue) -> Result<u32, ConfigErrorKind> {
+fn expect_zmq_hwm(
+    key: &'static str,
+    value: TomlValue,
+) -> Result<crate::zmq::HighWaterMark, ConfigErrorKind> {
     assert!(key.starts_with("zmqpub"));
     assert!(key.ends_with("hwm"));
     let text = expect_integer(key, value)?;
@@ -3305,7 +3272,6 @@ pub(crate) mod fuzz {
         .flatten()
         {
             assert!(hwm.line.get() <= line_count);
-            assert!((crate::zmq::HWM_MIN..=crate::zmq::HWM_MAX).contains(&hwm.value));
         }
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
@@ -3909,7 +3875,7 @@ pub(crate) mod fuzz {
             ("zmqpubsequencehwm", zmqpubsequencehwm),
         ] {
             if let Some(hwm) = slot {
-                out.push_str(&format!("{key} = {}\n", hwm.value));
+                out.push_str(&format!("{key} = {}\n", hwm.value.get()));
             }
         }
         if let Some(rpc) = rpc {
@@ -5285,10 +5251,10 @@ connect = [ # comment after open
                 3,
                 ConfigErrorKind::Setting(SettingError::InvalidZmqAddress {
                     setting: "zmqpubrawblock",
-                    value: "ipc:///tmp/elo.sock".to_owned(),
+                    value: "ipc://".to_owned(),
                 })
             ),
-            "/etc/elo/elo.toml:3: invalid address 'ipc:///tmp/elo.sock' for 'zmqpubrawblock' (expected <port>, <ip>:<port>, or tcp://<ip>:<port>)"
+            "/etc/elo/elo.toml:3: invalid address 'ipc://' for 'zmqpubrawblock' (expected <port>, <ip>:<port>, tcp://<ip>:<port>, ipc://<path>, or unix:<path>)"
         );
         assert_eq!(
             render(
@@ -6506,7 +6472,9 @@ no-onion = true
     #[test]
     fn zmq_ipc_repeatable_endpoints_and_hwm_keys() {
         let tcp = |address: &str| crate::zmq::EndpointAddress::Tcp(address.parse().unwrap());
-        let ipc = |path: &str| crate::zmq::EndpointAddress::Ipc(std::path::PathBuf::from(path));
+        let ipc =
+            |path: &str| crate::zmq::EndpointAddress::Ipc(crate::zmq::IpcPath::new(path).unwrap());
+        let hwm = |count: u32| crate::zmq::HighWaterMark::new(count);
 
         let text = concat!(
             "zmqpubrawblock = ['tcp://127.0.0.1:28332', 'ipc:///tmp/elo-a.sock', 'unix:/tmp/elo-b.sock']\n",
@@ -6542,11 +6510,11 @@ no-onion = true
                 .map(|s| s.value.clone().addresses()),
             Some(vec![ipc("/tmp/elo-hash.sock")])
         );
-        assert_eq!(main.zmqpubrawblockhwm.map(|s| s.value), Some(2500));
-        assert_eq!(main.zmqpubhashblockhwm.map(|s| s.value), Some(1));
-        assert_eq!(main.zmqpubrawtxhwm.map(|s| s.value), Some(100_000));
-        assert_eq!(main.zmqpubhashtxhwm.map(|s| s.value), Some(500));
-        assert_eq!(main.zmqpubsequencehwm.map(|s| s.value), Some(750));
+        assert_eq!(main.zmqpubrawblockhwm.map(|s| s.value), hwm(2500));
+        assert_eq!(main.zmqpubhashblockhwm.map(|s| s.value), hwm(1));
+        assert_eq!(main.zmqpubrawtxhwm.map(|s| s.value), hwm(100_000));
+        assert_eq!(main.zmqpubhashtxhwm.map(|s| s.value), hwm(500));
+        assert_eq!(main.zmqpubsequencehwm.map(|s| s.value), hwm(750));
 
         let regtest = parsed.for_network(Network::Regtest);
         assert_eq!(
@@ -6560,10 +6528,19 @@ no-onion = true
                 .map(|s| s.value.clone().addresses()),
             Some(vec![ipc("/tmp/elo-regtest.sock"), tcp("127.0.0.1:29332")])
         );
-        assert_eq!(regtest.zmqpubrawblockhwm.map(|s| s.value), Some(10));
-        assert_eq!(regtest.zmqpubhashblockhwm.map(|s| s.value), Some(1));
+        assert_eq!(regtest.zmqpubrawblockhwm.map(|s| s.value), hwm(10));
+        assert_eq!(regtest.zmqpubhashblockhwm.map(|s| s.value), hwm(1));
 
-        for bad in ["ipc://", "unix:", "ipc:///tmp/", "unix:/tmp/"] {
+        for bad in [
+            "ipc://",
+            "unix:",
+            "ipc:///tmp/",
+            "unix:/tmp/",
+            "ipc:///tmp/.",
+            "ipc:///tmp/..",
+            "ipc://@elo",
+            "ipc://*",
+        ] {
             let err = parse(&format!("zmqpubrawblock = '{bad}'\n")).unwrap_err();
             assert_eq!(
                 (err.line, err.kind),
