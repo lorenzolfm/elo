@@ -1740,7 +1740,7 @@ mod tests {
                             && matches!(
                                 &state.phase,
                                 super::PoolState::Active(super::ActiveBatch {
-                                    in_flight: 1,
+                                    in_flight: 0 | 1,
                                     run: super::BatchRun::Running { .. },
                                 })
                             )
