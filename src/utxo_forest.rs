@@ -3327,7 +3327,7 @@ fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
 
     let mut batch_pointers: Vec<crate::grid::BlockPointer> =
         Vec::with_capacity(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-    let mut read_scratch = crate::grid::new_run_scratch();
+    let mut read_scratch = crate::grid::RunScratch::new();
     for (batch_idx, chunk_batch) in index
         .chunks
         .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
@@ -3435,7 +3435,7 @@ fn manifest_read_worker_count(block_count: usize, parallelism: usize) -> usize {
 pub(crate) fn read_manifest_blocks<G: GridReader + Sync>(
     grid: &G,
     reads: &[crate::grid::BlockRead],
-    scratch: &mut crate::storage::AlignedSectorBuf,
+    scratch: &mut crate::grid::RunScratch,
 ) -> impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>> {
     let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     reads
@@ -3449,7 +3449,7 @@ pub(crate) fn read_manifest_blocks<G: GridReader + Sync>(
 pub(crate) fn read_manifest_chunks<G: GridReader + Sync>(
     grid: &G,
     pointers: &[crate::grid::BlockPointer],
-    scratch: &mut crate::storage::AlignedSectorBuf,
+    scratch: &mut crate::grid::RunScratch,
 ) -> impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>> {
     pointers
         .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
@@ -3503,7 +3503,7 @@ pub(crate) fn read_filter_from_grid<G: GridReader + Sync>(
     pointers: &[crate::grid::BlockPointer],
 ) -> Result<BinaryFuse8, FilterGridReadError> {
     let reads: Vec<_> = filter_block_reads(pointers).collect();
-    let mut scratch = crate::grid::new_run_scratch();
+    let mut scratch = crate::grid::RunScratch::new();
     let mut payloads = read_manifest_blocks(grid, &reads, &mut scratch);
     decode_filter_payloads(filter_len, pointers.len(), &mut payloads)
 }
@@ -4011,16 +4011,16 @@ fn read_manifest_payload_from_grid<G: GridReader + Sync>(
     grid: &G,
     root: crate::grid::BlockPointer,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), ForestError> {
-    read_manifest_payload_from_grid_into(grid, root, &mut crate::grid::new_run_scratch())
+    read_manifest_payload_from_grid_into(grid, root, &mut crate::grid::RunScratch::new())
 }
 
 fn read_manifest_payload_from_grid_into<G: GridReader + Sync>(
     grid: &G,
     root: crate::grid::BlockPointer,
-    scratch: &mut crate::storage::AlignedSectorBuf,
+    scratch: &mut crate::grid::RunScratch,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), ForestError> {
-    let root_payload = grid
-        .read_block_into(root, crate::grid::UserBlockKind::Manifest, scratch)?
+    let root_payload = scratch
+        .read_block(grid, root, crate::grid::UserBlockKind::Manifest)?
         .to_vec();
     let Some((magic, _)) = root_payload.split_first_chunk::<4>() else {
         return Err(ForestError::Corrupt(ForestCorruptReason::ManifestHeader));
@@ -4294,7 +4294,7 @@ fn load_manifest_from_grid<G: GridReader + Sync>(
     let Some(root) = grid.user_root() else {
         return Ok((LevelManifest::empty(), Vec::new()));
     };
-    let mut scratch = crate::grid::new_run_scratch();
+    let mut scratch = crate::grid::RunScratch::new();
     let (payload, manifest_blocks) =
         read_manifest_payload_from_grid_into(grid, root, &mut scratch)?;
     let raw = decode_raw_manifest(&payload).map_err(ForestError::Corrupt)?;
@@ -4394,6 +4394,7 @@ fn read_verified_single_block<G: GridBlockReader>(
     expected_entry_count: usize,
     expected_min_key: crate::transaction::NonNullOutPoint,
     expected_max_key: crate::transaction::NonNullOutPoint,
+    scratch: &mut crate::grid::RunScratch,
 ) -> Result<Vec<TableEntry>, ForestError> {
     assert!(expected_entry_count >= 1);
     assert!(expected_entry_count <= TABLE_DATA_ENTRIES_MAX);
@@ -4407,8 +4408,8 @@ fn read_verified_single_block<G: GridBlockReader>(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     }
-    let payload = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
-    let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
+    let payload = scratch.read_block(grid, root, crate::grid::UserBlockKind::TableData)?;
+    let entries = decode_table_data_block(payload).map_err(ForestError::Corrupt)?;
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
@@ -4608,12 +4609,14 @@ fn read_table_entries_with_blocks<G: GridBlockReader>(
 ) -> Result<(Vec<TableEntry>, Vec<crate::grid::BlockAddress>), ForestError> {
     match meta.storage.as_descriptor() {
         TableStorage::SingleBlock { root } => {
+            let mut scratch = crate::grid::RunScratch::new();
             let entries = read_verified_single_block(
                 grid,
                 root,
                 u32_to_usize(meta.entry_count.get()),
                 meta.min_key,
                 meta.max_key,
+                &mut scratch,
             )?;
             Ok((entries, vec![root.address]))
         }
@@ -6257,12 +6260,13 @@ impl<'a> LevelCursor<'a> {
     fn from_tables<G: GridBlockReader>(
         grid: &G,
         tables: &'a [std::sync::Arc<TableMeta>],
+        read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<LevelCursor<'a>, ForestError> {
         let Some((meta, remaining_tables)) = tables.split_first() else {
             return Ok(LevelCursor::Exhausted);
         };
         let mut reader = StreamingTableReader::from_table_meta(meta)?;
-        reader.fill_next_entry(grid)?;
+        reader.fill_next_entry(grid, read_scratch)?;
         assert!(reader.peek_entry().is_some());
         Ok(LevelCursor::Table {
             reader: Box::new(reader),
@@ -6289,7 +6293,11 @@ impl<'a> LevelCursor<'a> {
         }
     }
 
-    fn advance<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn advance<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
         match self {
             LevelCursor::Entries {
                 entries,
@@ -6307,14 +6315,14 @@ impl<'a> LevelCursor<'a> {
                 remaining_tables,
             } => {
                 let next_tables = *remaining_tables;
-                if let Err(error) = reader.advance(grid) {
+                if let Err(error) = reader.advance(grid, read_scratch) {
                     *self = LevelCursor::Exhausted;
                     return Err(error);
                 }
                 if reader.peek_entry().is_none() {
                     assert_eq!(reader.yielded_entries(), reader.entry_count());
                     *self = LevelCursor::Exhausted;
-                    *self = LevelCursor::from_tables(grid, next_tables)?;
+                    *self = LevelCursor::from_tables(grid, next_tables, read_scratch)?;
                 }
                 Ok(())
             }
@@ -6358,6 +6366,15 @@ fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
     manifest: &LevelManifest,
     mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin) -> Result<(), E>,
 ) -> Result<(), CoinVisitError<E>> {
+    if manifest.table_count() == 0 {
+        for entry in &nursery_entries {
+            if let TableValue::Coin(coin) = &entry.value {
+                visit(entry.outpoint(), coin).map_err(CoinVisitError::Visit)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut read_scratch = crate::grid::RunScratch::new();
     let mut cursors: Vec<LevelCursor<'_>> =
         Vec::with_capacity(1 + manifest.levels[0].len() + (FOREST_LEVELS_COUNT - 1));
     let mut total_entries: usize = nursery_entries.len();
@@ -6374,14 +6391,15 @@ fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
         cursors.push(cursor);
     }
     for table in manifest.levels[0].iter() {
-        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))
+        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table), &mut read_scratch)
             .map_err(CoinVisitError::Forest)?;
         assert!(cursor.current().is_some());
         cursors.push(cursor);
     }
     for level in &manifest.levels[1..] {
         if !level.is_empty() {
-            let cursor = LevelCursor::from_tables(grid, level).map_err(CoinVisitError::Forest)?;
+            let cursor = LevelCursor::from_tables(grid, level, &mut read_scratch)
+                .map_err(CoinVisitError::Forest)?;
             assert!(cursor.current().is_some());
             cursors.push(cursor);
         }
@@ -6412,7 +6430,7 @@ fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
             }
         }
         cursors[winner_index]
-            .advance(grid)
+            .advance(grid, &mut read_scratch)
             .map_err(CoinVisitError::Forest)?;
         if let Some(next) = cursors[winner_index].current() {
             assert!(next.outpoint() > outpoint);
@@ -6430,7 +6448,7 @@ fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
             assert_eq!(heap.pop(), Some(std::cmp::Reverse((outpoint, dup_index))));
             popped += 1;
             cursors[dup_index]
-                .advance(grid)
+                .advance(grid, &mut read_scratch)
                 .map_err(CoinVisitError::Forest)?;
             if let Some(next) = cursors[dup_index].current() {
                 assert!(next.outpoint() > outpoint);
@@ -6907,7 +6925,6 @@ enum StreamingTableState<'a> {
         next_read_chunk: usize,
         next_decode_chunk: usize,
         pending_payloads: std::collections::VecDeque<Vec<u8>>,
-        read_scratch: crate::storage::AlignedSectorBuf,
     },
 }
 
@@ -6956,7 +6973,6 @@ impl<'a> StreamingTableReader<'a> {
                     next_read_chunk: 0,
                     next_decode_chunk: 0,
                     pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
-                    read_scratch: crate::grid::new_run_scratch(),
                 }
             }
         };
@@ -7040,11 +7056,15 @@ impl<'a> StreamingTableReader<'a> {
         entry
     }
 
-    fn advance<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn advance<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
         assert!(self.max_key_limit.is_none());
         assert!(self.peeked.is_some());
         let previous_outpoint = self.consume_peeked().outpoint();
-        self.fill_next_entry(grid)?;
+        self.fill_next_entry(grid, read_scratch)?;
         if let Some(next) = self.peeked.as_ref() {
             assert!(next.outpoint() > previous_outpoint);
             assert!(next.outpoint() >= self.min_key);
@@ -7055,7 +7075,11 @@ impl<'a> StreamingTableReader<'a> {
         Ok(())
     }
 
-    fn fill_next_entry<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn fill_next_entry<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
         assert_eq!(
             self.yielded_entries + self.current_iter.len() + usize::from(self.peeked.is_some()),
             self.decoded_entries_total
@@ -7083,6 +7107,7 @@ impl<'a> StreamingTableReader<'a> {
                     self.entry_count,
                     self.min_key,
                     self.max_key,
+                    read_scratch,
                 )?;
                 self.decoded_entries_total = entries.len();
                 assert_eq!(self.decoded_entries_total, self.entry_count);
@@ -7101,7 +7126,6 @@ impl<'a> StreamingTableReader<'a> {
                 next_read_chunk,
                 next_decode_chunk,
                 pending_payloads,
-                read_scratch,
             } => {
                 let chunk_count = index.chunks.len();
                 assert!(chunk_count >= 2);
@@ -7183,8 +7207,9 @@ impl<'a> StreamingTableReader<'a> {
     fn peek_outpoint<G: GridBlockReader>(
         &mut self,
         grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
-        self.fill_next_entry(grid)?;
+        self.fill_next_entry(grid, read_scratch)?;
         let Some(outpoint) = self.peeked.as_ref().map(TableEntry::outpoint) else {
             return Ok(None);
         };
@@ -7201,8 +7226,9 @@ impl<'a> StreamingTableReader<'a> {
     fn take_entry<G: GridBlockReader>(
         &mut self,
         grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<TableEntry>, ForestError> {
-        self.fill_next_entry(grid)?;
+        self.fill_next_entry(grid, read_scratch)?;
         if let Some(limit) = self.max_key_limit
             && let Some(entry) = self.peeked.as_ref()
             && entry.outpoint() > limit
@@ -7220,9 +7246,13 @@ impl<'a> StreamingTableReader<'a> {
         }
     }
 
-    fn verify_exhausted<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn verify_exhausted<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+    ) -> Result<(), ForestError> {
         self.clear_max_key_limit();
-        self.fill_next_entry(grid)?;
+        self.fill_next_entry(grid, read_scratch)?;
         assert!(self.peeked.is_none());
         assert_eq!(self.yielded_entries, self.entry_count);
         Ok(())
@@ -7671,6 +7701,7 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     max_input_entries: usize,
     mode: CompactionMode,
     writer: &mut StreamingTableWriter,
+    read_scratch: &mut crate::grid::RunScratch,
 ) -> Result<KwayMergeOutcome, ForestError> {
     assert!(readers.len() <= COMPACTION_TABLES_MAX);
     for reader in readers.iter() {
@@ -7681,7 +7712,7 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
         std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
     > = std::collections::BinaryHeap::with_capacity(readers.len());
     for (index, reader) in readers.iter_mut().enumerate() {
-        if let Some(outpoint) = reader.peek_outpoint(&*grid)? {
+        if let Some(outpoint) = reader.peek_outpoint(&*grid, read_scratch)? {
             heap.push(std::cmp::Reverse((outpoint, index)));
         }
     }
@@ -7698,10 +7729,10 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
         };
         popped += 1;
         let winner_entry = readers[winner_index]
-            .take_entry(&*grid)?
+            .take_entry(&*grid, read_scratch)?
             .expect("heap reader has winning entry");
         assert_eq!(winner_entry.outpoint(), outpoint);
-        if let Some(next_outpoint) = readers[winner_index].peek_outpoint(&*grid)? {
+        if let Some(next_outpoint) = readers[winner_index].peek_outpoint(&*grid, read_scratch)? {
             assert!(next_outpoint > outpoint);
             heap.push(std::cmp::Reverse((next_outpoint, winner_index)));
         }
@@ -7720,14 +7751,14 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
             assert!(popped_dup.is_some());
             popped += 1;
             let discarded = readers[dup_index]
-                .take_entry(&*grid)?
+                .take_entry(&*grid, read_scratch)?
                 .expect("heap reader has duplicate entry");
             assert_eq!(discarded.outpoint(), outpoint);
             #[cfg(test)]
             if winner_is_tombstone && matches!(discarded.value, TableValue::Coin(_)) {
                 coins_annihilated = coins_annihilated.saturating_add(1);
             }
-            if let Some(next_outpoint) = readers[dup_index].peek_outpoint(&*grid)? {
+            if let Some(next_outpoint) = readers[dup_index].peek_outpoint(&*grid, read_scratch)? {
                 assert!(next_outpoint > outpoint);
                 heap.push(std::cmp::Reverse((next_outpoint, dup_index)));
             }
@@ -8158,7 +8189,7 @@ impl ExternalCoinForest {
         assert!(!self.has_pending_checkpoint);
         self.has_pending_checkpoint = true;
         Ok(ForestWriter {
-            grid: self.grid.clone(),
+            grid: self.grid.clone_taking_write_scratch(),
             manifest: std::sync::Arc::clone(&self.manifest),
             manifest_blocks: self.manifest_blocks.clone(),
             config: self.config,
@@ -8470,6 +8501,7 @@ impl ForestWriter {
             let mut total_output_tables: usize = 0;
             let mut total_input_bytes: u64 = 0;
             let mut total_output_bytes: u64 = 0;
+            let mut read_scratch: Option<crate::grid::RunScratch> = None;
 
             for _ in 0..steps_max {
                 let Some(source_level) = manifest_needs_compaction(&working_manifest, &self.config)
@@ -8641,6 +8673,7 @@ impl ForestWriter {
                 }
 
                 let mut grid_io = self.grid.as_writer(storage);
+                let read_scratch = read_scratch.get_or_insert_with(crate::grid::RunScratch::new);
                 let mut dest_writer =
                     StreamingTableWriter::new(target_table_bytes, working_manifest.next_table_id);
                 let merge_outcome = stream_kway_merge(
@@ -8649,6 +8682,7 @@ impl ForestWriter {
                     max_merge_entries,
                     mode,
                     &mut dest_writer,
+                    read_scratch,
                 )?;
                 let mut expected_popped: usize = 0;
                 for reader in &readers {
@@ -8668,7 +8702,7 @@ impl ForestWriter {
                 let output_tables_count = new_dest_metas.len();
 
                 for reader in readers.iter_mut().skip(1) {
-                    reader.verify_exhausted(&grid_io)?;
+                    reader.verify_exhausted(&grid_io, read_scratch)?;
                 }
 
                 let remaining_meta = if let Some(plan) = split_plan {
@@ -8687,15 +8721,12 @@ impl ForestWriter {
                     if remaining_source_entries > 0 {
                         let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
                         for _ in 0..remaining_source_entries {
-                            let entry =
-                                source_reader
-                                    .take_entry(&grid_io)?
-                                    .ok_or(ForestError::Corrupt(
-                                        ForestCorruptReason::TableDataCountMismatch,
-                                    ))?;
+                            let entry = source_reader.take_entry(&grid_io, read_scratch)?.ok_or(
+                                ForestError::Corrupt(ForestCorruptReason::TableDataCountMismatch),
+                            )?;
                             rem_writer.push_entry(&mut grid_io, entry)?;
                         }
-                        source_reader.verify_exhausted(&grid_io)?;
+                        source_reader.verify_exhausted(&grid_io, read_scratch)?;
                         let (mut rem_metas, updated_next_id, rem_bytes) =
                             rem_writer.finish(&mut grid_io)?;
                         assert_eq!(rem_metas.len(), 1);
@@ -8703,12 +8734,12 @@ impl ForestWriter {
                         next_id = updated_next_id;
                         rem_metas.pop()
                     } else {
-                        source_reader.verify_exhausted(&grid_io)?;
+                        source_reader.verify_exhausted(&grid_io, read_scratch)?;
                         None
                     }
                 } else {
                     if let Some(first_reader) = readers.first_mut() {
-                        first_reader.verify_exhausted(&grid_io)?;
+                        first_reader.verify_exhausted(&grid_io, read_scratch)?;
                     }
                     None
                 };
@@ -19342,7 +19373,7 @@ mod tests {
         let reads = vec![crate::grid::BlockRead { pointer, kind }; window + 1];
 
         let reader = grid.as_reader(&storage);
-        let mut scratch = crate::grid::new_run_scratch();
+        let mut scratch = crate::grid::RunScratch::new();
         let mut payloads = super::read_manifest_blocks(&reader, &reads, &mut scratch);
         storage.trace_block_reads();
         for _ in 0..window {
@@ -19581,7 +19612,7 @@ mod tests {
             &self,
             pointers: &[crate::grid::BlockPointer],
             expected_kind: crate::grid::UserBlockKind,
-            scratch: &mut crate::storage::AlignedSectorBuf,
+            scratch: &mut crate::grid::RunScratch,
         ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
             self.read_blocks_calls.set(self.read_blocks_calls.get() + 1);
             self.max_batch_len
@@ -20324,8 +20355,13 @@ mod tests {
             })
             .sum();
 
-        let mut cursor =
-            super::LevelCursor::from_tables(&reader, std::slice::from_ref(&meta)).unwrap();
+        let mut read_scratch = crate::grid::RunScratch::new();
+        let mut cursor = super::LevelCursor::from_tables(
+            &reader,
+            std::slice::from_ref(&meta),
+            &mut read_scratch,
+        )
+        .unwrap();
         let mut peak_decoded_entries = 0usize;
         let mut peak_pending_payloads = 0usize;
         let mut streamed_count = 0usize;
@@ -20346,7 +20382,7 @@ mod tests {
             if let super::TableValue::Coin(coin) = &entry.value {
                 streamed_amount += coin.value().satoshis();
             }
-            cursor.advance(&reader).unwrap();
+            cursor.advance(&reader, &mut read_scratch).unwrap();
         }
 
         assert!(cursor.current().is_none());
@@ -20876,17 +20912,26 @@ mod tests {
             make_outpoint(0, chunk_0_last.outpoint().vout + 25),
             make_outpoint(0, 1_000),
         ];
+        let mut read_scratch = crate::grid::RunScratch::new();
         for limit in limits {
             stats.reset();
             let mut reader = super::StreamingTableReader::new(&prepared, Some(limit));
             let mut collected = Vec::new();
-            while let Some(op) = reader.peek_outpoint(&grid).unwrap() {
+            while let Some(op) = reader.peek_outpoint(&grid, &mut read_scratch).unwrap() {
                 assert!(op <= limit);
-                let entry = reader.take_entry(&grid).unwrap().unwrap();
+                let entry = reader
+                    .take_entry(&grid, &mut read_scratch)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(entry.outpoint(), op);
                 collected.push(entry);
             }
-            assert!(reader.take_entry(&grid).unwrap().is_none());
+            assert!(
+                reader
+                    .take_entry(&grid, &mut read_scratch)
+                    .unwrap()
+                    .is_none()
+            );
             let expected_prefix = entries.iter().filter(|e| e.outpoint() <= limit).count();
             assert_eq!(collected.len(), expected_prefix);
             assert_eq!(reader.yielded_entries(), expected_prefix);
@@ -20897,10 +20942,10 @@ mod tests {
             assert_eq!(reader.yielded_bytes(), expected_prefix_bytes);
 
             reader.clear_max_key_limit();
-            while let Some(entry) = reader.take_entry(&grid).unwrap() {
+            while let Some(entry) = reader.take_entry(&grid, &mut read_scratch).unwrap() {
                 collected.push(entry);
             }
-            reader.verify_exhausted(&grid).unwrap();
+            reader.verify_exhausted(&grid, &mut read_scratch).unwrap();
             assert_eq!(collected, entries);
             assert_eq!(stats.table_index_blocks(), 0);
             for &addr in &chunk_addrs {
@@ -21358,9 +21403,10 @@ mod tests {
 
         let reader = grid.as_reader(&storage);
         let allocs_before_stream = crate::storage::aligned_buf_allocs();
+        let mut read_scratch = crate::grid::RunScratch::new();
         let mut streaming = super::StreamingTableReader::from_table_meta(&meta).unwrap();
         let mut streamed_entries = Vec::with_capacity(table.entries().len());
-        while let Some(entry) = streaming.take_entry(&reader).unwrap() {
+        while let Some(entry) = streaming.take_entry(&reader, &mut read_scratch).unwrap() {
             streamed_entries.push(entry);
         }
         assert_eq!(
@@ -21384,6 +21430,76 @@ mod tests {
             1
         );
         assert_eq!(batch_entries.as_slice(), table.entries());
+
+        let mut forest_storage = crate::grid::sim::SimStorage::new();
+        let config = super::ForestConfig {
+            nursery_bytes_budget: 1 << 20,
+            flush_bytes_max: 1 << 20,
+            compaction_bytes_max: 8 << 20,
+            target_table_bytes: 512 << 10,
+            l0_tables_max: 3,
+            l1_bytes_max: 16 << 20,
+            level_size_multiplier: 10,
+        };
+        let mut forest = super::ExternalCoinForest::new_empty(file, 1024, config).unwrap();
+        let allocs_before_flushes = crate::storage::aligned_buf_allocs();
+        for round in 0..4u32 {
+            let base = 100_000u64 + u64::from(round) * 4_000;
+            let created: Vec<_> = (0..1_500u32)
+                .map(|i| {
+                    let op = make_outpoint(base + u64::from(i), 0);
+                    let coin = make_coin(i64::from(i + 1), vec![0xaa; 220], round + 1, false, 0);
+                    (op, coin)
+                })
+                .collect();
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let allocs_before_flush = crate::storage::aligned_buf_allocs();
+            let prep = forest
+                .prepare_flush_all(&mut forest_storage, false)
+                .unwrap()
+                .unwrap();
+            let flush_allocs = crate::storage::aligned_buf_allocs() - allocs_before_flush;
+            forest.finish_flush(prep);
+            if round == 3 {
+                assert_eq!(flush_allocs, 0);
+            }
+        }
+        assert!(
+            crate::storage::aligned_buf_allocs() - allocs_before_flushes
+                <= crate::grid::WRITE_BATCH_BLOCKS_MAX
+        );
+        assert_eq!(forest.manifest.levels[0].len(), 4);
+        for meta in forest.manifest.levels[0].iter() {
+            assert!(matches!(
+                meta.storage,
+                super::TableMetaStorage::Indexed { .. }
+            ));
+        }
+
+        let allocs_before_scan = crate::storage::aligned_buf_allocs();
+        let mut scanned = 0usize;
+        forest
+            .for_each_coin(&forest_storage, |_, _| {
+                scanned += 1;
+            })
+            .unwrap();
+        assert_eq!(scanned, 6_000);
+        assert_eq!(crate::storage::aligned_buf_allocs() - allocs_before_scan, 1);
+
+        let allocs_before_compact = crate::storage::aligned_buf_allocs();
+        let compact_prep = forest
+            .prepare_compact_step(&mut forest_storage)
+            .unwrap()
+            .unwrap();
+        let compact_allocs = crate::storage::aligned_buf_allocs() - allocs_before_compact;
+        let report = forest.finish_compact_step(compact_prep);
+        assert!(report.compacted);
+        assert_eq!(report.input_tables, 4);
+        assert_eq!(compact_allocs, 1);
     }
 
     fn bitcoin_workload_scaled_config(scale_divisor: usize) -> super::ForestConfig {
