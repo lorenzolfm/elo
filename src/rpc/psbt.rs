@@ -4348,6 +4348,40 @@ fn map_psbt_block_read_error(
     }
 }
 
+fn merge_tap_bip32_deriv(
+    map: &mut std::collections::BTreeMap<[u8; 32], TapKeyOrigin>,
+    xonly: [u8; 32],
+    leaf_hashes: &[[u8; 32]],
+    origin: &crate::descriptor::KeyOriginInfo,
+) {
+    match map.entry(xonly) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            assert!(leaf_hashes.len() <= PSBT_MAP_ENTRIES_MAX);
+            slot.insert(TapKeyOrigin {
+                leaf_hashes: leaf_hashes.to_vec(),
+                origin: KeyOrigin {
+                    fingerprint: origin.fingerprint,
+                    path: origin.path.clone(),
+                },
+            });
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            let existing = slot.get_mut();
+            if existing.origin.fingerprint == origin.fingerprint
+                && existing.origin.path == origin.path
+            {
+                for leaf_hash in leaf_hashes {
+                    if !existing.leaf_hashes.contains(leaf_hash)
+                        && existing.leaf_hashes.len() < PSBT_MAP_ENTRIES_MAX
+                    {
+                        existing.leaf_hashes.push(*leaf_hash);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn apply_descriptor_to_input(
     psbt_in: &mut PsbtInput,
     expanded: &crate::descriptor::ExpandedScript,
@@ -4375,17 +4409,16 @@ fn apply_descriptor_to_input(
     if psbt_in.tap_merkle_root.is_none() {
         psbt_in.tap_merkle_root = expanded.tap_merkle_root;
     }
-    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+    for (control_block, script, leaf_version) in &expanded.tap_leaf_scripts {
+        assert!(is_valid_taproot_control_block(control_block));
+        assert_eq!(leaf_version & 1, 0);
         psbt_in
-            .tap_bip32_derivs
-            .entry(*xonly)
-            .or_insert_with(|| TapKeyOrigin {
-                leaf_hashes: leaf_hashes.clone(),
-                origin: KeyOrigin {
-                    fingerprint: origin.fingerprint,
-                    path: origin.path.clone(),
-                },
-            });
+            .tap_leaf_scripts
+            .entry(control_block.clone())
+            .or_insert_with(|| (script.clone(), *leaf_version));
+    }
+    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+        merge_tap_bip32_deriv(&mut psbt_in.tap_bip32_derivs, *xonly, leaf_hashes, origin);
     }
 }
 
@@ -4425,20 +4458,12 @@ fn apply_descriptor_to_output(
             })
             .collect();
         if !mapped.is_empty() {
+            assert!(mapped.len() <= PSBT_MAP_ENTRIES_MAX);
             psbt_out.tap_tree = Some(mapped);
         }
     }
     for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
-        psbt_out
-            .tap_bip32_derivs
-            .entry(*xonly)
-            .or_insert_with(|| TapKeyOrigin {
-                leaf_hashes: leaf_hashes.clone(),
-                origin: KeyOrigin {
-                    fingerprint: origin.fingerprint,
-                    path: origin.path.clone(),
-                },
-            });
+        merge_tap_bip32_deriv(&mut psbt_out.tap_bip32_derivs, *xonly, leaf_hashes, origin);
     }
 }
 
@@ -5426,13 +5451,14 @@ mod tests {
         let sh_wpkh_desc = format!("sh(wpkh([aabbccdd/49'/0'/0']{xpub}/0/*))");
         let tr_desc = format!("tr([11223344/86'/0'/0']{xpub}/0/*)");
 
+        let range = crate::descriptor::DerivationRange::new(0, 1).unwrap();
         let sh_expanded = crate::descriptor::Descriptor::parse(
             &sh_wpkh_desc,
             crate::chainparams::Network::Regtest,
             false,
         )
         .unwrap()
-        .expand_range(Some((0, 1)))
+        .expand_range(Some(range))
         .unwrap();
         let tr_expanded = crate::descriptor::Descriptor::parse(
             &tr_desc,
@@ -5440,7 +5466,7 @@ mod tests {
             false,
         )
         .unwrap()
-        .expand_range(Some((0, 1)))
+        .expand_range(Some(range))
         .unwrap();
 
         let sh_spk = sh_expanded[0].script_pubkey.clone();
@@ -5504,6 +5530,53 @@ mod tests {
             .0,
             super::super::RPC_TYPE_ERROR
         );
+
+        let tr_tree_desc = format!(
+            "tr([11223344/86'/0'/0']{xpub}/0/*,{{pk([11223344/86'/0'/0']{xpub}/0/*),pk(02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5)}})"
+        );
+        let tr_tree_expanded = crate::descriptor::Descriptor::parse(
+            &tr_tree_desc,
+            crate::chainparams::Network::Regtest,
+            false,
+        )
+        .unwrap()
+        .expand_range(Some(crate::descriptor::DerivationRange::new(0, 0).unwrap()))
+        .unwrap();
+        let tr_tree_funding = spend(
+            &[coin(1)],
+            vec![crate::transaction::TxOut {
+                value: 3_000_000,
+                script_pubkey: tr_tree_expanded[0].script_pubkey.clone(),
+            }],
+        );
+        rpc.result(
+            "sendrawtransaction",
+            &format!(r#"["{}",0]"#, hex(&tr_tree_funding)),
+        );
+        let tr_tree_txid = txid(&tr_tree_funding);
+        let tr_tree_psbt_b64 = parse_json_str(&rpc.result(
+            "createpsbt",
+            &format!(
+                r#"[
+                    [{{"txid":"{tr_tree_txid}","vout":0}}],
+                    [{{"{tr_addr}":0.02}}]
+                ]"#
+            ),
+        ));
+        let tr_tree_updated_b64 = parse_json_str(&rpc.result(
+            "utxoupdatepsbt",
+            &format!(r#"["{tr_tree_psbt_b64}",[{{"desc":"{tr_tree_desc}","range":0}}]]"#),
+        ));
+        let tr_tree_updated =
+            Psbt::decode_base64_str(&tr_tree_updated_b64).expect("updated taproot tree psbt");
+        assert_eq!(tr_tree_updated.inputs[0].tap_leaf_scripts.len(), 2);
+        assert_eq!(tr_tree_updated.inputs[0].tap_bip32_derivs.len(), 1);
+        let (_, merged_origin) = tr_tree_updated.inputs[0]
+            .tap_bip32_derivs
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(merged_origin.leaf_hashes.len(), 1);
     }
 
     #[test]

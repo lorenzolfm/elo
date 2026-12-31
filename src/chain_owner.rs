@@ -1545,19 +1545,19 @@ impl ChainHandle {
         progress_per_mille: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Result<crate::utxo::TxOutSetScanResult, crate::chain::ReadUtxoError>, ChainCallError>
     {
+        assert!(!scripts.is_empty());
         let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
         let slot = std::sync::Arc::new(slot);
         let cancel_guard = StopOnDrop(std::sync::Arc::clone(&stop));
         for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            progress_per_mille.store(0, std::sync::atomic::Ordering::Relaxed);
             if cancel_guard.0.load(std::sync::atomic::Ordering::Relaxed) {
                 let snapshot = self.snapshot();
                 return Ok(Ok(crate::utxo::TxOutSetScanResult {
-                    success: false,
+                    outcome: crate::utxo::TxOutSetScanOutcome::Aborted,
                     txouts: 0,
                     height: snapshot.block_count(),
                     best_block: snapshot.best_block_hash(),
-                    unspents: Vec::new(),
-                    total_amount: 0,
                 }));
             }
             let scan = self

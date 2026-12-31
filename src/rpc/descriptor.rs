@@ -275,7 +275,7 @@ pub(super) const GET_DESCRIPTOR_ACTIVITY_HELP: super::HelpEntry = super::HelpEnt
       \"vout\": n,                 (numeric, optional) Receiving output index
       \"output_spk\": {},          (json object, optional) Receiving output scriptPubKey
       \"spend_txid\": \"hex\",       (string, optional) Spending transaction id
-      \"spend_vout\": n,           (numeric, optional) Spending input index
+      \"spend_vin\": n,            (numeric, optional) Spending input index
       \"prevout_txid\": \"hex\",     (string, optional) Spent output transaction id
       \"prevout_vout\": n,         (numeric, optional) Spent output index
       \"prevout_spk\": {}          (json object, optional) Spent output scriptPubKey
@@ -354,7 +354,8 @@ impl UtxoScanCoordinator {
                 .progress_per_mille
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(1_000);
-            (permille as f64) / 10.0
+            let permille_u16 = u16::try_from(permille).expect("permille <= 1000 fits in u16");
+            f64::from(permille_u16) / 10.0
         })
     }
 
@@ -450,7 +451,8 @@ impl BlockScanCoordinator {
             let height = scan
                 .current_height
                 .load(std::sync::atomic::Ordering::Relaxed);
-            ((permille as f64) / 10.0, height)
+            let permille_u16 = u16::try_from(permille).expect("permille <= 1000 fits in u16");
+            (f64::from(permille_u16) / 10.0, height)
         })
     }
 
@@ -478,27 +480,29 @@ fn descriptor_rpc_error(error: crate::descriptor::DescriptorError) -> super::Rpc
     }
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultisigAddressType {
+    Legacy,
+    P2shSegwit,
+    Bech32,
+}
+
+impl MultisigAddressType {
+    fn parse(value: &str) -> Result<Self, super::RpcError> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "p2sh-segwit" => Ok(Self::P2shSegwit),
+            "bech32" => Ok(Self::Bech32),
+            _ => Err(super::RpcError::new(
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                format!("Unknown address type '{value}'"),
+            )),
+        }
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().as_chunks::<2>().0 {
-        let hi = match pair[0] {
-            b'0'..=b'9' => pair[0] - b'0',
-            b'a'..=b'f' => pair[0] - b'a' + 10,
-            b'A'..=b'F' => pair[0] - b'A' + 10,
-            _ => return None,
-        };
-        let lo = match pair[1] {
-            b'0'..=b'9' => pair[1] - b'0',
-            b'a'..=b'f' => pair[1] - b'a' + 10,
-            b'A'..=b'F' => pair[1] - b'A' + 10,
-            _ => return None,
-        };
-        out.push((hi << 4) | lo);
+
+    fn requires_compressed(self) -> bool {
+        !matches!(self, Self::Legacy)
     }
-    Some(out)
 }
 
 fn parse_optional_height(
@@ -525,51 +529,79 @@ fn parse_optional_height(
     Ok(Some(height))
 }
 
-fn parse_scan_objects_param(
-    value: Option<crate::json::Value>,
-    required: bool,
-) -> Result<Option<crate::json::Value>, super::RpcError> {
-    match value.as_ref() {
-        None | Some(crate::json::Value::Null) => {
-            if required {
-                Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    "scanobjects must be specified",
-                ))
-            } else {
-                Ok(None)
+struct NonEmptyScanObjects(crate::json::Value);
+
+impl NonEmptyScanObjects {
+    fn parse(value: Option<crate::json::Value>) -> Result<Self, super::RpcError> {
+        match value.as_ref() {
+            None | Some(crate::json::Value::Null) => Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "scanobjects must be specified",
+            )),
+            Some(crate::json::Value::Array(items)) => {
+                if items.is_empty() {
+                    return Err(super::RpcError::new(
+                        super::RPC_INVALID_PARAMETER,
+                        "scanobjects cannot be empty",
+                    ));
+                }
+                Ok(Self(value.expect("matched Some")))
             }
+            Some(_) => Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not an array as expected",
+            )),
         }
-        Some(crate::json::Value::Array(items)) => {
-            if required && items.is_empty() {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_PARAMETER,
-                    "scanobjects cannot be empty",
-                ));
+    }
+
+    fn items(&self) -> &[crate::json::Value] {
+        match &self.0 {
+            crate::json::Value::Array(items) => {
+                assert!(!items.is_empty());
+                items.as_slice()
             }
-            Ok(value)
+            _ => unreachable!("NonEmptyScanObjects always wraps a non-empty Array"),
         }
-        Some(_) => Err(super::RpcError::new(
-            super::RPC_TYPE_ERROR,
-            "JSON value is not an array as expected",
-        )),
     }
 }
 
-fn expand_scan_objects_value(
-    value: Option<&crate::json::Value>,
+struct OptionalScanObjects(Option<crate::json::Value>);
+
+impl OptionalScanObjects {
+    fn parse(value: Option<crate::json::Value>) -> Result<Self, super::RpcError> {
+        match value.as_ref() {
+            None | Some(crate::json::Value::Null) => Ok(Self(None)),
+            Some(crate::json::Value::Array(_)) => Ok(Self(value)),
+            Some(_) => Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not an array as expected",
+            )),
+        }
+    }
+
+    fn items(&self) -> &[crate::json::Value] {
+        match self.0.as_ref() {
+            None => &[],
+            Some(crate::json::Value::Array(items)) => items.as_slice(),
+            Some(_) => unreachable!("OptionalScanObjects only wraps Array"),
+        }
+    }
+}
+
+fn expand_scan_objects_items(
+    items: &[crate::json::Value],
     network: crate::chainparams::Network,
 ) -> Result<Vec<crate::descriptor::ExpandedScript>, super::RpcError> {
-    let Some(crate::json::Value::Array(items)) = value else {
+    if items.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     crate::descriptor::expand_scan_objects(items, network).map_err(descriptor_rpc_error)
 }
 
 enum ScanTxOutSetAction {
     Status,
     Abort,
-    Start(Option<crate::json::Value>),
+    Start(NonEmptyScanObjects),
 }
 
 fn parse_scan_tx_out_set_params(
@@ -581,7 +613,7 @@ fn parse_scan_tx_out_set_params(
         "status" => Ok(ScanTxOutSetAction::Status),
         "abort" => Ok(ScanTxOutSetAction::Abort),
         "start" => {
-            let items = parse_scan_objects_param(scanobjects_value, true)?;
+            let items = NonEmptyScanObjects::parse(scanobjects_value)?;
             Ok(ScanTxOutSetAction::Start(items))
         }
         _ => Err(super::RpcError::new(
@@ -595,7 +627,7 @@ enum ScanBlocksAction {
     Status,
     Abort,
     Start {
-        scanobjects: Option<crate::json::Value>,
+        scanobjects: NonEmptyScanObjects,
         start_height: Option<usize>,
         stop_height: Option<usize>,
         filter_false_positives: bool,
@@ -623,7 +655,7 @@ fn parse_scan_blocks_params(params: super::Params) -> Result<ScanBlocksAction, s
         "status" => Ok(ScanBlocksAction::Status),
         "abort" => Ok(ScanBlocksAction::Abort),
         "start" => {
-            let scanobjects = parse_scan_objects_param(scanobjects_value, true)?;
+            let scanobjects = NonEmptyScanObjects::parse(scanobjects_value)?;
             let start_height = parse_optional_height(start_height_value.as_ref())?;
             let stop_height = parse_optional_height(stop_height_value.as_ref())?;
             let mut filter_false_positives = false;
@@ -671,11 +703,15 @@ fn block_matches_scripts(
     plan: &crate::chain::BlockReadPlan,
     script_set: &std::collections::HashSet<Vec<u8>>,
 ) -> Result<bool, super::RpcError> {
+    assert!(!script_set.is_empty());
     let Some((raw, spent)) = plan
         .read_raw_and_spent(UNDO_LENGTH_MAX)
         .map_err(super::read_stored_block_error)?
     else {
-        return Ok(false);
+        return Err(super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            "Block not available (pruned data)",
+        ));
     };
     for (_, coin) in &spent {
         if script_set.contains(coin.script_pubkey().as_slice()) {
@@ -686,6 +722,12 @@ fn block_matches_scripts(
     let block = crate::block::Block::decode(&mut input).map_err(|_| {
         super::RpcError::new(super::RPC_INTERNAL_ERROR, "Block data could not be decoded")
     })?;
+    if !input.is_empty() {
+        return Err(super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            "Block data could not be decoded",
+        ));
+    }
     if let Some(transactions) = block.transactions {
         for tx in transactions.iter() {
             for txout in tx.outputs() {
@@ -705,6 +747,7 @@ fn extract_block_activity(
     script_set: &std::collections::HashSet<Vec<u8>>,
     network: crate::chainparams::Network,
 ) -> Result<Vec<crate::json::Value>, super::RpcError> {
+    assert!(!script_set.is_empty());
     let Some((raw, spent)) = plan
         .read_raw_and_spent(UNDO_LENGTH_MAX)
         .map_err(super::read_stored_block_error)?
@@ -718,6 +761,12 @@ fn extract_block_activity(
     let block = crate::block::Block::decode(&mut input).map_err(|_| {
         super::RpcError::new(super::RPC_INTERNAL_ERROR, "Block data could not be decoded")
     })?;
+    if !input.is_empty() {
+        return Err(super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            "Block data could not be decoded",
+        ));
+    }
     let mut spent_map: std::collections::HashMap<crate::transaction::OutPoint, (i64, Vec<u8>)> =
         spent
             .into_iter()
@@ -755,7 +804,7 @@ fn extract_block_activity(
                             ("height", crate::json::Value::unsigned(height_u64)),
                             ("spend_txid", crate::json::Value::String(txid_str.clone())),
                             (
-                                "spend_vout",
+                                "spend_vin",
                                 crate::json::Value::unsigned(super::usize_to_u64(vin_idx)),
                             ),
                             (
@@ -905,14 +954,9 @@ impl super::Server {
                     ));
                 }
             };
-            let address_type =
-                super::optional_str_param(address_type_value.as_ref())?.unwrap_or("legacy");
-            if !matches!(address_type, "legacy" | "p2sh-segwit" | "bech32") {
-                return Err(super::RpcError::new(
-                    super::RPC_INVALID_ADDRESS_OR_KEY,
-                    format!("Unknown address type '{address_type}'"),
-                ));
-            }
+            let address_type = MultisigAddressType::parse(
+                super::optional_str_param(address_type_value.as_ref())?.unwrap_or("legacy"),
+            )?;
             if keys_array.is_empty() || keys_array.len() > crate::descriptor::MULTISIG_KEYS_MAX {
                 return Err(super::RpcError::new(
                     super::RPC_INVALID_PARAMETER,
@@ -933,17 +977,21 @@ impl super::Server {
                 ));
             }
             let nrequired = usize::try_from(nrequired_i64).expect("validated range fits in usize");
+            assert!((1..=keys_array.len()).contains(&nrequired));
             let mut pubkeys = Vec::with_capacity(keys_array.len());
             let mut pubkey_hexes = Vec::with_capacity(keys_array.len());
             for item in keys_array {
                 let hex_str = super::parse_str_param(item)?;
-                let raw = decode_hex(hex_str).ok_or_else(|| {
+                let raw = super::hex_bytes(hex_str).ok_or_else(|| {
                     super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
                         format!("Invalid public key: {hex_str}"),
                     )
                 })?;
-                if !matches!(raw.len(), 33 | 65) {
+                if !matches!(
+                    (raw.first().copied(), raw.len()),
+                    (Some(0x02 | 0x03), 33) | (Some(0x04), 65)
+                ) {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
                         format!("Invalid public key: {hex_str}"),
@@ -955,7 +1003,7 @@ impl super::Server {
                         format!("Invalid public key: {hex_str}"),
                     )
                 })?;
-                if address_type != "legacy" && raw.len() != 33 {
+                if address_type.requires_compressed() && raw.len() != 33 {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
                         "Public key is not compressed",
@@ -965,7 +1013,7 @@ impl super::Server {
                 pubkeys.push(raw);
             }
             let redeem_script = crate::descriptor::build_multisig_script(nrequired, &pubkeys);
-            if address_type == "legacy"
+            if address_type == MultisigAddressType::Legacy
                 && redeem_script.len() > crate::descriptor::MULTISIG_P2SH_REDEEM_BYTES_MAX
             {
                 return Err(super::RpcError::new(
@@ -974,22 +1022,21 @@ impl super::Server {
                 ));
             }
             let (script_pubkey, descriptor_body) = match address_type {
-                "legacy" => (
+                MultisigAddressType::Legacy => (
                     crate::descriptor::build_sh_script(&redeem_script),
                     format!("sh(multi({nrequired},{}))", pubkey_hexes.join(",")),
                 ),
-                "p2sh-segwit" => {
+                MultisigAddressType::P2shSegwit => {
                     let wsh = crate::descriptor::build_wsh_script(&redeem_script);
                     (
                         crate::descriptor::build_sh_script(&wsh),
                         format!("sh(wsh(multi({nrequired},{})))", pubkey_hexes.join(",")),
                     )
                 }
-                "bech32" => (
+                MultisigAddressType::Bech32 => (
                     crate::descriptor::build_wsh_script(&redeem_script),
                     format!("wsh(multi({nrequired},{}))", pubkey_hexes.join(",")),
                 ),
-                _ => unreachable!("address_type validated above"),
             };
             let address = crate::address::from_script_pubkey(&script_pubkey, network)
                 .expect("multisig script_pubkey always has an address");
@@ -1055,11 +1102,12 @@ impl super::Server {
                     reply: Box::pin(super::reply_singleton(reply, async move |target| {
                         let network = self.chain.network();
                         let script_map = super::run_blocking(move || {
-                            let expanded = expand_scan_objects_value(items.as_ref(), network)?;
+                            let expanded = expand_scan_objects_items(items.items(), network)?;
                             let mut map = std::collections::HashMap::with_capacity(expanded.len());
                             for entry in expanded {
                                 map.entry(entry.script_pubkey).or_insert(entry.descriptor);
                             }
+                            assert!(!map.is_empty());
                             Ok::<_, super::RpcError>(std::sync::Arc::new(map))
                         })
                         .await??;
@@ -1092,71 +1140,104 @@ impl super::Server {
                         .map_err(super::chain_unavailable)?
                         .map_err(super::utxo::read_error)?;
 
-                        let mut height_hashes: std::collections::HashMap<
-                            usize,
-                            bitcoin_hashes::sha256d::Hash,
-                        > = std::collections::HashMap::new();
-                        let mut unspents_json = Vec::with_capacity(scan_result.unspents.len());
-                        for item in scan_result.unspents {
-                            let item_height =
-                                usize::try_from(item.height).expect("u32 fits in usize");
-                            let block_hash = match height_hashes.get(&item_height).copied() {
-                                Some(hash) => hash,
-                                None => {
-                                    let hash = self
+                        let (success, unspents_json, total_amount) = match scan_result.outcome {
+                            crate::utxo::TxOutSetScanOutcome::Aborted => (false, Vec::new(), 0),
+                            crate::utxo::TxOutSetScanOutcome::Completed {
+                                unspents,
+                                total_amount,
+                            } => {
+                                let mut height_hashes: std::collections::HashMap<
+                                    usize,
+                                    bitcoin_hashes::sha256d::Hash,
+                                > = std::collections::HashMap::new();
+                                let mut unspents_json = Vec::with_capacity(unspents.len());
+                                for item in unspents {
+                                    let item_height =
+                                        usize::try_from(item.height).expect("u32 fits in usize");
+                                    assert!(item_height <= scan_result.height);
+                                    let block_hash = match height_hashes.get(&item_height).copied()
+                                    {
+                                        Some(hash) => hash,
+                                        None => {
+                                            let Some(hash) = self
+                                                .chain
+                                                .block_hash(item_height)
+                                                .await
+                                                .map_err(super::chain_unavailable)?
+                                            else {
+                                                return Err(super::utxo::read_error(
+                                                    crate::chain::ReadUtxoError::ChangedDuringScan,
+                                                )
+                                                .into());
+                                            };
+                                            height_hashes.insert(item_height, hash);
+                                            hash
+                                        }
+                                    };
+                                    let confirmations = scan_result
+                                        .height
+                                        .saturating_sub(item_height)
+                                        .saturating_add(1);
+                                    unspents_json.push(super::object([
+                                        (
+                                            "txid",
+                                            crate::json::Value::String(
+                                                crate::chain::hash_display(item.outpoint.txid)
+                                                    .to_string(),
+                                            ),
+                                        ),
+                                        (
+                                            "vout",
+                                            crate::json::Value::unsigned(u64::from(
+                                                item.outpoint.vout,
+                                            )),
+                                        ),
+                                        (
+                                            "scriptPubKey",
+                                            crate::json::Value::String(crate::json::hex_lower(
+                                                &item.script_pubkey,
+                                            )),
+                                        ),
+                                        ("desc", crate::json::Value::String(item.desc)),
+                                        ("amount", crate::json::Value::btc_amount(item.amount)),
+                                        ("coinbase", crate::json::Value::Bool(item.coinbase)),
+                                        (
+                                            "height",
+                                            crate::json::Value::unsigned(u64::from(item.height)),
+                                        ),
+                                        (
+                                            "blockhash",
+                                            crate::json::Value::String(
+                                                crate::chain::hash_display(block_hash).to_string(),
+                                            ),
+                                        ),
+                                        (
+                                            "confirmations",
+                                            crate::json::Value::unsigned(super::usize_to_u64(
+                                                confirmations,
+                                            )),
+                                        ),
+                                    ]));
+                                }
+                                if !unspents_json.is_empty() {
+                                    let tip_matches = self
                                         .chain
-                                        .block_hash(item_height)
+                                        .block_hash(scan_result.height)
                                         .await
                                         .map_err(super::chain_unavailable)?
-                                        .unwrap_or(scan_result.best_block);
-                                    height_hashes.insert(item_height, hash);
-                                    hash
+                                        == Some(scan_result.best_block);
+                                    if !tip_matches {
+                                        return Err(super::utxo::read_error(
+                                            crate::chain::ReadUtxoError::ChangedDuringScan,
+                                        )
+                                        .into());
+                                    }
                                 }
-                            };
-                            let confirmations = scan_result
-                                .height
-                                .saturating_sub(item_height)
-                                .saturating_add(1);
-                            unspents_json.push(super::object([
-                                (
-                                    "txid",
-                                    crate::json::Value::String(
-                                        crate::chain::hash_display(item.outpoint.txid).to_string(),
-                                    ),
-                                ),
-                                (
-                                    "vout",
-                                    crate::json::Value::unsigned(u64::from(item.outpoint.vout)),
-                                ),
-                                (
-                                    "scriptPubKey",
-                                    crate::json::Value::String(crate::json::hex_lower(
-                                        &item.script_pubkey,
-                                    )),
-                                ),
-                                ("desc", crate::json::Value::String(item.desc)),
-                                ("amount", crate::json::Value::btc_amount(item.amount)),
-                                ("coinbase", crate::json::Value::Bool(item.coinbase)),
-                                (
-                                    "height",
-                                    crate::json::Value::unsigned(u64::from(item.height)),
-                                ),
-                                (
-                                    "blockhash",
-                                    crate::json::Value::String(
-                                        crate::chain::hash_display(block_hash).to_string(),
-                                    ),
-                                ),
-                                (
-                                    "confirmations",
-                                    crate::json::Value::unsigned(super::usize_to_u64(
-                                        confirmations,
-                                    )),
-                                ),
-                            ]));
-                        }
+                                (true, unspents_json, total_amount)
+                            }
+                        };
                         let value = super::object([
-                            ("success", crate::json::Value::Bool(scan_result.success)),
+                            ("success", crate::json::Value::Bool(success)),
                             ("txouts", crate::json::Value::unsigned(scan_result.txouts)),
                             (
                                 "height",
@@ -1171,10 +1252,7 @@ impl super::Server {
                                 ),
                             ),
                             ("unspents", crate::json::Value::Array(unspents_json)),
-                            (
-                                "total_amount",
-                                crate::json::Value::btc_amount(scan_result.total_amount),
-                            ),
+                            ("total_amount", crate::json::Value::btc_amount(total_amount)),
                         ]);
                         super::encode_reply(&value, target)
                     })),
@@ -1188,7 +1266,14 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
-        let parsed = parse_scan_blocks_params(params);
+        let action = match parse_scan_blocks_params(params) {
+            Ok(action) => action,
+            Err(error) => {
+                return super::reply_singleton(reply, async |_| Err(error.into()))
+                    .await
+                    .into();
+            }
+        };
         if !self.indexes.blockfilterindex {
             let error = super::RpcError::new(
                 super::RPC_MISC_ERROR,
@@ -1198,11 +1283,8 @@ impl super::Server {
                 .await
                 .into();
         }
-        match parsed {
-            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
-                .await
-                .into(),
-            Ok(ScanBlocksAction::Status) => {
+        match action {
+            ScanBlocksAction::Status => {
                 let value = match self.block_scan_coordinator.status() {
                     Some((progress, current_height)) => super::object([
                         ("progress", crate::json::Value::float(progress)),
@@ -1217,19 +1299,19 @@ impl super::Server {
                     .await
                     .into()
             }
-            Ok(ScanBlocksAction::Abort) => {
+            ScanBlocksAction::Abort => {
                 let aborted = self.block_scan_coordinator.abort();
                 let value = crate::json::Value::Bool(aborted);
                 super::reply_singleton(reply, async |target| super::encode_reply(&value, target))
                     .await
                     .into()
             }
-            Ok(ScanBlocksAction::Start {
+            ScanBlocksAction::Start {
                 scanobjects,
                 start_height,
                 stop_height,
                 filter_false_positives,
-            }) => {
+            } => {
                 let shutting_down =
                     || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
                 if self.is_stopping() {
@@ -1250,22 +1332,28 @@ impl super::Server {
                     reply: Box::pin(super::reply_singleton(reply, async move |target| {
                         let network = self.chain.network();
                         let script_set = super::run_blocking(move || {
-                            let expanded =
-                                expand_scan_objects_value(scanobjects.as_ref(), network)?;
+                            let expanded = expand_scan_objects_items(scanobjects.items(), network)?;
                             let set: std::collections::HashSet<Vec<u8>> = expanded
                                 .into_iter()
                                 .map(|entry| entry.script_pubkey)
                                 .collect();
+                            assert!(!set.is_empty());
                             Ok::<_, super::RpcError>(std::sync::Arc::new(set))
                         })
                         .await??;
 
-                        let tip_height = self
+                        let Some(tip_height) = self
                             .chain
                             .filter_height()
                             .await
                             .map_err(super::chain_unavailable)?
-                            .unwrap_or(0);
+                        else {
+                            return Err(super::RpcError::new(
+                                super::RPC_MISC_ERROR,
+                                "Block filter index is not ready",
+                            )
+                            .into());
+                        };
                         let from_height = start_height.unwrap_or(0);
                         let to_height = stop_height.unwrap_or(tip_height);
                         if from_height > to_height || to_height > tip_height {
@@ -1275,6 +1363,8 @@ impl super::Server {
                             )
                             .into());
                         }
+                        assert!(from_height <= to_height);
+                        assert!(to_height <= tip_height);
 
                         let Some((_guard, scan_stop, progress, current_height)) = self
                             .block_scan_coordinator
@@ -1288,9 +1378,11 @@ impl super::Server {
                         };
 
                         let total_blocks = (to_height - from_height) + 1;
+                        let total_blocks_u64 = super::usize_to_u64(total_blocks);
+                        assert!(total_blocks_u64 >= 1);
                         let mut relevant_blocks = Vec::new();
                         let mut completed = true;
-                        let mut last_scanned = from_height;
+                        let mut last_scanned: Option<usize> = None;
 
                         for offset in 0..total_blocks {
                             if self.is_stopping()
@@ -1300,15 +1392,10 @@ impl super::Server {
                                 break;
                             }
                             let height = from_height + offset;
-                            last_scanned = height;
                             current_height.store(
                                 super::usize_to_u64(height),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
-                            let permille =
-                                ((offset + 1) as u64).saturating_mul(1_000) / (total_blocks as u64);
-                            progress
-                                .store(permille.min(1_000), std::sync::atomic::Ordering::Relaxed);
 
                             let stored = self
                                 .chain
@@ -1371,26 +1458,35 @@ impl super::Server {
                                     ));
                                 }
                             }
+                            last_scanned = Some(height);
+                            let permille = super::usize_to_u64(offset + 1).saturating_mul(1_000)
+                                / total_blocks_u64;
+                            progress
+                                .store(permille.min(1_000), std::sync::atomic::Ordering::Relaxed);
                         }
 
-                        let value =
-                            super::object([
-                                (
-                                    "from_height",
-                                    crate::json::Value::unsigned(super::usize_to_u64(from_height)),
-                                ),
-                                (
-                                    "to_height",
-                                    crate::json::Value::unsigned(super::usize_to_u64(
-                                        if completed { to_height } else { last_scanned },
-                                    )),
-                                ),
-                                (
-                                    "relevant_blocks",
-                                    crate::json::Value::Array(relevant_blocks),
-                                ),
-                                ("completed", crate::json::Value::Bool(completed)),
-                            ]);
+                        let reported_to_height = if completed {
+                            to_height
+                        } else {
+                            last_scanned.unwrap_or(from_height)
+                        };
+                        let value = super::object([
+                            (
+                                "from_height",
+                                crate::json::Value::unsigned(super::usize_to_u64(from_height)),
+                            ),
+                            (
+                                "to_height",
+                                crate::json::Value::unsigned(super::usize_to_u64(
+                                    reported_to_height,
+                                )),
+                            ),
+                            (
+                                "relevant_blocks",
+                                crate::json::Value::Array(relevant_blocks),
+                            ),
+                            ("completed", crate::json::Value::Bool(completed)),
+                        ]);
                         super::encode_reply(&value, target)
                     })),
                 })
@@ -1437,10 +1533,10 @@ impl super::Server {
             }
         };
 
-        let scanobjects = parse_scan_objects_param(scanobjects_value, false)?;
+        let scanobjects = OptionalScanObjects::parse(scanobjects_value)?;
         let network = self.chain.network();
         let script_set = super::run_blocking(move || {
-            let expanded = expand_scan_objects_value(scanobjects.as_ref(), network)?;
+            let expanded = expand_scan_objects_items(scanobjects.items(), network)?;
             let set: std::collections::HashSet<Vec<u8>> = expanded
                 .into_iter()
                 .map(|entry| entry.script_pubkey)
@@ -1449,25 +1545,34 @@ impl super::Server {
         })
         .await??;
 
+        let has_unfiltered_scripts = script_set
+            .iter()
+            .any(|spk| spk.is_empty() || spk[0] == crate::script::OP_RETURN);
+
         let mut activity = Vec::new();
-        if !script_set.is_empty() {
-            for hash in block_hashes {
-                let info = self
-                    .chain
-                    .header_info(hash)
-                    .await
-                    .map_err(super::chain_unavailable)?;
-                let Some(crate::chain::HeaderInfo {
-                    height,
-                    status: crate::chain::HeaderStatus::Connected { .. },
-                    ..
-                }) = info
-                else {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_ADDRESS_OR_KEY,
-                        "Block not found in active chain",
-                    ));
-                };
+        for hash in block_hashes {
+            let info = self
+                .chain
+                .header_info(hash)
+                .await
+                .map_err(super::chain_unavailable)?;
+            let Some(crate::chain::HeaderInfo {
+                height,
+                status: crate::chain::HeaderStatus::Connected { .. },
+                ..
+            }) = info
+            else {
+                return Err(super::RpcError::new(
+                    super::RPC_INVALID_ADDRESS_OR_KEY,
+                    "Block not found in active chain",
+                ));
+            };
+            if script_set.is_empty() {
+                continue;
+            }
+            let filter_matched = if has_unfiltered_scripts {
+                true
+            } else {
                 let stored = self
                     .chain
                     .read_block_filter(height)
@@ -1479,7 +1584,13 @@ impl super::Server {
                             format!("Block filter read failed: {error}"),
                         )
                     })?;
-                let filter_matched = if let Some(stored) = stored {
+                if let Some(stored) = stored {
+                    if stored.block_hash != hash {
+                        return Err(super::RpcError::new(
+                            super::RPC_INVALID_ADDRESS_OR_KEY,
+                            "Block not found in active chain",
+                        ));
+                    }
                     let scripts_for_filter = std::sync::Arc::clone(&script_set);
                     super::run_blocking(move || {
                         let filter = crate::blockfilter::BasicFilter::decode(
@@ -1499,107 +1610,115 @@ impl super::Server {
                     .await??
                 } else {
                     true
-                };
-                if !filter_matched {
-                    continue;
                 }
-                let read_slot = self.block_read_slot().await;
-                let plan = self
-                    .chain
-                    .block_read_plan(hash)
-                    .await
-                    .map_err(super::chain_unavailable)?
-                    .map_err(super::read_stored_block_error)?;
-                let scripts_for_block = std::sync::Arc::clone(&script_set);
-                let block_events = super::run_blocking(move || {
-                    let _read_slot = read_slot;
-                    extract_block_activity(&plan, hash, height, &scripts_for_block, network)
-                })
-                .await??;
-                activity.extend(block_events);
+            };
+            if !filter_matched {
+                continue;
             }
+            let read_slot = self.block_read_slot().await;
+            let plan = self
+                .chain
+                .block_read_plan(hash)
+                .await
+                .map_err(super::chain_unavailable)?
+                .map_err(super::read_stored_block_error)?;
+            let scripts_for_block = std::sync::Arc::clone(&script_set);
+            let block_events = super::run_blocking(move || {
+                let _read_slot = read_slot;
+                extract_block_activity(&plan, hash, height, &scripts_for_block, network)
+            })
+            .await??;
+            activity.extend(block_events);
+        }
 
-            if include_mempool {
-                let txids = self
+        if !script_set.is_empty() && include_mempool {
+            let txids = self
+                .chain
+                .mempool_txids()
+                .await
+                .map_err(super::chain_unavailable)?
+                .unwrap_or_default();
+            for txid in txids {
+                let Some(raw_with_coins) = self
                     .chain
-                    .mempool_txids()
+                    .raw_mempool_transaction_with_coins(txid)
                     .await
                     .map_err(super::chain_unavailable)?
-                    .unwrap_or_default();
-                for txid in txids {
-                    let Some(raw_with_coins) = self
-                        .chain
-                        .raw_mempool_transaction_with_coins(txid)
-                        .await
-                        .map_err(super::chain_unavailable)?
-                        .map_err(super::utxo::read_error)?
-                    else {
-                        continue;
-                    };
-                    let mut input = raw_with_coins.raw.as_slice();
-                    let Ok(tx) = crate::transaction::Transaction::decode(&mut input) else {
-                        continue;
-                    };
-                    let txid_str = crate::chain::hash_display(txid).to_string();
-                    for (vin_idx, (txin, coin)) in tx
-                        .inputs()
-                        .iter()
-                        .zip(raw_with_coins.coins.iter())
-                        .enumerate()
-                    {
-                        let prevout = coin.output();
-                        let prev_spk = prevout.script_pubkey().as_slice();
-                        if script_set.contains(prev_spk) {
-                            activity.push(super::object([
-                                ("type", crate::json::Value::String(String::from("spend"))),
-                                (
-                                    "amount",
-                                    crate::json::Value::btc_amount(prevout.value().satoshis()),
+                    .map_err(super::utxo::read_error)?
+                else {
+                    continue;
+                };
+                let mut input = raw_with_coins.raw.as_slice();
+                let tx = crate::transaction::Transaction::decode(&mut input).map_err(|_| {
+                    super::RpcError::new(
+                        super::RPC_INTERNAL_ERROR,
+                        "Mempool transaction could not be decoded",
+                    )
+                })?;
+                if !input.is_empty() {
+                    return Err(super::RpcError::new(
+                        super::RPC_INTERNAL_ERROR,
+                        "Mempool transaction could not be decoded",
+                    ));
+                }
+                assert_eq!(tx.inputs().len(), raw_with_coins.coins.len());
+                let txid_str = crate::chain::hash_display(txid).to_string();
+                for (vin_idx, (txin, coin)) in tx
+                    .inputs()
+                    .iter()
+                    .zip(raw_with_coins.coins.iter())
+                    .enumerate()
+                {
+                    let prevout = coin.output();
+                    let prev_spk = prevout.script_pubkey().as_slice();
+                    if script_set.contains(prev_spk) {
+                        activity.push(super::object([
+                            ("type", crate::json::Value::String(String::from("spend"))),
+                            (
+                                "amount",
+                                crate::json::Value::btc_amount(prevout.value().satoshis()),
+                            ),
+                            ("spend_txid", crate::json::Value::String(txid_str.clone())),
+                            (
+                                "spend_vin",
+                                crate::json::Value::unsigned(super::usize_to_u64(vin_idx)),
+                            ),
+                            (
+                                "prevout_txid",
+                                crate::json::Value::String(
+                                    crate::chain::hash_display(txin.previous_output.txid)
+                                        .to_string(),
                                 ),
-                                ("spend_txid", crate::json::Value::String(txid_str.clone())),
-                                (
-                                    "spend_vout",
-                                    crate::json::Value::unsigned(super::usize_to_u64(vin_idx)),
-                                ),
-                                (
-                                    "prevout_txid",
-                                    crate::json::Value::String(
-                                        crate::chain::hash_display(txin.previous_output.txid)
-                                            .to_string(),
-                                    ),
-                                ),
-                                (
-                                    "prevout_vout",
-                                    crate::json::Value::unsigned(u64::from(
-                                        txin.previous_output.vout,
-                                    )),
-                                ),
-                                (
-                                    "prevout_spk",
-                                    crate::script_text::script_pubkey_json(prev_spk, network),
-                                ),
-                            ]));
-                        }
+                            ),
+                            (
+                                "prevout_vout",
+                                crate::json::Value::unsigned(u64::from(txin.previous_output.vout)),
+                            ),
+                            (
+                                "prevout_spk",
+                                crate::script_text::script_pubkey_json(prev_spk, network),
+                            ),
+                        ]));
                     }
-                    for (vout_idx, txout) in tx.outputs().iter().enumerate() {
-                        if script_set.contains(&txout.script_pubkey) {
-                            activity.push(super::object([
-                                ("type", crate::json::Value::String(String::from("receive"))),
-                                ("amount", crate::json::Value::btc_amount(txout.value)),
-                                ("txid", crate::json::Value::String(txid_str.clone())),
-                                (
-                                    "vout",
-                                    crate::json::Value::unsigned(super::usize_to_u64(vout_idx)),
+                }
+                for (vout_idx, txout) in tx.outputs().iter().enumerate() {
+                    if script_set.contains(&txout.script_pubkey) {
+                        activity.push(super::object([
+                            ("type", crate::json::Value::String(String::from("receive"))),
+                            ("amount", crate::json::Value::btc_amount(txout.value)),
+                            ("txid", crate::json::Value::String(txid_str.clone())),
+                            (
+                                "vout",
+                                crate::json::Value::unsigned(super::usize_to_u64(vout_idx)),
+                            ),
+                            (
+                                "output_spk",
+                                crate::script_text::script_pubkey_json(
+                                    &txout.script_pubkey,
+                                    network,
                                 ),
-                                (
-                                    "output_spk",
-                                    crate::script_text::script_pubkey_json(
-                                        &txout.script_pubkey,
-                                        network,
-                                    ),
-                                ),
-                            ]));
-                        }
+                            ),
+                        ]));
                     }
                 }
             }
@@ -1844,12 +1963,27 @@ mod tests {
             field(field(&bad_uncompressed, "error"), "code").as_i64(),
             Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
         );
+
+        let hybrid_key = format!("06{}", &SAMPLE_UNCOMPRESSED[2..]);
+        let bad_hybrid = call(
+            &server,
+            &auth,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"createmultisig","params":[1,["{hybrid_key}"],"legacy"]}}"#
+            ),
+        );
+        assert_eq!(
+            field(field(&bad_hybrid, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
     }
 
     #[test]
     fn scantxoutset_works_across_nursery_and_forest_backends() {
-        let spk1 = crate::descriptor::build_wpkh_script(&super::decode_hex(SAMPLE_PK1).unwrap());
-        let spk2 = crate::descriptor::build_wpkh_script(&super::decode_hex(SAMPLE_PK2).unwrap());
+        let spk1 =
+            crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK1).unwrap());
+        let spk2 =
+            crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK2).unwrap());
 
         let genesis = Network::Regtest.genesis();
         let b1 = build_coinbase_block(
@@ -1950,8 +2084,12 @@ mod tests {
 
     #[test]
     fn scanblocks_and_getdescriptoractivity_respect_blockfilterindex_and_return_matches() {
-        let spk1 = crate::descriptor::build_wpkh_script(&super::decode_hex(SAMPLE_PK1).unwrap());
-        let spk2 = crate::descriptor::build_wpkh_script(&super::decode_hex(SAMPLE_PK2).unwrap());
+        let spk1 =
+            crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK1).unwrap());
+        let spk2 =
+            crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK2).unwrap());
+        let op_return_spk = vec![crate::script::OP_RETURN, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let spendable_spk = vec![crate::script::OP_1];
         let genesis = Network::Regtest.genesis();
         let b1 = build_coinbase_block(
             genesis.hash(),
@@ -1967,8 +2105,62 @@ mod tests {
             spk2.clone(),
             Vec::new(),
         );
+        let b3 = build_coinbase_block(
+            b2.header.hash(),
+            3,
+            genesis.time + 3,
+            spendable_spk.clone(),
+            Vec::new(),
+        );
+        let mut chain_blocks = vec![b1.clone(), b2.clone(), b3.clone()];
+        let mut prev_hash = b3.header.hash();
+        for height in 4u32..=103u32 {
+            let block = build_coinbase_block(
+                prev_hash,
+                height,
+                genesis.time + height,
+                spk2.clone(),
+                Vec::new(),
+            );
+            prev_hash = block.header.hash();
+            chain_blocks.push(block);
+        }
+        let b3_coinbase_txid = b3.transactions.as_ref().unwrap().first.txid();
+        let spend_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: b3_coinbase_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 4_999_990_000,
+                    script_pubkey: spk1.clone(),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: op_return_spk.clone(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let b104 = build_coinbase_block(
+            prev_hash,
+            104,
+            genesis.time + 104,
+            spk2.clone(),
+            vec![spend_tx.clone()],
+        );
+        chain_blocks.push(b104.clone());
         let b1_hash_str = crate::chain::hash_display(b1.header.hash()).to_string();
         let b2_hash_str = crate::chain::hash_display(b2.header.hash()).to_string();
+        let b104_hash_str = crate::chain::hash_display(b104.header.hash()).to_string();
 
         let storage = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
@@ -1980,8 +2172,9 @@ mod tests {
         )
         .unwrap();
         let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
-        chain.extend(&[b1.header, b2.header]);
-        chain.connect_range(1, &[b1.clone(), b2.clone()]);
+        let headers: Vec<_> = chain_blocks.iter().map(|block| block.header).collect();
+        chain.extend(&headers);
+        chain.connect_range(1, &chain_blocks);
 
         let server_off = super::super::Server::start_with_handle(
             chain.handle.clone(),
@@ -2006,6 +2199,17 @@ mod tests {
             field(field(&err_scan, "error"), "code").as_i64(),
             Some(super::super::RPC_MISC_ERROR)
         );
+        let err_filtertype = call(
+            &server_off,
+            &auth_off,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":10,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"],0,2,"unknown"]}}"#
+            ),
+        );
+        assert_eq!(
+            field(field(&err_filtertype, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
         let err_activity = call(
             &server_off,
             &auth_off,
@@ -2023,6 +2227,31 @@ mod tests {
             txindex: false,
             electrumindex: false,
         };
+        let server_unsynced = super::super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("scanblocks-unsynced"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_indexes(indexes);
+        let auth_unsynced = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server_unsynced).as_bytes())
+        );
+        let err_not_ready = call(
+            &server_unsynced,
+            &auth_unsynced,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":11,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"]]}}"#
+            ),
+        );
+        assert_eq!(
+            field(field(&err_not_ready, "error"), "code").as_i64(),
+            Some(super::super::RPC_MISC_ERROR)
+        );
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -2031,7 +2260,7 @@ mod tests {
             let mut runner = crate::index::IndexRunner::open_handle(chain.handle.clone(), indexes)
                 .await
                 .unwrap();
-            runner.run_all_to_height(indexes, 2).await;
+            runner.run_all_to_height(indexes, 104).await;
         });
 
         let server_on = super::super::Server::start_with_handle(
@@ -2094,5 +2323,28 @@ mod tests {
         );
         assert_eq!(field(&events[0], "vout").as_i64(), Some(0));
         assert!(has_field(&events[0], "output_spk"));
+
+        let spend_resp = call(
+            &server_on,
+            &auth_on,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"getdescriptoractivity","params":[["{b104_hash_str}"],["raw(51)","raw(6a04deadbeef)"],false]}}"#
+            ),
+        );
+        let spend_events = as_array(field(field(&spend_resp, "result"), "activity"));
+        assert_eq!(spend_events.len(), 2);
+        assert_eq!(field(&spend_events[0], "type").as_str(), Some("spend"));
+        assert_eq!(field(&spend_events[0], "spend_vin").as_i64(), Some(0));
+        assert!(!has_field(&spend_events[0], "spend_vout"));
+        assert_eq!(
+            field(&spend_events[0], "spend_txid").as_str(),
+            Some(
+                crate::chain::hash_display(spend_tx.txid())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(field(&spend_events[1], "type").as_str(), Some("receive"));
+        assert_eq!(field(&spend_events[1], "vout").as_i64(), Some(1));
     }
 }
