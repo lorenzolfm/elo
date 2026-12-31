@@ -152,14 +152,19 @@ pub(crate) struct HeaderInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTxWindow {
+    pub(crate) blocks_count: std::num::NonZeroUsize,
+    pub(crate) interval_seconds: i64,
+    pub(crate) tx_count: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChainTxStats {
     pub(crate) time: u32,
-    pub(crate) txcount: u64,
-    pub(crate) window_final_block_hash: bitcoin_hashes::sha256d::Hash,
-    pub(crate) window_final_block_height: usize,
-    pub(crate) window_block_count: usize,
-    pub(crate) window_tx_count: Option<u64>,
-    pub(crate) window_interval: Option<i64>,
+    pub(crate) tx_count: Option<u64>,
+    pub(crate) final_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) final_height: usize,
+    pub(crate) window: Option<ChainTxWindow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +172,13 @@ pub(crate) enum ChainTxStatsError {
     BlockNotFound,
     NotInMainChain,
     InvalidBlockCount,
-    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeploymentInfo {
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) height: usize,
+    pub(crate) signalled: Vec<(crate::versionbits::Deployment, crate::versionbits::Status)>,
 }
 
 const IBD_TIP_AGE_SECONDS_MAX: u64 = 24 * 60 * 60;
@@ -6362,77 +6373,86 @@ impl ChainInner {
         self.connected_tx_total
     }
 
+    fn tx_count_through(&self, height: usize) -> Option<u64> {
+        let connected_height = self.connected_height();
+        assert!(height <= connected_height);
+        if height == connected_height {
+            return Some(self.connected_tx_total);
+        }
+        let tx_counts = self.connected_tx_counts.get(..=height)?;
+        Some(
+            tx_counts
+                .iter()
+                .map(|tx_count| u64::from(tx_count.get()))
+                .sum(),
+        )
+    }
+
     pub(crate) fn chain_tx_stats(
         &self,
         block_hash: Option<bitcoin_hashes::sha256d::Hash>,
-        nblocks: Option<i64>,
+        blocks_count: Option<i32>,
     ) -> Result<ChainTxStats, ChainTxStatsError> {
-        const DEFAULT_WINDOW_BLOCKS: usize = 30 * 24 * 60 * 60 / 600;
+        const WINDOW_BLOCKS_DEFAULT: usize = 30 * 24 * 60 * 60 / 600;
         let connected_height = self.connected_height();
-        let target_height = match block_hash {
+        let final_height = match block_hash {
             None => connected_height,
-            Some(hash) => {
-                let height = self
-                    .header_height(hash)
-                    .ok_or(ChainTxStatsError::BlockNotFound)?;
-                if height > connected_height {
-                    return Err(ChainTxStatsError::NotInMainChain);
-                }
-                height
+            Some(hash) => self
+                .header_height(hash)
+                .ok_or(ChainTxStatsError::BlockNotFound)?,
+        };
+        if final_height > connected_height {
+            return Err(ChainTxStatsError::NotInMainChain);
+        }
+        let blocks_count = match blocks_count {
+            None => WINDOW_BLOCKS_DEFAULT.min(final_height.saturating_sub(1)),
+            Some(blocks_count) => usize::try_from(blocks_count)
+                .ok()
+                .filter(|&count| count == 0 || count < final_height)
+                .ok_or(ChainTxStatsError::InvalidBlockCount)?,
+        };
+        let tx_count = self.tx_count_through(final_height);
+        let window = std::num::NonZeroUsize::new(blocks_count).map(|blocks_count| {
+            assert!(blocks_count.get() < final_height);
+            let start_height = final_height - blocks_count.get();
+            let start_tx_count = self.tx_count_through(start_height);
+            ChainTxWindow {
+                blocks_count,
+                interval_seconds: i64::from(self.median_time_past(final_height))
+                    - i64::from(self.median_time_past(start_height)),
+                tx_count: tx_count
+                    .zip(start_tx_count)
+                    .and_then(|(end, start)| end.checked_sub(start)),
             }
-        };
-        let window_block_count = match nblocks {
-            None => DEFAULT_WINDOW_BLOCKS.min(target_height.saturating_sub(1)),
-            Some(raw) => {
-                if raw < 0 {
-                    return Err(ChainTxStatsError::InvalidBlockCount);
-                }
-                let count =
-                    usize::try_from(raw).map_err(|_| ChainTxStatsError::InvalidBlockCount)?;
-                if count > 0 && count >= target_height {
-                    return Err(ChainTxStatsError::InvalidBlockCount);
-                }
-                count
-            }
-        };
-        let target_header = *self.header_at(target_height);
-        let target_hash = target_header.hash();
-        let txcount = if target_height == connected_height {
-            self.connected_tx_total
-        } else if self.connected_tx_counts.len() > connected_height {
-            let after: u64 = self.connected_tx_counts[target_height + 1..]
-                .iter()
-                .map(|c| u64::from(c.get()))
-                .sum();
-            self.connected_tx_total.saturating_sub(after)
-        } else {
-            return Err(ChainTxStatsError::Unavailable);
-        };
-        let (window_tx_count, window_interval) = if window_block_count > 0 {
-            let start_height = target_height - window_block_count;
-            assert!(start_height >= 1);
-            if self.connected_tx_counts.len() <= target_height {
-                return Err(ChainTxStatsError::Unavailable);
-            }
-            let target_mtp = self.median_time_past(target_height);
-            let start_mtp = self.median_time_past(start_height);
-            let count: u64 = self.connected_tx_counts[start_height + 1..=target_height]
-                .iter()
-                .map(|c| u64::from(c.get()))
-                .sum();
-            let interval = i64::from(target_mtp) - i64::from(start_mtp);
-            (Some(count), Some(interval))
-        } else {
-            (None, None)
-        };
+        });
+        let header = self.header_at(final_height);
         Ok(ChainTxStats {
-            time: target_header.time,
-            txcount,
-            window_final_block_hash: target_hash,
-            window_final_block_height: target_height,
-            window_block_count,
-            window_tx_count,
-            window_interval,
+            time: header.time,
+            tx_count,
+            final_hash: header.hash(),
+            final_height,
+            window,
+        })
+    }
+
+    pub(crate) fn deployment_info(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+    ) -> Option<DeploymentInfo> {
+        let height = match block_hash {
+            None => self.connected_height(),
+            Some(hash) => self.header_height(hash)?,
+        };
+        let signalled = self
+            .network()
+            .signalled_deployments()
+            .into_iter()
+            .map(|deployment| (deployment, deployment.status(self, height)))
+            .collect();
+        Some(DeploymentInfo {
+            hash: self.header_at(height).hash(),
+            height,
+            signalled,
         })
     }
 
@@ -11152,6 +11172,16 @@ fn is_initial_download(
 ) -> bool {
     connected_work < work_min
         || u64::from(best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX)
+}
+
+impl crate::versionbits::Headers for ChainInner {
+    fn version(&self, height: usize) -> i32 {
+        self.header_at(height).version
+    }
+
+    fn median_time_past(&self, height: usize) -> u32 {
+        ChainInner::median_time_past(self, height)
+    }
 }
 
 fn header_at<'a>(

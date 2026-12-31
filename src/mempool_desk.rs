@@ -16,6 +16,23 @@ const _: () = assert!(MEMPOOL_WIPES_MAX >= 1);
 pub(crate) enum CoinView {
     Chain,
     ChainAndMempool,
+    ChainAndMempoolWithSpent,
+}
+
+impl CoinView {
+    fn has_mempool(self) -> bool {
+        match self {
+            CoinView::Chain => false,
+            CoinView::ChainAndMempool | CoinView::ChainAndMempoolWithSpent => true,
+        }
+    }
+
+    fn hides_spent(self) -> bool {
+        match self {
+            CoinView::ChainAndMempool => true,
+            CoinView::Chain | CoinView::ChainAndMempoolWithSpent => false,
+        }
+    }
 }
 
 pub(crate) const MEMPOOL_COIN_HEIGHT: u32 = 0x7fff_ffff;
@@ -666,9 +683,9 @@ impl MempoolDesk {
     ) -> Result<Option<UnspentOutput>, crate::chain::ReadUtxoError> {
         let best_height = chain.connected_height();
         let best_block = chain.header_hash_at(best_height);
-        if view == CoinView::ChainAndMempool {
+        if view.has_mempool() {
             let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
-            if self.mempool.is_spent(outpoint) {
+            if view.hides_spent() && self.mempool.is_spent(outpoint) {
                 return Ok(None);
             }
             if let Some(entry) = self.mempool.get(txid) {
@@ -721,8 +738,8 @@ impl MempoolDesk {
                 coins.push(None);
                 continue;
             };
-            if view == CoinView::ChainAndMempool {
-                if self.mempool.is_spent(outpoint) {
+            if view.has_mempool() {
+                if view.hides_spent() && self.mempool.is_spent(outpoint) {
                     coins.push(None);
                     continue;
                 }

@@ -532,8 +532,8 @@ mod control_block {
     }
 }
 
-fn p2sh_hash(script: bounded_script::BoundedScript<'_>) -> Option<[u8; P2SH_HASH_SIZE as usize]> {
-    let bytes: &[u8; P2SH_SCRIPT_SIZE] = script.as_slice().try_into().ok()?;
+pub(crate) fn p2sh_hash(script: &[u8]) -> Option<[u8; P2SH_HASH_SIZE as usize]> {
+    let bytes: &[u8; P2SH_SCRIPT_SIZE] = script.try_into().ok()?;
     match bytes {
         [OP_HASH160, P2SH_HASH_SIZE, hash @ .., OP_EQUAL] => Some(*hash),
         _ => None,
@@ -541,7 +541,7 @@ fn p2sh_hash(script: bounded_script::BoundedScript<'_>) -> Option<[u8; P2SH_HASH
 }
 
 pub(crate) fn is_p2sh(script: &crate::transaction::SpendableScript) -> bool {
-    p2sh_hash(bounded_script::BoundedScript::from_spendable(script)).is_some()
+    p2sh_hash(script.as_slice()).is_some()
 }
 
 pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
@@ -550,13 +550,7 @@ pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
     script.push(P2SH_HASH_SIZE);
     script.extend_from_slice(&hash);
     script.push(OP_EQUAL);
-    assert_eq!(
-        p2sh_hash(
-            bounded_script::BoundedScript::new(&script)
-                .expect("P2SH script fits in SCRIPT_SIZE_MAX")
-        ),
-        Some(hash)
-    );
+    assert_eq!(p2sh_hash(&script), Some(hash));
     script
 }
 
@@ -2265,6 +2259,24 @@ impl SighashCache {
     }
 }
 
+pub(crate) fn is_ecdsa_signature_of(
+    signature: &[u8],
+    public_key: &[u8],
+    sighash: impl FnOnce(u8) -> [u8; 32],
+) -> bool {
+    let Some((&hash_type, der)) = signature.split_last() else {
+        return false;
+    };
+    let Some(signature) = parse_ecdsa_signature(der) else {
+        return false;
+    };
+    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key) else {
+        return false;
+    };
+    let message = secp256k1::Message::from_digest(sighash(hash_type));
+    secp256k1::ecdsa::verify(&signature, message, &public_key).is_ok()
+}
+
 fn check_ecdsa_signature(
     signature: &mut PreparedSignature<'_>,
     public_key: &element::Element,
@@ -2927,7 +2939,9 @@ fn verify_taproot(
     execute_tapscript(stack_items, script, spending, flags, &mut state)
 }
 
-fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT_CODE_SIZE] {
+pub(crate) fn p2wpkh_script_code(
+    hash: [u8; WITNESS_V0_KEYHASH_SIZE],
+) -> [u8; P2WPKH_SCRIPT_CODE_SIZE] {
     let mut script = [0; P2WPKH_SCRIPT_CODE_SIZE];
     let [dup, hash160, size, middle @ .., equal_verify, checksig] = &mut script;
     *dup = OP_DUP;
@@ -3058,7 +3072,7 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
     eval_script(&mut stack, EvalTarget::Base(script_sig), spending, flags)?;
     assert!(stack.len() <= STACK_COUNT_MAX);
     let p2sh = !matches!(flags.redeem, Redeem::Bare);
-    let source = match p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
+    let source = match p2sh.then(|| p2sh_hash(script_pubkey.as_slice())).flatten() {
         None => {
             eval_script(&mut stack, EvalTarget::Base(script_pubkey), spending, flags)?;
             pop_true(&mut stack)?;

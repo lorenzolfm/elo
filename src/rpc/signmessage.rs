@@ -8,7 +8,7 @@ const WIF_COMPRESSED_LEN: usize = 34;
 const WIF_COMPRESSED_FLAG: u8 = 0x01;
 const COMPACT_SIGNATURE_LEN: usize = 65;
 const COMPACT_HEADER_MIN: u8 = 27;
-const COMPACT_HEADER_COMPRESSED_MIN: u8 = 31;
+const COMPACT_HEADER_COMPRESSED: u8 = 4;
 const COMPACT_HEADER_MAX: u8 = 34;
 
 const _: () = assert!(MESSAGE_MAGIC[0] as usize == MESSAGE_MAGIC.len() - 1);
@@ -120,12 +120,9 @@ fn verify_compact_signature(
     let Ok(sig_array) = <[u8; COMPACT_SIGNATURE_LEN]>::try_from(signature_bytes) else {
         return false;
     };
-    let header = sig_array[0];
-    if !(COMPACT_HEADER_MIN..=COMPACT_HEADER_MAX).contains(&header) {
-        return false;
-    }
-    let compressed = header >= COMPACT_HEADER_COMPRESSED_MIN;
-    let rec_id = secp256k1::ecdsa::RecoveryId::from_u8_masked(header - COMPACT_HEADER_MIN);
+    let header = sig_array[0].wrapping_sub(COMPACT_HEADER_MIN);
+    let compressed = header & COMPACT_HEADER_COMPRESSED != 0;
+    let rec_id = secp256k1::ecdsa::RecoveryId::from_u8_masked(header);
     let Ok(signature) =
         secp256k1::ecdsa::RecoverableSignature::from_compact(&sig_array[1..], rec_id)
     else {
@@ -155,27 +152,18 @@ fn sign_compact_message(key: DecodedWifKey, message: &str) -> [u8; COMPACT_SIGNA
         secp256k1::ecdsa::RecoveryId::Two => 2_u8,
         secp256k1::ecdsa::RecoveryId::Three => 3_u8,
     };
-    let header = COMPACT_HEADER_MIN + rec_id_byte + if key.compressed { 4 } else { 0 };
+    let header = COMPACT_HEADER_MIN
+        + rec_id_byte
+        + if key.compressed {
+            COMPACT_HEADER_COMPRESSED
+        } else {
+            0
+        };
     assert!((COMPACT_HEADER_MIN..=COMPACT_HEADER_MAX).contains(&header));
     let mut out = [0_u8; COMPACT_SIGNATURE_LEN];
     out[0] = header;
     out[1..].copy_from_slice(&compact);
     out
-}
-
-fn require_string<'a>(
-    value: Option<&'a crate::json::Value>,
-    name: &str,
-) -> Result<&'a str, super::RpcError> {
-    let value = value.ok_or_else(|| {
-        super::RpcError::new(super::RPC_MISC_ERROR, format!("Missing parameter: {name}"))
-    })?;
-    value.as_str().ok_or_else(|| {
-        super::RpcError::new(
-            super::RPC_TYPE_ERROR,
-            "JSON value is not a string as expected",
-        )
-    })
 }
 
 impl super::Server {
@@ -185,9 +173,9 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [address_val, signature_val, message_val] =
             super::take_params(params, &VERIFY_MESSAGE_ARGS)?;
-        let address = require_string(address_val.as_ref(), "address")?;
-        let signature = require_string(signature_val.as_ref(), "signature")?;
-        let message = require_string(message_val.as_ref(), "message")?;
+        let address = super::require_str_param(address_val.as_ref(), "address")?;
+        let signature = super::require_str_param(signature_val.as_ref(), "signature")?;
+        let message = super::require_str_param(message_val.as_ref(), "message")?;
         let decoded = crate::address::decode(address, self.chain.network()).map_err(|_| {
             super::RpcError::new(super::RPC_INVALID_ADDRESS_OR_KEY, "Invalid address")
         })?;
@@ -213,8 +201,8 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [privkey_val, message_val] =
             super::take_params(params, &SIGN_MESSAGE_WITH_PRIVKEY_ARGS)?;
-        let privkey = require_string(privkey_val.as_ref(), "privkey")?;
-        let message = require_string(message_val.as_ref(), "message")?;
+        let privkey = super::require_str_param(privkey_val.as_ref(), "privkey")?;
+        let message = super::require_str_param(message_val.as_ref(), "message")?;
         let decoded = decode_wif(privkey, self.chain.network())?;
         let signature = sign_compact_message(decoded, message);
         Ok(crate::json::Value::String(super::encode_base64(&signature)))
@@ -278,6 +266,19 @@ mod tests {
                 "wrong message"
             ));
             assert!(!verify_compact_signature([0_u8; 20], &sig, "hello bitcoin"));
+            let mut other_header = sig;
+            other_header[0] += 8;
+            assert!(verify_compact_signature(
+                pubkey_hash,
+                &other_header,
+                "hello bitcoin"
+            ));
+            other_header[0] = sig[0] ^ 4;
+            assert!(!verify_compact_signature(
+                pubkey_hash,
+                &other_header,
+                "hello bitcoin"
+            ));
             assert!(!verify_compact_signature(
                 pubkey_hash,
                 &sig[..64],
