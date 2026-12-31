@@ -3947,7 +3947,7 @@ fn swiftsync_two_nodes_end_to_end_continuation_refusals_and_wrong_hints() {
     std::fs::write(&bad_hints_path, &bad_bytes).unwrap();
 
     let bad_dir = TempDir::new("swiftsync-e2e-bad-hints");
-    let (bad_code, bad_out) = run_elo_expect_failure(
+    let bad_node = Elo::start(
         &bad_dir,
         &[
             "--connect",
@@ -3955,12 +3955,19 @@ fn swiftsync_two_nodes_end_to_end_continuation_refusals_and_wrong_hints() {
             "--swiftsync",
             bad_hints_path.to_str().unwrap(),
         ],
-        "regtest",
     );
-    assert_ne!(bad_code, 0);
+    wait_for_block_count(&bad_node, 105);
+    let bad_tip = String::from(text(&bad_node.result("getbestblockhash", "[]"), "result"));
+    let bad_utxo = bad_node.result("gettxoutsetinfo", "[]");
+    let bad_hash_serialized = String::from(text(&bad_utxo, "hash_serialized_3"));
+    assert_eq!(bad_tip, expected_tip);
+    assert_eq!(bad_hash_serialized, expected_hash_serialized);
+    let bad_logs = bad_node.stop();
     assert!(
-        bad_out.contains("nonzero") && bad_out.contains("no coins were accepted"),
-        "{bad_out}"
+        !bad_logs
+            .iter()
+            .any(|line| line.contains("event=swiftsync_complete ")),
+        "did not expect swiftsync_complete log after fallback in {bad_logs:?}"
     );
 
     let fresh_after_bad_dir = TempDir::new("swiftsync-e2e-fresh-normal");

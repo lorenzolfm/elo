@@ -234,6 +234,12 @@ pub(crate) enum SwiftSyncAbsorbBlame {
     Fatal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwiftSyncFinishDisposition {
+    FallbackToIbd,
+    Fatal,
+}
+
 #[derive(Debug)]
 pub struct SwiftSyncIngestError {
     pub(crate) kind: SwiftSyncIngestErrorKind,
@@ -246,16 +252,74 @@ impl SwiftSyncIngestError {
     }
 
     pub(crate) fn is_storage_error(&self) -> bool {
-        matches!(
-            self.kind,
+        match &self.kind {
             SwiftSyncIngestErrorKind::Storage(_)
-                | SwiftSyncIngestErrorKind::BlockCheck {
-                    error: crate::swiftsync::SwiftSyncBlockError::Consensus(
-                        crate::utxo::ConnectError::Storage(_)
+            | SwiftSyncIngestErrorKind::Open(_)
+            | SwiftSyncIngestErrorKind::CorruptStoredBlock { .. }
+            | SwiftSyncIngestErrorKind::RunSort(
+                RunSortError::Storage(_) | RunSortError::CorruptRun(_),
+            )
+            | SwiftSyncIngestErrorKind::BlockCheck {
+                error:
+                    crate::swiftsync::SwiftSyncBlockError::Consensus(
+                        crate::utxo::ConnectError::Storage(_),
                     ),
-                    ..
-                }
-        )
+                ..
+            } => true,
+            SwiftSyncIngestErrorKind::InvalidConfig
+            | SwiftSyncIngestErrorKind::CommitInFlight
+            | SwiftSyncIngestErrorKind::SnapshotAlreadyActive
+            | SwiftSyncIngestErrorKind::RequiresPersistentStore
+            | SwiftSyncIngestErrorKind::ChainNotEmpty { .. }
+            | SwiftSyncIngestErrorKind::InsufficientHeaderWork
+            | SwiftSyncIngestErrorKind::ZeroTargetHeight
+            | SwiftSyncIngestErrorKind::MissingHeaders { .. }
+            | SwiftSyncIngestErrorKind::SaltIo(_)
+            | SwiftSyncIngestErrorKind::Input(_)
+            | SwiftSyncIngestErrorKind::InvalidBlock { .. }
+            | SwiftSyncIngestErrorKind::BlockCheck { .. }
+            | SwiftSyncIngestErrorKind::OutNumOverflow
+            | SwiftSyncIngestErrorKind::SpentCoinNotInBlock { .. }
+            | SwiftSyncIngestErrorKind::NonZeroAccumulator
+            | SwiftSyncIngestErrorKind::RunSort(
+                RunSortError::TooManyRuns | RunSortError::DuplicateOutPoint,
+            ) => false,
+        }
+    }
+
+    pub(crate) fn finish_disposition(&self) -> SwiftSyncFinishDisposition {
+        let disposition = match &self.kind {
+            SwiftSyncIngestErrorKind::NonZeroAccumulator
+            | SwiftSyncIngestErrorKind::MissingHeaders { .. }
+            | SwiftSyncIngestErrorKind::RunSort(RunSortError::DuplicateOutPoint) => {
+                SwiftSyncFinishDisposition::FallbackToIbd
+            }
+            SwiftSyncIngestErrorKind::InvalidConfig
+            | SwiftSyncIngestErrorKind::CommitInFlight
+            | SwiftSyncIngestErrorKind::SnapshotAlreadyActive
+            | SwiftSyncIngestErrorKind::RequiresPersistentStore
+            | SwiftSyncIngestErrorKind::ChainNotEmpty { .. }
+            | SwiftSyncIngestErrorKind::InsufficientHeaderWork
+            | SwiftSyncIngestErrorKind::ZeroTargetHeight
+            | SwiftSyncIngestErrorKind::SaltIo(_)
+            | SwiftSyncIngestErrorKind::Input(_)
+            | SwiftSyncIngestErrorKind::InvalidBlock { .. }
+            | SwiftSyncIngestErrorKind::BlockCheck { .. }
+            | SwiftSyncIngestErrorKind::OutNumOverflow
+            | SwiftSyncIngestErrorKind::SpentCoinNotInBlock { .. }
+            | SwiftSyncIngestErrorKind::RunSort(
+                RunSortError::Storage(_) | RunSortError::CorruptRun(_) | RunSortError::TooManyRuns,
+            )
+            | SwiftSyncIngestErrorKind::Storage(_)
+            | SwiftSyncIngestErrorKind::Open(_)
+            | SwiftSyncIngestErrorKind::CorruptStoredBlock { .. } => {
+                SwiftSyncFinishDisposition::Fatal
+            }
+        };
+        if self.is_storage_error() {
+            assert_eq!(disposition, SwiftSyncFinishDisposition::Fatal);
+        }
+        disposition
     }
 
     pub(crate) fn absorb_blame(&self) -> SwiftSyncAbsorbBlame {
@@ -3835,6 +3899,76 @@ mod tests {
             })
             .absorb_blame(),
             SwiftSyncAbsorbBlame::Fatal
+        );
+    }
+
+    #[test]
+    fn finish_disposition_and_storage_error_classification() {
+        let make = |kind: SwiftSyncIngestErrorKind| SwiftSyncIngestError::from(kind);
+
+        let run_sort_storage = make(SwiftSyncIngestErrorKind::RunSort(RunSortError::Storage(
+            crate::storage::StorageError::needs_recovery(),
+        )));
+        assert!(run_sort_storage.is_storage_error());
+        assert_eq!(
+            run_sort_storage.finish_disposition(),
+            SwiftSyncFinishDisposition::Fatal
+        );
+
+        let run_sort_corrupt = make(SwiftSyncIngestErrorKind::RunSort(RunSortError::CorruptRun(
+            7,
+        )));
+        assert!(run_sort_corrupt.is_storage_error());
+        assert_eq!(
+            run_sort_corrupt.finish_disposition(),
+            SwiftSyncFinishDisposition::Fatal
+        );
+
+        let corrupt_staged = make(SwiftSyncIngestErrorKind::CorruptStoredBlock { height: 5 });
+        assert!(corrupt_staged.is_storage_error());
+        assert_eq!(
+            corrupt_staged.finish_disposition(),
+            SwiftSyncFinishDisposition::Fatal
+        );
+
+        let invalid_config = make(SwiftSyncIngestErrorKind::InvalidConfig);
+        assert!(!invalid_config.is_storage_error());
+        assert_eq!(
+            invalid_config.finish_disposition(),
+            SwiftSyncFinishDisposition::Fatal
+        );
+
+        let too_many_runs = make(SwiftSyncIngestErrorKind::RunSort(RunSortError::TooManyRuns));
+        assert!(!too_many_runs.is_storage_error());
+        assert_eq!(
+            too_many_runs.finish_disposition(),
+            SwiftSyncFinishDisposition::Fatal
+        );
+
+        let nonzero = make(SwiftSyncIngestErrorKind::NonZeroAccumulator);
+        assert!(!nonzero.is_storage_error());
+        assert_eq!(
+            nonzero.finish_disposition(),
+            SwiftSyncFinishDisposition::FallbackToIbd
+        );
+
+        let missing_headers = make(SwiftSyncIngestErrorKind::MissingHeaders {
+            target_height: 10,
+            header_height: 8,
+        });
+        assert!(!missing_headers.is_storage_error());
+        assert_eq!(
+            missing_headers.finish_disposition(),
+            SwiftSyncFinishDisposition::FallbackToIbd
+        );
+
+        let duplicate_outpoint = make(SwiftSyncIngestErrorKind::RunSort(
+            RunSortError::DuplicateOutPoint,
+        ));
+        assert!(!duplicate_outpoint.is_storage_error());
+        assert_eq!(
+            duplicate_outpoint.finish_disposition(),
+            SwiftSyncFinishDisposition::FallbackToIbd
         );
     }
 }
