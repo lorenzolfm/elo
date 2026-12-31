@@ -160,16 +160,25 @@ node's undo records only when `--serve-bspent` and `--listen` are enabled (off b
   `compress_amount`), and `script` (canonical compressed scriptPubKey via `compress_script`).
 
 Serving `getbspent` enforces the same per-peer in-flight limit as serving blocks (`16` requests in
-flight per peer), a bounded concurrent disk read pool (`4` concurrent reads), and a bounded send
-queue (`16 MiB` queued per peer, `64 MiB` queued globally). Requests for
+flight per peer), a bounded concurrent disk read pool (`4` concurrent reads), and the shared
+outbound budget described below. Requests for
 pruned, unknown, unstored, genesis, over-limit, oversized (`> 4,000,000` bytes), busy, or disabled
 blocks are refused immediately with `notfound` using inventory type `INV_TYPE_BSPENT`
 (`0x02000002`) so peers can distinguish refusal from a stall. Malformed or unknown-version
 `getbspent` or `bspent` messages disconnect and discourage the peer.
 
+elo keeps at most 64 MiB of outbound payloads queued for all peers together, and at most 8 MiB for
+one peer, except for Utreexo proofs. Each peer owns 160 KiB of the 64 MiB, which only its own
+messages can use, so peers that stop reading cannot hold back smaller messages to other peers, such
+as headers, announcements, and most transactions. The rest is shared by larger payloads, such as blocks, filters, spent
+coins, and proofs, which wait until there is room. When the budget of a peer is full, elo skips
+other replies and announcements to that peer. Small control messages, such as `ping`, `pong`, and
+`getdata`, do not count.
+
 With `--utreexobridge` and `--listen`, elo answers `getuproof` requests from inbound peers over v1
 and BIP324 v2 on a bounded read pool (at most 4 concurrent disk reads, 16 requests in flight per
-peer, 16 MiB queued per peer, and 64 MiB queued globally). Each `getuproof` honours the request
+peer, and at most 16 MiB of queued proofs per peer in the shared outbound budget). Each
+`getuproof` honours the request
 mask (`0x01` targets, `0x02` all proof hashes, `0x04` all leaf data) and both bitmaps
 (`proof_bitmap`, `leaf_bitmap`; an empty bitmap with the corresponding mask bit set requests the
 full list). elo replies with `uproof` when the encoded reply fits within the peer's transport
