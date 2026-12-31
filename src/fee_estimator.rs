@@ -78,6 +78,16 @@ fn count(value: usize) -> f64 {
     value as f64
 }
 
+fn ring_sum(ring: &[usize], start: usize, length: usize) -> usize {
+    assert!(start < ring.len());
+    assert!(length <= ring.len());
+    let (wrapped, straight) = ring.split_at(start);
+    let straight_length = length.min(straight.len());
+    let wrapped_length = length - straight_length;
+    straight[..straight_length].iter().sum::<usize>()
+        + wrapped[..wrapped_length].iter().sum::<usize>()
+}
+
 #[derive(Debug)]
 struct Stats {
     horizon: Horizon,
@@ -114,6 +124,7 @@ impl Stats {
                 continue;
             }
             let evicted = std::mem::take(&mut self.waiting[bucket * slots + slot]);
+            assert!(evicted <= self.waiting_total[bucket]);
             self.waiting_old[bucket] += evicted;
             self.waiting_total[bucket] -= evicted;
         }
@@ -222,31 +233,20 @@ impl Stats {
     }
 
     fn waiting_for(&self, target: usize, bucket: usize, best_height: usize) -> usize {
-        let total = self.waiting_total[bucket];
         let slots = self.horizon.target_max();
+        let total = self.waiting_total[bucket];
         if total == 0 || target >= slots {
             return self.waiting_old[bucket];
         }
-        if target == 0 {
-            return total + self.waiting_old[bucket];
-        }
         let row = &self.waiting[bucket * slots..(bucket + 1) * slots];
-        let head = best_height % slots;
-        let head_end = head + 1;
+        let oldest = (best_height + 1) % slots;
+        let included = slots - target;
         let recent = if target <= slots / 2 {
-            let excluded: usize = if head_end >= target {
-                row[head_end - target..head_end].iter().sum()
-            } else {
-                let tail_start = slots + head_end - target;
-                row[..head_end].iter().sum::<usize>() + row[tail_start..].iter().sum::<usize>()
-            };
+            let excluded = ring_sum(row, (oldest + included) % slots, target);
+            assert!(excluded <= total);
             total - excluded
-        } else if head_end >= target {
-            let prefix_end = head_end - target;
-            row[..prefix_end].iter().sum::<usize>() + row[head_end..].iter().sum::<usize>()
         } else {
-            let end = slots + head_end - target;
-            row[head_end..end].iter().sum()
+            ring_sum(row, oldest, included)
         };
         recent + self.waiting_old[bucket]
     }
