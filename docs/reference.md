@@ -1203,7 +1203,9 @@ Bitcoin Core: an unknown `command` gives `-8`, a node address that elo cannot re
 `sendrawtransaction` returns the transaction id, also when the transaction is already in the
 mempool. It refuses a fee rate above `maxfeerate` (0.10 BTC/kvB by default, 0 for no limit) and an
 unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. For the fee
-rate, the error gives the actual and the maximum rate. A rule of the mempool gives error `-26` with
+rate, the error gives the actual and the maximum rate. `sendrawtransaction` and `testmempoolaccept`
+compare `maxfeerate` with the base fee. `submitpackage` compares it with the modified fee, which
+includes the delta of `prioritisetransaction`. A rule of the mempool gives error `-26` with
 the reason of Bitcoin Core. A fee that is too low adds the numbers in satoshis, such as
 `min relay fee not met, 0 < 11`, or `insufficient fee, 2001 < 2000 + 11` for a replacement. TRUC
 and ephemeral dust rejections also add diagnostic details after the reason, such as the offending
@@ -1275,7 +1277,9 @@ work) without connecting it and returns `null` when valid or a reject reason str
 
 `prioritisetransaction` adds a signed satoshi fee delta (stored in a bounded table of up to 4,096
 entries) that adjusts transaction priority for block template assembly and updates `fees.modified`
-in mempool RPCs. `getprioritisedtransactions` lists all active fee deltas and whether each
+in mempool RPCs. The minimum fee and replacement checks of the mempool also use the modified fee. A
+transaction in the mempool that has a dust output gives error `-8`. A delta set before such a
+transaction arrives makes the mempool refuse it, unless the delta is zero. `getprioritisedtransactions` lists all active fee deltas and whether each
 transaction is currently in the mempool. Deltas are cleared when their transaction confirms.
 
 `getmininginfo` returns chain height, difficulty, target, network hash rate, mempool size, next

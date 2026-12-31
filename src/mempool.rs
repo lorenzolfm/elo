@@ -384,7 +384,7 @@ impl Entry {
     }
 
     pub(crate) fn sat_per_kvb(&self) -> u64 {
-        sat_per_kvb(self.fee, self.virtual_size())
+        sat_per_kvb(self.fee.satoshis(), self.virtual_size())
     }
 
     fn signals_replacement(&self) -> bool {
@@ -885,9 +885,9 @@ pub(crate) fn modified_fee_sats(fee: crate::transaction::Amount, delta: i64) -> 
     modified
 }
 
-pub(crate) fn sat_per_kvb(fee: crate::transaction::Amount, virtual_size: usize) -> u64 {
+pub(crate) fn sat_per_kvb(fee_sats: i64, virtual_size: usize) -> u64 {
     const { assert!(usize::BITS <= u128::BITS) };
-    let fee = u128::try_from(fee.satoshis()).unwrap_or(0);
+    let fee = u128::try_from(fee_sats).unwrap_or(0);
     let rate = fee * u128::from(crate::policy::VBYTES_PER_KVB) / virtual_size.max(1) as u128;
     u64::try_from(rate).unwrap_or(u64::MAX)
 }

@@ -4016,7 +4016,7 @@ mod tests {
                     wtxid: parent.wtxid(),
                     outcome: crate::mempool_accept::PackageTxOutcome::Accepted {
                         tested,
-                        effective_fee: fee,
+                        effective_fee_sats: fee.satoshis(),
                         effective_vsize: 100,
                         effective_includes: vec![parent.wtxid()],
                     },
@@ -4093,7 +4093,7 @@ mod tests {
                     wtxid: parent.wtxid(),
                     outcome: crate::mempool_accept::PackageTxOutcome::Accepted {
                         tested,
-                        effective_fee: fee,
+                        effective_fee_sats: fee.satoshis(),
                         effective_vsize: 100,
                         effective_includes: vec![parent.wtxid(), child.wtxid()],
                     },
@@ -4103,7 +4103,7 @@ mod tests {
                     wtxid: child.wtxid(),
                     outcome: crate::mempool_accept::PackageTxOutcome::Accepted {
                         tested,
-                        effective_fee: fee,
+                        effective_fee_sats: fee.satoshis(),
                         effective_vsize: 100,
                         effective_includes: vec![parent.wtxid(), child.wtxid()],
                     },
