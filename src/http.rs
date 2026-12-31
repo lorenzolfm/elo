@@ -32,19 +32,13 @@ pub(crate) const FORBIDDEN_BODY_LENGTH_MAX: usize = 128;
 
 pub(crate) const FORBIDDEN_ALLOWIP_BODY: &str = "forbidden: client IP not allowed\n";
 
-const BAD_REQUEST_BODY_LENGTH_MAX: usize = 128;
+const STATIC_BODY_LENGTH_MAX: usize = 128;
 
-const REQUEST_HEADER_FIELDS_TOO_LARGE_BODY_LENGTH_MAX: usize = 128;
+const REQUEST_HEADER_FIELDS_TOO_LARGE_BODY: &str =
+    static_body("request headers too large: request head exceeds maximum size of 8192 bytes\n");
 
-const REQUEST_HEADER_FIELDS_TOO_LARGE_PREFIX: &str =
-    "request headers too large: request head exceeds maximum size of ";
-
-const REQUEST_HEADER_FIELDS_TOO_LARGE_SUFFIX: &str = " bytes\n";
-
-const NOT_IMPLEMENTED_BODY_LENGTH_MAX: usize = 128;
-
-const NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY: &str =
-    "not implemented: only Transfer-Encoding: chunked is supported\n";
+const NOT_IMPLEMENTED_BODY: &str =
+    static_body("not implemented: only Transfer-Encoding: chunked is supported\n");
 
 pub(crate) const PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX: usize = 256;
 
@@ -115,38 +109,23 @@ const _: () = assert!(
 const _: () = assert!(
     PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.as_bytes()[PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.len() - 1] == b'\n'
 );
-const _: () = assert!(BAD_REQUEST_BODY_LENGTH_MAX > 0);
-const _: () = {
+const _: () = assert!(STATIC_BODY_LENGTH_MAX > 0);
+const _: () = assert!(HEAD_LENGTH_MAX == 8192);
+
+const fn static_body(body: &'static str) -> &'static str {
+    let bytes = body.as_bytes();
+    assert!(bytes.len() > 1);
+    assert!(bytes.len() <= STATIC_BODY_LENGTH_MAX);
+    let text_length = bytes.len() - 1;
+    assert!(bytes[text_length] == b'\n');
     let mut index = 0;
-    while index < BadRequestReason::ALL.len() {
-        let body = BadRequestReason::ALL[index].body().as_bytes();
-        assert!(!body.is_empty());
-        assert!(body.len() <= BAD_REQUEST_BODY_LENGTH_MAX);
-        assert!(body[body.len() - 1] == b'\n');
+    while index < text_length {
+        assert!(bytes[index] >= 0x20);
+        assert!(bytes[index] < 0x7f);
         index += 1;
     }
-};
-const _: () = assert!(REQUEST_HEADER_FIELDS_TOO_LARGE_BODY_LENGTH_MAX > 0);
-const _: () = assert!(
-    REQUEST_HEADER_FIELDS_TOO_LARGE_PREFIX.len()
-        + decimal_digits(HEAD_LENGTH_MAX)
-        + REQUEST_HEADER_FIELDS_TOO_LARGE_SUFFIX.len()
-        <= REQUEST_HEADER_FIELDS_TOO_LARGE_BODY_LENGTH_MAX
-);
-const _: () = assert!(
-    REQUEST_HEADER_FIELDS_TOO_LARGE_SUFFIX.as_bytes()
-        [REQUEST_HEADER_FIELDS_TOO_LARGE_SUFFIX.len() - 1]
-        == b'\n'
-);
-const _: () = assert!(NOT_IMPLEMENTED_BODY_LENGTH_MAX > 0);
-const _: () = assert!(!NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY.is_empty());
-const _: () = assert!(
-    NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY.as_bytes()
-        [NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY.len() - 1]
-        == b'\n'
-);
-const _: () =
-    assert!(NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY.len() <= NOT_IMPLEMENTED_BODY_LENGTH_MAX);
+    body
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowPolicy {
@@ -233,58 +212,49 @@ pub(crate) enum BadRequestReason {
 }
 
 impl BadRequestReason {
-    const ALL: [BadRequestReason; 12] = [
-        BadRequestReason::InvalidRequestLine,
-        BadRequestReason::InvalidMethod,
-        BadRequestReason::InvalidTarget,
-        BadRequestReason::UnsupportedHttpVersion,
-        BadRequestReason::InvalidHeader,
-        BadRequestReason::DuplicateAuthorization,
-        BadRequestReason::InvalidContentLength,
-        BadRequestReason::DuplicateContentLength,
-        BadRequestReason::TransferEncodingRequiresHttp11,
-        BadRequestReason::DuplicateTransferEncoding,
-        BadRequestReason::ConflictingFramingHeaders,
-        BadRequestReason::MalformedChunkedBody,
-    ];
-
     const fn body(self) -> &'static str {
         match self {
-            BadRequestReason::InvalidRequestLine => "bad request: invalid request line\n",
-            BadRequestReason::InvalidMethod => "bad request: invalid HTTP method\n",
-            BadRequestReason::InvalidTarget => "bad request: invalid request target\n",
-            BadRequestReason::UnsupportedHttpVersion => {
-                "bad request: unsupported HTTP version; use HTTP/1.0 or HTTP/1.1\n"
+            BadRequestReason::InvalidRequestLine => {
+                const { static_body("bad request: invalid request line\n") }
             }
-            BadRequestReason::InvalidHeader => "bad request: invalid header\n",
+            BadRequestReason::InvalidMethod => {
+                const { static_body("bad request: invalid HTTP method\n") }
+            }
+            BadRequestReason::InvalidTarget => {
+                const { static_body("bad request: invalid request target\n") }
+            }
+            BadRequestReason::UnsupportedHttpVersion => {
+                const { static_body("bad request: unsupported HTTP version; use HTTP/1.0 or HTTP/1.1\n") }
+            }
+            BadRequestReason::InvalidHeader => {
+                const { static_body("bad request: invalid header\n") }
+            }
             BadRequestReason::DuplicateAuthorization => {
-                "bad request: duplicate Authorization header\n"
+                const { static_body("bad request: duplicate Authorization header\n") }
             }
             BadRequestReason::InvalidContentLength => {
-                "bad request: invalid Content-Length header\n"
+                const { static_body("bad request: invalid Content-Length header\n") }
             }
             BadRequestReason::DuplicateContentLength => {
-                "bad request: duplicate Content-Length header\n"
+                const { static_body("bad request: duplicate Content-Length header\n") }
             }
             BadRequestReason::TransferEncodingRequiresHttp11 => {
-                "bad request: Transfer-Encoding requires HTTP/1.1\n"
+                const { static_body("bad request: Transfer-Encoding requires HTTP/1.1\n") }
             }
             BadRequestReason::DuplicateTransferEncoding => {
-                "bad request: duplicate Transfer-Encoding header\n"
+                const { static_body("bad request: duplicate Transfer-Encoding header\n") }
             }
             BadRequestReason::ConflictingFramingHeaders => {
-                "bad request: conflicting Content-Length and Transfer-Encoding headers\n"
+                const {
+                    static_body(
+                        "bad request: conflicting Content-Length and Transfer-Encoding headers\n",
+                    )
+                }
             }
             BadRequestReason::MalformedChunkedBody => {
-                "bad request: malformed chunked request body\n"
+                const { static_body("bad request: malformed chunked request body\n") }
             }
         }
-    }
-
-    fn as_bytes(self) -> &'static [u8] {
-        let body = self.body();
-        assert_single_line_body(body, BAD_REQUEST_BODY_LENGTH_MAX);
-        body.as_bytes()
     }
 }
 
@@ -1449,14 +1419,6 @@ fn too_many_chunks_body() -> String {
     body
 }
 
-fn request_headers_too_large_body() -> String {
-    let body = format!(
-        "{REQUEST_HEADER_FIELDS_TOO_LARGE_PREFIX}{HEAD_LENGTH_MAX}{REQUEST_HEADER_FIELDS_TOO_LARGE_SUFFIX}"
-    );
-    assert_single_line_body(&body, REQUEST_HEADER_FIELDS_TOO_LARGE_BODY_LENGTH_MAX);
-    body
-}
-
 impl Response {
     pub(crate) fn forbidden(body: impl Into<std::borrow::Cow<'static, str>>) -> Response {
         Response::Forbidden(ForbiddenBody::new(body))
@@ -1520,7 +1482,7 @@ impl Response {
             Response::BadRequest(reason) => (
                 "400 Bad Request",
                 String::from("Content-Type: text/plain\r\n"),
-                reason.as_bytes(),
+                reason.body().as_bytes(),
             ),
             Response::Unauthorized { authenticate } => {
                 assert!(!authenticate.contains(['\r', '\n']), "{authenticate:?}");
@@ -1549,28 +1511,16 @@ impl Response {
                 String::from("Content-Type: text/plain\r\n"),
                 body.as_bytes(),
             ),
-            Response::RequestHeaderFieldsTooLarge => {
-                static BODY: std::sync::LazyLock<String> =
-                    std::sync::LazyLock::new(request_headers_too_large_body);
-                let body = BODY.as_str();
-                assert_single_line_body(body, REQUEST_HEADER_FIELDS_TOO_LARGE_BODY_LENGTH_MAX);
-                (
-                    "431 Request Header Fields Too Large",
-                    String::from("Content-Type: text/plain\r\n"),
-                    body.as_bytes(),
-                )
-            }
-            Response::NotImplemented => {
-                assert_single_line_body(
-                    NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY,
-                    NOT_IMPLEMENTED_BODY_LENGTH_MAX,
-                );
-                (
-                    "501 Not Implemented",
-                    String::from("Content-Type: text/plain\r\n"),
-                    NOT_IMPLEMENTED_TRANSFER_ENCODING_BODY.as_bytes(),
-                )
-            }
+            Response::RequestHeaderFieldsTooLarge => (
+                "431 Request Header Fields Too Large",
+                String::from("Content-Type: text/plain\r\n"),
+                REQUEST_HEADER_FIELDS_TOO_LARGE_BODY.as_bytes(),
+            ),
+            Response::NotImplemented => (
+                "501 Not Implemented",
+                String::from("Content-Type: text/plain\r\n"),
+                NOT_IMPLEMENTED_BODY.as_bytes(),
+            ),
             Response::ServiceUnavailable => (
                 "503 Service Unavailable",
                 format!(
@@ -2402,78 +2352,22 @@ mod tests {
     }
 
     #[test]
-    fn bad_request_reasons_and_diagnostic_error_bodies_match_each_failure() {
-        use super::BadRequestReason;
-        for (reason, expected_body) in [
-            (
-                BadRequestReason::InvalidRequestLine,
-                "bad request: invalid request line\n",
-            ),
-            (
-                BadRequestReason::InvalidMethod,
-                "bad request: invalid HTTP method\n",
-            ),
-            (
-                BadRequestReason::InvalidTarget,
-                "bad request: invalid request target\n",
-            ),
-            (
-                BadRequestReason::UnsupportedHttpVersion,
-                "bad request: unsupported HTTP version; use HTTP/1.0 or HTTP/1.1\n",
-            ),
-            (
-                BadRequestReason::InvalidHeader,
-                "bad request: invalid header\n",
-            ),
-            (
-                BadRequestReason::DuplicateAuthorization,
-                "bad request: duplicate Authorization header\n",
-            ),
-            (
-                BadRequestReason::InvalidContentLength,
-                "bad request: invalid Content-Length header\n",
-            ),
-            (
-                BadRequestReason::DuplicateContentLength,
-                "bad request: duplicate Content-Length header\n",
-            ),
-            (
-                BadRequestReason::TransferEncodingRequiresHttp11,
-                "bad request: Transfer-Encoding requires HTTP/1.1\n",
-            ),
-            (
-                BadRequestReason::DuplicateTransferEncoding,
-                "bad request: duplicate Transfer-Encoding header\n",
-            ),
-            (
-                BadRequestReason::ConflictingFramingHeaders,
-                "bad request: conflicting Content-Length and Transfer-Encoding headers\n",
-            ),
-            (
-                BadRequestReason::MalformedChunkedBody,
-                "bad request: malformed chunked request body\n",
-            ),
-        ] {
-            let expected = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{expected_body}",
-                expected_body.len()
-            );
-            let actual = String::from_utf8(
-                super::Response::BadRequest(reason).bytes(super::Connection::Close),
-            )
-            .unwrap();
-            assert_eq!(actual, expected, "{reason:?}");
+    fn static_body_is_one_bounded_line_of_printable_ascii() {
+        let longest: &str = format!("{}\n", "a".repeat(127)).leak();
+        for body in ["a\n", " ~\n", longest] {
+            assert_eq!(super::static_body(body), body);
         }
+        let too_long: &str = format!("{}\n", "a".repeat(128)).leak();
+        for body in [
+            "", "\n", "a", "a\r\n", "a\nb\n", "\x1fa\n", "a\x7f\n", "\u{e9}\n", too_long,
+        ] {
+            let checked = std::panic::catch_unwind(|| super::static_body(body));
+            assert!(checked.is_err(), "{body:?}");
+        }
+    }
 
-        assert_eq!(
-            super::request_headers_too_large_body(),
-            format!(
-                "request headers too large: request head exceeds maximum size of {} bytes\n",
-                super::HEAD_LENGTH_MAX
-            )
-        );
-
+    #[test]
+    fn refused_request_gets_the_reason_and_none_of_its_own_bytes() {
         let secret = "UNTRUSTED_SENTINEL_12345";
         let long_head = format!(
             "GET / HTTP/1.1\r\nX-Secret: {secret}{}\r\n\r\n",
