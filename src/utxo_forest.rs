@@ -5816,6 +5816,25 @@ fn append_manifest_prefetch_step_groups<'a, F>(
     }
 }
 
+fn advance_level_table_index(
+    level: &[std::sync::Arc<TableMeta>],
+    table_index: usize,
+    outpoint: crate::transaction::NonNullOutPoint,
+) -> usize {
+    assert!(table_index <= level.len());
+    let mut start = table_index;
+    let mut stride = 1usize;
+    while let Some(table) = level.get(start + stride - 1)
+        && table.max_key < outpoint
+    {
+        start += stride;
+        stride <<= 1;
+    }
+    let end = level.len().min(start + stride - 1);
+    assert!(end - start < stride);
+    start + level[start..end].partition_point(|table| table.max_key < outpoint)
+}
+
 fn build_manifest_prefetch_groups(
     manifest: &LevelManifest,
     nursery_misses: &[crate::transaction::NonNullOutPoint],
@@ -5856,11 +5875,7 @@ fn build_manifest_prefetch_groups(
             step_rank,
             &candidates,
             |outpoint| {
-                while let Some(table) = level.get(table_index)
-                    && table.max_key < outpoint
-                {
-                    table_index += 1;
-                }
+                table_index = advance_level_table_index(level, table_index, outpoint);
                 level
                     .get(table_index)
                     .filter(|table| outpoint >= table.min_key)
@@ -14646,6 +14661,21 @@ mod tests {
             })
         };
 
+        for tables_count in 0..=4usize {
+            let level: Vec<_> = (0..tables_count)
+                .map(|index| make_dummy_meta(0, ops[index * 2], ops[index * 2 + 1], 1))
+                .collect();
+            for &outpoint in &ops {
+                let expected = level.partition_point(|table| table.max_key < outpoint);
+                for table_index in 0..=expected {
+                    assert_eq!(
+                        super::advance_level_table_index(&level, table_index, outpoint),
+                        expected
+                    );
+                }
+            }
+        }
+
         let mut overlap_manifest = super::LevelManifest::empty();
         overlap_manifest.next_table_id = 5;
         std::sync::Arc::make_mut(&mut overlap_manifest.levels[1])
@@ -23291,7 +23321,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "is_strictly_ascending(&sorted)")]
     fn prefetch_nursery_misses_rejects_sorted_duplicate_keys() {
         let (storage, forest, mut misses) = build_multi_level_test_forest();
         misses.sort_unstable();
@@ -23306,7 +23336,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "is_strictly_ascending(&sorted)")]
     fn prefetch_nursery_misses_rejects_unsorted_duplicate_keys() {
         let (storage, forest, mut misses) = build_multi_level_test_forest();
         misses.sort_unstable();
@@ -23389,7 +23419,7 @@ mod tests {
                     let mut entries = Vec::new();
                     if chunk_index == 0 && level == 2 {
                         entries.push(super::TableEntry::new(k0, super::TableValue::Tombstone));
-                    } else if level >= 1 {
+                    } else {
                         entries.push(super::TableEntry::new(
                             k0,
                             super::TableValue::Coin(make_coin(
@@ -23496,6 +23526,14 @@ mod tests {
                 let expected =
                     super::lookup_manifest_on_grid(&reader, &forest.manifest, outpoint).unwrap();
                 assert_eq!(sorted_prefetched.get(outpoint), Some(expected.as_ref()));
+                let single_prefetched = forest
+                    .prefetch_nursery_misses(
+                        super::PrefetchSource::Storage(&storage),
+                        &[outpoint],
+                        in_flight_max,
+                    )
+                    .unwrap();
+                assert_eq!(single_prefetched.get(outpoint), Some(expected.as_ref()));
             }
         }
     }
