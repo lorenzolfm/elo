@@ -3099,7 +3099,7 @@ fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
     for needle in [
         "const textLeft = portrait ? null : blocksTextLeft();",
         "if (key.clearRight && textLeft !== null)",
-        "blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell)",
+        "blocksMaxRadius(key, textLeft, width, canvasHeight, swell)",
         "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
     ] {
         if !measure_body.contains(needle) {
@@ -3459,6 +3459,82 @@ fn check_live_stage_focusability(html: &str, css: &str, js: &str) -> Result<(), 
                 "site/app.js focusout listener is missing '{needle}'"
             ));
         }
+    }
+
+    Ok(())
+}
+
+fn check_live_canvas_density_and_pace(js: &str) -> Result<(), String> {
+    assert!(!js.is_empty());
+
+    let sharpness_min = parse_js_positive_const(js, "SHARPNESS_MIN")?;
+    if sharpness_min >= 1.0 {
+        return Err(format!(
+            "site/app.js SHARPNESS_MIN must be in (0, 1), got {sharpness_min}"
+        ));
+    }
+
+    let paint_mark_body = js_section_between(
+        js,
+        "\nconst paintMark =",
+        "\nconst viewOf =",
+        "paintMark()",
+        "viewOf()",
+    )?;
+    if !paint_mark_body.contains("sheet.width = Math.max(1, Math.min(4096, Math.ceil(width)));") {
+        return Err("site/app.js paintMark() must clamp sheet.width to at least 1".to_owned());
+    }
+
+    let watch_pace_body = js_section_between(
+        js,
+        "\nconst watchPace =",
+        "\nconst markPace =",
+        "watchPace()",
+        "markPace()",
+    )?;
+    if !watch_pace_body
+        .contains("if (sharpness <= SHARPNESS_MIN) {\n    goStill();\n    return;\n  }")
+    {
+        return Err("site/app.js watchPace() must go still at minimum sharpness".to_owned());
+    }
+    if !watch_pace_body.contains("measure(Math.max(SHARPNESS_MIN, sharpness * 0.75));") {
+        return Err("site/app.js watchPace() must request a bounded sharpness step".to_owned());
+    }
+
+    let measure_body = js_section_between(
+        js,
+        "\nconst measure =",
+        "\nconst around = (",
+        "measure()",
+        "around()",
+    )?;
+    if measure_body.matches("sharpness = nextSharpness;").count() != 1 {
+        return Err("site/app.js measure() must commit a sharpness step exactly once".to_owned());
+    }
+    let mut remaining = measure_body;
+    for statement in [
+        "const measure = (nextSharpness = sharpness) => {",
+        "const width = innerWidth;",
+        "const pixelRatio = Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2);",
+        "const clientHeight = canvas.clientHeight;",
+        "const sizeAt = (scale) => {",
+        "const density = Math.max(SHARPNESS_MIN, pixelRatio * scale);",
+        "width: Math.max(1, Math.round(width * density))",
+        "height: Math.max(1, Math.round(clientHeight * density))",
+        "const next = sizeAt(nextSharpness);",
+        "if (nextSharpness < sharpness) {",
+        "const current = sizeAt(sharpness);",
+        "if (next.width === current.width && next.height === current.height) return goStill();",
+        "sharpness = nextSharpness;",
+        "if (canvas.width !== next.width || canvas.height !== next.height)",
+        "canvas.width = next.width;",
+        "canvas.height = next.height;",
+        "paintMark(forge, wordmark.getBoundingClientRect().width * next.density);",
+    ] {
+        let (_, rest) = remaining.split_once(statement).ok_or_else(|| {
+            format!("site/app.js measure() is missing '{statement}' or runs it out of order")
+        })?;
+        remaining = rest;
     }
 
     Ok(())
@@ -4670,6 +4746,76 @@ fn site_live_blocks_chain_clearance_detects_drift() {
         let drifted = mutated(&js, from, to);
         assert!(
             check_live_blocks_chain_clearance(&drifted).is_err(),
+            "js '{from}' to '{to}'"
+        );
+    }
+}
+
+#[test]
+fn site_live_canvas_density_scales_sub_1x_and_fast_falls_back() {
+    let js = manifest_file("site/app.js");
+    check_live_canvas_density_and_pace(&js).unwrap();
+}
+
+#[test]
+fn site_live_canvas_density_and_pace_detects_drift() {
+    let js = manifest_file("site/app.js");
+    check_live_canvas_density_and_pace(&js).unwrap();
+
+    for (from, to) in [
+        ("const SHARPNESS_MIN = 0.4;", ""),
+        ("const SHARPNESS_MIN = 0.4;", "const SHARPNESS_MIN = 0;"),
+        ("const SHARPNESS_MIN = 0.4;", "const SHARPNESS_MIN = 1;"),
+        (
+            "sheet.width = Math.max(1, Math.min(4096, Math.ceil(width)));",
+            "sheet.width = Math.min(4096, Math.ceil(width));",
+        ),
+        (
+            "Math.max(SHARPNESS_MIN, pixelRatio * scale)",
+            "Math.max(1, pixelRatio * scale)",
+        ),
+        (
+            "Math.max(1, Math.round(width * density))",
+            "Math.round(width * density)",
+        ),
+        (
+            "Math.max(1, Math.round(clientHeight * density))",
+            "Math.round(clientHeight * density)",
+        ),
+        ("if (sharpness <= SHARPNESS_MIN)", "if (false)"),
+        ("goStill();\n    return;", "return;"),
+        (
+            "measure(Math.max(SHARPNESS_MIN, sharpness * 0.75));",
+            "measure();",
+        ),
+        ("nextSharpness = sharpness", "nextSharpness = 1"),
+        (
+            "if (nextSharpness < sharpness)",
+            "if (nextSharpness <= sharpness)",
+        ),
+        (
+            "const current = sizeAt(sharpness);",
+            "const current = canvas;",
+        ),
+        (
+            "const next = sizeAt(nextSharpness);",
+            "const next = sizeAt(sharpness);",
+        ),
+        (
+            "const current = sizeAt(sharpness);",
+            "sharpness = nextSharpness;\n    const current = sizeAt(sharpness);",
+        ),
+        (
+            "next.width === current.width &&",
+            "next.width === current.width ||",
+        ),
+        ("return goStill();", "return;"),
+        ("sharpness = nextSharpness;", ""),
+        ("width * next.density", "width"),
+    ] {
+        let drifted = mutated(&js, from, to);
+        assert!(
+            check_live_canvas_density_and_pace(&drifted).is_err(),
             "js '{from}' to '{to}'"
         );
     }
