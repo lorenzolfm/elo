@@ -713,6 +713,8 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-txindex",
     "--no-electrumindex",
     "--no-utreexobridge",
+    "--no-serve-bspent",
+    "--swiftsync",
     "--no-rest",
     "--no-rpc-allowip",
     "--no-rpc-whitelist",
@@ -720,12 +722,18 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-v1",
     "--no-listen",
     "--embedded-asmap",
+    "--no-onlynet",
+    "--no-peer",
+    "--no-connect",
     "--no-signetchallenge",
     "--no-signetseednode",
 ];
 
 const RESET_SETTINGS: &[&str] = &[
     "no-asmap = false",
+    "no-metrics = true",
+    "no-rpc = true",
+    "no-rpc-cookie = true",
     "no-proxy = true",
     "no-onion = true",
     "no-rpc-auth = true",
@@ -2325,13 +2333,13 @@ fn p2p_and_standalone_drift_checks_detect_staleness() {
             "'--bind'",
         ),
         (
-            "requires rpc,\nlisten, or bind.",
-            "requires rpc,\nother, or bind.",
+            "requires rpc, listen, or bind.",
+            "requires rpc, other, or bind.",
             "'listen'",
         ),
         (
-            "requires rpc,\nlisten, or bind.",
-            "requires rpc,\nlisten, or other.",
+            "requires rpc, listen, or bind.",
+            "requires rpc, listen, or other.",
             "'bind'",
         ),
     ] {

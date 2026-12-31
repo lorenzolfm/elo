@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 48 * 1024;
+const BODY_LENGTH_MAX: usize = 64 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -228,6 +228,16 @@ const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
     "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
 );
 
+const FILTER_SERVE_ERRORS: Definition = Definition::counter(
+    "elo_filter_serve_errors_total",
+    "The storage faults hit while serving BIP157 compact block filters, headers, or checkpoints to peers, by kind.",
+);
+
+const FILTER_SERVE_DROPPED: Definition = Definition::counter(
+    "elo_filter_serve_dropped_total",
+    "The BIP157 compact block filter requests dropped because a peer's filter serve queue was full.",
+);
+
 const UTREEXO_BRIDGE_ENABLED: Definition = Definition::gauge(
     "elo_utreexo_bridge_enabled",
     "Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.",
@@ -436,6 +446,11 @@ const ELECTRUM_FAILURES: Definition = Definition::counter(
     "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
 );
 
+const P2P_INBOUND_FAILURES: Definition = Definition::counter(
+    "elo_p2p_inbound_failures_total",
+    "The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.",
+);
+
 fn atomic_saturating_add(counter: &std::sync::atomic::AtomicU64, delta: u64) {
     let updated = counter.try_update(
         std::sync::atomic::Ordering::Relaxed,
@@ -490,14 +505,44 @@ impl UtreexoServeCounters {
 }
 
 #[derive(Debug)]
+pub(crate) struct FilterServeCounters {
+    errors: [std::sync::atomic::AtomicU64; FilterServeErrorKind::ALL.len()],
+}
+
+impl Default for FilterServeCounters {
+    fn default() -> Self {
+        Self {
+            errors: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+impl FilterServeCounters {
+    pub(crate) fn record_error(&self, kind: FilterServeErrorKind) {
+        let index = kind.index();
+        assert!(index < self.errors.len());
+        atomic_saturating_add(&self.errors[index], 1);
+    }
+
+    fn errors(&self, kind: FilterServeErrorKind) -> u64 {
+        let index = kind.index();
+        assert!(index < self.errors.len());
+        self.errors[index].load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
+    synced_invalidation_epoch: std::cell::Cell<u64>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
+    filter_serve: std::sync::Arc<FilterServeCounters>,
+    filter_serve_dropped: std::cell::Cell<u64>,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     utreexo_serve: std::sync::Arc<UtreexoServeCounters>,
     blocks_disconnected: std::cell::Cell<u64>,
@@ -533,6 +578,7 @@ pub struct Metrics {
     zmq_failures: [std::cell::Cell<u64>; crate::zmq::Failure::ALL.len()],
     electrum_connections: std::cell::Cell<usize>,
     electrum_failures: [std::cell::Cell<u64>; crate::electrum::Failure::ALL.len()],
+    p2p_inbound_failures: [std::cell::Cell<u64>; crate::node::P2pInboundFailure::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -585,6 +631,39 @@ impl PeerPoolSnapshot {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterServeErrorKind {
+    Corrupt,
+    Io,
+}
+
+impl FilterServeErrorKind {
+    const ALL: [Self; 2] = [Self::Corrupt, Self::Io];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Corrupt => 0,
+            Self::Io => 1,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Corrupt => "corrupt",
+            Self::Io => "io",
+        }
+    }
+}
+
+const _: () = {
+    assert!(FilterServeErrorKind::ALL.len() == 2);
+    let mut index = 0;
+    while index < FilterServeErrorKind::ALL.len() {
+        assert!(FilterServeErrorKind::ALL[index].index() == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisconnectCause {
@@ -691,11 +770,14 @@ impl Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
+            synced_invalidation_epoch: std::cell::Cell::new(progress.invalidation_epoch()),
             progress: std::cell::Cell::new(progress),
             snapshot,
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
+            filter_serve: std::sync::Arc::new(FilterServeCounters::default()),
+            filter_serve_dropped: std::cell::Cell::new(0),
             utreexo_bridge: None,
             utreexo_serve: std::sync::Arc::new(UtreexoServeCounters::default()),
             blocks_disconnected: std::cell::Cell::new(0),
@@ -733,6 +815,8 @@ impl Metrics {
             electrum_connections: std::cell::Cell::new(0),
             electrum_failures: [const { std::cell::Cell::new(0) };
                 crate::electrum::Failure::ALL.len()],
+            p2p_inbound_failures: [const { std::cell::Cell::new(0) };
+                crate::node::P2pInboundFailure::ALL.len()],
         }
     }
 
@@ -745,42 +829,63 @@ impl Metrics {
         self
     }
 
+    pub(crate) fn filter_serve_counters(&self) -> std::sync::Arc<FilterServeCounters> {
+        std::sync::Arc::clone(&self.filter_serve)
+    }
+
     pub(crate) fn utreexo_serve_counters(&self) -> std::sync::Arc<UtreexoServeCounters> {
         std::sync::Arc::clone(&self.utreexo_serve)
     }
 
     pub(crate) fn synced(&self) {
-        let tip = self.progress.get().tip();
-        assert!(tip.work() >= self.tip.get().work());
+        let progress = self.progress.get();
+        let tip = progress.tip();
+        let epoch = progress.invalidation_epoch();
+        let before_epoch = self.synced_invalidation_epoch.get();
+        assert!(epoch >= before_epoch);
+        if epoch == before_epoch {
+            assert!(tip.work() >= self.tip.get().work());
+        }
         self.tip.set(tip);
+        self.synced_invalidation_epoch.set(epoch);
     }
 
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
         progress.forest().assert_monotonic_since(before.forest());
-        let before_height = before.utxo().height();
-        let next_height = progress.utxo().height();
-        match next_height.cmp(&before_height) {
-            std::cmp::Ordering::Equal => {
-                assert_eq!(progress.utxo(), before.utxo());
-                assert_eq!(progress.blocks_connected(), before.blocks_connected());
+        assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
+        if progress.invalidation_epoch() > before.invalidation_epoch() {
+            assert!(progress.blocks_connected() >= before.blocks_connected());
+            if progress.tip().work() < self.tip.get().work() {
+                self.tip.set(progress.tip());
             }
-            std::cmp::Ordering::Less => {
-                assert!(progress.tip().work() > before.tip().work());
-                assert_ne!(progress.tip().hash(), before.tip().hash());
-                assert_eq!(progress.blocks_connected(), before.blocks_connected());
-            }
-            std::cmp::Ordering::Greater => {
-                let delta = next_height - before_height;
-                assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-                assert_eq!(progress.tip(), before.tip());
-                assert_eq!(progress.low_work_download(), before.low_work_download());
-                let delta = u64::try_from(delta).expect("usize fits in u64");
-                assert_eq!(
-                    before.blocks_connected().saturating_add(delta),
-                    progress.blocks_connected()
-                );
+            self.synced_invalidation_epoch
+                .set(progress.invalidation_epoch());
+        } else {
+            let before_height = before.utxo().height();
+            let next_height = progress.utxo().height();
+            match next_height.cmp(&before_height) {
+                std::cmp::Ordering::Equal => {
+                    assert_eq!(progress.utxo(), before.utxo());
+                    assert_eq!(progress.blocks_connected(), before.blocks_connected());
+                }
+                std::cmp::Ordering::Less => {
+                    assert!(progress.tip().work() >= before.tip().work());
+                    assert_ne!(progress.tip().hash(), before.tip().hash());
+                    assert_eq!(progress.blocks_connected(), before.blocks_connected());
+                }
+                std::cmp::Ordering::Greater => {
+                    let delta = next_height - before_height;
+                    assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+                    assert_eq!(progress.tip(), before.tip());
+                    assert_eq!(progress.low_work_download(), before.low_work_download());
+                    let delta = u64::try_from(delta).expect("usize fits in u64");
+                    assert_eq!(
+                        before.blocks_connected().saturating_add(delta),
+                        progress.blocks_connected()
+                    );
+                }
             }
         }
         self.progress.set(progress);
@@ -794,7 +899,10 @@ impl Metrics {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
         assert!(blocks_connected > 0);
-        assert!(progress.tip().work() >= before.tip().work());
+        assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
+        if progress.invalidation_epoch() == before.invalidation_epoch() {
+            assert!(progress.tip().work() >= before.tip().work());
+        }
         assert_eq!(
             before
                 .blocks_connected()
@@ -842,6 +950,11 @@ impl Metrics {
                 .get()
                 .saturating_add(skipped),
         );
+    }
+
+    pub(crate) fn record_filter_serve_dropped(&self) {
+        self.filter_serve_dropped
+            .set(self.filter_serve_dropped.get().saturating_add(1));
     }
 
     pub fn rpc_failed(&self, failure: crate::rpc::Failure) {
@@ -911,6 +1024,14 @@ impl Metrics {
         self.sent.count(msg_type, wire_length);
     }
 
+    pub(crate) fn total_bytes_recv(&self) -> u64 {
+        self.received.total_bytes()
+    }
+
+    pub(crate) fn total_bytes_sent(&self) -> u64 {
+        self.sent.total_bytes()
+    }
+
     pub(crate) fn set_zmq_connections(&self, count: usize) {
         assert!(count <= crate::zmq::SUBSCRIBERS_MAX);
         self.zmq_connections.set(count);
@@ -949,6 +1070,15 @@ impl Metrics {
         let index = failure.index();
         assert!(index < self.electrum_failures.len());
         let failures = &self.electrum_failures[index];
+        let before = failures.get();
+        failures.set(before.saturating_add(1));
+        assert!(failures.get() >= before);
+    }
+
+    pub fn p2p_inbound_failed(&self, failure: crate::node::P2pInboundFailure) {
+        let index = failure.index();
+        assert!(index < self.p2p_inbound_failures.len());
+        let failures = &self.p2p_inbound_failures[index];
         let before = failures.get();
         failures.set(before.saturating_add(1));
         assert!(failures.get() >= before);
@@ -1148,6 +1278,12 @@ impl Metrics {
             let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
             family.sample_labelled("name", name, lag);
         }
+        let mut family = text.family(FILTER_SERVE_ERRORS);
+        for kind in FilterServeErrorKind::ALL {
+            family.sample_labelled("kind", kind.name(), self.filter_serve.errors(kind));
+        }
+        text.family(FILTER_SERVE_DROPPED)
+            .sample(self.filter_serve_dropped.get());
         let (
             bridge_enabled,
             bridge_height,
@@ -1359,6 +1495,14 @@ impl Metrics {
                 self.electrum_failures[failure.index()].get(),
             );
         }
+        let mut family = text.family(P2P_INBOUND_FAILURES);
+        for failure in crate::node::P2pInboundFailure::ALL {
+            family.sample_labelled(
+                "kind",
+                failure.name(),
+                self.p2p_inbound_failures[failure.index()].get(),
+            );
+        }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
             ("accept", &self.accept_failures),
@@ -1403,6 +1547,12 @@ impl Traffic {
         messages.set(messages.get().saturating_add(1));
         let bytes = &self.bytes[index];
         bytes.set(bytes.get().saturating_add(length));
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.bytes
+            .iter()
+            .fold(0_u64, |total, counter| total.saturating_add(counter.get()))
     }
 }
 
@@ -1845,6 +1995,13 @@ elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
 elo_index_lag_blocks{name=\"electrum\"} 0
+# HELP elo_filter_serve_errors_total The storage faults hit while serving BIP157 compact block filters, headers, or checkpoints to peers, by kind.
+# TYPE elo_filter_serve_errors_total counter
+elo_filter_serve_errors_total{kind=\"corrupt\"} 0
+elo_filter_serve_errors_total{kind=\"io\"} 0
+# HELP elo_filter_serve_dropped_total The BIP157 compact block filter requests dropped because a peer's filter serve queue was full.
+# TYPE elo_filter_serve_dropped_total counter
+elo_filter_serve_dropped_total 0
 # HELP elo_utreexo_bridge_enabled Whether the Utreexo bridge consumer is enabled: 1 when enabled, 0 when disabled.
 # TYPE elo_utreexo_bridge_enabled gauge
 elo_utreexo_bridge_enabled 0
@@ -2029,6 +2186,14 @@ elo_electrum_failures_total{kind=\"timeout\"} 0
 elo_electrum_failures_total{kind=\"busy\"} 0
 ";
 
+    const EXPECTED_P2P_INBOUND_ZERO: &str = "\
+# HELP elo_p2p_inbound_failures_total The inbound P2P connections that failed before handshake completion: an accept error, a banned or discouraged peer, or a failed handshake.
+# TYPE elo_p2p_inbound_failures_total counter
+elo_p2p_inbound_failures_total{kind=\"accept\"} 0
+elo_p2p_inbound_failures_total{kind=\"banned\"} 0
+elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
+";
+
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
         "\
 # HELP elo_peer_received_messages_total The messages from the peer that elo read whole and checked, by command: other for each command that elo does not know.
@@ -2048,7 +2213,7 @@ elo_electrum_failures_total{kind=\"busy\"} 0
 ",
     ];
 
-    const COMMAND_NAMES: [&str; 33] = [
+    const COMMAND_NAMES: [&str; 35] = [
         "version",
         "verack",
         "ping",
@@ -2081,6 +2246,8 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         "cfcheckpt",
         "getuproof",
         "uproof",
+        "getbspent",
+        "bspent",
         "other",
     ];
 
@@ -2369,9 +2536,29 @@ elo_electrum_failures_total{kind=\"busy\"} 0
     }
 
     #[test]
+    fn text_has_the_p2p_inbound_failures_of_each_kind() {
+        let metrics = metrics();
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Accept);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Banned);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        metrics.p2p_inbound_failed(crate::node::P2pInboundFailure::Handshake);
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for line in [
+            "elo_p2p_inbound_failures_total{kind=\"accept\"} 1\n",
+            "elo_p2p_inbound_failures_total{kind=\"banned\"} 2\n",
+            "elo_p2p_inbound_failures_total{kind=\"handshake\"} 3\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+    }
+
+    #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_ELECTRUM_ZERO}{EXPECTED_P2P_INBOUND_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; COMMAND_NAMES.len()]),
             traffic(1, [0; COMMAND_NAMES.len()]),
@@ -2582,11 +2769,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2598,11 +2785,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     none,
                     none,
@@ -2614,11 +2801,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 1,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 33,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33,
                     ],
                     none,
                     none,
@@ -2630,11 +2817,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2646,11 +2833,11 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     none,
                     none,
@@ -2662,19 +2849,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2684,19 +2871,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2706,19 +2893,19 @@ elo_electrum_failures_total{kind=\"busy\"} 0
                 [
                     [
                         2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 2,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                     ],
                     [
                         252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 65,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65,
                     ],
                     [
                         1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                     [
                         24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     ],
                 ],
             ),
@@ -2762,6 +2949,55 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         metrics.progress(chain.progress());
         metrics.synced();
         chain.set_height(0);
+        metrics.progress(chain.progress());
+        metrics.synced();
+    }
+
+    #[test]
+    fn metrics_progress_and_synced_allow_explicit_invalidation_and_equal_work_precious_reorg() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let block_1 = regtest_block(1, genesis, 1, 2);
+        let block_2 = regtest_block(2, block_1.header, 2, 1);
+        let block_2_alt = regtest_block(2, block_1.header, 3, 1);
+        let chain = crate::chain_owner::test_support::TestChain::at(0);
+        chain.extend(&[block_1.header, block_2.header]);
+        chain.connect_range(1, &[block_1.clone(), block_2.clone()]);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        let fork_height = runtime
+            .block_on(chain.handle.invalidate_block(block_2.header.hash()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fork_height, Some(1));
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        chain.extend(&[block_2_alt.header]);
+        metrics.progress(chain.progress());
+        chain.connect_range(2, &[block_2_alt]);
+        metrics.progress(chain.progress());
+        metrics.synced();
+
+        runtime
+            .block_on(chain.handle.reconsider_block(block_2.header.hash()))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(chain.handle.precious_block(block_2.header.hash()))
+            .unwrap();
+        let work_min = crate::pow::chain_work_min(network);
+        chain
+            .extend_on_locator(&[block_2.header], work_min)
+            .unwrap();
+        assert_eq!(chain.handle.snapshot().block_count(), 1);
+        assert_eq!(chain.handle.snapshot().tip().hash(), block_2.header.hash());
         metrics.progress(chain.progress());
         metrics.synced();
     }
@@ -2952,15 +3188,15 @@ elo_electrum_failures_total{kind=\"busy\"} 0
             let mut text = super::Text::new();
             let mut family = text.family(super::Definition::gauge(
                 "elo_a",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             ));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(1_817).len() + 1_817 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(1_818));
+        assert_eq!(text(2_425).len() + 2_425 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(2_426));
         assert!(ended.is_err());
     }
 
@@ -3739,6 +3975,37 @@ elo_electrum_failures_total{kind=\"busy\"} 0
     }
 
     #[test]
+    fn filter_serve_counters_start_at_zero_and_increment() {
+        let metrics = metrics();
+        let before = metrics.text();
+        for expected in [
+            "elo_filter_serve_errors_total{kind=\"corrupt\"} 0\n",
+            "elo_filter_serve_errors_total{kind=\"io\"} 0\n",
+            "elo_filter_serve_dropped_total 0\n",
+        ] {
+            assert!(before.contains(expected), "{expected}: {before}");
+        }
+
+        let filter_serve = metrics.filter_serve_counters();
+        filter_serve.record_error(super::FilterServeErrorKind::Corrupt);
+        filter_serve.record_error(super::FilterServeErrorKind::Corrupt);
+        filter_serve.record_error(super::FilterServeErrorKind::Io);
+        metrics.record_filter_serve_dropped();
+        metrics.record_filter_serve_dropped();
+        metrics.record_filter_serve_dropped();
+
+        let after = metrics.text();
+        assert!(after.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            "elo_filter_serve_errors_total{kind=\"corrupt\"} 2\n",
+            "elo_filter_serve_errors_total{kind=\"io\"} 1\n",
+            "elo_filter_serve_dropped_total 3\n",
+        ] {
+            assert!(after.contains(expected), "{expected}: {after}");
+        }
+    }
+
+    #[test]
     fn seconds_formatting_covers_zero_fractions_and_max() {
         assert_eq!(super::Seconds::from_nanos(0).to_string(), "0");
         assert_eq!(super::Seconds::from_nanos(1).to_string(), "0.000000001");
@@ -4032,5 +4299,28 @@ elo_electrum_failures_total{kind=\"busy\"} 0
         ] {
             assert!(text.contains(line), "missing {line:?}\n{text}");
         }
+    }
+
+    #[test]
+    fn total_bytes_sums_received_and_sent_across_message_types() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        assert_eq!(metrics.total_bytes_recv(), 0);
+        assert_eq!(metrics.total_bytes_sent(), 0);
+
+        metrics.received(crate::protocol::PING, 32);
+        metrics.received(crate::protocol::PONG, 40);
+        metrics.received(
+            crate::protocol::MessageType::new(*b"unknown\0\0\0\0\0").unwrap(),
+            12,
+        );
+        assert_eq!(metrics.total_bytes_recv(), 84);
+        assert_eq!(metrics.total_bytes_sent(), 0);
+
+        metrics.sent(crate::protocol::VERSION, 128);
+        metrics.sent(crate::protocol::VERACK, 24);
+        assert_eq!(metrics.total_bytes_sent(), 152);
+        assert_eq!(metrics.total_bytes_recv(), 84);
     }
 }

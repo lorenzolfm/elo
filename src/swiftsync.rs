@@ -12,7 +12,11 @@ pub const HINTSFILE_MAGIC: [u8; 4] = *b"UTXO";
 
 pub const HINTSFILE_VERSION: u8 = 0;
 
+pub const HINTSFILE_VERSION_NETWORK: u8 = 1;
+
 pub const HINTSFILE_HEADER_SIZE: usize = 9;
+
+pub const HINTSFILE_NETWORK_HEADER_SIZE: usize = 13;
 
 pub const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
 
@@ -37,6 +41,10 @@ const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
 const _: () = assert!(HINTSFILE_HEADER_SIZE == HINTSFILE_MAGIC.len() + 1 + size_of::<u32>());
+const _: () = assert!(
+    HINTSFILE_NETWORK_HEADER_SIZE
+        == HINTSFILE_MAGIC.len() + 1 + crate::chainparams::MAGIC_SIZE + size_of::<u32>()
+);
 const _: () = assert!(ELIAS_FANO_COUNT_MAX > crate::transaction::TX_OUTPUTS_COUNT_MAX);
 const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
@@ -57,6 +65,8 @@ const SNAPSHOT_VERSION: u16 = 2;
 const SNAPSHOT_HEADER_SIZE: usize = 51;
 
 const SNAPSHOT_COINS_COUNT_MAX: u64 = u32::MAX as u64;
+
+const SNAPSHOT_GROUP_INITIAL_CAPACITY_MAX: usize = 1024;
 
 const COIN_HEIGHT_MAX: u32 = crate::undo::COIN_HEIGHT_MAX;
 
@@ -1046,6 +1056,43 @@ impl SpentBitset {
     }
 }
 
+pub fn validate_hintsfile_for_network(
+    path: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> Result<u32, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("swiftsync hintsfile {}: {error}", path.display()))?;
+    let reader = HintsfileFileReader::open(std::io::BufReader::with_capacity(
+        HINTSFILE_WRITE_BUFFER_BYTES,
+        file,
+    ))
+    .map_err(|error| format!("swiftsync hintsfile {}: {error}", path.display()))?;
+    let expected_magic = network.magic();
+    match reader.network_magic() {
+        Some(magic) if magic == expected_magic => {}
+        Some(magic) => {
+            return Err(format!(
+                "swiftsync hintsfile {} is for another network (magic {magic:02x?}, expected {expected_magic:02x?})",
+                path.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "swiftsync hintsfile {} uses legacy version 0 without a network identifier; regenerate with dumpswiftsynchints",
+                path.display()
+            ));
+        }
+    }
+    let stop_height = reader.stop_height();
+    if stop_height == 0 {
+        return Err(format!(
+            "swiftsync hintsfile {} has stop height 0; target height must be at least 1",
+            path.display()
+        ));
+    }
+    Ok(stop_height)
+}
+
 pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError> {
     let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
     if height > height_max {
@@ -1058,13 +1105,28 @@ pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hintsfile {
+    network_magic: Option<[u8; 4]>,
     blocks: Vec<EliasFano>,
 }
 
 impl Hintsfile {
     pub fn new(blocks: Vec<EliasFano>) -> Result<Hintsfile, HintsfileError> {
         check_hintsfile_height(blocks.len())?;
-        Ok(Hintsfile { blocks })
+        Ok(Hintsfile {
+            network_magic: None,
+            blocks,
+        })
+    }
+
+    pub fn new_for_network(
+        network_magic: [u8; 4],
+        blocks: Vec<EliasFano>,
+    ) -> Result<Hintsfile, HintsfileError> {
+        check_hintsfile_height(blocks.len())?;
+        Ok(Hintsfile {
+            network_magic: Some(network_magic),
+            blocks,
+        })
     }
 
     pub fn from_spent_bitset(
@@ -1090,7 +1152,14 @@ impl Hintsfile {
         assert_eq!(expected_first, bitset.len());
         assert_eq!(total_unspent, bitset.unspent_count());
         assert_eq!(records.len(), blocks.len());
-        Ok(Hintsfile { blocks: records })
+        Ok(Hintsfile {
+            network_magic: None,
+            blocks: records,
+        })
+    }
+
+    pub fn network_magic(&self) -> Option<[u8; 4]> {
+        self.network_magic
     }
 
     pub fn stop_height(&self) -> u32 {
@@ -1107,9 +1176,19 @@ impl Hintsfile {
     pub fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
         HINTSFILE_MAGIC.encode(out);
-        HINTSFILE_VERSION.encode(out);
-        self.stop_height().encode(out);
-        assert_eq!(out.len() - start, HINTSFILE_HEADER_SIZE);
+        match self.network_magic {
+            None => {
+                HINTSFILE_VERSION.encode(out);
+                self.stop_height().encode(out);
+                assert_eq!(out.len() - start, HINTSFILE_HEADER_SIZE);
+            }
+            Some(magic) => {
+                HINTSFILE_VERSION_NETWORK.encode(out);
+                magic.encode(out);
+                self.stop_height().encode(out);
+                assert_eq!(out.len() - start, HINTSFILE_NETWORK_HEADER_SIZE);
+            }
+        }
         for block in &self.blocks {
             block.encode(out);
         }
@@ -1121,9 +1200,13 @@ impl Hintsfile {
             return Err(HintsfileError::InvalidMagic(magic));
         }
         let version = u8::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?;
-        if version != HINTSFILE_VERSION {
-            return Err(HintsfileError::UnsupportedVersion(version));
-        }
+        let network_magic = match version {
+            HINTSFILE_VERSION => None,
+            HINTSFILE_VERSION_NETWORK => {
+                Some(<[u8; 4]>::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?)
+            }
+            _ => return Err(HintsfileError::UnsupportedVersion(version)),
+        };
         let stop_height = u32::decode(&mut input).map_err(|_| HintsfileError::UnexpectedEnd)?;
         if stop_height > HINTSFILE_HEIGHT_MAX {
             return Err(HintsfileError::HeightTooLarge(u64::from(stop_height)));
@@ -1143,7 +1226,10 @@ impl Hintsfile {
             return Err(HintsfileError::TrailingData);
         }
         assert_eq!(blocks.len(), height_count);
-        Ok(Hintsfile { blocks })
+        Ok(Hintsfile {
+            network_magic,
+            blocks,
+        })
     }
 }
 
@@ -1222,21 +1308,51 @@ pub(crate) struct HintsfileFileWriter<W: std::io::Write> {
 }
 
 impl<W: std::io::Write> HintsfileFileWriter<W> {
+    #[cfg(test)]
     pub(crate) fn new(
         writer: W,
         stop_height: u32,
     ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
+        Self::new_with_network(writer, None, stop_height)
+    }
+
+    pub(crate) fn new_for_network(
+        writer: W,
+        network_magic: [u8; 4],
+        stop_height: u32,
+    ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
+        Self::new_with_network(writer, Some(network_magic), stop_height)
+    }
+
+    fn new_with_network(
+        writer: W,
+        network_magic: Option<[u8; 4]>,
+        stop_height: u32,
+    ) -> Result<HintsfileFileWriter<W>, std::io::Error> {
         assert!(stop_height <= HINTSFILE_HEIGHT_MAX);
-        let mut header = Vec::with_capacity(HINTSFILE_HEADER_SIZE);
+        let expected_header_size = if network_magic.is_some() {
+            HINTSFILE_NETWORK_HEADER_SIZE
+        } else {
+            HINTSFILE_HEADER_SIZE
+        };
+        let mut header = Vec::with_capacity(expected_header_size);
         HINTSFILE_MAGIC.encode(&mut header);
-        HINTSFILE_VERSION.encode(&mut header);
+        match network_magic {
+            None => {
+                HINTSFILE_VERSION.encode(&mut header);
+            }
+            Some(magic) => {
+                HINTSFILE_VERSION_NETWORK.encode(&mut header);
+                magic.encode(&mut header);
+            }
+        }
         stop_height.encode(&mut header);
-        assert_eq!(header.len(), HINTSFILE_HEADER_SIZE);
+        assert_eq!(header.len(), expected_header_size);
         let mut out = HashedWriter::new(writer);
         out.write_all(&header)?;
         assert_eq!(
             out.bytes_written,
-            u64::try_from(HINTSFILE_HEADER_SIZE).expect("usize fits in u64")
+            u64::try_from(expected_header_size).expect("usize fits in u64")
         );
         Ok(HintsfileFileWriter {
             out,
@@ -1304,6 +1420,260 @@ impl<W: std::io::Write> HintsfileFileWriter<W> {
             sha256,
             unspent_outputs: self.total_unspent,
         })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HintsfileIoError {
+    Io(std::io::Error),
+    Hintsfile(HintsfileError),
+}
+
+impl std::fmt::Display for HintsfileIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HintsfileIoError::Io(error) => write!(f, "hintsfile I/O error: {error}"),
+            HintsfileIoError::Hintsfile(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HintsfileIoError {}
+
+impl From<std::io::Error> for HintsfileIoError {
+    fn from(error: std::io::Error) -> HintsfileIoError {
+        HintsfileIoError::Io(error)
+    }
+}
+
+impl From<HintsfileError> for HintsfileIoError {
+    fn from(error: HintsfileError) -> HintsfileIoError {
+        HintsfileIoError::Hintsfile(error)
+    }
+}
+
+fn read_exact_hints<R: std::io::Read>(
+    reader: &mut R,
+    out: &mut [u8],
+) -> Result<(), HintsfileIoError> {
+    match reader.read_exact(out) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(HintsfileError::UnexpectedEnd.into())
+        }
+        Err(error) => Err(HintsfileIoError::Io(error)),
+    }
+}
+
+fn read_compact_u64_hints<R: std::io::Read>(
+    reader: &mut R,
+    height: u32,
+) -> Result<u64, HintsfileIoError> {
+    let mut prefix = [0u8; 1];
+    match reader.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::UnexpectedEnd,
+            }
+            .into());
+        }
+        Err(error) => return Err(HintsfileIoError::Io(error)),
+    }
+    let first = prefix[0];
+    let mut buf = [0u8; 9];
+    buf[0] = first;
+    let total = match first {
+        0..=0xfc => 1,
+        0xfd => 3,
+        0xfe => 5,
+        0xff => 9,
+    };
+    if total > 1 {
+        match reader.read_exact(&mut buf[1..total]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(HintsfileError::BlockRecord {
+                    height,
+                    error: EliasFanoError::UnexpectedEnd,
+                }
+                .into());
+            }
+            Err(error) => return Err(HintsfileIoError::Io(error)),
+        }
+    }
+    let mut slice = &buf[..total];
+    let value = read_compact_u64(&mut slice).map_err(|error| HintsfileError::BlockRecord {
+        height,
+        error: EliasFanoError::from(error),
+    })?;
+    assert!(slice.is_empty());
+    Ok(value)
+}
+
+pub(crate) struct HintsfileFileReader<R: std::io::BufRead> {
+    reader: R,
+    network_magic: Option<[u8; 4]>,
+    stop_height: u32,
+    blocks_read: u32,
+    failed: bool,
+}
+
+impl<R: std::io::BufRead> HintsfileFileReader<R> {
+    pub(crate) fn open(mut reader: R) -> Result<HintsfileFileReader<R>, HintsfileIoError> {
+        let mut prefix = [0u8; 5];
+        read_exact_hints(&mut reader, &mut prefix)?;
+        let mut slice = prefix.as_slice();
+        let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
+        if magic != HINTSFILE_MAGIC {
+            return Err(HintsfileError::InvalidMagic(magic).into());
+        }
+        let version = u8::decode(&mut slice).expect("fixed header has version");
+        assert!(slice.is_empty());
+        let network_magic = match version {
+            HINTSFILE_VERSION => None,
+            HINTSFILE_VERSION_NETWORK => {
+                let mut net = [0u8; 4];
+                read_exact_hints(&mut reader, &mut net)?;
+                Some(net)
+            }
+            _ => return Err(HintsfileError::UnsupportedVersion(version).into()),
+        };
+        let mut height_bytes = [0u8; 4];
+        read_exact_hints(&mut reader, &mut height_bytes)?;
+        let stop_height = u32::from_le_bytes(height_bytes);
+        if stop_height > HINTSFILE_HEIGHT_MAX {
+            return Err(HintsfileError::HeightTooLarge(u64::from(stop_height)).into());
+        }
+        Ok(HintsfileFileReader {
+            reader,
+            network_magic,
+            stop_height,
+            blocks_read: 0,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn network_magic(&self) -> Option<[u8; 4]> {
+        self.network_magic
+    }
+
+    pub(crate) fn stop_height(&self) -> u32 {
+        self.stop_height
+    }
+
+    pub(crate) fn finish_eof(mut self) -> Result<(), HintsfileIoError> {
+        assert!(!self.failed);
+        assert_eq!(self.blocks_read, self.stop_height);
+        let remaining = self.reader.fill_buf().map_err(|error| {
+            self.failed = true;
+            HintsfileIoError::Io(error)
+        })?;
+        if !remaining.is_empty() {
+            self.failed = true;
+            return Err(HintsfileError::TrailingData.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_block_hints(&mut self) -> Result<Option<EliasFano>, HintsfileIoError> {
+        assert!(!self.failed);
+        if self.blocks_read == self.stop_height {
+            let remaining = self.reader.fill_buf().map_err(|error| {
+                self.failed = true;
+                HintsfileIoError::Io(error)
+            })?;
+            if !remaining.is_empty() {
+                self.failed = true;
+                return Err(HintsfileError::TrailingData.into());
+            }
+            return Ok(None);
+        }
+        let height = self.blocks_read + 1;
+        let result = self.read_record(height);
+        match result {
+            Ok(record) => {
+                self.blocks_read = height;
+                assert!(self.blocks_read <= self.stop_height);
+                Ok(Some(record))
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn read_record(&mut self, height: u32) -> Result<EliasFano, HintsfileIoError> {
+        let count_u64 = read_compact_u64_hints(&mut self.reader, height)?;
+        if count_u64 == 0 {
+            return Ok(EliasFano::empty());
+        }
+        if count_u64 > u64::try_from(ELIAS_FANO_COUNT_MAX).expect("usize fits in u64") {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::CountTooLarge(count_u64),
+            }
+            .into());
+        }
+        let count = usize::try_from(count_u64).expect("bounded count fits in usize");
+        let count_nz = std::num::NonZeroUsize::new(count).expect("count is nonzero");
+        let max_value = read_compact_u64_hints(&mut self.reader, height)?;
+        let layout = elias_fano_bit_layouts(count, max_value);
+        let low_byte_len = layout.low_bit_count.div_ceil(8);
+        let high_byte_len = layout.high_bit_count.div_ceil(8);
+        let mut low_bits = vec![0u8; low_byte_len];
+        let mut high_bits = vec![0u8; high_byte_len];
+        for buf in [&mut low_bits, &mut high_bits] {
+            if buf.is_empty() {
+                continue;
+            }
+            match self.reader.read_exact(buf) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(HintsfileError::BlockRecord {
+                        height,
+                        error: EliasFanoError::UnexpectedEnd,
+                    }
+                    .into());
+                }
+                Err(error) => return Err(HintsfileIoError::Io(error)),
+            }
+        }
+        if !trailing_padding_is_zero(&low_bits, layout.low_bit_count)
+            || !trailing_padding_is_zero(&high_bits, layout.high_bit_count)
+        {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::NonZeroPadding,
+            }
+            .into());
+        }
+        let ones: usize = high_bits
+            .iter()
+            .map(|byte| usize::try_from(byte.count_ones()).expect("u32 fits in usize"))
+            .sum();
+        if ones != count {
+            return Err(HintsfileError::BlockRecord {
+                height,
+                error: EliasFanoError::HighBitsCountMismatch {
+                    expected: count,
+                    actual: ones,
+                },
+            }
+            .into());
+        }
+        validate_elias_fano_values(count, max_value, layout.low_width, &low_bits, &high_bits)
+            .map_err(|error| HintsfileError::BlockRecord { height, error })?;
+        assert!(!high_bits.is_empty());
+        Ok(EliasFano(Some(NonEmptyEliasFano {
+            count: count_nz,
+            max_value,
+            low_width: layout.low_width,
+            low_bits,
+            high_bits,
+        })))
     }
 }
 
@@ -1418,13 +1788,6 @@ impl std::fmt::Display for SwiftSyncFinishError {
 
 impl std::error::Error for SwiftSyncFinishError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpentCoinError {
     ZeroHeight,
@@ -1467,13 +1830,6 @@ pub(crate) struct SpentCoin {
     is_coinbase: bool,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl SpentCoin {
     pub(crate) fn new(
         output: crate::transaction::SpendableOutput,
@@ -1517,14 +1873,28 @@ impl SpentCoin {
         SpentCoin::new(coin.output().clone(), coin.height(), coin.is_coinbase())
     }
 
+    pub(crate) fn into_forest_coin(
+        self,
+        out_num: crate::utxo_forest::OutNum,
+    ) -> crate::utxo_forest::ForestCoin {
+        crate::utxo_forest::ForestCoin::from_output(
+            self.output,
+            self.height,
+            self.is_coinbase,
+            out_num,
+        )
+    }
+
     pub(crate) fn output(&self) -> &crate::transaction::SpendableOutput {
         &self.output
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn value(&self) -> crate::transaction::Amount {
         self.output.value()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
         self.output.script_pubkey()
     }
@@ -1557,44 +1927,69 @@ impl crate::utxo::CoinView for SpentCoin {
 pub(crate) struct HintedCoin {
     outpoint: crate::transaction::NonNullOutPoint,
     coin: SpentCoin,
+    output_index: u32,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl HintedCoin {
+    #[cfg(test)]
     pub(crate) fn outpoint(&self) -> crate::transaction::NonNullOutPoint {
         self.outpoint
     }
 
+    #[cfg(test)]
     pub(crate) fn coin(&self) -> &SpentCoin {
         &self.coin
     }
 
+    #[cfg(test)]
     pub(crate) fn output(&self) -> &crate::transaction::SpendableOutput {
         self.coin.output()
     }
 
+    #[cfg(test)]
     pub(crate) fn value(&self) -> crate::transaction::Amount {
         self.coin.value()
     }
 
+    #[cfg(test)]
     pub(crate) fn script_pubkey(&self) -> &crate::transaction::SpendableScript {
         self.coin.script_pubkey()
     }
 
+    #[cfg(test)]
     pub(crate) fn height(&self) -> std::num::NonZeroU32 {
         self.coin.height()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_coinbase(&self) -> bool {
         self.coin.is_coinbase()
     }
 
+    #[cfg(test)]
+    pub(crate) fn output_index(&self) -> u32 {
+        self.output_index
+    }
+
+    pub(crate) fn into_forest_entry(
+        self,
+        first_out_num: u64,
+    ) -> Result<
+        (
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        ),
+        crate::utxo::ConnectError,
+    > {
+        let raw_out_num = first_out_num
+            .checked_add(u64::from(self.output_index))
+            .ok_or(crate::utxo::ConnectError::OutNumOverflow)?;
+        let out_num = crate::utxo_forest::OutNum::new(raw_out_num)
+            .ok_or(crate::utxo::ConnectError::OutNumOverflow)?;
+        Ok((self.outpoint, self.coin.into_forest_coin(out_num)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_snapshot_coin(self) -> SnapshotCoin {
         let raw = self.outpoint.outpoint();
         let amount = u64::try_from(self.coin.value().satoshis()).expect("Amount is non-negative");
@@ -1610,42 +2005,40 @@ impl HintedCoin {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedSwiftSyncBlock {
     position: crate::chain::BlockPosition,
     fees: crate::transaction::Amount,
     hinted_coins: Vec<HintedCoin>,
+    external_spend_outpoints: Vec<crate::transaction::NonNullOutPoint>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl CheckedSwiftSyncBlock {
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn position(&self) -> crate::chain::BlockPosition {
         self.position
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn fees(&self) -> crate::transaction::Amount {
         self.fees
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn hinted_coins(&self) -> &[HintedCoin] {
         &self.hinted_coins
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn into_hinted_coins(self) -> Vec<HintedCoin> {
         self.hinted_coins
+    }
+
+    pub(crate) fn into_ingest_parts(
+        self,
+    ) -> (Vec<HintedCoin>, Vec<crate::transaction::NonNullOutPoint>) {
+        let _ = (self.position, self.fees);
+        (self.hinted_coins, self.external_spend_outpoints)
     }
 }
 
@@ -1739,26 +2132,12 @@ impl std::fmt::Display for SwiftSyncBlockError {
 
 impl std::error::Error for SwiftSyncBlockError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 enum BlockCoinSlot {
     Unspent(SpentCoin),
     Hinted { index: u64 },
     Spent,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 enum ResolvedBlockSpend<'a> {
     IntraBlock(crate::transaction::NonNullOutPoint),
     External {
@@ -1767,13 +2146,6 @@ enum ResolvedBlockSpend<'a> {
     },
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 struct BlockOutputsBuilder<'a> {
     height: std::num::NonZeroU32,
     output_index: u64,
@@ -1783,13 +2155,6 @@ struct BlockOutputsBuilder<'a> {
     unhinted_created: Vec<crate::transaction::NonNullOutPoint>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
 impl<'a> BlockOutputsBuilder<'a> {
     fn new(
         height: std::num::NonZeroU32,
@@ -1845,7 +2210,13 @@ impl<'a> BlockOutputsBuilder<'a> {
                 .expect("block height fits in COIN_HEIGHT_MAX");
             let slot = match hinted_index {
                 Some(index) => {
-                    self.hinted_coins.push(HintedCoin { outpoint, coin });
+                    let output_index =
+                        u32::try_from(index).expect("validated block output index fits in u32");
+                    self.hinted_coins.push(HintedCoin {
+                        outpoint,
+                        coin,
+                        output_index,
+                    });
                     BlockCoinSlot::Hinted { index }
                 }
                 None => {
@@ -1922,13 +2293,6 @@ impl SwiftSyncAccumulator {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn hash_raw_parts(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1956,39 +2320,18 @@ impl SwiftSyncAccumulator {
         limbs_from_le_bytes(digest)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn add_digest(&mut self, digest: [u64; 4]) {
         let before = self.limbs;
         self.limbs = add_limbs(before, digest);
         assert_eq!(sub_limbs(self.limbs, digest), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn sub_digest(&mut self, digest: [u64; 4]) {
         let before = self.limbs;
         self.limbs = sub_limbs(before, digest);
         assert_eq!(add_limbs(self.limbs, digest), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn add_coin_parts(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -2009,13 +2352,6 @@ impl SwiftSyncAccumulator {
         self.add_digest(digest);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
     fn sub_coin_parts(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -2067,13 +2403,7 @@ impl SwiftSyncAccumulator {
         assert_eq!(sub_limbs(self.limbs, other.limbs), before);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to SwiftSync ingest in follow-up slices of #122"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn check_block(
         &mut self,
         block: &crate::block::CheckedBlock,
@@ -2082,6 +2412,25 @@ impl SwiftSyncAccumulator {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<CheckedSwiftSyncBlock, SwiftSyncBlockError> {
+        let (checked, delta) = self.check_block_delta(
+            block,
+            spent_coins,
+            hints,
+            ancestor_median_time_past,
+            script_pool,
+        )?;
+        self.merge(&delta);
+        Ok(checked)
+    }
+
+    pub(crate) fn check_block_delta(
+        &self,
+        block: &crate::block::CheckedBlock,
+        spent_coins: &[SpentCoin],
+        hints: &EliasFano,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<(CheckedSwiftSyncBlock, SwiftSyncAccumulator), SwiftSyncBlockError> {
         let position = block.position();
         let height = position.height();
         assert_eq!(
@@ -2250,7 +2599,9 @@ impl SwiftSyncAccumulator {
                 }
             }
         }
+        let mut external_spend_outpoints = Vec::with_capacity(external_spends.len());
         for (outpoint, coin) in external_spends {
+            external_spend_outpoints.push(outpoint);
             block_acc.sub_coin_parts(outpoint, coin.height(), coin.is_coinbase(), coin.output());
         }
         if let Some(prior_height) = crate::chainparams::bip30_repeat_prior_height(position) {
@@ -2262,23 +2613,21 @@ impl SwiftSyncAccumulator {
                 }
             }
         }
-        self.merge(&block_acc);
+        assert_eq!(external_spend_outpoints.len(), spent_coins.len());
 
-        Ok(CheckedSwiftSyncBlock {
-            position,
-            fees,
-            hinted_coins: builder.hinted_coins,
-        })
+        Ok((
+            CheckedSwiftSyncBlock {
+                position,
+                fees,
+                hinted_coins: builder.hinted_coins,
+                external_spend_outpoints,
+            },
+            block_acc,
+        ))
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to SwiftSync ingest in follow-up slices of #122"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn finalize_hinted_coins(
     accumulator: SwiftSyncAccumulator,
     hinted_coins: impl IntoIterator<Item = HintedCoin>,
@@ -2566,207 +2915,6 @@ pub(crate) fn encode_snapshot(
     Ok(())
 }
 
-#[cfg(any(test, fuzzing))]
-#[derive(Clone, Debug)]
-enum SnapshotReaderState {
-    BetweenGroups {
-        prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
-        coins_remaining: std::num::NonZeroU64,
-    },
-    InGroup {
-        txid: bitcoin_hashes::sha256d::Hash,
-        group_remaining: std::num::NonZeroU64,
-        last_vout: Option<u32>,
-        coins_remaining: std::num::NonZeroU64,
-    },
-    Done,
-    Failed {
-        error: SnapshotError,
-        coins_remaining: std::num::NonZeroU64,
-    },
-}
-
-#[cfg(any(test, fuzzing))]
-#[derive(Clone, Debug)]
-pub(crate) struct SnapshotReader<'a> {
-    header: SnapshotHeader,
-    input: &'a [u8],
-    state: SnapshotReaderState,
-}
-
-#[cfg(any(test, fuzzing))]
-impl<'a> SnapshotReader<'a> {
-    pub(crate) fn open(mut bytes: &'a [u8]) -> Result<SnapshotReader<'a>, SnapshotError> {
-        let header = SnapshotHeader::decode(&mut bytes)?;
-        let state = match std::num::NonZeroU64::new(header.coins_count) {
-            None => {
-                if !bytes.is_empty() {
-                    return Err(SnapshotError::TrailingData);
-                }
-                SnapshotReaderState::Done
-            }
-            Some(coins_remaining) => SnapshotReaderState::BetweenGroups {
-                prev_txid: None,
-                coins_remaining,
-            },
-        };
-        Ok(SnapshotReader {
-            header,
-            input: bytes,
-            state,
-        })
-    }
-
-    pub(crate) fn header(&self) -> SnapshotHeader {
-        self.header
-    }
-
-    pub(crate) fn coins_remaining(&self) -> u64 {
-        match self.state {
-            SnapshotReaderState::BetweenGroups {
-                coins_remaining, ..
-            }
-            | SnapshotReaderState::InGroup {
-                coins_remaining, ..
-            }
-            | SnapshotReaderState::Failed {
-                coins_remaining, ..
-            } => coins_remaining.get(),
-            SnapshotReaderState::Done => 0,
-        }
-    }
-
-    pub(crate) fn next_coin(&mut self) -> Result<Option<SnapshotCoin>, SnapshotError> {
-        match self.state {
-            SnapshotReaderState::Done => {
-                assert!(self.input.is_empty());
-                Ok(None)
-            }
-            SnapshotReaderState::Failed { error, .. } => Err(error),
-            SnapshotReaderState::BetweenGroups {
-                prev_txid,
-                coins_remaining,
-            } => match self.read_group_and_coin(prev_txid, coins_remaining) {
-                Ok((coin, next_state)) => {
-                    self.state = next_state;
-                    Ok(Some(coin))
-                }
-                Err(error) => {
-                    self.state = SnapshotReaderState::Failed {
-                        error,
-                        coins_remaining,
-                    };
-                    Err(error)
-                }
-            },
-            SnapshotReaderState::InGroup {
-                txid,
-                group_remaining,
-                last_vout,
-                coins_remaining,
-            } => match self.read_coin_in_group(txid, group_remaining, last_vout, coins_remaining) {
-                Ok((coin, next_state)) => {
-                    self.state = next_state;
-                    Ok(Some(coin))
-                }
-                Err(error) => {
-                    self.state = SnapshotReaderState::Failed {
-                        error,
-                        coins_remaining,
-                    };
-                    Err(error)
-                }
-            },
-        }
-    }
-
-    fn read_group_and_coin(
-        &mut self,
-        prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
-        coins_remaining: std::num::NonZeroU64,
-    ) -> Result<(SnapshotCoin, SnapshotReaderState), SnapshotError> {
-        let txid = bitcoin_hashes::sha256d::Hash::decode(&mut self.input)
-            .map_err(|_| SnapshotError::UnexpectedEnd)?;
-        if let Some(previous) = prev_txid
-            && txid.as_byte_array() <= previous.as_byte_array()
-        {
-            return Err(SnapshotError::UnsortedOrDuplicateTxid);
-        }
-        let group_count_raw = read_compact_u64(&mut self.input)?;
-        let group_remaining =
-            std::num::NonZeroU64::new(group_count_raw).ok_or(SnapshotError::EmptyTxidGroup)?;
-        if group_remaining > coins_remaining {
-            return Err(SnapshotError::CoinCountMismatch);
-        }
-        self.read_coin_in_group(txid, group_remaining, None, coins_remaining)
-    }
-
-    fn read_coin_in_group(
-        &mut self,
-        txid: bitcoin_hashes::sha256d::Hash,
-        group_remaining: std::num::NonZeroU64,
-        last_vout: Option<u32>,
-        coins_remaining: std::num::NonZeroU64,
-    ) -> Result<(SnapshotCoin, SnapshotReaderState), SnapshotError> {
-        assert!(group_remaining <= coins_remaining);
-        let vout_u64 = read_compact_u64(&mut self.input)?;
-        let vout = u32::try_from(vout_u64).map_err(|_| SnapshotError::VoutOutOfRange(vout_u64))?;
-        if let Some(prev_vout) = last_vout
-            && vout_varint_order(vout, prev_vout) != std::cmp::Ordering::Greater
-        {
-            return Err(SnapshotError::UnsortedOrDuplicateVout);
-        }
-        let code_u64 = crate::coin_compression::decode_varint(&mut self.input)?;
-        let code =
-            u32::try_from(code_u64).map_err(|_| SnapshotError::CoinCodeOverflow(code_u64))?;
-        let is_coinbase = (code & 1) != 0;
-        let height = std::num::NonZeroU32::new(code >> 1).ok_or(SnapshotError::ZeroCoinHeight)?;
-        let compressed_amount = crate::coin_compression::decode_varint(&mut self.input)?;
-        let amount = crate::coin_compression::decompress_amount(compressed_amount)?;
-        let script_pubkey = crate::coin_compression::decompress_script(&mut self.input)?;
-        let coin = SnapshotCoin::new(txid, vout, height, is_coinbase, amount, script_pubkey)?;
-        let next_state = match std::num::NonZeroU64::new(coins_remaining.get() - 1) {
-            None => {
-                assert_eq!(group_remaining.get(), 1);
-                if !self.input.is_empty() {
-                    return Err(SnapshotError::TrailingData);
-                }
-                SnapshotReaderState::Done
-            }
-            Some(next_coins_remaining) => {
-                match std::num::NonZeroU64::new(group_remaining.get() - 1) {
-                    Some(next_group_remaining) => {
-                        assert!(next_group_remaining <= next_coins_remaining);
-                        SnapshotReaderState::InGroup {
-                            txid,
-                            group_remaining: next_group_remaining,
-                            last_vout: Some(vout),
-                            coins_remaining: next_coins_remaining,
-                        }
-                    }
-                    None => SnapshotReaderState::BetweenGroups {
-                        prev_txid: Some(txid),
-                        coins_remaining: next_coins_remaining,
-                    },
-                }
-            }
-        };
-        Ok((coin, next_state))
-    }
-}
-
-#[cfg(any(test, fuzzing))]
-impl Iterator for SnapshotReader<'_> {
-    type Item = Result<SnapshotCoin, SnapshotError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if matches!(self.state, SnapshotReaderState::Failed { .. }) {
-            return None;
-        }
-        self.next_coin().transpose()
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum SnapshotIoError {
     Snapshot(SnapshotError),
@@ -2898,30 +3046,46 @@ fn read_exact_or_unexpected_end<R: std::io::Read>(
     }
 }
 
+fn ensure_eof<R: std::io::Read>(reader: &mut R) -> Result<(), SnapshotIoError> {
+    let mut trailing = [0u8; 1];
+    match reader.read_exact(&mut trailing) {
+        Ok(()) => Err(SnapshotError::TrailingData.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(SnapshotIoError::Io(error)),
+    }
+}
+
 fn read_compact_u64_from_reader<R: std::io::BufRead>(
     reader: &mut R,
 ) -> Result<u64, SnapshotIoError> {
-    let buf = reader.fill_buf()?;
-    let Some(&first) = buf.first() else {
-        return Err(SnapshotError::UnexpectedEnd.into());
-    };
-    let total = match first {
-        0..=0xfc => 1,
-        0xfd => 3,
-        0xfe => 5,
-        0xff => 9,
-    };
-    if buf.len() >= total {
-        let mut slice = &buf[..total];
-        let value = read_compact_u64(&mut slice).map_err(SnapshotError::from)?;
-        assert!(slice.is_empty());
-        reader.consume(total);
-        return Ok(value);
-    }
-    let buffered = buf.len();
-    assert!(buffered < total);
     let mut bytes = [0u8; 9];
-    bytes[..buffered].copy_from_slice(buf);
+    let (buffered, total) = loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(SnapshotIoError::Io(error)),
+        };
+        let Some(&first) = buf.first() else {
+            return Err(SnapshotError::UnexpectedEnd.into());
+        };
+        let total = match first {
+            0..=0xfc => 1,
+            0xfd => 3,
+            0xfe => 5,
+            0xff => 9,
+        };
+        if buf.len() >= total {
+            let mut slice = &buf[..total];
+            let value = read_compact_u64(&mut slice).map_err(SnapshotError::from)?;
+            assert!(slice.is_empty());
+            reader.consume(total);
+            return Ok(value);
+        }
+        let buffered = buf.len();
+        assert!(buffered < total);
+        bytes[..buffered].copy_from_slice(buf);
+        break (buffered, total);
+    };
     reader.consume(buffered);
     read_exact_or_unexpected_end(reader, &mut bytes[buffered..total])?;
     let mut slice = &bytes[..total];
@@ -2931,45 +3095,59 @@ fn read_compact_u64_from_reader<R: std::io::BufRead>(
 }
 
 fn read_varint_from_reader<R: std::io::BufRead>(reader: &mut R) -> Result<u64, SnapshotIoError> {
-    let buf = reader.fill_buf()?;
-    if buf.is_empty() {
-        return Err(SnapshotError::UnexpectedEnd.into());
-    }
-    let mut slice = buf;
-    match crate::coin_compression::decode_varint(&mut slice) {
-        Ok(value) => {
-            let consumed = buf.len() - slice.len();
-            assert!(consumed >= 1);
-            assert!(consumed <= crate::coin_compression::VARINT_BYTES_MAX);
-            reader.consume(consumed);
-            return Ok(value);
-        }
-        Err(crate::coin_compression::CompressionError::UnexpectedEnd) => {}
-        Err(error) => return Err(SnapshotError::from(error).into()),
-    }
     let mut bytes = [0u8; crate::coin_compression::VARINT_BYTES_MAX];
-    let mut len = buf.len();
-    assert!(len < crate::coin_compression::VARINT_BYTES_MAX);
-    bytes[..len].copy_from_slice(buf);
-    reader.consume(len);
-    while len < crate::coin_compression::VARINT_BYTES_MAX {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
+    let mut len = loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(SnapshotIoError::Io(error)),
+        };
+        if buf.is_empty() {
             return Err(SnapshotError::UnexpectedEnd.into());
         }
-        let remaining = crate::coin_compression::VARINT_BYTES_MAX - len;
-        let take = chunk.len().min(remaining);
-        let mut done = false;
-        let mut consumed = 0usize;
-        for &byte in &chunk[..take] {
-            bytes[len] = byte;
-            len += 1;
-            consumed += 1;
-            if (byte & 0x80) == 0 {
-                done = true;
-                break;
+        let mut slice = buf;
+        match crate::coin_compression::decode_varint(&mut slice) {
+            Ok(value) => {
+                let consumed = buf.len() - slice.len();
+                assert!(consumed >= 1);
+                assert!(consumed <= crate::coin_compression::VARINT_BYTES_MAX);
+                reader.consume(consumed);
+                return Ok(value);
             }
+            Err(crate::coin_compression::CompressionError::UnexpectedEnd) => {}
+            Err(error) => return Err(SnapshotError::from(error).into()),
         }
+        let buffered = buf.len();
+        assert!(buffered < crate::coin_compression::VARINT_BYTES_MAX);
+        bytes[..buffered].copy_from_slice(buf);
+        break buffered;
+    };
+    reader.consume(len);
+    while len < crate::coin_compression::VARINT_BYTES_MAX {
+        let (consumed, done) = loop {
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(SnapshotIoError::Io(error)),
+            };
+            if chunk.is_empty() {
+                return Err(SnapshotError::UnexpectedEnd.into());
+            }
+            let remaining = crate::coin_compression::VARINT_BYTES_MAX - len;
+            let take = chunk.len().min(remaining);
+            let mut done = false;
+            let mut consumed = 0usize;
+            for &byte in &chunk[..take] {
+                bytes[len] = byte;
+                len += 1;
+                consumed += 1;
+                if (byte & 0x80) == 0 {
+                    done = true;
+                    break;
+                }
+            }
+            break (consumed, done);
+        };
         reader.consume(consumed);
         if done {
             let mut slice = &bytes[..len];
@@ -2987,43 +3165,103 @@ fn read_compressed_script_from_reader<R: std::io::BufRead>(
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, SnapshotIoError> {
     let tag = read_varint_from_reader(reader)?;
-    let payload_len =
-        crate::coin_compression::script_payload_len(tag).map_err(SnapshotError::from)?;
-    let buf = reader.fill_buf()?;
-    if buf.len() >= payload_len {
-        let script = crate::coin_compression::decompress_script_payload(tag, &buf[..payload_len])
-            .map_err(SnapshotError::from)?;
-        reader.consume(payload_len);
-        return Ok(script);
-    }
-    let buffered = buf.len();
-    assert!(buffered < payload_len);
-    let mut stack_buf = [0u8; crate::coin_compression::PUBKEY_X_SIZE];
-    if payload_len <= stack_buf.len() {
-        stack_buf[..buffered].copy_from_slice(buf);
-        reader.consume(buffered);
-        read_exact_or_unexpected_end(reader, &mut stack_buf[buffered..payload_len])?;
-        let script =
-            crate::coin_compression::decompress_script_payload(tag, &stack_buf[..payload_len])
-                .map_err(SnapshotError::from)?;
-        return Ok(script);
-    }
-    scratch.clear();
-    scratch.resize(payload_len, 0);
-    scratch[..buffered].copy_from_slice(buf);
-    reader.consume(buffered);
-    read_exact_or_unexpected_end(reader, &mut scratch[buffered..payload_len])?;
-    let script = crate::coin_compression::decompress_script_payload(tag, scratch.as_slice())
+    let kind = crate::coin_compression::CompressedScriptKind::from_code(tag)
         .map_err(SnapshotError::from)?;
+    let payload_len = kind.payload_len();
+    assert!(payload_len <= crate::script::SCRIPT_SIZE_MAX);
+    let mut stack_buf = [0u8; crate::coin_compression::PUBKEY_X_SIZE];
+    let buffered = loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(SnapshotIoError::Io(error)),
+        };
+        if buf.len() >= payload_len {
+            let script =
+                crate::coin_compression::decompress_script_payload(kind, &buf[..payload_len])
+                    .map_err(SnapshotError::from)?;
+            reader.consume(payload_len);
+            assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
+            return Ok(script);
+        }
+        let buffered = buf.len();
+        assert!(buffered < payload_len);
+        if payload_len <= stack_buf.len() {
+            stack_buf[..buffered].copy_from_slice(buf);
+        } else {
+            scratch.clear();
+            scratch.resize(payload_len, 0);
+            scratch[..buffered].copy_from_slice(buf);
+        }
+        break buffered;
+    };
+    reader.consume(buffered);
+    let script = if payload_len <= stack_buf.len() {
+        read_exact_or_unexpected_end(reader, &mut stack_buf[buffered..payload_len])?;
+        crate::coin_compression::decompress_script_payload(kind, &stack_buf[..payload_len])
+            .map_err(SnapshotError::from)?
+    } else {
+        read_exact_or_unexpected_end(reader, &mut scratch[buffered..payload_len])?;
+        crate::coin_compression::decompress_script_payload(kind, scratch.as_slice())
+            .map_err(SnapshotError::from)?
+    };
+    assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
     Ok(script)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotFailure {
+    Snapshot(SnapshotError),
+    Io(std::io::ErrorKind),
+}
+
+impl SnapshotFailure {
+    fn from_io_error(error: &SnapshotIoError) -> SnapshotFailure {
+        match error {
+            SnapshotIoError::Snapshot(snapshot_error) => SnapshotFailure::Snapshot(*snapshot_error),
+            SnapshotIoError::Io(io_error) => SnapshotFailure::Io(io_error.kind()),
+        }
+    }
+
+    fn into_io_error(self) -> SnapshotIoError {
+        match self {
+            SnapshotFailure::Snapshot(error) => SnapshotIoError::Snapshot(error),
+            SnapshotFailure::Io(kind) => SnapshotIoError::Io(std::io::Error::from(kind)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SnapshotFileReaderState {
+    Reading {
+        prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
+        coins_remaining: std::num::NonZeroU64,
+    },
+    Done,
+    Failed {
+        failure: SnapshotFailure,
+        coins_remaining: std::num::NonZeroU64,
+    },
+}
+
+impl SnapshotFileReaderState {
+    const fn coins_remaining(self) -> u64 {
+        match self {
+            SnapshotFileReaderState::Reading {
+                coins_remaining, ..
+            }
+            | SnapshotFileReaderState::Failed {
+                coins_remaining, ..
+            } => coins_remaining.get(),
+            SnapshotFileReaderState::Done => 0,
+        }
+    }
 }
 
 pub(crate) struct SnapshotFileReader<R: std::io::BufRead> {
     header: SnapshotHeader,
     reader: R,
-    prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
-    coins_remaining: u64,
-    failed: bool,
+    state: SnapshotFileReaderState,
     scratch: Vec<u8>,
 }
 
@@ -3034,15 +3272,21 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
         let mut slice = header_bytes.as_slice();
         let header = SnapshotHeader::decode(&mut slice)?;
         assert!(slice.is_empty());
-        if header.coins_count == 0 && !reader.fill_buf()?.is_empty() {
-            return Err(SnapshotError::TrailingData.into());
-        }
+        assert!(header.coins_count <= SNAPSHOT_COINS_COUNT_MAX);
+        let state = match std::num::NonZeroU64::new(header.coins_count) {
+            None => {
+                ensure_eof(&mut reader)?;
+                SnapshotFileReaderState::Done
+            }
+            Some(coins_remaining) => SnapshotFileReaderState::Reading {
+                prev_txid: None,
+                coins_remaining,
+            },
+        };
         Ok(SnapshotFileReader {
             header,
             reader,
-            prev_txid: None,
-            coins_remaining: header.coins_count,
-            failed: false,
+            state,
             scratch: Vec::with_capacity(64),
         })
     }
@@ -3051,27 +3295,60 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
         self.header
     }
 
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn coins_remaining(&self) -> u64 {
+        self.state.coins_remaining()
+    }
+
     pub(crate) fn next_txid_group(&mut self) -> Result<Option<Vec<SnapshotCoin>>, SnapshotIoError> {
-        if self.failed {
-            return Err(SnapshotError::UnexpectedEnd.into());
-        }
-        match self.read_next_txid_group() {
-            Ok(group) => Ok(group),
-            Err(error) => {
-                self.failed = true;
-                Err(error)
+        match self.state {
+            SnapshotFileReaderState::Done => Ok(None),
+            SnapshotFileReaderState::Failed {
+                failure,
+                coins_remaining,
+            } => {
+                assert!(coins_remaining.get() <= self.header.coins_count);
+                Err(failure.into_io_error())
+            }
+            SnapshotFileReaderState::Reading {
+                prev_txid,
+                coins_remaining,
+            } => {
+                assert!(coins_remaining.get() <= self.header.coins_count);
+                match self.read_next_txid_group(prev_txid, coins_remaining) {
+                    Ok((group, next_state)) => {
+                        let group_len_u64 = u64::try_from(group.len()).expect("usize fits in u64");
+                        assert!(group_len_u64 >= 1);
+                        assert!(group_len_u64 <= coins_remaining.get());
+                        self.state = next_state;
+                        assert_eq!(
+                            self.state.coins_remaining(),
+                            coins_remaining.get() - group_len_u64
+                        );
+                        Ok(Some(group))
+                    }
+                    Err(error) => {
+                        self.state = SnapshotFileReaderState::Failed {
+                            failure: SnapshotFailure::from_io_error(&error),
+                            coins_remaining,
+                        };
+                        Err(error)
+                    }
+                }
             }
         }
     }
 
-    fn read_next_txid_group(&mut self) -> Result<Option<Vec<SnapshotCoin>>, SnapshotIoError> {
-        if self.coins_remaining == 0 {
-            return Ok(None);
-        }
+    fn read_next_txid_group(
+        &mut self,
+        prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
+        coins_remaining: std::num::NonZeroU64,
+    ) -> Result<(Vec<SnapshotCoin>, SnapshotFileReaderState), SnapshotIoError> {
+        assert!(coins_remaining.get() <= SNAPSHOT_COINS_COUNT_MAX);
         let mut txid_bytes = [0u8; 32];
         read_exact_or_unexpected_end(&mut self.reader, &mut txid_bytes)?;
         let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
-        if let Some(previous) = self.prev_txid
+        if let Some(previous) = prev_txid
             && txid.as_byte_array() <= previous.as_byte_array()
         {
             return Err(SnapshotError::UnsortedOrDuplicateTxid.into());
@@ -3079,12 +3356,12 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
         let group_count_raw = read_compact_u64_from_reader(&mut self.reader)?;
         let group_count =
             std::num::NonZeroU64::new(group_count_raw).ok_or(SnapshotError::EmptyTxidGroup)?;
-        if group_count.get() > self.coins_remaining {
+        if group_count > coins_remaining {
             return Err(SnapshotError::CoinCountMismatch.into());
         }
         let count_usize =
-            usize::try_from(group_count.get()).map_err(|_| SnapshotError::CoinCountMismatch)?;
-        let mut group = Vec::with_capacity(count_usize.min(1024));
+            usize::try_from(group_count.get()).expect("bounded group count fits in usize");
+        let mut group = Vec::with_capacity(count_usize.min(SNAPSHOT_GROUP_INITIAL_CAPACITY_MAX));
         let mut last_vout: Option<u32> = None;
         for _ in 0..group_count.get() {
             let vout_u64 = read_compact_u64_from_reader(&mut self.reader)?;
@@ -3110,12 +3387,19 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
             let coin = SnapshotCoin::new(txid, vout, height, is_coinbase, amount, script_pubkey)?;
             group.push(coin);
         }
-        self.coins_remaining -= group_count.get();
-        self.prev_txid = Some(txid);
-        if self.coins_remaining == 0 && !self.reader.fill_buf()?.is_empty() {
-            return Err(SnapshotError::TrailingData.into());
-        }
-        Ok(Some(group))
+        assert_eq!(group.len(), count_usize);
+        let next_state = match std::num::NonZeroU64::new(coins_remaining.get() - group_count.get())
+        {
+            None => {
+                ensure_eof(&mut self.reader)?;
+                SnapshotFileReaderState::Done
+            }
+            Some(next_coins_remaining) => SnapshotFileReaderState::Reading {
+                prev_txid: Some(txid),
+                coins_remaining: next_coins_remaining,
+            },
+        };
+        Ok((group, next_state))
     }
 }
 
@@ -3205,28 +3489,39 @@ pub(crate) mod fuzz {
             assert_eq!(encoded, &data[..super::SNAPSHOT_HEADER_SIZE]);
         }
 
-        let Ok(mut reader) = super::SnapshotReader::open(data) else {
+        let Ok(mut reader) = super::SnapshotFileReader::open(data) else {
             return;
         };
         let header = reader.header();
         let mut coins = Vec::new();
         let mut expected_remaining = header.coins_count();
+        let mut prev_txid: Option<bitcoin_hashes::sha256d::Hash> = None;
         let mut finished = false;
         for _ in 0..=data.len() {
             assert_eq!(reader.coins_remaining(), expected_remaining);
-            match reader.next_coin() {
-                Ok(Some(coin)) => {
-                    assert!(expected_remaining >= 1);
-                    expected_remaining -= 1;
-                    assert!(coin.height().get() <= super::COIN_HEIGHT_MAX);
-                    assert!(coin.amount() <= crate::coin_compression::MONEY_MAX_SATOSHIS);
-                    assert!(coin.script_pubkey().len() <= crate::script::SCRIPT_SIZE_MAX);
-                    let outpoint = crate::transaction::OutPoint {
-                        txid: coin.txid(),
-                        vout: coin.vout(),
-                    };
-                    assert!(!outpoint.is_null());
-                    coins.push(coin);
+            match reader.next_txid_group() {
+                Ok(Some(group)) => {
+                    assert!(!group.is_empty());
+                    let group_txid = group[0].txid();
+                    if let Some(previous) = prev_txid {
+                        assert!(group_txid.as_byte_array() > previous.as_byte_array());
+                    }
+                    prev_txid = Some(group_txid);
+                    let group_len_u64 = u64::try_from(group.len()).expect("usize fits in u64");
+                    assert!(group_len_u64 <= expected_remaining);
+                    expected_remaining -= group_len_u64;
+                    for coin in group {
+                        assert_eq!(coin.txid(), group_txid);
+                        assert!(coin.height().get() <= super::COIN_HEIGHT_MAX);
+                        assert!(coin.amount() <= crate::coin_compression::MONEY_MAX_SATOSHIS);
+                        assert!(coin.script_pubkey().len() <= crate::script::SCRIPT_SIZE_MAX);
+                        let outpoint = crate::transaction::OutPoint {
+                            txid: coin.txid(),
+                            vout: coin.vout(),
+                        };
+                        assert!(!outpoint.is_null());
+                        coins.push(coin);
+                    }
                 }
                 Ok(None) => {
                     assert_eq!(expected_remaining, 0);
@@ -3239,20 +3534,21 @@ pub(crate) mod fuzz {
                         Ok(())
                     );
                     assert!(reencoded.len() <= data.len());
-                    let Ok(mut reparsed_reader) = super::SnapshotReader::open(&reencoded) else {
+                    let Ok(mut reparsed_reader) =
+                        super::SnapshotFileReader::open(reencoded.as_slice())
+                    else {
                         panic!("reencoded snapshot must open");
                     };
                     assert_eq!(reparsed_reader.header(), header);
                     let mut reparsed_coins = Vec::with_capacity(coins.len());
-                    for _ in 0..coins.len() {
-                        let coin = match reparsed_reader.next_coin() {
-                            Ok(Some(item)) => item,
-                            Ok(None) => panic!("reencoded snapshot ended early"),
+                    for _ in 0..=coins.len() {
+                        match reparsed_reader.next_txid_group() {
+                            Ok(Some(group)) => reparsed_coins.extend(group),
+                            Ok(None) => break,
                             Err(error) => panic!("reencoded snapshot failed: {error}"),
-                        };
-                        reparsed_coins.push(coin);
+                        }
                     }
-                    assert_eq!(reparsed_reader.next_coin(), Ok(None));
+                    assert!(matches!(reparsed_reader.next_txid_group(), Ok(None)));
                     assert_eq!(reparsed_coins, coins);
                     let mut reencoded_second = Vec::new();
                     assert_eq!(
@@ -3263,16 +3559,37 @@ pub(crate) mod fuzz {
                     finished = true;
                     break;
                 }
-                Err(error) => {
+                Err(super::SnapshotIoError::Snapshot(error)) => {
                     assert_eq!(reader.coins_remaining(), expected_remaining);
-                    assert_eq!(reader.next_coin(), Err(error));
-                    assert_eq!(reader.next(), None);
+                    assert!(matches!(
+                        reader.next_txid_group(),
+                        Err(super::SnapshotIoError::Snapshot(replayed)) if replayed == error
+                    ));
                     finished = true;
                     break;
+                }
+                Err(super::SnapshotIoError::Io(error)) => {
+                    panic!("in-memory slice reader must not fail with I/O error: {error}");
                 }
             }
         }
         assert!(finished);
+    }
+
+    fn check_bspent_messages(data: &[u8]) {
+        if let Ok(req) = crate::protocol::GetBlockSpent::from_bytes(data) {
+            assert_eq!(req.to_bytes(), data);
+        }
+        if let Ok(reply) = crate::protocol::BlockSpent::from_bytes(data) {
+            let mut reencoded = Vec::new();
+            reply.encode(&mut reencoded);
+            assert_eq!(reencoded, data);
+        }
+        if let Ok(not_found) = crate::protocol::NotFound::from_bytes(data) {
+            let mut reencoded = Vec::new();
+            crate::serialize::Encode::encode(&not_found, &mut reencoded);
+            assert_eq!(reencoded, data);
+        }
     }
 
     pub fn swiftsync(data: &[u8]) {
@@ -3283,6 +3600,7 @@ pub(crate) mod fuzz {
         check_elias_fano(data);
         check_hintsfile(data);
         check_snapshot(data);
+        check_bspent_messages(data);
     }
 
     const CHECK_EXTRA_BLOCKS_MAX: usize = 16;
@@ -4517,10 +4835,10 @@ mod tests {
         );
 
         let mut bad_version = encoded.clone();
-        bad_version[4] = 1;
+        bad_version[4] = 2;
         assert_eq!(
             super::Hintsfile::decode(&bad_version),
-            Err(super::HintsfileError::UnsupportedVersion(1))
+            Err(super::HintsfileError::UnsupportedVersion(2))
         );
 
         let mut huge_height = b"UTXO\x00".to_vec();
@@ -4928,6 +5246,16 @@ mod tests {
         assert!(!bad_hint_acc.is_zero());
     }
 
+    fn snapshot_err<T>(result: Result<T, super::SnapshotIoError>) -> Option<super::SnapshotError> {
+        match result {
+            Err(super::SnapshotIoError::Snapshot(error)) => Some(error),
+            Ok(_) => None,
+            Err(super::SnapshotIoError::Io(error)) => {
+                panic!("unexpected I/O error on in-memory slice: {error}")
+            }
+        }
+    }
+
     #[test]
     fn snapshot_parses_real_bitcoind_v32_dumptxoutset_v2_bytes() {
         let raw = crate::fixtures::hex(
@@ -4940,7 +5268,7 @@ mod tests {
              a687efd0ffe88a260f7a43a0ffbad52bb53d31ddac2290cb2a279603cb150baf0100053201205765c1cfe3\
              2cb2dc406affb7103ef5ded6804a",
         );
-        let mut reader = super::SnapshotReader::open(&raw).unwrap();
+        let mut reader = super::SnapshotFileReader::open(raw.as_slice()).unwrap();
         let header = reader.header();
         assert_eq!(header.network(), crate::chainparams::Network::Regtest);
         assert_eq!(
@@ -4952,10 +5280,20 @@ mod tests {
         assert_eq!(header.coins_count(), 3);
         assert_eq!(reader.coins_remaining(), 3);
 
-        let coins: Vec<super::SnapshotCoin> =
-            reader.by_ref().take(4).map(|item| item.unwrap()).collect();
+        let mut coins = Vec::new();
+        let mut finished = false;
+        for _ in 0..=3 {
+            match reader.next_txid_group().unwrap() {
+                Some(group) => coins.extend(group),
+                None => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished);
         assert_eq!(reader.coins_remaining(), 0);
-        assert_eq!(reader.next_coin(), Ok(None));
+        assert!(matches!(reader.next_txid_group(), Ok(None)));
         assert_eq!(coins.len(), 3);
 
         assert_eq!(coins[0].height().get(), 1);
@@ -4993,10 +5331,9 @@ mod tests {
             let mut bytes = Vec::new();
             super::encode_snapshot(header, &[], &mut bytes).unwrap();
             assert_eq!(bytes.len(), super::SNAPSHOT_HEADER_SIZE);
-            let mut reader = super::SnapshotReader::open(&bytes).unwrap();
+            let mut reader = super::SnapshotFileReader::open(bytes.as_slice()).unwrap();
             assert_eq!(reader.header(), header);
-            assert_eq!(reader.next_coin(), Ok(None));
-            assert!(reader.next().is_none());
+            assert!(matches!(reader.next_txid_group(), Ok(None)));
         }
 
         let (uncompressed_script, _) = crate::coin_compression::tests::p2pk_uncompressed_script(5);
@@ -5053,13 +5390,24 @@ mod tests {
 
         let salt = super::SwiftSyncSalt::from_bytes([0x77u8; 32]);
         let mut streamed_acc = super::SwiftSyncAccumulator::new(salt);
-        let mut reader = super::SnapshotReader::open(&bytes).unwrap();
+        let mut reader = super::SnapshotFileReader::open(bytes.as_slice()).unwrap();
         let mut decoded = Vec::new();
-        for item in reader.by_ref().take(coins.len() + 1) {
-            let coin = item.unwrap();
-            streamed_acc.add_coin(&coin);
-            decoded.push(coin);
+        let mut finished = false;
+        for _ in 0..=coins.len() {
+            match reader.next_txid_group().unwrap() {
+                Some(group) => {
+                    for coin in group {
+                        streamed_acc.add_coin(&coin);
+                        decoded.push(coin);
+                    }
+                }
+                None => {
+                    finished = true;
+                    break;
+                }
+            }
         }
+        assert!(finished);
         assert_eq!(decoded, coins);
         for coin in &coins {
             streamed_acc.sub_coin(coin);
@@ -5109,7 +5457,9 @@ mod tests {
         empty_header.encode(&mut empty_bytes);
         for truncate_len in 0..empty_bytes.len() {
             assert_eq!(
-                super::SnapshotReader::open(&empty_bytes[..truncate_len]).err(),
+                snapshot_err(super::SnapshotFileReader::open(
+                    &empty_bytes[..truncate_len]
+                )),
                 Some(super::SnapshotError::UnexpectedEnd)
             );
         }
@@ -5117,21 +5467,21 @@ mod tests {
         let mut bad_magic = empty_bytes.clone();
         bad_magic[4] = 0x00;
         assert_eq!(
-            super::SnapshotReader::open(&bad_magic).err(),
+            snapshot_err(super::SnapshotFileReader::open(bad_magic.as_slice())),
             Some(super::SnapshotError::InvalidMagic(*b"utxo\x00"))
         );
 
         let mut bad_version = empty_bytes.clone();
         bad_version[5] = 1;
         assert_eq!(
-            super::SnapshotReader::open(&bad_version).err(),
+            snapshot_err(super::SnapshotFileReader::open(bad_version.as_slice())),
             Some(super::SnapshotError::UnsupportedVersion(1))
         );
 
         let mut bad_network = empty_bytes.clone();
         bad_network[7..11].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
         assert_eq!(
-            super::SnapshotReader::open(&bad_network).err(),
+            snapshot_err(super::SnapshotFileReader::open(bad_network.as_slice())),
             Some(super::SnapshotError::UnknownNetworkMagic([
                 0xde, 0xad, 0xbe, 0xef
             ]))
@@ -5140,7 +5490,7 @@ mod tests {
         let mut bad_count = empty_bytes.clone();
         bad_count[43..51].copy_from_slice(&(super::SNAPSHOT_COINS_COUNT_MAX + 1).to_le_bytes());
         assert_eq!(
-            super::SnapshotReader::open(&bad_count).err(),
+            snapshot_err(super::SnapshotFileReader::open(bad_count.as_slice())),
             Some(super::SnapshotError::CoinsCountTooLarge(
                 super::SNAPSHOT_COINS_COUNT_MAX + 1
             ))
@@ -5148,7 +5498,7 @@ mod tests {
         let mut bad_count_two = empty_bytes.clone();
         bad_count_two[43..51].copy_from_slice(&(super::SNAPSHOT_COINS_COUNT_MAX + 2).to_le_bytes());
         assert_eq!(
-            super::SnapshotReader::open(&bad_count_two).err(),
+            snapshot_err(super::SnapshotFileReader::open(bad_count_two.as_slice())),
             Some(super::SnapshotError::CoinsCountTooLarge(
                 super::SNAPSHOT_COINS_COUNT_MAX + 2
             ))
@@ -5157,7 +5507,7 @@ mod tests {
         let mut empty_trailing = empty_bytes.clone();
         empty_trailing.push(0x00);
         assert_eq!(
-            super::SnapshotReader::open(&empty_trailing).err(),
+            snapshot_err(super::SnapshotFileReader::open(empty_trailing.as_slice())),
             Some(super::SnapshotError::TrailingData)
         );
 
@@ -5324,10 +5674,13 @@ mod tests {
         );
         let mut varint_ordered_vouts = Vec::new();
         super::encode_snapshot(h2, &[c1_vout16512, c1_vout256], &mut varint_ordered_vouts).unwrap();
-        let mut varint_reader = super::SnapshotReader::open(&varint_ordered_vouts).unwrap();
-        assert_eq!(varint_reader.next_coin().unwrap().unwrap().vout(), 16_512);
-        assert_eq!(varint_reader.next_coin().unwrap().unwrap().vout(), 256);
-        assert_eq!(varint_reader.next_coin(), Ok(None));
+        let mut varint_reader =
+            super::SnapshotFileReader::open(varint_ordered_vouts.as_slice()).unwrap();
+        let group = varint_reader.next_txid_group().unwrap().unwrap();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].vout(), 16_512);
+        assert_eq!(group[1].vout(), 256);
+        assert!(matches!(varint_reader.next_txid_group(), Ok(None)));
 
         let h1 = super::SnapshotHeader::new(crate::chainparams::Network::Regtest, test_hash(2), 1)
             .unwrap();
@@ -5335,21 +5688,28 @@ mod tests {
         super::encode_snapshot(h1, std::slice::from_ref(&c1), &mut valid_one).unwrap();
         let mut with_trailing = valid_one.clone();
         with_trailing.push(0xff);
-        let mut reader = super::SnapshotReader::open(&with_trailing).unwrap();
-        assert_eq!(reader.next_coin(), Err(super::SnapshotError::TrailingData));
+        let mut reader = super::SnapshotFileReader::open(with_trailing.as_slice()).unwrap();
+        assert_eq!(
+            snapshot_err(reader.next_txid_group()),
+            Some(super::SnapshotError::TrailingData)
+        );
         assert_eq!(reader.coins_remaining(), 1);
-        assert_eq!(reader.next_coin(), Err(super::SnapshotError::TrailingData));
-        assert!(reader.next().is_none());
+        assert_eq!(
+            snapshot_err(reader.next_txid_group()),
+            Some(super::SnapshotError::TrailingData)
+        );
 
         let mut empty_group = Vec::new();
         h1.encode(&mut empty_group);
         [0x01u8; 32].encode(&mut empty_group);
         empty_group.push(0x00);
         assert_eq!(
-            super::SnapshotReader::open(&empty_group)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::EmptyTxidGroup)
+            snapshot_err(
+                super::SnapshotFileReader::open(empty_group.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::EmptyTxidGroup)
         );
 
         for group_count in [2u8, 3u8] {
@@ -5358,10 +5718,12 @@ mod tests {
             [0x01u8; 32].encode(&mut group_overflow);
             group_overflow.push(group_count);
             assert_eq!(
-                super::SnapshotReader::open(&group_overflow)
-                    .unwrap()
-                    .next_coin(),
-                Err(super::SnapshotError::CoinCountMismatch)
+                snapshot_err(
+                    super::SnapshotFileReader::open(group_overflow.as_slice())
+                        .unwrap()
+                        .next_txid_group()
+                ),
+                Some(super::SnapshotError::CoinCountMismatch)
             );
         }
 
@@ -5370,10 +5732,12 @@ mod tests {
         [0x01u8; 32].encode(&mut non_canonical_group);
         non_canonical_group.extend_from_slice(&[0xfd, 0x01, 0x00]);
         assert_eq!(
-            super::SnapshotReader::open(&non_canonical_group)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::NonCanonicalCompactSize)
+            snapshot_err(
+                super::SnapshotFileReader::open(non_canonical_group.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::NonCanonicalCompactSize)
         );
 
         for second_txid in [[0x05u8; 32], [0x04u8; 32]] {
@@ -5388,11 +5752,11 @@ mod tests {
                 crate::coin_compression::encode_varint(&mut bad_txid_order, 7);
                 bad_txid_order.push(0x51);
             }
-            let mut reader = super::SnapshotReader::open(&bad_txid_order).unwrap();
-            assert!(reader.next_coin().unwrap().is_some());
+            let mut reader = super::SnapshotFileReader::open(bad_txid_order.as_slice()).unwrap();
+            assert!(reader.next_txid_group().unwrap().is_some());
             assert_eq!(
-                reader.next_coin(),
-                Err(super::SnapshotError::UnsortedOrDuplicateTxid)
+                snapshot_err(reader.next_txid_group()),
+                Some(super::SnapshotError::UnsortedOrDuplicateTxid)
             );
         }
 
@@ -5408,17 +5772,16 @@ mod tests {
                 crate::coin_compression::encode_varint(&mut bad_vout_order, 7);
                 bad_vout_order.push(0x51);
             }
-            let mut reader = super::SnapshotReader::open(&bad_vout_order).unwrap();
-            assert!(reader.next_coin().unwrap().is_some());
-            assert_eq!(reader.coins_remaining(), 1);
+            let mut reader = super::SnapshotFileReader::open(bad_vout_order.as_slice()).unwrap();
+            assert_eq!(reader.coins_remaining(), 2);
             assert_eq!(
-                reader.next_coin(),
-                Err(super::SnapshotError::UnsortedOrDuplicateVout)
+                snapshot_err(reader.next_txid_group()),
+                Some(super::SnapshotError::UnsortedOrDuplicateVout)
             );
-            assert_eq!(reader.coins_remaining(), 1);
+            assert_eq!(reader.coins_remaining(), 2);
             assert_eq!(
-                reader.next_coin(),
-                Err(super::SnapshotError::UnsortedOrDuplicateVout)
+                snapshot_err(reader.next_txid_group()),
+                Some(super::SnapshotError::UnsortedOrDuplicateVout)
             );
         }
 
@@ -5432,10 +5795,12 @@ mod tests {
         crate::coin_compression::encode_varint(&mut op_return_coin, 7);
         op_return_coin.push(crate::script::OP_RETURN);
         assert_eq!(
-            super::SnapshotReader::open(&op_return_coin)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::UnspendableScript)
+            snapshot_err(
+                super::SnapshotFileReader::open(op_return_coin.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::UnspendableScript)
         );
 
         let mut vout_overflow = Vec::new();
@@ -5444,10 +5809,12 @@ mod tests {
         vout_overflow.push(0x01);
         crate::serialize::write_compact_u64(&mut vout_overflow, u64::from(u32::MAX) + 1);
         assert_eq!(
-            super::SnapshotReader::open(&vout_overflow)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::VoutOutOfRange(
+            snapshot_err(
+                super::SnapshotFileReader::open(vout_overflow.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::VoutOutOfRange(
                 u64::from(u32::MAX) + 1
             ))
         );
@@ -5459,10 +5826,12 @@ mod tests {
         code_overflow.push(0x00);
         crate::coin_compression::encode_varint(&mut code_overflow, u64::from(u32::MAX) + 1);
         assert_eq!(
-            super::SnapshotReader::open(&code_overflow)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::CoinCodeOverflow(
+            snapshot_err(
+                super::SnapshotFileReader::open(code_overflow.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::CoinCodeOverflow(
                 u64::from(u32::MAX) + 1
             ))
         );
@@ -5475,10 +5844,12 @@ mod tests {
             zero_height.push(0x00);
             crate::coin_compression::encode_varint(&mut zero_height, zero_code);
             assert_eq!(
-                super::SnapshotReader::open(&zero_height)
-                    .unwrap()
-                    .next_coin(),
-                Err(super::SnapshotError::ZeroCoinHeight)
+                snapshot_err(
+                    super::SnapshotFileReader::open(zero_height.as_slice())
+                        .unwrap()
+                        .next_txid_group()
+                ),
+                Some(super::SnapshotError::ZeroCoinHeight)
             );
         }
 
@@ -5492,32 +5863,55 @@ mod tests {
         crate::coin_compression::encode_varint(&mut null_outpoint, 7);
         null_outpoint.push(0x51);
         assert_eq!(
-            super::SnapshotReader::open(&null_outpoint)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::NullOutPoint)
+            snapshot_err(
+                super::SnapshotFileReader::open(null_outpoint.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::NullOutPoint)
         );
 
         let mut truncated_txid = Vec::new();
         h1.encode(&mut truncated_txid);
         truncated_txid.extend_from_slice(&[0x01; 10]);
-        let mut truncated_reader = super::SnapshotReader::open(&truncated_txid).unwrap();
+        let mut truncated_reader =
+            super::SnapshotFileReader::open(truncated_txid.as_slice()).unwrap();
         assert_eq!(
-            truncated_reader.next(),
-            Some(Err(super::SnapshotError::UnexpectedEnd))
+            snapshot_err(truncated_reader.next_txid_group()),
+            Some(super::SnapshotError::UnexpectedEnd)
         );
         assert_eq!(truncated_reader.coins_remaining(), 1);
-        assert!(truncated_reader.next().is_none());
+        assert_eq!(
+            snapshot_err(truncated_reader.next_txid_group()),
+            Some(super::SnapshotError::UnexpectedEnd)
+        );
 
         let mut truncated_group_count = Vec::new();
         h1.encode(&mut truncated_group_count);
         [0x01u8; 32].encode(&mut truncated_group_count);
         truncated_group_count.push(0xfd);
         assert_eq!(
-            super::SnapshotReader::open(&truncated_group_count)
-                .unwrap()
-                .next_coin(),
-            Err(super::SnapshotError::UnexpectedEnd)
+            snapshot_err(
+                super::SnapshotFileReader::open(truncated_group_count.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::UnexpectedEnd)
+        );
+
+        let mut overflowing_varint = Vec::new();
+        h1.encode(&mut overflowing_varint);
+        [0x01u8; 32].encode(&mut overflowing_varint);
+        overflowing_varint.push(0x01);
+        overflowing_varint.push(0x00);
+        overflowing_varint.extend_from_slice(&[0x80; crate::coin_compression::VARINT_BYTES_MAX]);
+        assert_eq!(
+            snapshot_err(
+                super::SnapshotFileReader::open(overflowing_varint.as_slice())
+                    .unwrap()
+                    .next_txid_group()
+            ),
+            Some(super::SnapshotError::VarIntOverflow)
         );
     }
 
@@ -5934,7 +6328,113 @@ mod tests {
         let truncated = &bytes[..bytes.len() - 3];
         let mut reader = super::SnapshotFileReader::open(std::io::Cursor::new(truncated)).unwrap();
         assert!(reader.next_txid_group().unwrap().is_some());
-        assert!(reader.next_txid_group().is_err());
+        assert!(matches!(
+            reader.next_txid_group(),
+            Err(super::SnapshotIoError::Snapshot(
+                super::SnapshotError::UnexpectedEnd
+            ))
+        ));
+
+        struct FailAfterBytes {
+            prefix: std::io::Cursor<Vec<u8>>,
+            kind: std::io::ErrorKind,
+            fail_once: bool,
+        }
+
+        impl std::io::Read for FailAfterBytes {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.prefix.read(buf)?;
+                if n > 0 {
+                    Ok(n)
+                } else if self.fail_once {
+                    self.fail_once = false;
+                    Err(std::io::Error::from(self.kind))
+                } else if self.kind == std::io::ErrorKind::Interrupted {
+                    Ok(0)
+                } else {
+                    Err(std::io::Error::from(self.kind))
+                }
+            }
+        }
+
+        impl std::io::BufRead for FailAfterBytes {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                let remaining = self.prefix.fill_buf()?;
+                if !remaining.is_empty() {
+                    Ok(remaining)
+                } else if self.fail_once {
+                    self.fail_once = false;
+                    Err(std::io::Error::from(self.kind))
+                } else if self.kind == std::io::ErrorKind::Interrupted {
+                    Ok(&[])
+                } else {
+                    Err(std::io::Error::from(self.kind))
+                }
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.prefix.consume(amt);
+            }
+        }
+
+        let mut io_reader = super::SnapshotFileReader::open(FailAfterBytes {
+            prefix: std::io::Cursor::new(bytes[..super::SNAPSHOT_HEADER_SIZE].to_vec()),
+            kind: std::io::ErrorKind::BrokenPipe,
+            fail_once: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            io_reader.next_txid_group(),
+            Err(super::SnapshotIoError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(io_reader.coins_remaining(), 4);
+        assert!(matches!(
+            io_reader.next_txid_group(),
+            Err(super::SnapshotIoError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+
+        let mut eof_io_reader = super::SnapshotFileReader::open(FailAfterBytes {
+            prefix: std::io::Cursor::new(bytes.clone()),
+            kind: std::io::ErrorKind::BrokenPipe,
+            fail_once: false,
+        })
+        .unwrap();
+        assert!(eof_io_reader.next_txid_group().unwrap().is_some());
+        assert_eq!(eof_io_reader.coins_remaining(), 1);
+        assert!(matches!(
+            eof_io_reader.next_txid_group(),
+            Err(super::SnapshotIoError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(eof_io_reader.coins_remaining(), 1);
+        assert!(matches!(
+            eof_io_reader.next_txid_group(),
+            Err(super::SnapshotIoError::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+
+        let mut eintr_reader = super::SnapshotFileReader::open(FailAfterBytes {
+            prefix: std::io::Cursor::new(bytes.clone()),
+            kind: std::io::ErrorKind::Interrupted,
+            fail_once: true,
+        })
+        .unwrap();
+        assert!(eintr_reader.next_txid_group().unwrap().is_some());
+        assert!(eintr_reader.next_txid_group().unwrap().is_some());
+        assert_eq!(eintr_reader.coins_remaining(), 0);
+        assert_eq!(eintr_reader.next_txid_group().unwrap(), None);
+
+        let empty_header =
+            super::SnapshotHeader::new(crate::chainparams::Network::Regtest, base_block, 0)
+                .unwrap();
+        let mut empty_bytes = Vec::new();
+        empty_header.encode(&mut empty_bytes);
+        let mut empty_eintr_reader = super::SnapshotFileReader::open(FailAfterBytes {
+            prefix: std::io::Cursor::new(empty_bytes),
+            kind: std::io::ErrorKind::Interrupted,
+            fail_once: true,
+        })
+        .unwrap();
+        assert_eq!(empty_eintr_reader.coins_remaining(), 0);
+        assert_eq!(empty_eintr_reader.next_txid_group().unwrap(), None);
 
         let mut short_buf = Vec::new();
         let mut writer = super::SnapshotFileWriter::new(&mut short_buf, header).unwrap();
@@ -6018,11 +6518,7 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let reference_special: Vec<super::SnapshotCoin> =
-            super::SnapshotReader::open(&special_bytes)
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
+        let reference_special = special_coins.to_vec();
 
         for capacity in [1usize, 3, 17, 20, 32, 65_536] {
             let buffered = std::io::BufReader::with_capacity(capacity, special_bytes.as_slice());
@@ -6065,16 +6561,20 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let reference_all: Vec<super::SnapshotCoin> = super::SnapshotReader::open(&all_bytes)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let reference_all: Vec<super::SnapshotCoin> = special_coins
+            .iter()
+            .chain(raw_coins.iter())
+            .cloned()
+            .collect();
 
         for capacity in [1usize, 3, 17, 32, 65_536] {
             let buffered = std::io::BufReader::with_capacity(capacity, all_bytes.as_slice());
             let mut reader = super::SnapshotFileReader::open(buffered).unwrap();
             let mut decoded = Vec::new();
-            while let Some(group) = reader.next_txid_group().unwrap() {
+            for _ in 0..=2 {
+                let Some(group) = reader.next_txid_group().unwrap() else {
+                    break;
+                };
                 decoded.extend(group);
             }
             assert_eq!(decoded, reference_all, "capacity {capacity}");
@@ -6083,6 +6583,53 @@ mod tests {
             } else {
                 assert!(!reader.scratch.is_empty());
             }
+        }
+
+        struct InterruptingBufRead<'a> {
+            inner: std::io::BufReader<&'a [u8]>,
+            interrupt_next: bool,
+        }
+
+        impl std::io::Read for InterruptingBufRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.interrupt_next = true;
+                self.inner.read(buf)
+            }
+        }
+
+        impl std::io::BufRead for InterruptingBufRead<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.interrupt_next = true;
+                self.inner.fill_buf()
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.inner.consume(amt);
+            }
+        }
+
+        for capacity in [1usize, 3, 65_536] {
+            let interrupting = InterruptingBufRead {
+                inner: std::io::BufReader::with_capacity(capacity, all_bytes.as_slice()),
+                interrupt_next: true,
+            };
+            let mut reader = super::SnapshotFileReader::open(interrupting).unwrap();
+            let mut decoded = Vec::new();
+            for _ in 0..=2 {
+                let Some(group) = reader.next_txid_group().unwrap() else {
+                    break;
+                };
+                decoded.extend(group);
+            }
+            assert_eq!(decoded, reference_all, "interrupting capacity {capacity}");
         }
     }
 
@@ -6876,6 +7423,7 @@ mod tests {
         let hinted = super::HintedCoin {
             outpoint,
             coin: coin.clone(),
+            output_index: 7,
         };
         assert_eq!(hinted.outpoint(), outpoint);
         assert_eq!(hinted.coin(), &coin);
@@ -6884,6 +7432,7 @@ mod tests {
         assert_eq!(hinted.script_pubkey(), coin.script_pubkey());
         assert_eq!(hinted.height(), coin.height());
         assert_eq!(hinted.is_coinbase(), coin.is_coinbase());
+        assert_eq!(hinted.output_index(), 7);
         let snapshot_coin = hinted.into_snapshot_coin();
         assert_eq!(snapshot_coin.txid(), test_hash(9));
         assert_eq!(snapshot_coin.vout(), 2);
@@ -7992,10 +8541,12 @@ mod tests {
             super::HintedCoin {
                 outpoint: cb1_outpoint,
                 coin: spend_coins[0].clone(),
+                output_index: 0,
             },
             super::HintedCoin {
                 outpoint: cb1_outpoint,
                 coin: spend_coins[0].clone(),
+                output_index: 0,
             },
         ];
         assert_eq!(
@@ -8336,5 +8887,41 @@ mod tests {
         assert!(total_spends > 0);
         assert!(total_rejected > 0);
         assert!(total_mutations >= 3);
+    }
+
+    #[test]
+    fn hintsfile_v1_encodes_network_magic_and_rejects_wrong_network() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let testnet4 = crate::chainparams::Network::Testnet4;
+        let records = vec![super::EliasFano::from_sorted(&[0]).unwrap()];
+        let v1 = super::Hintsfile::new_for_network(regtest.magic(), records.clone()).unwrap();
+        let mut bytes = Vec::new();
+        v1.encode(&mut bytes);
+        assert_eq!(bytes[4], super::HINTSFILE_VERSION_NETWORK);
+        let decoded = super::Hintsfile::decode(&bytes).unwrap();
+        assert_eq!(decoded, v1);
+        assert_eq!(decoded.network_magic(), Some(regtest.magic()));
+
+        let dir = std::env::temp_dir().join(format!("elo-hints-v1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1_path = dir.join("v1.hints");
+        std::fs::write(&v1_path, &bytes).unwrap();
+        assert_eq!(
+            super::validate_hintsfile_for_network(&v1_path, regtest),
+            Ok(1)
+        );
+        let wrong_net = super::validate_hintsfile_for_network(&v1_path, testnet4).unwrap_err();
+        assert!(wrong_net.contains("another network"), "{wrong_net}");
+
+        let v0 = super::Hintsfile::new(records).unwrap();
+        let mut v0_bytes = Vec::new();
+        v0.encode(&mut v0_bytes);
+        let v0_path = dir.join("v0.hints");
+        std::fs::write(&v0_path, &v0_bytes).unwrap();
+        let v0_err = super::validate_hintsfile_for_network(&v0_path, regtest).unwrap_err();
+        assert!(v0_err.contains("version 0"), "{v0_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,11 @@ const TAPROOT_CONTROL_NODE_SIZE: usize = 32;
 const TAPROOT_DEPTH_MAX: usize = 128;
 const TAPROOT_CONTROL_SIZE_MAX: usize =
     TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_DEPTH_MAX;
+const TAPROOT_XONLY_PUBKEY_SIZE: usize = 32;
+const TAPROOT_SCHNORR_SIG_DEFAULT_SIZE: usize = 64;
+const TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE: usize = 65;
+const TAPSCRIPT_KEYS_MAX: usize = crate::script::STACK_COUNT_MAX - 1;
+const TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX: usize = crate::script::STACK_COUNT_MAX - 2;
 const SEGWIT_V0_KEYHASH_SIZE: usize = 20;
 const SEGWIT_V0_SCRIPTHASH_SIZE: usize = 32;
 const P2WPKH_SCRIPT_SIZE: usize = 2 + SEGWIT_V0_KEYHASH_SIZE;
@@ -68,6 +73,12 @@ const _: () = assert!(BIP32_FINGERPRINT_BYTES == 4);
 const _: () = assert!(SEQUENCE_RBF < SEQUENCE_LOCKTIME_ENABLED);
 const _: () = assert!(SEQUENCE_LOCKTIME_ENABLED < SEQUENCE_FINAL);
 const _: () = assert!(TAPROOT_CONTROL_SIZE_MAX == 4_129);
+const _: () = assert!(TAPROOT_XONLY_PUBKEY_SIZE == 32);
+const _: () = assert!(TAPROOT_SCHNORR_SIG_DEFAULT_SIZE == 64);
+const _: () = assert!(TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE == 65);
+const _: () = assert!(TAPSCRIPT_KEYS_MAX + 1 == crate::script::STACK_COUNT_MAX);
+const _: () = assert!(TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX + 2 == crate::script::STACK_COUNT_MAX);
+const _: () = assert!(TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX < TAPSCRIPT_KEYS_MAX);
 const _: () = assert!(P2WPKH_SCRIPT_SIZE == 22);
 const _: () = assert!(P2WSH_SCRIPT_SIZE == 34);
 const _: () = assert!(P2SH_P2WPKH_SCRIPT_SIG_SIZE == 23);
@@ -212,7 +223,7 @@ pub(super) const ANALYZE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "analyzepsbt",
     synopsis: "analyzepsbt \"psbt\"",
-    description: "Analyzes and provides information about the current status of a PSBT and its inputs.",
+    description: "Analyzes and provides information about the current status of a PSBT and its inputs, including Taproot key-path and standard Tapscript script-path spends.",
     args: &ANALYZE_PSBT_ARGS,
     result: "\
 {
@@ -222,10 +233,11 @@ pub(super) const ANALYZE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
       \"is_final\": true|false,    (boolean) Whether the input is finalized
       \"missing\": {               (json object, optional) Things that are missing that are required to complete this input
         \"pubkeys\": [\"hex\",...],  (json array, optional) Public key hashes
-        \"signatures\": [\"hex\",...], (json array, optional) Public key hashes
+        \"signatures\": [\"hex\",...], (json array, optional) Public key hashes or 32-byte Taproot x-only public keys
         \"redeemscript\": \"hex\",   (string, optional) Hash160 of the redeem script
         \"witnessscript\": \"hex\"   (string, optional) SHA256 of the witness script
       },
+      \"error\": \"str\",            (string, optional) Diagnostic when this input cannot be finalized automatically
       \"next\": \"str\"              (string, optional) Role of the next person that this input needs to go to
     },
     ...
@@ -317,7 +329,7 @@ pub(super) const FINALIZE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "finalizepsbt",
     synopsis: "finalizepsbt \"psbt\" ( extract )",
-    description: "Finalize the inputs of a PSBT. If the transaction is fully signed, it will produce a network serialized transaction which can be broadcast with sendrawtransaction.",
+    description: "Finalize the inputs of a PSBT, supporting legacy, SegWit v0, Taproot key-path, and standard Tapscript script-path spends. If the transaction is fully signed, it will produce a network serialized transaction which can be broadcast with sendrawtransaction.",
     args: &FINALIZE_PSBT_ARGS,
     result: "\
 {
@@ -658,6 +670,16 @@ struct PsbtInput {
 impl PsbtInput {
     fn is_final(&self) -> bool {
         self.final_script_sig.is_some() || self.final_script_witness.is_some()
+    }
+
+    fn matching_tap_key_sig(&self) -> Option<&[u8]> {
+        let sig = self.tap_key_sig.as_deref()?;
+        assert!(is_valid_schnorr_sig(sig));
+        if taproot_sig_matches_sighash(sig, self.sighash_type) {
+            Some(sig)
+        } else {
+            None
+        }
     }
 
     fn prevout(&self, vout: u32) -> Option<UtxoOutput> {
@@ -2473,6 +2495,323 @@ fn try_satisfy_script(
     }
 }
 
+enum TapscriptTemplate {
+    SingleKey([u8; TAPROOT_XONLY_PUBKEY_SIZE]),
+    CheckSigVerifyChain(Vec<[u8; TAPROOT_XONLY_PUBKEY_SIZE]>),
+    CheckSigAddThreshold {
+        required: std::num::NonZeroUsize,
+        keys: Vec<[u8; TAPROOT_XONLY_PUBKEY_SIZE]>,
+    },
+}
+
+enum TaprootLeafKind {
+    InvalidCommitment,
+    UnsupportedVersion,
+    UnsupportedTemplate,
+    Standard {
+        tapleaf_hash: [u8; 32],
+        template: TapscriptTemplate,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TaprootLeafDiagnostic {
+    InvalidCommitment,
+    UnsupportedVersion,
+    UnsupportedTemplate,
+    Standard,
+}
+
+fn expected_taproot_sig_len(sighash_type: Option<u32>) -> usize {
+    let sig_len = if sighash_type.is_some_and(|sighash| sighash != 0) {
+        TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE
+    } else {
+        TAPROOT_SCHNORR_SIG_DEFAULT_SIZE
+    };
+    assert!(
+        sig_len == TAPROOT_SCHNORR_SIG_DEFAULT_SIZE || sig_len == TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE
+    );
+    sig_len
+}
+
+fn parse_xonly_push(opcode: u8, data: &[u8]) -> Option<[u8; TAPROOT_XONLY_PUBKEY_SIZE]> {
+    if usize::from(opcode) == TAPROOT_XONLY_PUBKEY_SIZE {
+        assert_eq!(data.len(), TAPROOT_XONLY_PUBKEY_SIZE);
+        Some(data.try_into().expect("32-byte x-only public key"))
+    } else {
+        None
+    }
+}
+
+fn decode_tapscript_positive_int(opcode: u8, data: &[u8]) -> Option<std::num::NonZeroUsize> {
+    if (crate::script::OP_1..=crate::script::OP_16).contains(&opcode) {
+        let value = usize::from(opcode - crate::script::OP_1_OFFSET);
+        assert!((1..=16).contains(&value));
+        return std::num::NonZeroUsize::new(value);
+    }
+    if (1..=4).contains(&opcode) {
+        assert_eq!(usize::from(opcode), data.len());
+        let last = *data.last().expect("1..=4 byte push is non-empty");
+        if (last & 0x80) != 0 {
+            return None;
+        }
+        if data.len() == 1 {
+            if data[0] <= 16 {
+                return None;
+            }
+        } else if last == 0 && (data[data.len() - 2] & 0x80) == 0 {
+            return None;
+        }
+        let mut value = 0_u32;
+        for (idx, &byte) in data.iter().enumerate() {
+            value |= u32::from(byte) << (8 * idx);
+        }
+        assert!(value > 16);
+        let value = usize::try_from(value).ok()?;
+        let non_zero = std::num::NonZeroUsize::new(value).expect("value > 16 is non-zero");
+        return Some(non_zero);
+    }
+    None
+}
+
+fn parse_checksigadd_tail(
+    mut cursor: &[u8],
+    mut keys: Vec<[u8; TAPROOT_XONLY_PUBKEY_SIZE]>,
+    keys_min: usize,
+    keys_max: usize,
+) -> Option<TapscriptTemplate> {
+    use crate::script::{OP_CHECKSIGADD, OP_EQUAL, OP_GREATERTHANOREQUAL, OP_NUMEQUAL, next_op};
+    assert!(keys_min >= 1);
+    assert!(keys_min <= keys_max);
+    assert!(keys_max <= TAPSCRIPT_KEYS_MAX);
+    loop {
+        let length_before = cursor.len();
+        let (op, data) = next_op(&mut cursor)?;
+        assert!(cursor.len() < length_before);
+        if let Some(pk) = parse_xonly_push(op, data) {
+            let (sig_op, _) = next_op(&mut cursor)?;
+            if sig_op != OP_CHECKSIGADD {
+                return None;
+            }
+            if keys.len() >= keys_max {
+                return None;
+            }
+            keys.push(pk);
+        } else {
+            if keys.len() < keys_min {
+                return None;
+            }
+            let required = decode_tapscript_positive_int(op, data)?;
+            if required.get() > keys.len() {
+                return None;
+            }
+            let (cmp_op, _) = next_op(&mut cursor)?;
+            if !matches!(cmp_op, OP_NUMEQUAL | OP_EQUAL | OP_GREATERTHANOREQUAL) {
+                return None;
+            }
+            if !cursor.is_empty() {
+                return None;
+            }
+            assert!(keys.len() >= keys_min);
+            assert!(keys.len() <= keys_max);
+            assert!(required.get() <= keys.len());
+            return Some(TapscriptTemplate::CheckSigAddThreshold { required, keys });
+        }
+    }
+}
+
+fn parse_tapscript_template(script: &[u8]) -> Option<TapscriptTemplate> {
+    use crate::script::{OP_0, OP_1, OP_CHECKSIG, OP_CHECKSIGVERIFY, next_op};
+    let mut cursor = script;
+    let (first_op, first_data) = next_op(&mut cursor)?;
+
+    if first_op == OP_0 {
+        return parse_checksigadd_tail(cursor, Vec::new(), 1, TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX);
+    }
+
+    let first_pk = parse_xonly_push(first_op, first_data)?;
+    let (second_op, _) = next_op(&mut cursor)?;
+    match second_op {
+        OP_CHECKSIG => {
+            if cursor.is_empty() {
+                return Some(TapscriptTemplate::SingleKey(first_pk));
+            }
+            parse_checksigadd_tail(cursor, vec![first_pk], 2, TAPSCRIPT_KEYS_MAX)
+        }
+        OP_CHECKSIGVERIFY => {
+            let mut keys = vec![first_pk];
+            loop {
+                let length_before = cursor.len();
+                let (op, data) = next_op(&mut cursor)?;
+                assert!(cursor.len() < length_before);
+                if op == OP_1 && cursor.is_empty() {
+                    assert!(!keys.is_empty());
+                    assert!(keys.len() <= TAPSCRIPT_KEYS_MAX);
+                    return Some(TapscriptTemplate::CheckSigVerifyChain(keys));
+                }
+                let pk = parse_xonly_push(op, data)?;
+                if keys.len() >= TAPSCRIPT_KEYS_MAX {
+                    return None;
+                }
+                keys.push(pk);
+                let (sig_op, _) = next_op(&mut cursor)?;
+                match sig_op {
+                    OP_CHECKSIGVERIFY => {}
+                    OP_CHECKSIG if cursor.is_empty() => {
+                        assert!(keys.len() >= 2);
+                        assert!(keys.len() <= TAPSCRIPT_KEYS_MAX);
+                        return Some(TapscriptTemplate::CheckSigVerifyChain(keys));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn classify_taproot_leaf(
+    control_block: &[u8],
+    script: &[u8],
+    leaf_version: u8,
+    output_key: [u8; TAPROOT_XONLY_PUBKEY_SIZE],
+) -> TaprootLeafKind {
+    if script.len() > crate::transaction::BLOCK_WEIGHT_MAX {
+        return TaprootLeafKind::InvalidCommitment;
+    }
+    let Ok(control) = crate::script::ControlBlock::parse(control_block) else {
+        return TaprootLeafKind::InvalidCommitment;
+    };
+    let version = control.leaf_version();
+    assert_eq!(version.raw() & 1, 0);
+    if version.raw() != leaf_version {
+        return TaprootLeafKind::InvalidCommitment;
+    }
+    let tapleaf_hash = crate::script::compute_tapleaf_hash(version, script);
+    if !crate::script::verify_taproot_commitment(&control, output_key, tapleaf_hash) {
+        return TaprootLeafKind::InvalidCommitment;
+    }
+    if !version.is_tapscript() {
+        return TaprootLeafKind::UnsupportedVersion;
+    }
+    let Some(template) = parse_tapscript_template(script) else {
+        return TaprootLeafKind::UnsupportedTemplate;
+    };
+    assert_eq!(version.raw(), crate::script::TAPROOT_LEAF_TAPSCRIPT);
+    TaprootLeafKind::Standard {
+        tapleaf_hash,
+        template,
+    }
+}
+
+fn tap_script_sig_for<'a>(
+    input: &'a PsbtInput,
+    xonly: &[u8; TAPROOT_XONLY_PUBKEY_SIZE],
+    tapleaf_hash: [u8; 32],
+) -> Option<&'a [u8]> {
+    let sig = input.tap_script_sigs.get(&(*xonly, tapleaf_hash))?;
+    if taproot_sig_matches_sighash(sig, input.sighash_type) {
+        assert!(
+            sig.len() == TAPROOT_SCHNORR_SIG_DEFAULT_SIZE
+                || sig.len() == TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE
+        );
+        Some(sig.as_slice())
+    } else {
+        None
+    }
+}
+
+fn satisfy_tapscript_template(
+    template: &TapscriptTemplate,
+    tapleaf_hash: [u8; 32],
+    input: &PsbtInput,
+) -> Option<Vec<Vec<u8>>> {
+    match template {
+        TapscriptTemplate::SingleKey(pk) => {
+            let sig = tap_script_sig_for(input, pk, tapleaf_hash)?;
+            assert!(!sig.is_empty());
+            Some(vec![sig.to_vec()])
+        }
+        TapscriptTemplate::CheckSigVerifyChain(keys) => {
+            assert!(!keys.is_empty());
+            assert!(keys.len() <= TAPSCRIPT_KEYS_MAX);
+            let mut stack = Vec::with_capacity(keys.len());
+            for pk in keys.iter().rev() {
+                let sig = tap_script_sig_for(input, pk, tapleaf_hash)?;
+                stack.push(sig.to_vec());
+            }
+            assert_eq!(stack.len(), keys.len());
+            Some(stack)
+        }
+        TapscriptTemplate::CheckSigAddThreshold { required, keys } => {
+            let required_count = required.get();
+            assert!(!keys.is_empty());
+            assert!(required_count <= keys.len());
+            assert!(keys.len() <= TAPSCRIPT_KEYS_MAX);
+            let mut available: Vec<(usize, &[u8])> = keys
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, pk)| {
+                    tap_script_sig_for(input, pk, tapleaf_hash).map(|sig| (idx, sig))
+                })
+                .collect();
+            if available.len() < required_count {
+                return None;
+            }
+            available.sort_by_key(|&(idx, sig)| (sig.len(), idx));
+            let mut chosen = vec![None; keys.len()];
+            for &(idx, sig) in available.iter().take(required_count) {
+                chosen[idx] = Some(sig);
+            }
+            let mut stack = Vec::with_capacity(keys.len());
+            let mut non_empty_count: usize = 0;
+            for slot in chosen.into_iter().rev() {
+                if let Some(sig) = slot {
+                    non_empty_count += 1;
+                    stack.push(sig.to_vec());
+                } else {
+                    stack.push(Vec::new());
+                }
+            }
+            assert_eq!(stack.len(), keys.len());
+            assert_eq!(non_empty_count, required_count);
+            Some(stack)
+        }
+    }
+}
+
+fn try_finalize_taproot_script_path(
+    input: &PsbtInput,
+    output_key: [u8; TAPROOT_XONLY_PUBKEY_SIZE],
+) -> Option<crate::transaction::Witness> {
+    assert!(!input.is_final());
+    let mut best: Option<crate::transaction::Witness> = None;
+    for (control_block, (script, leaf_version)) in &input.tap_leaf_scripts {
+        let TaprootLeafKind::Standard {
+            tapleaf_hash,
+            template,
+        } = classify_taproot_leaf(control_block, script, *leaf_version, output_key)
+        else {
+            continue;
+        };
+        let Some(mut items) = satisfy_tapscript_template(&template, tapleaf_hash, input) else {
+            continue;
+        };
+        items.push(script.clone());
+        items.push(control_block.clone());
+        let witness = build_witness(&items);
+        assert!(witness.items().len() >= 3);
+        assert!(witness.items().len() <= TAPSCRIPT_KEYS_MAX + 2);
+        if best
+            .as_ref()
+            .is_none_or(|current| witness.encoded_size() < current.encoded_size())
+        {
+            best = Some(witness);
+        }
+    }
+    best
+}
+
 fn encode_script_sig_from_pushes(pushes: &[Vec<u8>]) -> Vec<u8> {
     let mut script_sig = Vec::new();
     for item in pushes {
@@ -2496,7 +2835,7 @@ enum SegwitV0Wrapping {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WitnessProgramKind {
     V0(SegwitV0Program),
-    Taproot,
+    Taproot([u8; 32]),
     Unsupported,
 }
 
@@ -2510,7 +2849,7 @@ impl WitnessProgramKind {
             crate::script::WitnessProgram::ScriptHash(script_hash) => {
                 Self::V0(SegwitV0Program::ScriptHash(script_hash))
             }
-            crate::script::WitnessProgram::Taproot(_) => Self::Taproot,
+            crate::script::WitnessProgram::Taproot(output_key) => Self::Taproot(output_key),
             crate::script::WitnessProgram::WrongLength
             | crate::script::WitnessProgram::Upgradable => Self::Unsupported,
         };
@@ -2524,7 +2863,7 @@ impl SegwitV0Program {
     fn from_script(script: &[u8]) -> Option<Self> {
         let program = match WitnessProgramKind::from_script(script) {
             Some(WitnessProgramKind::V0(program)) => program,
-            Some(WitnessProgramKind::Taproot | WitnessProgramKind::Unsupported) | None => {
+            Some(WitnessProgramKind::Taproot(_) | WitnessProgramKind::Unsupported) | None => {
                 return None;
             }
         };
@@ -2695,11 +3034,12 @@ fn try_finalize_input(input: &mut PsbtInput, vout: u32) -> bool {
             Some(WitnessProgramKind::V0(program)) => {
                 try_finalize_segwit_v0(program, SegwitV0Wrapping::Native, input)
             }
-            Some(WitnessProgramKind::Taproot) => {
-                if let Some(sig) = input.tap_key_sig.clone()
-                    && taproot_sig_matches_sighash(&sig, input.sighash_type)
-                {
+            Some(WitnessProgramKind::Taproot(output_key)) => {
+                if let Some(sig) = input.matching_tap_key_sig().map(<[u8]>::to_vec) {
                     input.final_script_witness = Some(build_witness(&[sig]));
+                    true
+                } else if let Some(witness) = try_finalize_taproot_script_path(input, output_key) {
+                    input.final_script_witness = Some(witness);
                     true
                 } else {
                     false
@@ -2715,15 +3055,37 @@ fn try_finalize_input(input: &mut PsbtInput, vout: u32) -> bool {
     finalized
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingSignatureKey {
+    KeyHash([u8; SEGWIT_V0_KEYHASH_SIZE]),
+    XOnlyPubKey([u8; TAPROOT_XONLY_PUBKEY_SIZE]),
+}
+
+impl MissingSignatureKey {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::KeyHash(hash) => hash,
+            Self::XOnlyPubKey(key) => key,
+        }
+    }
+}
+
 #[derive(Default)]
 struct MissingInfo {
-    pubkeys: Vec<[u8; 20]>,
-    signatures: Vec<[u8; 20]>,
-    redeem_script: Option<[u8; 20]>,
-    witness_script: Option<[u8; 32]>,
+    pubkeys: Vec<[u8; SEGWIT_V0_KEYHASH_SIZE]>,
+    signatures: Vec<MissingSignatureKey>,
+    redeem_script: Option<[u8; SEGWIT_V0_KEYHASH_SIZE]>,
+    witness_script: Option<[u8; SEGWIT_V0_SCRIPTHASH_SIZE]>,
 }
 
 impl MissingInfo {
+    fn push_signature(&mut self, key: MissingSignatureKey) {
+        if !self.signatures.contains(&key) {
+            self.signatures.push(key);
+        }
+        assert!(self.signatures.contains(&key));
+    }
+
     fn is_empty(&self) -> bool {
         self.pubkeys.is_empty()
             && self.signatures.is_empty()
@@ -2745,7 +3107,7 @@ impl MissingInfo {
             let items = self
                 .signatures
                 .iter()
-                .map(|h| crate::json::Value::String(hex_lower(h)))
+                .map(|key| crate::json::Value::String(hex_lower(key.as_slice())))
                 .collect();
             fields.push((String::from("signatures"), crate::json::Value::Array(items)));
         }
@@ -2835,14 +3197,14 @@ fn analyze_script_missing(
                 }) {
                     missing.pubkeys.push(expected);
                 }
-                missing.signatures.push(expected);
+                missing.push_signature(MissingSignatureKey::KeyHash(expected));
             }
         }
         [size, key @ .., OP_CHECKSIG]
             if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) =>
         {
             if !has_sig_for(key) {
-                missing.signatures.push(hash160(key));
+                missing.push_signature(MissingSignatureKey::KeyHash(hash160(key)));
             }
         }
         [body @ .., OP_CHECKMULTISIG] => {
@@ -2851,7 +3213,7 @@ fn analyze_script_missing(
                 if have_count < required {
                     for key in keys {
                         if !has_sig_for(key) {
-                            missing.signatures.push(hash160(key));
+                            missing.push_signature(MissingSignatureKey::KeyHash(hash160(key)));
                         }
                     }
                 }
@@ -2859,6 +3221,101 @@ fn analyze_script_missing(
         }
         _ => {}
     }
+}
+
+fn estimate_tapscript_witness_bytes(
+    template: &TapscriptTemplate,
+    script_len: usize,
+    control_block_len: usize,
+    sig_len: usize,
+) -> usize {
+    assert!(
+        sig_len == TAPROOT_SCHNORR_SIG_DEFAULT_SIZE || sig_len == TAPROOT_SCHNORR_SIG_EXPLICIT_SIZE
+    );
+    assert!(control_block_len >= TAPROOT_CONTROL_BASE_SIZE);
+    let sig_item = crate::serialize::compact_size_length(sig_len) + sig_len;
+    let (stack_count, stack_bytes) = match template {
+        TapscriptTemplate::SingleKey(_) => (1, sig_item),
+        TapscriptTemplate::CheckSigVerifyChain(keys) => {
+            assert!(!keys.is_empty());
+            (keys.len(), keys.len() * sig_item)
+        }
+        TapscriptTemplate::CheckSigAddThreshold { required, keys } => {
+            let required_count = required.get();
+            assert!(required_count <= keys.len());
+            let empty_count = keys.len() - required_count;
+            (keys.len(), required_count * sig_item + empty_count)
+        }
+    };
+    let item_count = stack_count + 2;
+    let witness_bytes = crate::serialize::compact_size_length(item_count)
+        + stack_bytes
+        + crate::serialize::compact_size_length(script_len)
+        + script_len
+        + crate::serialize::compact_size_length(control_block_len)
+        + control_block_len;
+    assert!(witness_bytes > script_len + control_block_len);
+    witness_bytes
+}
+
+fn analyze_taproot_missing(
+    output_key: [u8; TAPROOT_XONLY_PUBKEY_SIZE],
+    input: &PsbtInput,
+    missing: &mut MissingInfo,
+) -> Option<&'static str> {
+    assert!(!input.is_final());
+    assert!(missing.is_empty());
+    if input.tap_leaf_scripts.is_empty() {
+        missing.push_signature(MissingSignatureKey::XOnlyPubKey(output_key));
+        assert!(!missing.is_empty());
+        return None;
+    }
+    let mut best = TaprootLeafDiagnostic::InvalidCommitment;
+    for (control_block, (script, leaf_version)) in &input.tap_leaf_scripts {
+        let leaf_diagnostic =
+            match classify_taproot_leaf(control_block, script, *leaf_version, output_key) {
+                TaprootLeafKind::InvalidCommitment => TaprootLeafDiagnostic::InvalidCommitment,
+                TaprootLeafKind::UnsupportedVersion => TaprootLeafDiagnostic::UnsupportedVersion,
+                TaprootLeafKind::UnsupportedTemplate => TaprootLeafDiagnostic::UnsupportedTemplate,
+                TaprootLeafKind::Standard {
+                    tapleaf_hash,
+                    template,
+                } => {
+                    match template {
+                        TapscriptTemplate::SingleKey(pk) => {
+                            if tap_script_sig_for(input, &pk, tapleaf_hash).is_none() {
+                                missing.push_signature(MissingSignatureKey::XOnlyPubKey(pk));
+                            }
+                        }
+                        TapscriptTemplate::CheckSigVerifyChain(keys)
+                        | TapscriptTemplate::CheckSigAddThreshold { keys, .. } => {
+                            for pk in keys {
+                                if tap_script_sig_for(input, &pk, tapleaf_hash).is_none() {
+                                    missing.push_signature(MissingSignatureKey::XOnlyPubKey(pk));
+                                }
+                            }
+                        }
+                    }
+                    TaprootLeafDiagnostic::Standard
+                }
+            };
+        best = best.max(leaf_diagnostic);
+    }
+    let error = match best {
+        TaprootLeafDiagnostic::Standard => None,
+        TaprootLeafDiagnostic::UnsupportedTemplate => Some(
+            "Tapscript leaf uses an unsupported script template and cannot be finalized automatically",
+        ),
+        TaprootLeafDiagnostic::UnsupportedVersion => Some(
+            "Taproot leaf uses an unsupported leaf version and cannot be finalized automatically",
+        ),
+        TaprootLeafDiagnostic::InvalidCommitment => {
+            missing.push_signature(MissingSignatureKey::XOnlyPubKey(output_key));
+            Some("Taproot leaf script control block does not commit to output key")
+        }
+    };
+    assert!(!missing.is_empty() || error.is_some());
+    error
 }
 
 fn estimate_segwit_v0_weight(
@@ -2906,7 +3363,7 @@ fn analyze_segwit_v0_missing(
                 {
                     missing.pubkeys.push(key_hash);
                 }
-                missing.signatures.push(key_hash);
+                missing.push_signature(MissingSignatureKey::KeyHash(key_hash));
             }
         }
         SegwitV0Program::ScriptHash(script_hash) => match input.witness_script.as_deref() {
@@ -2984,11 +3441,52 @@ fn estimate_input_weight(input: &PsbtInput, vout: u32) -> Option<InputWeightEsti
             Some(WitnessProgramKind::V0(program)) => {
                 estimate_segwit_v0_weight(program, SegwitV0Wrapping::Native, input)
             }
-            Some(WitnessProgramKind::Taproot) => Some(InputWeightEstimate {
-                script_sig_len: 0,
-                witness_bytes: 1 + (1 + 64),
-                has_witness: true,
-            }),
+            Some(WitnessProgramKind::Taproot(output_key)) => {
+                if let Some(sig) = input.matching_tap_key_sig() {
+                    Some(InputWeightEstimate {
+                        script_sig_len: 0,
+                        witness_bytes: 1 + (1 + sig.len()),
+                        has_witness: true,
+                    })
+                } else if let Some(witness) = try_finalize_taproot_script_path(input, output_key) {
+                    Some(InputWeightEstimate {
+                        script_sig_len: 0,
+                        witness_bytes: witness.encoded_size(),
+                        has_witness: true,
+                    })
+                } else if input.tap_leaf_scripts.is_empty() {
+                    let sig_len = expected_taproot_sig_len(input.sighash_type);
+                    Some(InputWeightEstimate {
+                        script_sig_len: 0,
+                        witness_bytes: 1 + (1 + sig_len),
+                        has_witness: true,
+                    })
+                } else {
+                    let sig_len = expected_taproot_sig_len(input.sighash_type);
+                    let mut best_bytes: Option<usize> = None;
+                    for (control_block, (script, leaf_version)) in &input.tap_leaf_scripts {
+                        let TaprootLeafKind::Standard { template, .. } =
+                            classify_taproot_leaf(control_block, script, *leaf_version, output_key)
+                        else {
+                            continue;
+                        };
+                        let witness_bytes = estimate_tapscript_witness_bytes(
+                            &template,
+                            script.len(),
+                            control_block.len(),
+                            sig_len,
+                        );
+                        if best_bytes.is_none_or(|current| witness_bytes < current) {
+                            best_bytes = Some(witness_bytes);
+                        }
+                    }
+                    best_bytes.map(|witness_bytes| InputWeightEstimate {
+                        script_sig_len: 0,
+                        witness_bytes,
+                        has_witness: true,
+                    })
+                }
+            }
             Some(WitnessProgramKind::Unsupported) | None => None,
         },
     }
@@ -3042,6 +3540,7 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                 } else {
                     all_signed = false;
                     let mut missing = MissingInfo::default();
+                    let mut input_error: Option<&'static str> = None;
                     let spk = prevout
                         .as_ref()
                         .expect("has_utxo is true")
@@ -3070,7 +3569,10 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                             Some(WitnessProgramKind::V0(program)) => {
                                 analyze_segwit_v0_missing(program, psbt_in, &mut missing);
                             }
-                            Some(WitnessProgramKind::Taproot) => {}
+                            Some(WitnessProgramKind::Taproot(output_key)) => {
+                                input_error =
+                                    analyze_taproot_missing(output_key, psbt_in, &mut missing);
+                            }
                             Some(WitnessProgramKind::Unsupported) | None => {
                                 analyze_script_missing(spk, psbt_in, false, &mut missing);
                             }
@@ -3078,6 +3580,12 @@ fn analyze_psbt_json(psbt: &Psbt) -> crate::json::Value {
                     }
                     if !missing.is_empty() {
                         fields.push((String::from("missing"), missing.to_json()));
+                    }
+                    if let Some(message) = input_error {
+                        fields.push((
+                            String::from("error"),
+                            crate::json::Value::String(String::from(message)),
+                        ));
                     }
                     fields.push((
                         String::from("next"),
@@ -5491,5 +5999,755 @@ mod tests {
             let detail = parse_json_str(&rpc.result("help", &format!(r#"["{method}"]"#)));
             assert!(detail.starts_with(method), "bad detail help for {method}");
         }
+    }
+
+    fn taproot_test_keypair(seed: u8) -> (secp256k1::Keypair, [u8; 32]) {
+        let keypair = secp256k1::Keypair::from_secret_bytes([seed; 32]).expect("valid secret");
+        let (xonly, _) = keypair.x_only_public_key();
+        (keypair, xonly.to_byte_array())
+    }
+
+    fn taproot_branch_hash(first: [u8; 32], second: [u8; 32]) -> [u8; 32] {
+        use bitcoin_hashes::HashEngine;
+        let mut pair = [first, second];
+        pair.sort();
+        let mut engine = bitcoin_hashes::sha256::Midstate::hash_tag(b"TapBranch").to_engine();
+        engine.input(&pair[0]);
+        engine.input(&pair[1]);
+        bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+    }
+
+    fn taproot_commit_tree(
+        internal_key: [u8; 32],
+        leaf_script: &[u8],
+        leaf_version: u8,
+        merkle_path: &[[u8; 32]],
+    ) -> ([u8; 32], Vec<u8>, [u8; 32]) {
+        use bitcoin_hashes::HashEngine;
+        let mut probe_control = vec![leaf_version];
+        probe_control.extend_from_slice(&internal_key);
+        let parsed = crate::script::ControlBlock::parse(&probe_control).expect("valid header");
+        let tapleaf_hash = crate::script::compute_tapleaf_hash(parsed.leaf_version(), leaf_script);
+        let merkle_root = merkle_path.iter().fold(tapleaf_hash, |current, &node| {
+            taproot_branch_hash(current, node)
+        });
+        let mut tweak_engine = bitcoin_hashes::sha256::Midstate::hash_tag(b"TapTweak").to_engine();
+        tweak_engine.input(&internal_key);
+        tweak_engine.input(&merkle_root);
+        let tweak_bytes = bitcoin_hashes::sha256::Hash::from_engine(tweak_engine).to_byte_array();
+        let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes).expect("valid tweak");
+        let internal = secp256k1::XOnlyPublicKey::from_byte_array(internal_key).expect("valid key");
+        let (output_key, parity) = internal.add_tweak(&tweak).expect("valid tweak add");
+        let mut control = vec![leaf_version | parity.to_u8()];
+        control.extend_from_slice(&internal_key);
+        for node in merkle_path {
+            control.extend_from_slice(node);
+        }
+        (output_key.to_byte_array(), control, tapleaf_hash)
+    }
+
+    fn decode_hex_str(text: &str) -> Vec<u8> {
+        let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let mut out = Vec::with_capacity(pairs.len());
+        for &[hi_byte, lo_byte] in pairs {
+            let hi = (hi_byte as char).to_digit(16).expect("hex digit");
+            let lo = (lo_byte as char).to_digit(16).expect("hex digit");
+            out.push(u8::try_from((hi << 4) | lo).expect("byte"));
+        }
+        out
+    }
+
+    fn sign_tapscript_input(
+        psbt: &Psbt,
+        spent_value: i64,
+        spent_spk: &[u8],
+        keypair: &secp256k1::Keypair,
+        tapleaf_hash: [u8; 32],
+        hash_type: u8,
+    ) -> Vec<u8> {
+        let checked = crate::transaction::HashedTransaction::new(psbt.unsigned_tx.clone())
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .expect("valid unsigned tx");
+        let spent = [crate::transaction::SpendableOutput::new(
+            crate::transaction::Amount::from_satoshis(spent_value).expect("valid amount"),
+            crate::transaction::SpendableScript::new(spent_spk.to_vec()).expect("spendable script"),
+        )];
+        let mut spent_iter = spent.iter();
+        let precomputed = checked
+            .resolve_inputs(|_| spent_iter.next())
+            .expect("resolved inputs")
+            .precompute(|output| output);
+        let spending = precomputed.spending_input(0).expect("input 0");
+        let sighash = crate::script::tapscript_sighash(spending, hash_type, tapleaf_hash)
+            .expect("valid tapscript sighash");
+        let mut sig = secp256k1::schnorr::sign_no_aux_rand(&sighash, keypair)
+            .to_byte_array()
+            .to_vec();
+        if hash_type != 0 {
+            sig.push(hash_type);
+        }
+        sig
+    }
+
+    fn verify_extracted_taproot_tx(hex_tx: &str, spent_value: i64, spent_spk: &[u8]) {
+        let raw = decode_hex_str(hex_tx);
+        let mut cursor = raw.as_slice();
+        let tx = crate::transaction::Transaction::decode(&mut cursor).expect("valid decoded tx");
+        assert!(cursor.is_empty());
+        let checked = crate::transaction::HashedTransaction::new(tx)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .expect("checked tx");
+        let spent = [crate::transaction::SpendableOutput::new(
+            crate::transaction::Amount::from_satoshis(spent_value).expect("valid amount"),
+            crate::transaction::SpendableScript::new(spent_spk.to_vec()).expect("spendable script"),
+        )];
+        let mut spent_iter = spent.iter();
+        let precomputed = checked
+            .resolve_inputs(|_| spent_iter.next())
+            .expect("resolved inputs")
+            .precompute(|output| output);
+        let spending = precomputed.spending_input(0).expect("input 0");
+        crate::script::verify_script(spending, crate::script::ScriptFlags::STANDARD)
+            .expect("finalized taproot script-path tx passes consensus verification");
+    }
+
+    fn single_key_tapscript(xonly: [u8; 32]) -> Vec<u8> {
+        let mut script = vec![32];
+        script.extend_from_slice(&xonly);
+        script.push(crate::script::OP_CHECKSIG);
+        script
+    }
+
+    fn checksigverify_chain_tapscript(keys: &[[u8; 32]]) -> Vec<u8> {
+        assert!(!keys.is_empty());
+        let mut script = Vec::new();
+        for (idx, pk) in keys.iter().enumerate() {
+            script.push(32);
+            script.extend_from_slice(pk);
+            if idx + 1 == keys.len() {
+                script.push(crate::script::OP_CHECKSIG);
+            } else {
+                script.push(crate::script::OP_CHECKSIGVERIFY);
+            }
+        }
+        script
+    }
+
+    fn checksigadd_threshold_tapscript(required: u8, keys: &[[u8; 32]]) -> Vec<u8> {
+        assert!(keys.len() >= 2);
+        assert!((1..=16).contains(&required));
+        let mut script = Vec::new();
+        for (idx, pk) in keys.iter().enumerate() {
+            script.push(32);
+            script.extend_from_slice(pk);
+            if idx == 0 {
+                script.push(crate::script::OP_CHECKSIG);
+            } else {
+                script.push(crate::script::OP_CHECKSIGADD);
+            }
+        }
+        script.push(crate::script::OP_1_OFFSET + required);
+        script.push(crate::script::OP_NUMEQUAL);
+        script
+    }
+
+    #[test]
+    fn finalizepsbt_taproot_script_path_single_key_and_key_chain_verify_under_consensus() {
+        let rpc = Rpc::new();
+        let (_, internal_pk) = taproot_test_keypair(10);
+        let (kp1, pk1) = taproot_test_keypair(11);
+        let (kp2, pk2) = taproot_test_keypair(12);
+
+        let leaf_script = single_key_tapscript(pk1);
+        let (output_key, control, tapleaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &leaf_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let spk = p2tr_script(output_key);
+
+        let mut key_path_only = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x71; 32]),
+            0,
+            40_000,
+        );
+        key_path_only.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+        let key_path_analysis = crate::json::parse(
+            rpc.result(
+                "analyzepsbt",
+                &format!(r#"["{}"]"#, key_path_only.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        let key_path_vsize = json_field(&key_path_analysis, "estimated_vsize")
+            .and_then(crate::json::Value::as_i64)
+            .expect("key-path estimated_vsize");
+
+        let mut psbt = key_path_only;
+        psbt.inputs[0].tap_internal_key = Some(internal_pk);
+        psbt.inputs[0].tap_leaf_scripts.insert(
+            control.clone(),
+            (leaf_script.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+
+        let before_sign = rpc.result("analyzepsbt", &format!(r#"["{}"]"#, psbt.encode_base64()));
+        assert!(before_sign.contains(r#""next":"signer""#));
+        assert!(before_sign.contains(&hex_lower(&pk1)));
+        let before_json = crate::json::parse(before_sign.as_bytes()).expect("valid json");
+        let script_path_vsize = json_field(&before_json, "estimated_vsize")
+            .and_then(crate::json::Value::as_i64)
+            .expect("script-path estimated_vsize");
+        assert!(script_path_vsize > key_path_vsize);
+
+        let sig1 = sign_tapscript_input(&psbt, 50_000, &spk, &kp1, tapleaf_hash, 0x00);
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, tapleaf_hash), sig1);
+
+        let ready = rpc.result("analyzepsbt", &format!(r#"["{}"]"#, psbt.encode_base64()));
+        assert!(ready.contains(r#""next":"finalizer""#));
+        assert!(!ready.contains(r#""missing""#));
+        assert!(!ready.contains(r#""error""#));
+
+        let fin_no_extract = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",false]"#, psbt.encode_base64()),
+        );
+        let fin_no_extract_json =
+            crate::json::parse(fin_no_extract.as_bytes()).expect("valid json");
+        assert_eq!(
+            json_field(&fin_no_extract_json, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let finalized_psbt_b64 = json_field(&fin_no_extract_json, "psbt")
+            .and_then(crate::json::Value::as_str)
+            .expect("finalized psbt");
+        let finalized_psbt = Psbt::decode_base64_str(finalized_psbt_b64).expect("decoded psbt");
+        assert!(finalized_psbt.inputs[0].is_final());
+        assert!(finalized_psbt.inputs[0].tap_script_sigs.is_empty());
+        assert!(finalized_psbt.inputs[0].tap_leaf_scripts.is_empty());
+        assert!(finalized_psbt.inputs[0].tap_internal_key.is_none());
+
+        let fin_extract = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, psbt.encode_base64()),
+        );
+        let fin_json = crate::json::parse(fin_extract.as_bytes()).expect("valid json");
+        assert_eq!(
+            json_field(&fin_json, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let hex_tx = json_field(&fin_json, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("hex tx");
+        verify_extracted_taproot_tx(hex_tx, 50_000, &spk);
+
+        let chain_script = checksigverify_chain_tapscript(&[pk1, pk2]);
+        let (chain_out_key, chain_control, chain_leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &chain_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let chain_spk = p2tr_script(chain_out_key);
+        let mut chain_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x72; 32]),
+            0,
+            40_000,
+        );
+        chain_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, chain_spk.clone()));
+        chain_psbt.inputs[0].tap_leaf_scripts.insert(
+            chain_control,
+            (chain_script, crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        let chain_sig1 =
+            sign_tapscript_input(&chain_psbt, 50_000, &chain_spk, &kp1, chain_leaf_hash, 0x00);
+        chain_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, chain_leaf_hash), chain_sig1);
+
+        let partial_chain = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, chain_psbt.encode_base64()),
+        );
+        assert!(partial_chain.contains(r#""next":"signer""#));
+        assert!(partial_chain.contains(&hex_lower(&pk2)));
+        assert!(!partial_chain.contains(&hex_lower(&pk1)));
+
+        let chain_sig2 =
+            sign_tapscript_input(&chain_psbt, 50_000, &chain_spk, &kp2, chain_leaf_hash, 0x00);
+        chain_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk2, chain_leaf_hash), chain_sig2);
+        let chain_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, chain_psbt.encode_base64()),
+        );
+        let chain_fin_json = crate::json::parse(chain_fin.as_bytes()).expect("valid json");
+        assert_eq!(
+            json_field(&chain_fin_json, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let chain_hex = json_field(&chain_fin_json, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("chain hex");
+        verify_extracted_taproot_tx(chain_hex, 50_000, &chain_spk);
+    }
+
+    #[test]
+    fn finalizepsbt_taproot_checksigadd_threshold_and_smallest_witness_selection() {
+        let rpc = Rpc::new();
+        let (_, internal_pk) = taproot_test_keypair(20);
+        let (kp1, pk1) = taproot_test_keypair(21);
+        let (kp2, pk2) = taproot_test_keypair(22);
+        let (kp3, pk3) = taproot_test_keypair(23);
+
+        let multi_script = checksigadd_threshold_tapscript(2, &[pk1, pk2, pk3]);
+        let (output_key, control, leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &multi_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let spk = p2tr_script(output_key);
+
+        let mut psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x73; 32]),
+            0,
+            40_000,
+        );
+        psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+        psbt.inputs[0].tap_leaf_scripts.insert(
+            control,
+            (multi_script.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+
+        let sig1 = sign_tapscript_input(&psbt, 50_000, &spk, &kp1, leaf_hash, 0x01);
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, leaf_hash), sig1);
+
+        let incomplete_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, psbt.encode_base64()),
+        );
+        assert!(incomplete_fin.contains(r#""complete":false"#));
+
+        let sig2 = sign_tapscript_input(&psbt, 50_000, &spk, &kp2, leaf_hash, 0x00);
+        let sig3 = sign_tapscript_input(&psbt, 50_000, &spk, &kp3, leaf_hash, 0x00);
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk2, leaf_hash), sig2);
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk3, leaf_hash), sig3);
+
+        let fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, psbt.encode_base64()),
+        );
+        let fin_json = crate::json::parse(fin.as_bytes()).expect("valid json");
+        assert_eq!(
+            json_field(&fin_json, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let hex_tx = json_field(&fin_json, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("hex tx");
+        verify_extracted_taproot_tx(hex_tx, 50_000, &spk);
+
+        let small_leaf = single_key_tapscript(pk1);
+        let probe_header = [crate::script::TAPROOT_LEAF_TAPSCRIPT]
+            .into_iter()
+            .chain(internal_pk)
+            .collect::<Vec<_>>();
+        let parsed_header = crate::script::ControlBlock::parse(&probe_header).expect("header");
+        let small_hash =
+            crate::script::compute_tapleaf_hash(parsed_header.leaf_version(), &small_leaf);
+        let large_hash =
+            crate::script::compute_tapleaf_hash(parsed_header.leaf_version(), &multi_script);
+
+        let (tree_output_key, small_control, small_leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &small_leaf,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[large_hash],
+        );
+        let (tree_output_key_2, large_control, large_leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &multi_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[small_hash],
+        );
+        assert_eq!(tree_output_key, tree_output_key_2);
+        let tree_spk = p2tr_script(tree_output_key);
+
+        let mut tree_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x74; 32]),
+            0,
+            40_000,
+        );
+        tree_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, tree_spk.clone()));
+        tree_psbt.inputs[0].tap_leaf_scripts.insert(
+            small_control,
+            (small_leaf.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        tree_psbt.inputs[0].tap_leaf_scripts.insert(
+            large_control,
+            (multi_script, crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+
+        let tree_small_sig =
+            sign_tapscript_input(&tree_psbt, 50_000, &tree_spk, &kp1, small_leaf_hash, 0x00);
+        let tree_large_sig1 =
+            sign_tapscript_input(&tree_psbt, 50_000, &tree_spk, &kp1, large_leaf_hash, 0x00);
+        let tree_large_sig2 =
+            sign_tapscript_input(&tree_psbt, 50_000, &tree_spk, &kp2, large_leaf_hash, 0x00);
+        tree_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, small_leaf_hash), tree_small_sig);
+        tree_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, large_leaf_hash), tree_large_sig1);
+        tree_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk2, large_leaf_hash), tree_large_sig2);
+
+        let tree_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, tree_psbt.encode_base64()),
+        );
+        let tree_fin_json = crate::json::parse(tree_fin.as_bytes()).expect("valid json");
+        let tree_hex = json_field(&tree_fin_json, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("tree hex");
+        verify_extracted_taproot_tx(tree_hex, 50_000, &tree_spk);
+
+        let raw = decode_hex_str(tree_hex);
+        let mut cursor = raw.as_slice();
+        let decoded_tx = crate::transaction::Transaction::decode(&mut cursor).expect("tx");
+        assert_eq!(decoded_tx.inputs()[0].witness.items().len(), 3);
+        assert_eq!(
+            decoded_tx.inputs()[0].witness.items().nth(1),
+            Some(small_leaf.as_slice())
+        );
+    }
+
+    #[test]
+    fn finalizepsbt_and_analyzepsbt_reject_bad_commitment_sighash_and_unsupported_tapscript() {
+        let rpc = Rpc::new();
+        let (_, internal_pk) = taproot_test_keypair(30);
+        let (kp1, pk1) = taproot_test_keypair(31);
+
+        let leaf_script = single_key_tapscript(pk1);
+        let (output_key, mut bad_control, tapleaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &leaf_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let spk = p2tr_script(output_key);
+        bad_control[1] ^= 0x01;
+
+        let mut bad_commit_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x75; 32]),
+            0,
+            40_000,
+        );
+        bad_commit_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+        bad_commit_psbt.inputs[0].tap_leaf_scripts.insert(
+            bad_control,
+            (leaf_script.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        let sig1 = sign_tapscript_input(&bad_commit_psbt, 50_000, &spk, &kp1, tapleaf_hash, 0x00);
+        bad_commit_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, tapleaf_hash), sig1);
+
+        let bad_commit_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, bad_commit_psbt.encode_base64()),
+        );
+        assert!(bad_commit_fin.contains(r#""complete":false"#));
+        let bad_commit_analysis = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, bad_commit_psbt.encode_base64()),
+        );
+        assert!(bad_commit_analysis.contains(r#""next":"signer""#));
+        assert!(bad_commit_analysis.contains(r#""error""#));
+
+        let (_, valid_control, valid_leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &leaf_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let mut sighash_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x76; 32]),
+            0,
+            40_000,
+        );
+        sighash_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+        sighash_psbt.inputs[0].sighash_type = Some(0x01);
+        sighash_psbt.inputs[0].tap_leaf_scripts.insert(
+            valid_control,
+            (leaf_script, crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        let default_sig =
+            sign_tapscript_input(&sighash_psbt, 50_000, &spk, &kp1, valid_leaf_hash, 0x00);
+        sighash_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, valid_leaf_hash), default_sig);
+
+        let sighash_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, sighash_psbt.encode_base64()),
+        );
+        assert!(sighash_fin.contains(r#""complete":false"#));
+        let sighash_analysis = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, sighash_psbt.encode_base64()),
+        );
+        assert!(sighash_analysis.contains(r#""next":"signer""#));
+        assert!(sighash_analysis.contains(&hex_lower(&pk1)));
+
+        let mut custom_script = vec![0xa8, 32];
+        custom_script.extend_from_slice(&[0xab; 32]);
+        custom_script.push(crate::script::OP_EQUALVERIFY);
+        custom_script.push(32);
+        custom_script.extend_from_slice(&pk1);
+        custom_script.push(crate::script::OP_CHECKSIG);
+        let (custom_out_key, custom_control, custom_leaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &custom_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let custom_spk = p2tr_script(custom_out_key);
+        let mut custom_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x77; 32]),
+            0,
+            40_000,
+        );
+        custom_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, custom_spk.clone()));
+        custom_psbt.inputs[0].tap_leaf_scripts.insert(
+            custom_control,
+            (custom_script, crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+        let custom_sig = sign_tapscript_input(
+            &custom_psbt,
+            50_000,
+            &custom_spk,
+            &kp1,
+            custom_leaf_hash,
+            0x00,
+        );
+        custom_psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, custom_leaf_hash), custom_sig);
+
+        let custom_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, custom_psbt.encode_base64()),
+        );
+        assert!(custom_fin.contains(r#""complete":false"#));
+        let custom_analysis = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, custom_psbt.encode_base64()),
+        );
+        assert!(custom_analysis.contains(r#""next":"signer""#));
+        assert!(custom_analysis.contains("unsupported script template"));
+        assert!(!custom_analysis.contains(r#""estimated_vsize""#));
+
+        let mut incomplete_key_path = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x78; 32]),
+            0,
+            40_000,
+        );
+        incomplete_key_path.inputs[0].witness_utxo = Some(utxo_output(50_000, spk));
+        let key_path_analysis = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, incomplete_key_path.encode_base64()),
+        );
+        assert!(key_path_analysis.contains(r#""next":"signer""#));
+        assert!(key_path_analysis.contains(r#""missing""#));
+        assert!(key_path_analysis.contains(&hex_lower(&output_key)));
+        assert!(key_path_analysis.contains(r#""estimated_vsize""#));
+    }
+
+    #[test]
+    fn tapscript_template_enforces_exact_consensus_stack_bounds() {
+        let rpc = Rpc::new();
+        let (_, internal_pk) = taproot_test_keypair(40);
+        let (kp1, pk1) = taproot_test_keypair(41);
+
+        let build_op0_checksigadd = |count: usize| {
+            let mut script = vec![crate::script::OP_0];
+            for _ in 0..count {
+                script.push(32);
+                script.extend_from_slice(&pk1);
+                script.push(crate::script::OP_CHECKSIGADD);
+            }
+            script.push(crate::script::OP_1);
+            script.push(crate::script::OP_NUMEQUAL);
+            script
+        };
+
+        let op0_max_script = build_op0_checksigadd(TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX);
+        assert!(parse_tapscript_template(&op0_max_script).is_some());
+        let op0_over_script = build_op0_checksigadd(TAPSCRIPT_OP0_CHECKSIGADD_KEYS_MAX + 1);
+        assert!(parse_tapscript_template(&op0_over_script).is_none());
+
+        let checksig_max_keys = vec![pk1; TAPSCRIPT_KEYS_MAX];
+        let checksig_max_script = checksigadd_threshold_tapscript(1, &checksig_max_keys);
+        assert!(parse_tapscript_template(&checksig_max_script).is_some());
+        let checksig_over_keys = vec![pk1; TAPSCRIPT_KEYS_MAX + 1];
+        let checksig_over_script = checksigadd_threshold_tapscript(1, &checksig_over_keys);
+        assert!(parse_tapscript_template(&checksig_over_script).is_none());
+
+        let verify_max_script = checksigverify_chain_tapscript(&checksig_max_keys);
+        assert!(parse_tapscript_template(&verify_max_script).is_some());
+        let verify_over_script = checksigverify_chain_tapscript(&checksig_over_keys);
+        assert!(parse_tapscript_template(&verify_over_script).is_none());
+
+        for (seed, script) in [
+            (0x81_u8, op0_max_script),
+            (0x82_u8, checksig_max_script),
+            (0x83_u8, verify_max_script),
+        ] {
+            let (output_key, control, tapleaf_hash) = taproot_commit_tree(
+                internal_pk,
+                &script,
+                crate::script::TAPROOT_LEAF_TAPSCRIPT,
+                &[],
+            );
+            let spk = p2tr_script(output_key);
+            let mut psbt = make_spending_psbt(
+                bitcoin_hashes::sha256d::Hash::from_byte_array([seed; 32]),
+                0,
+                40_000,
+            );
+            psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+            psbt.inputs[0]
+                .tap_leaf_scripts
+                .insert(control, (script, crate::script::TAPROOT_LEAF_TAPSCRIPT));
+            let sig = sign_tapscript_input(&psbt, 50_000, &spk, &kp1, tapleaf_hash, 0x00);
+            psbt.inputs[0]
+                .tap_script_sigs
+                .insert((pk1, tapleaf_hash), sig);
+            let fin = rpc.result(
+                "finalizepsbt",
+                &format!(r#"["{}",true]"#, psbt.encode_base64()),
+            );
+            let fin_json = crate::json::parse(fin.as_bytes()).expect("valid json");
+            assert_eq!(
+                json_field(&fin_json, "complete").and_then(crate::json::Value::as_bool),
+                Some(true)
+            );
+            let hex_tx = json_field(&fin_json, "hex")
+                .and_then(crate::json::Value::as_str)
+                .expect("hex tx");
+            verify_extracted_taproot_tx(hex_tx, 50_000, &spk);
+        }
+    }
+
+    #[test]
+    fn analyzepsbt_ignores_mismatched_tap_key_sig_and_reports_unsupported_leaf_version() {
+        let rpc = Rpc::new();
+        let (_, internal_pk) = taproot_test_keypair(50);
+        let (kp1, pk1) = taproot_test_keypair(51);
+
+        let leaf_script = single_key_tapscript(pk1);
+        let (output_key, control, tapleaf_hash) = taproot_commit_tree(
+            internal_pk,
+            &leaf_script,
+            crate::script::TAPROOT_LEAF_TAPSCRIPT,
+            &[],
+        );
+        let spk = p2tr_script(output_key);
+
+        let mut psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x84; 32]),
+            0,
+            40_000,
+        );
+        psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, spk.clone()));
+        psbt.inputs[0].sighash_type = Some(0x01);
+        psbt.inputs[0].tap_key_sig = Some(vec![0xaa; TAPROOT_SCHNORR_SIG_DEFAULT_SIZE]);
+        psbt.inputs[0].tap_leaf_scripts.insert(
+            control,
+            (leaf_script.clone(), crate::script::TAPROOT_LEAF_TAPSCRIPT),
+        );
+
+        let sig1 = sign_tapscript_input(&psbt, 50_000, &spk, &kp1, tapleaf_hash, 0x01);
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((pk1, tapleaf_hash), sig1);
+
+        let analysis = crate::json::parse(
+            rpc.result("analyzepsbt", &format!(r#"["{}"]"#, psbt.encode_base64()))
+                .as_bytes(),
+        )
+        .expect("valid json");
+        let estimated_vsize = json_field(&analysis, "estimated_vsize")
+            .and_then(crate::json::Value::as_i64)
+            .expect("estimated_vsize");
+        assert_eq!(
+            json_field(&analysis, "next").and_then(crate::json::Value::as_str),
+            Some("finalizer")
+        );
+
+        let fin = crate::json::parse(
+            rpc.result(
+                "finalizepsbt",
+                &format!(r#"["{}",true]"#, psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        let hex_tx = json_field(&fin, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("hex tx");
+        verify_extracted_taproot_tx(hex_tx, 50_000, &spk);
+        let raw = decode_hex_str(hex_tx);
+        let mut cursor = raw.as_slice();
+        let decoded_tx = crate::transaction::Transaction::decode(&mut cursor).expect("tx");
+        let actual_vsize = i64::try_from(
+            decoded_tx
+                .weight()
+                .div_ceil(crate::transaction::WITNESS_SCALE_FACTOR),
+        )
+        .expect("vsize fits in i64");
+        assert_eq!(estimated_vsize, actual_vsize);
+
+        let unknown_version = crate::script::TAPROOT_LEAF_TAPSCRIPT + 2;
+        let (unknown_out_key, unknown_control, _) =
+            taproot_commit_tree(internal_pk, &leaf_script, unknown_version, &[]);
+        let unknown_spk = p2tr_script(unknown_out_key);
+        let mut unknown_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0x85; 32]),
+            0,
+            40_000,
+        );
+        unknown_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, unknown_spk));
+        unknown_psbt.inputs[0]
+            .tap_leaf_scripts
+            .insert(unknown_control, (leaf_script, unknown_version));
+
+        let unknown_fin = rpc.result(
+            "finalizepsbt",
+            &format!(r#"["{}",true]"#, unknown_psbt.encode_base64()),
+        );
+        assert!(unknown_fin.contains(r#""complete":false"#));
+        let unknown_analysis = rpc.result(
+            "analyzepsbt",
+            &format!(r#"["{}"]"#, unknown_psbt.encode_base64()),
+        );
+        assert!(unknown_analysis.contains(r#""next":"signer""#));
+        assert!(unknown_analysis.contains("unsupported leaf version"));
+        assert!(!unknown_analysis.contains(r#""estimated_vsize""#));
     }
 }

@@ -255,6 +255,12 @@ pub enum Event<'a> {
         inbound_slots: std::num::NonZeroUsize,
         max_connections: std::num::NonZeroUsize,
     },
+    P2pFailure {
+        kind: crate::node::P2pInboundFailure,
+    },
+    P2pSaturated {
+        limit: std::num::NonZeroUsize,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -279,6 +285,12 @@ pub enum Event<'a> {
         height: u32,
         reason: &'a dyn std::fmt::Display,
     },
+    SwiftSyncComplete {
+        height: usize,
+        hash: bitcoin_hashes::sha256d::Hash,
+        coins: u64,
+        elapsed: std::time::Duration,
+    },
     Prune(crate::chain::PruneEvent),
     MempoolWipe {
         evicted: u64,
@@ -298,6 +310,14 @@ pub enum Event<'a> {
     FeeEstimatesReload(crate::fee_persist::ReloadReport),
     RelayLag {
         skipped: u64,
+    },
+    FilterServeError {
+        kind: crate::metrics::FilterServeErrorKind,
+        reason: &'a dyn std::fmt::Display,
+    },
+    FilterServeDropped {
+        peer: crate::net::RemoteAddrRef<'a>,
+        limit: std::num::NonZeroUsize,
     },
     Migrate(crate::storage::MigrationEvent),
     #[cfg(test)]
@@ -387,11 +407,14 @@ impl Event<'_> {
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
             Event::P2pListen { .. } => "p2p_listen",
+            Event::P2pFailure { .. } => "p2p_failure",
+            Event::P2pSaturated { .. } => "p2p_saturated",
             Event::Index { .. } => "index",
             Event::UtreexoBridge { .. } => "utreexo_bridge",
             Event::UtreexoRebuild { .. } => "utreexo_rebuild",
             Event::UtreexoCheckpoint { .. } => "utreexo_checkpoint",
             Event::UtreexoStopped { .. } => "utreexo_stopped",
+            Event::SwiftSyncComplete { .. } => "swiftsync_complete",
             Event::Prune(_) => "prune",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -399,6 +422,8 @@ impl Event<'_> {
             Event::MempoolSave { .. } => "mempool_save",
             Event::FeeEstimatesReload(_) => "fee_estimates_reload",
             Event::RelayLag { .. } => "relay_lag",
+            Event::FilterServeError { .. } => "filter_serve_error",
+            Event::FilterServeDropped { .. } => "filter_serve_dropped",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
             Event::ProofFailed { .. } => "proof_failed",
@@ -428,6 +453,7 @@ impl Event<'_> {
             | Event::Index { .. }
             | Event::UtreexoBridge { .. }
             | Event::UtreexoCheckpoint { .. }
+            | Event::SwiftSyncComplete { .. }
             | Event::Prune(_)
             | Event::MempoolReload(_)
             | Event::FeeEstimatesReload(_)
@@ -448,10 +474,14 @@ impl Event<'_> {
             | Event::ElectrumExposed { .. }
             | Event::ElectrumFailure { .. }
             | Event::ElectrumSaturated { .. }
+            | Event::P2pFailure { .. }
+            | Event::P2pSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
             | Event::MempoolSave { .. }
             | Event::RelayLag { .. }
+            | Event::FilterServeError { .. }
+            | Event::FilterServeDropped { .. }
             | Event::PeerCache(_)
             | Event::End { .. }
             | Event::UtreexoRebuild { .. } => Level::Warn,
@@ -749,6 +779,11 @@ impl Event<'_> {
                 line.field("inbound_slots", inbound_slots);
                 line.field("max_connections", max_connections);
             }
+            Event::P2pFailure { kind } => line.field("kind", kind.name()),
+            Event::P2pSaturated { limit } => {
+                line.field("connections", limit);
+                line.field("limit", limit);
+            }
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -785,6 +820,17 @@ impl Event<'_> {
             Event::UtreexoStopped { height, reason } => {
                 line.field("height", height);
                 line.field("reason", reason);
+            }
+            Event::SwiftSyncComplete {
+                height,
+                hash,
+                coins,
+                elapsed,
+            } => {
+                line.field("height", height);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("coins", coins);
+                line.field("elapsed_ms", elapsed.as_millis());
             }
             Event::Prune(event) => {
                 line.field("mode", event.mode.name());
@@ -831,6 +877,14 @@ impl Event<'_> {
                 line.field("gap", report.gap());
             }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
+            Event::FilterServeError { kind, reason } => {
+                line.field("kind", kind.name());
+                line.field("reason", reason);
+            }
+            Event::FilterServeDropped { peer, limit } => {
+                line.field("peer", peer);
+                line.field("limit", limit.get());
+            }
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
                     from,
@@ -1658,6 +1712,30 @@ mod tests {
                     limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=electrum_saturated connections=64 limit=64",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Accept,
+                },
+                "level=warn event=p2p_failure kind=accept",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Banned,
+                },
+                "level=warn event=p2p_failure kind=banned",
+            ),
+            (
+                super::Event::P2pFailure {
+                    kind: crate::node::P2pInboundFailure::Handshake,
+                },
+                "level=warn event=p2p_failure kind=handshake",
+            ),
+            (
+                super::Event::P2pSaturated {
+                    limit: std::num::NonZeroUsize::new(32).unwrap(),
+                },
+                "level=warn event=p2p_saturated connections=32 limit=32",
             ),
             (
                 super::Event::Index {
@@ -2501,6 +2579,39 @@ mod tests {
             )
         );
         assert!(max.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn filter_serve_warning_events_format_at_warn_within_limits() {
+        let corrupt = line(super::Event::FilterServeError {
+            kind: crate::metrics::FilterServeErrorKind::Corrupt,
+            reason: &"corrupt block filter at height 7",
+        });
+        assert_eq!(
+            corrupt,
+            "level=warn event=filter_serve_error kind=corrupt reason=\"corrupt block filter at height 7\"\n"
+        );
+        assert!(corrupt.len() <= super::LINE_LENGTH_MAX);
+
+        let io = line(super::Event::FilterServeError {
+            kind: crate::metrics::FilterServeErrorKind::Io,
+            reason: &"storage I/O failure on filter_meta",
+        });
+        assert_eq!(
+            io,
+            "level=warn event=filter_serve_error kind=io reason=\"storage I/O failure on filter_meta\"\n"
+        );
+        assert!(io.len() <= super::LINE_LENGTH_MAX);
+
+        let dropped = line(super::Event::FilterServeDropped {
+            peer: crate::net::RemoteAddrRef::Socket(PEER.into()),
+            limit: std::num::NonZeroUsize::new(4).unwrap(),
+        });
+        assert_eq!(
+            dropped,
+            "level=warn event=filter_serve_dropped peer=127.0.0.1:18444 limit=4\n"
+        );
+        assert!(dropped.len() <= super::LINE_LENGTH_MAX);
     }
 
     #[test]

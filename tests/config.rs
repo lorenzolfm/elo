@@ -463,15 +463,21 @@ onlynet = [
         )
     );
 
-    std::fs::write(&path, "[main]\nonlynet = []\n").unwrap();
-    let stderr = config_diagnostic("--conf", &path);
-    assert_eq!(
-        stderr,
-        format!(
-            "elo: {}:2: expected non-empty array of strings for 'onlynet'\n",
-            path.display()
-        )
-    );
+    for (key, line) in [
+        ("no-metrics", "no-metrics = false"),
+        ("no-rpc", "no-rpc = false"),
+        ("no-rpc-cookie", "no-rpc-cookie = false"),
+    ] {
+        std::fs::write(&path, format!("[main]\n{line}\n")).unwrap();
+        let stderr = config_diagnostic("--conf", &path);
+        assert_eq!(
+            stderr,
+            format!(
+                "elo: {}:2: '{key}' accepts only 'true' (remove the key to keep the inherited setting)\n",
+                path.display()
+            )
+        );
+    }
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

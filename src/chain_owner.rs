@@ -242,6 +242,10 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
+    ConnectedHeaderInfoByHeight {
+        height: usize,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
+    },
     ConnectedHeaders {
         first: bitcoin_hashes::sha256d::Hash,
         count_max: usize,
@@ -281,6 +285,28 @@ enum ChainCommand {
         height_or_timestamp: u64,
         reply: tokio::sync::oneshot::Sender<Result<u64, crate::chain::PruneBlockchainError>>,
     },
+    InvalidateBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply:
+            tokio::sync::oneshot::Sender<Result<Option<usize>, crate::chain::InvalidateBlockError>>,
+    },
+    ReconsiderBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::ReconsiderBlockError>>,
+    },
+    PreciousBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    VerifyChain {
+        check_level: crate::chain::VerifyChainLevel,
+        num_blocks: crate::chain::VerifyChainBlocks,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    NodeBlockPosition {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::BlockPosition>>,
+    },
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
@@ -319,6 +345,35 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<
             Result<crate::chain::LoadTxOutSetInfo, crate::chain::LoadSnapshotError>,
         >,
+    },
+    CheckSwiftSyncEmpty {
+        reply:
+            tokio::sync::oneshot::Sender<Result<(), crate::swiftsync_ingest::SwiftSyncIngestError>>,
+    },
+    SwiftSyncBegin {
+        target_height: usize,
+        config: crate::swiftsync_ingest::SwiftSyncIngestConfig,
+        reply:
+            tokio::sync::oneshot::Sender<Result<(), crate::swiftsync_ingest::SwiftSyncIngestError>>,
+    },
+    SwiftSyncAbsorbBlock {
+        height: std::num::NonZeroUsize,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: crate::swiftsync::EliasFano,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::SwiftSyncAbsorbFailure>>,
+    },
+    SwiftSyncFinish {
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                crate::swiftsync_ingest::SwiftSyncIngestInfo,
+                crate::swiftsync_ingest::SwiftSyncIngestError,
+            >,
+        >,
+    },
+    SwiftSyncAbort {
+        reply: tokio::sync::oneshot::Sender<()>,
     },
     ConnectBackgroundBlock {
         block: Box<crate::block::CheckedBlock>,
@@ -609,6 +664,7 @@ impl ChainCommand {
             ChainCommand::BlockHash { .. }
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
+            | ChainCommand::ConnectedHeaderInfoByHeight { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
             | ChainCommand::ConnectedTipHeader { .. }
@@ -646,16 +702,21 @@ impl ChainCommand {
             | ChainCommand::NodeWindowPositions { .. }
             | ChainCommand::NodeSyncingTick { .. }
             | ChainCommand::NodeSyncedTick { .. }
-            | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
+            | ChainCommand::ChainStates { .. }
+            | ChainCommand::NodeBlockPosition { .. } => CommandAccess::Anytime,
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
             | ChainCommand::HintsScan { .. }
+            | ChainCommand::VerifyChain { .. }
             | ChainCommand::MiningBase { .. }
             | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
             | ChainCommand::BlockTemplate { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
+            | ChainCommand::InvalidateBlock { .. }
+            | ChainCommand::ReconsiderBlock { .. }
+            | ChainCommand::PreciousBlock { .. }
             | ChainCommand::LoadTxOutSet { .. }
             | ChainCommand::ConnectBackgroundBlock { .. }
             | ChainCommand::RestartIfBelow { .. }
@@ -699,8 +760,14 @@ impl ChainCommand {
                 crate::mempool_desk::MempoolCommand::Accept { .. }
                 | crate::mempool_desk::MempoolCommand::Send { .. }
                 | crate::mempool_desk::MempoolCommand::SubmitPackage { .. }
-                | crate::mempool_desk::MempoolCommand::Test { .. } => CommandAccess::IdleStorage,
+                | crate::mempool_desk::MempoolCommand::Test { .. }
+                | crate::mempool_desk::MempoolCommand::Import { .. } => CommandAccess::IdleStorage,
             },
+            ChainCommand::CheckSwiftSyncEmpty { .. }
+            | ChainCommand::SwiftSyncBegin { .. }
+            | ChainCommand::SwiftSyncAbsorbBlock { .. }
+            | ChainCommand::SwiftSyncFinish { .. }
+            | ChainCommand::SwiftSyncAbort { .. } => CommandAccess::IdleStorage,
             #[cfg(test)]
             ChainCommand::SetConnectPauseGate { .. } | ChainCommand::BlockPosition { .. } => {
                 CommandAccess::Anytime
@@ -1172,6 +1239,14 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn connected_header_info_by_height(
+        &self,
+        height: usize,
+    ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
+        self.call(|reply| ChainCommand::ConnectedHeaderInfoByHeight { height, reply })
+            .await
+    }
+
     pub(crate) async fn connected_tip_header(
         &self,
     ) -> Result<(usize, crate::block::BlockHeader), ChainCallError> {
@@ -1257,6 +1332,51 @@ impl ChainHandle {
             reply,
         })
         .await
+    }
+
+    pub(crate) async fn invalidate_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<Option<usize>, crate::chain::InvalidateBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::InvalidateBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn reconsider_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<(), crate::chain::ReconsiderBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::ReconsiderBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn precious_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::PreciousBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn verify_chain(
+        &self,
+        check_level: crate::chain::VerifyChainLevel,
+        num_blocks: crate::chain::VerifyChainBlocks,
+    ) -> Result<bool, ChainCallError> {
+        self.call(|reply| ChainCommand::VerifyChain {
+            check_level,
+            num_blocks,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_block_position(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::BlockPosition>, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeBlockPosition { hash, reply })
+            .await
     }
 
     pub async fn filter_height(&self) -> Result<Option<usize>, ChainCallError> {
@@ -1542,6 +1662,63 @@ impl ChainHandle {
         Ok(Err(DumpSwiftSyncHintsCallError::Scan(
             crate::chain::HintsScanError::ReadUtxo(crate::chain::ReadUtxoError::ChangedDuringScan),
         )))
+    }
+
+    pub async fn check_swiftsync_empty(
+        &self,
+    ) -> Result<Result<(), crate::swiftsync_ingest::SwiftSyncIngestError>, ChainCallError> {
+        self.call(|reply| ChainCommand::CheckSwiftSyncEmpty { reply })
+            .await
+    }
+
+    pub(crate) async fn swiftsync_begin(
+        &self,
+        target_height: usize,
+        config: crate::swiftsync_ingest::SwiftSyncIngestConfig,
+    ) -> Result<Result<(), crate::swiftsync_ingest::SwiftSyncIngestError>, ChainCallError> {
+        self.call(|reply| ChainCommand::SwiftSyncBegin {
+            target_height,
+            config,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn swiftsync_absorb_block(
+        &self,
+        height: std::num::NonZeroUsize,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+        raw_block: Vec<u8>,
+        spent_coins: Vec<crate::swiftsync::SpentCoin>,
+        hints: crate::swiftsync::EliasFano,
+    ) -> Result<Result<(), crate::chain::SwiftSyncAbsorbFailure>, ChainCallError> {
+        self.call(|reply| ChainCommand::SwiftSyncAbsorbBlock {
+            height,
+            expected_hash,
+            raw_block,
+            spent_coins,
+            hints,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn swiftsync_finish(
+        &self,
+    ) -> Result<
+        Result<
+            crate::swiftsync_ingest::SwiftSyncIngestInfo,
+            crate::swiftsync_ingest::SwiftSyncIngestError,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::SwiftSyncFinish { reply })
+            .await
+    }
+
+    pub(crate) async fn swiftsync_abort(&self) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::SwiftSyncAbort { reply })
+            .await
     }
 
     pub(crate) async fn load_tx_out_set(
@@ -2519,6 +2696,24 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn import_mempool(
+        &self,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        clock: u64,
+        options: crate::mempool_accept::ImportOptions,
+    ) -> Result<
+        Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Import {
+            entries,
+            clock,
+            options,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn mempool_script_hash(
         &self,
         script_hash: crate::mempool::ScriptHash,
@@ -3209,6 +3404,9 @@ impl Owner {
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
             }
+            ChainCommand::ConnectedHeaderInfoByHeight { height, reply } => {
+                let _ = reply.send(inner.connected_header_info_by_height(height));
+            }
             ChainCommand::ConnectedHeaders {
                 first,
                 count_max,
@@ -3266,6 +3464,32 @@ impl Owner {
                     Err(error) => Err(error),
                 };
                 let _ = reply.send(result);
+            }
+            ChainCommand::InvalidateBlock { hash, reply } => {
+                let result = inner.invalidate_block(hash);
+                let rewound = matches!(result, Ok(Some(_)));
+                let _ = reply.send(result);
+                if rewound {
+                    self.advance_utxo_jobs(Ok(()));
+                }
+            }
+            ChainCommand::ReconsiderBlock { hash, reply } => {
+                let result = inner.reconsider_block(hash);
+                let _ = reply.send(result);
+            }
+            ChainCommand::PreciousBlock { hash, reply } => {
+                inner.precious_block(hash);
+                let _ = reply.send(());
+            }
+            ChainCommand::VerifyChain {
+                check_level,
+                num_blocks,
+                reply,
+            } => {
+                let _ = reply.send(inner.verify_chain(check_level, num_blocks));
+            }
+            ChainCommand::NodeBlockPosition { hash, reply } => {
+                let _ = reply.send(inner.block_position_by_hash(hash));
             }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();
@@ -3412,6 +3636,45 @@ impl Owner {
                 let result = crate::utreexo_bridge::prepare_bridge_batch_on_inner(inner, request);
                 let _ = reply.send(result);
             }
+            ChainCommand::CheckSwiftSyncEmpty { reply } => {
+                let _ = reply.send(inner.check_swiftsync_empty());
+            }
+            ChainCommand::SwiftSyncBegin {
+                target_height,
+                config,
+                reply,
+            } => {
+                let _ = reply.send(inner.swiftsync_begin(target_height, config));
+            }
+            ChainCommand::SwiftSyncAbsorbBlock {
+                height,
+                expected_hash,
+                raw_block,
+                spent_coins,
+                hints,
+                reply,
+            } => {
+                let _ = reply.send(inner.swiftsync_absorb_block(
+                    height,
+                    expected_hash,
+                    raw_block,
+                    spent_coins,
+                    &hints,
+                ));
+            }
+            ChainCommand::SwiftSyncFinish { reply } => {
+                let result = inner.swiftsync_finish();
+                if result.is_ok()
+                    && let Some(wipe) = self.desk.on_snapshot_loaded(inner, crate::net::clock())
+                {
+                    let _ = self.mempool_wipes.send(wipe);
+                }
+                let _ = reply.send(result);
+            }
+            ChainCommand::SwiftSyncAbort { reply } => {
+                inner.swiftsync_abort();
+                let _ = reply.send(());
+            }
             ChainCommand::ActiveBlockHeight { hash, reply } => {
                 let height = inner
                     .height_of(hash)
@@ -3490,6 +3753,12 @@ impl Owner {
                 let _ = reply.send(crate::submission::check_proposal_on_tip(inner, &raw, clock));
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
+                if inner.is_swiftsync_active() {
+                    let _ = reply.send(Err(crate::submission::SubmitError::Reject(
+                        crate::submission::Reject::Inconclusive,
+                    )));
+                    return;
+                }
                 let mut result =
                     crate::submission::submit(inner, &mut self.block_pool, &raw, clock);
                 if matches!(
@@ -3514,6 +3783,12 @@ impl Owner {
                 clock,
                 reply,
             } => {
+                if inner.is_swiftsync_active() {
+                    let _ = reply.send(Err(crate::submission::SubmitError::Reject(
+                        crate::submission::Reject::Inconclusive,
+                    )));
+                    return;
+                }
                 let result =
                     crate::submission::submit_branch(inner, &mut self.block_pool, &branch, clock);
                 inner.publish_snapshot();

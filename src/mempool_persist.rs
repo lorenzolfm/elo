@@ -1,6 +1,6 @@
 use crate::serialize::Encode;
 
-const FILENAME: &str = "mempool.dat";
+pub(crate) const FILENAME: &str = "mempool.dat";
 const FILENAME_TMP: &str = "mempool.dat.tmp";
 
 const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOMEMP1";
@@ -14,11 +14,13 @@ const TX_BYTES_MAX: usize = crate::policy::STANDARD_TX_WEIGHT_MAX;
 const FILE_BYTES_MIN: usize =
     crate::peer_file::ENVELOPE_HEADER_LEN + size_of::<u32>() + crate::peer_file::CHECKSUM_LEN;
 const FILE_BYTES_MAX: usize = crate::mempool::DEFAULT_MEMPOOL_BYTES.get();
+pub(crate) const ENTRIES_MAX: usize = (FILE_BYTES_MAX - FILE_BYTES_MIN) / ENTRY_HEADER_BYTES;
 
 const _: () = assert!(ENTRY_HEADER_BYTES == 13);
 const _: () = assert!(FILE_BYTES_MIN == 48);
 const _: () = assert!(FILE_BYTES_MIN + ENTRY_HEADER_BYTES + TX_BYTES_MAX <= FILE_BYTES_MAX);
 const _: () = assert!(FILE_BYTES_MAX <= u32::MAX as usize);
+const _: () = assert!(ENTRIES_MAX > 0);
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 
@@ -122,20 +124,41 @@ pub(crate) fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
 ) -> std::io::Result<LoadResult> {
+    assert!(!dir.as_os_str().is_empty());
     let path = dir.join(FILENAME);
-    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+    let read = crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)?;
+    Ok(decode_bounded_read(network, read))
+}
+
+pub(crate) fn load_path(
+    path: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> std::io::Result<LoadResult> {
+    assert!(!path.as_os_str().is_empty());
+    let read = crate::peer_file::read_bounded_regular(path, FILE_BYTES_MAX)?;
+    Ok(decode_bounded_read(network, read))
+}
+
+fn decode_bounded_read(
+    network: crate::chainparams::Network,
+    read: crate::peer_file::BoundedRead,
+) -> LoadResult {
+    let bytes = match read {
         crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
         crate::peer_file::BoundedRead::Missing => {
-            return Ok(LoadResult::Missing);
+            return LoadResult::Missing;
         }
         crate::peer_file::BoundedRead::TooLarge => {
-            return Ok(LoadResult::Corrupt(DecodeError::TooLarge));
+            return LoadResult::Corrupt(DecodeError::TooLarge);
         }
     };
-    Ok(match decode(network, &bytes) {
-        Ok(entries) => LoadResult::Loaded(entries),
+    match decode(network, &bytes) {
+        Ok(entries) => {
+            assert!(entries.len() <= ENTRIES_MAX);
+            LoadResult::Loaded(entries)
+        }
         Err(error) => LoadResult::Corrupt(error),
-    })
+    }
 }
 
 #[cfg(any(test, fuzzing))]
@@ -230,6 +253,7 @@ fn decode(
     if count > cursor.len() / ENTRY_HEADER_BYTES {
         return Err(DecodeError::TooShort);
     }
+    assert!(count <= ENTRIES_MAX);
 
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -747,5 +771,55 @@ mod tests {
             assert!(seen.insert(reason), "duplicate reason: {reason}");
         }
         assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn load_path_reads_explicit_file_and_reports_missing_or_corrupt() {
+        let dir = temp_dir("load_path");
+        let net = crate::chainparams::Network::Regtest;
+        let explicit = dir.join("custom_mempool.dat");
+
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Missing
+        );
+
+        let entries = vec![super::SavedEntry {
+            transaction: legacy_tx(1, 50_000),
+            time: 1_700_000_000,
+            unbroadcast: true,
+        }];
+        let (encoded, _) = super::encode(net, &entries);
+        std::fs::write(&explicit, &encoded).unwrap();
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Loaded(entries.clone())
+        );
+
+        assert_eq!(
+            super::load_path(&explicit, crate::chainparams::Network::Mainnet).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::WrongNetwork)
+        );
+
+        std::fs::write(&explicit, b"not-a-mempool").unwrap();
+        assert_eq!(
+            super::load_path(&explicit, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TooShort)
+        );
+
+        let symlink = dir.join("link_mempool.dat");
+        std::os::unix::fs::symlink(&explicit, &symlink).unwrap();
+        assert!(super::load_path(&symlink, net).is_err());
+
+        let fifo = dir.join("pipe_mempool.dat");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo_error = super::load_path(&fifo, net).unwrap_err();
+        assert_eq!(fifo_error.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1222,6 +1222,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         &self.addrman
     }
 
+    pub(crate) fn clear_pending_dials(&mut self) {
+        self.pending_dials.clear();
+        self.assert_invariants();
+    }
+
     pub fn add_addr(
         &mut self,
         entry: NewAddr,

@@ -244,6 +244,9 @@ pub enum PeerError {
     BlockTxn(crate::protocol::BlockTxnError),
     BlockFilter(crate::protocol::BlockFilterError),
     GetUtreexoProof(crate::protocol::GetUtreexoProofError),
+    GetBlockSpent(crate::protocol::GetBlockSpentError),
+    BlockSpent(crate::protocol::BlockSpentError),
+    InvalidSpentCoins,
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
     ChainSyncTimeout,
@@ -306,6 +309,11 @@ impl std::fmt::Display for PeerError {
             PeerError::BlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockFilter(error) => write!(f, "{error}"),
             PeerError::GetUtreexoProof(error) => write!(f, "{error}"),
+            PeerError::GetBlockSpent(error) => write!(f, "{error}"),
+            PeerError::BlockSpent(error) => write!(f, "{error}"),
+            PeerError::InvalidSpentCoins => {
+                write!(f, "spent coins failed block verification")
+            }
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
@@ -581,6 +589,8 @@ pub(crate) enum PeerOutbound {
     CmpctBlock(Box<crate::protocol::CmpctBlock>),
     NotFound(crate::protocol::NotFound),
     UProof(crate::net::QueuedUProof),
+    GetBlockSpent(crate::protocol::GetBlockSpent),
+    BlockSpent(crate::net::QueuedBspent),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     BlockTxn(crate::protocol::BlockTxn),
     CFilter(crate::protocol::CFilter),
@@ -673,11 +683,25 @@ enum LocalBlockPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CompactBlockV2Mode {
+pub(crate) enum CompactBlockV2Mode {
     #[default]
     Unsupported,
     LowBandwidth,
     HighBandwidth,
+}
+
+impl CompactBlockV2Mode {
+    pub(crate) const fn is_high_bandwidth(self) -> bool {
+        matches!(self, CompactBlockV2Mode::HighBandwidth)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            CompactBlockV2Mode::Unsupported => "unsupported",
+            CompactBlockV2Mode::LowBandwidth => "low-bandwidth",
+            CompactBlockV2Mode::HighBandwidth => "high-bandwidth",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -689,6 +713,28 @@ struct PeerActivity {
 }
 
 impl PeerActivity {
+    fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.compact_block_v2
+    }
+
+    fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        let (next, ping) = self.ping.request_ping(now, nonce);
+        self.ping = next;
+        assert!(matches!(
+            self.ping,
+            PingState::Outstanding { .. } | PingState::Warned { .. }
+        ));
+        if let Some((sent_nonce, wake)) = ping {
+            assert_eq!(sent_nonce, nonce);
+            assert!(wake > now);
+        }
+        ping
+    }
+
     fn supports_compact_block_v2(&self) -> bool {
         matches!(
             self.compact_block_v2,
@@ -698,7 +744,7 @@ impl PeerActivity {
 
     #[cfg(test)]
     fn wants_compact_block_announce(&self) -> bool {
-        self.compact_block_v2 == CompactBlockV2Mode::HighBandwidth
+        self.compact_block_v2.is_high_bandwidth()
     }
 
     fn receive_sendcmpct(&mut self, payload: &[u8]) {
@@ -815,6 +861,18 @@ impl WaitingState {
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
+    }
+
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
+    }
+
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        self.activity.request_ping(now, nonce)
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
@@ -1317,6 +1375,14 @@ impl SendHeadersState {
         matches!(self, Self::Sent { .. })
     }
 
+    fn has_pending_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        matches!(
+            self,
+            Self::Sent { pending_replies }
+                if pending_replies.iter().any(|entry| entry.hash == hash)
+        )
+    }
+
     fn record_request(&mut self, request: &crate::protocol::GetData) -> Result<(), PeerError> {
         assert!(request.count() >= 1);
         let Self::Sent { pending_replies } = self else {
@@ -1419,6 +1485,7 @@ pub(crate) struct Progress {
     utxo: crate::utxo::UtxoSummary,
     forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
+    invalidation_epoch: u64,
     blocks_in_flight: usize,
     peer_stall: Option<TrackedStall>,
 }
@@ -1449,6 +1516,7 @@ impl Progress {
             snapshot.utxo(),
             snapshot.forest(),
             snapshot.blocks_connected(),
+            snapshot.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1485,6 +1553,7 @@ impl Progress {
             chain.utxo_summary(),
             chain.forest_metrics(),
             chain.blocks_connected(),
+            chain.invalidation_epoch(),
             blocks_in_flight,
             peer_stall,
         )
@@ -1501,6 +1570,7 @@ impl Progress {
         utxo: crate::utxo::UtxoSummary,
         forest: crate::utxo::UtxoForestMetrics,
         blocks_connected: u64,
+        invalidation_epoch: u64,
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
@@ -1518,6 +1588,7 @@ impl Progress {
             utxo,
             forest,
             blocks_connected,
+            invalidation_epoch,
             blocks_in_flight,
             peer_stall,
         }
@@ -1545,6 +1616,10 @@ impl Progress {
 
     pub(crate) fn blocks_connected(self) -> u64 {
         self.blocks_connected
+    }
+
+    pub(crate) fn invalidation_epoch(self) -> u64 {
+        self.invalidation_epoch
     }
 
     pub(crate) fn blocks_in_flight(self) -> usize {
@@ -1999,6 +2074,18 @@ impl SyncingState {
         self.activity.ping.last_rtt()
     }
 
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
+    }
+
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        self.activity.request_ping(now, nonce)
+    }
+
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
         self.activity
             .ping
@@ -2305,8 +2392,16 @@ impl SyncedState {
         self.send_headers.is_sent()
     }
 
+    pub(crate) fn has_pending_block_reply(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.has_pending_reply(hash)
+    }
+
     pub(crate) fn supports_compact_block_v2(&self) -> bool {
         self.activity.supports_compact_block_v2()
+    }
+
+    pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
+        self.activity.compact_block_v2()
     }
 
     pub(crate) fn record_block_request(
@@ -2318,6 +2413,10 @@ impl SyncedState {
 
     pub(crate) fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
         self.send_headers.take_compact_reply(hash)
+    }
+
+    pub(crate) fn take_block_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.take_reply(hash)
     }
 
     pub(crate) fn receive_block_header<'m>(
@@ -2353,6 +2452,14 @@ impl SyncedState {
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
+    }
+
+    pub(crate) fn request_ping(
+        &mut self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Option<(u64, std::time::Instant)> {
+        self.activity.request_ping(now, nonce)
     }
 
     pub(crate) fn active_stall(
@@ -3348,6 +3455,32 @@ impl PingState {
                 } else {
                     Ok(PingState::send(now, nonce, Some(last_rtt)))
                 }
+            }
+        }
+    }
+
+    pub(crate) fn request_ping(
+        self,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> (PingState, Option<(u64, std::time::Instant)>) {
+        match self {
+            PingState::Unsent => {
+                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, None);
+                assert_eq!(sent_nonce, Some(nonce));
+                assert!(stall.is_none());
+                (ping, Some((nonce, wake)))
+            }
+            PingState::Answered { sent, last_rtt } => {
+                assert!(sent <= now);
+                let (ping, sent_nonce, wake, stall) = PingState::send(now, nonce, Some(last_rtt));
+                assert_eq!(sent_nonce, Some(nonce));
+                assert!(stall.is_none());
+                (ping, Some((nonce, wake)))
+            }
+            PingState::Outstanding { sent, .. } | PingState::Warned { sent, .. } => {
+                assert!(sent <= now);
+                (self, None)
             }
         }
     }
@@ -11642,5 +11775,61 @@ mod tests {
             .receive(&sp_v1_msg, crate::fixtures::CLOCK)
             .err();
         assert_eq!(refused, Some(super::PeerError::LateSendPackages));
+    }
+
+    #[test]
+    fn request_ping_sends_only_when_idle_and_preserves_last_rtt() {
+        let now = std::time::Instant::now();
+        let (state, first) = super::PingState::Unsent.request_ping(now, 11);
+        assert_eq!(first, Some((11, now + super::PING_STALL_WARN)));
+
+        let (still_outstanding, dup) =
+            state.request_ping(now + std::time::Duration::from_secs(1), 22);
+        assert_eq!(dup, None);
+
+        let warned_at = now + super::PING_STALL_WARN;
+        let (warned, _, _, stall) = still_outstanding.tick(warned_at, 33).unwrap();
+        assert!(stall.is_some());
+        let (still_warned, dup_warned) = warned.request_ping(warned_at, 44);
+        assert_eq!(dup_warned, None);
+
+        let pong_msg = pong(11);
+        let pong_at = warned_at + std::time::Duration::from_secs(2);
+        let answered = still_warned.receive_pong(&pong_msg, pong_at).unwrap();
+        let expected_rtt = pong_at.duration_since(now);
+        assert_eq!(answered.last_rtt(), Some(expected_rtt));
+
+        let next_at = pong_at + std::time::Duration::from_secs(1);
+        let (resent, second) = answered.request_ping(next_at, 55);
+        assert_eq!(second, Some((55, next_at + super::PING_STALL_WARN)));
+        assert_eq!(resent.last_rtt(), Some(expected_rtt));
+
+        let timestamp = i64::try_from(crate::fixtures::CLOCK).unwrap();
+        let mut waiting =
+            super::WaitingState::new(crate::headerssync::Salt::new([1, 2], 0), timestamp);
+        assert_eq!(
+            waiting.request_ping(now, 71),
+            Some((71, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(waiting.request_ping(now, 72), None);
+
+        let chain = regtest();
+        let mut syncing =
+            super::WaitingState::new(crate::headerssync::Salt::new([3, 4], 0), timestamp)
+                .into_syncing(&chain, crate::pow::Work::ZERO);
+        assert_eq!(
+            syncing.request_ping(now, 81),
+            Some((81, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(syncing.request_ping(now, 82), None);
+
+        let mut synced =
+            super::WaitingState::new(crate::headerssync::Salt::new([5, 6], 0), timestamp)
+                .into_inbound_synced(crate::pow::Work::ZERO);
+        assert_eq!(
+            synced.request_ping(now, 91),
+            Some((91, now + super::PING_STALL_WARN))
+        );
+        assert_eq!(synced.request_ping(now, 92), None);
     }
 }

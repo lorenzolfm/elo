@@ -625,7 +625,7 @@ impl Network {
         }
     }
 
-    pub(crate) const fn magic(self) -> [u8; MAGIC_SIZE] {
+    pub const fn magic(self) -> [u8; MAGIC_SIZE] {
         match self {
             Network::Mainnet => [0xf9, 0xbe, 0xb4, 0xd9],
             Network::Testnet4 => [0x1c, 0x16, 0x3f, 0x28],

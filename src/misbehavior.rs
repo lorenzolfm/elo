@@ -25,6 +25,9 @@ pub enum Violation {
     InvalidPackageRelay,
     InvalidBlockFilterRequest,
     InvalidUtreexoProofRequest,
+    InvalidBlockSpentRequest,
+    InvalidBlockSpentReply,
+    InvalidSpentCoins,
 }
 
 impl std::fmt::Display for Violation {
@@ -45,6 +48,9 @@ impl std::fmt::Display for Violation {
             Violation::InvalidPackageRelay => "invalid package relay",
             Violation::InvalidBlockFilterRequest => "invalid block filter request",
             Violation::InvalidUtreexoProofRequest => "invalid utreexo proof request",
+            Violation::InvalidBlockSpentRequest => "invalid block spent request",
+            Violation::InvalidBlockSpentReply => "invalid block spent reply",
+            Violation::InvalidSpentCoins => "invalid spent coins",
         };
         f.write_str(text)
     }
@@ -66,7 +72,10 @@ impl Violation {
             | Violation::OversizedCompactBlockMessage
             | Violation::InvalidPackageRelay
             | Violation::InvalidBlockFilterRequest
-            | Violation::InvalidUtreexoProofRequest => Penalty::DisconnectAndDiscourage,
+            | Violation::InvalidUtreexoProofRequest
+            | Violation::InvalidBlockSpentRequest
+            | Violation::InvalidBlockSpentReply
+            | Violation::InvalidSpentCoins => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -210,10 +219,20 @@ impl Violation {
             crate::net_processing::PeerError::GetUtreexoProof(_) => {
                 Some(Violation::InvalidUtreexoProofRequest)
             }
+            crate::net_processing::PeerError::GetBlockSpent(_) => {
+                Some(Violation::InvalidBlockSpentRequest)
+            }
+            crate::net_processing::PeerError::BlockSpent(_) => {
+                Some(Violation::InvalidBlockSpentReply)
+            }
+            crate::net_processing::PeerError::InvalidSpentCoins => {
+                Some(Violation::InvalidSpentCoins)
+            }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
                 | crate::chain::ExtendError::NotOnBranch
                 | crate::chain::ExtendError::TimeTooNew
+                | crate::chain::ExtendError::Invalidated
                 | crate::chain::ExtendError::Storage(_),
             )
             | crate::net_processing::PeerError::HeadersSync(

@@ -649,6 +649,26 @@ impl UtxoScan {
         self.coins.version()
     }
 
+    #[cfg(test)]
+    pub(crate) fn collect_coins(
+        self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        >,
+        crate::storage::StorageError,
+    > {
+        let mut out = std::collections::BTreeMap::new();
+        self.coins
+            .for_each_coin(|outpoint, coin| {
+                let prev = out.insert(outpoint, coin.clone());
+                assert!(prev.is_none());
+            })
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(out)
+    }
+
     pub(crate) fn run(
         self,
         hash: UtxoSetHash,
@@ -737,6 +757,7 @@ impl UtxoScan {
 
     pub(crate) fn dump_swiftsync_hints(
         self,
+        network: crate::chainparams::Network,
         block_ranges: BlockOutRangeSource,
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
@@ -785,8 +806,12 @@ impl UtxoScan {
         }
 
         let (file, guard) = create_temp_output_file(dest_path).map_err(DumpHintsError::Io)?;
-        let mut writer = crate::swiftsync::HintsfileFileWriter::new(file, stop_height)
-            .map_err(DumpHintsError::Io)?;
+        let mut writer = crate::swiftsync::HintsfileFileWriter::new_for_network(
+            file,
+            network.magic(),
+            stop_height,
+        )
+        .map_err(DumpHintsError::Io)?;
         let range_result = block_ranges.try_for_each_range(|block_range| {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(DumpHintsError::Interrupted);

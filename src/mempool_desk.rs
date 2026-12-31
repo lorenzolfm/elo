@@ -185,6 +185,12 @@ pub(crate) enum MempoolCommand {
     Snapshot {
         reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
     },
+    Import {
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        clock: u64,
+        options: crate::mempool_accept::ImportOptions,
+        reply: Reply<Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>>,
+    },
     ScriptHash {
         script_hash: crate::mempool::ScriptHash,
         reply: Reply<Vec<crate::mempool::ScriptHashTx>>,
@@ -542,6 +548,30 @@ impl MempoolDesk {
             }
             MempoolCommand::Snapshot { reply } => {
                 let _ = reply.send(self.mempool.snapshot_for_persist());
+            }
+            MempoolCommand::Import {
+                entries,
+                clock,
+                options,
+                reply,
+            } => {
+                assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+                let (accepted_txids, reply_result) =
+                    match self.mempool.import(chain, entries, clock, options) {
+                        Ok(imported) => (imported.accepted_txids, Ok(imported.report)),
+                        Err(failed) => (failed.accepted_txids, Err(failed.error)),
+                    };
+                assert!(accepted_txids.len() <= crate::mempool_persist::ENTRIES_MAX);
+                for txid in accepted_txids {
+                    if let Some(entry) = self.mempool.get(txid) {
+                        if options.broadcast_transactions {
+                            self.announce_entry(entry);
+                        }
+                        chain.publish_zmq_transaction(&entry.transaction);
+                    }
+                }
+                self.publish_zmq_sequence_events(chain);
+                let _ = reply.send(reply_result);
             }
             MempoolCommand::ScriptHash { script_hash, reply } => {
                 let _ = reply.send(self.mempool.script_hash_txs(script_hash));

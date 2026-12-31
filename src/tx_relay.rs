@@ -89,6 +89,14 @@ impl PeerProtocol {
         matches!(self, PeerProtocol::WtxidPackagesV1)
     }
 
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            PeerProtocol::Txid => "txid",
+            PeerProtocol::Wtxid => "wtxid",
+            PeerProtocol::WtxidPackagesV1 => "wtxid-packages-v1",
+        }
+    }
+
     pub(crate) const fn from_negotiated(id_kind: IdKind, package_relay: bool) -> Self {
         match (id_kind, package_relay) {
             (IdKind::Txid, _) => PeerProtocol::Txid,
@@ -905,6 +913,10 @@ impl TxRelay {
         self.peers
             .get(&id)
             .is_some_and(|peer| peer.protocol.supports_package_relay())
+    }
+
+    pub(crate) fn peer_fee_filter(&self, id: PeerId) -> Option<u64> {
+        self.peers.get(&id).map(|peer| peer.fee_filter)
     }
 
     pub(crate) fn tip_changed(&mut self) {

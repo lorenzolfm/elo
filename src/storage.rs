@@ -594,7 +594,7 @@ const _: () = assert!(
     (crate::transaction::BLOCK_WEIGHT_MAX / SECTOR_SIZE) < DEFAULT_SEGMENT_SECTORS_MAX as usize
 );
 
-const BLOCK_RAW_SIZE_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
+pub(crate) const BLOCK_RAW_SIZE_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
 
 const UNDO_RAW_SIZE_MIN: u32 = crate::undo::UNDO_RAW_SIZE_MIN;
 
@@ -1060,6 +1060,7 @@ pub(crate) enum SegmentKind {
     Undo,
     Filter,
     UtreexoProof,
+    SwiftSyncRun,
 }
 
 impl SegmentKind {
@@ -1069,6 +1070,7 @@ impl SegmentKind {
             SegmentKind::Undo => "undo",
             SegmentKind::Filter => "filters",
             SegmentKind::UtreexoProof => "uproofs",
+            SegmentKind::SwiftSyncRun => "swiftsync_runs",
         }
     }
 
@@ -1078,6 +1080,7 @@ impl SegmentKind {
             SegmentKind::Undo => "rev",
             SegmentKind::Filter => "fltr",
             SegmentKind::UtreexoProof => "uprf",
+            SegmentKind::SwiftSyncRun => "run",
         }
     }
 
@@ -1091,6 +1094,7 @@ impl SegmentKind {
             SegmentKind::Undo => FileId::UndoSegment(segment),
             SegmentKind::Filter => FileId::FilterSegment(segment),
             SegmentKind::UtreexoProof => FileId::UtreexoProofSegment(segment),
+            SegmentKind::SwiftSyncRun => FileId::SwiftSyncRun(segment),
         }
     }
 
@@ -1100,6 +1104,9 @@ impl SegmentKind {
             SegmentKind::Undo => 1,
             SegmentKind::Filter => 2,
             SegmentKind::UtreexoProof => panic!("utreexo proof segments are not in PosixStorage"),
+            SegmentKind::SwiftSyncRun => {
+                panic!("swiftsync run segments are not in cached_read_segments")
+            }
         }
     }
 }
@@ -1128,6 +1135,7 @@ pub enum FileId {
     UndoSegment(u32),
     FilterSegment(u32),
     UtreexoProofSegment(u32),
+    SwiftSyncRun(u32),
 }
 
 const LAZY_FILE_COUNT: usize = 8;
@@ -1157,6 +1165,7 @@ impl FileId {
             FileId::UndoSegment(_) => "undo_segment",
             FileId::FilterSegment(_) => "filter_segment",
             FileId::UtreexoProofSegment(_) => "uproof_segment",
+            FileId::SwiftSyncRun(_) => "swiftsync_run",
         }
     }
 
@@ -1222,6 +1231,7 @@ impl std::fmt::Display for FileId {
             FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
             FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
             FileId::UtreexoProofSegment(segment) => (SegmentKind::UtreexoProof, segment),
+            FileId::SwiftSyncRun(segment) => (SegmentKind::SwiftSyncRun, segment),
             other => return f.write_str(other.name()),
         };
         write!(f, "{}/{}", kind.dir_name(), kind.file_name(segment))
@@ -2263,8 +2273,8 @@ impl ReaderSegmentCache {
             SegmentKind::Block => open_segment_in_lru(&self.dir, kind, segment, &self.block),
             SegmentKind::Undo => open_segment_in_lru(&self.dir, kind, segment, &self.undo),
             SegmentKind::Filter => open_segment_in_lru(&self.dir, kind, segment, &self.filter),
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2283,8 +2293,8 @@ impl ReaderSegmentCache {
                 let evicted = lock_segment_lru(&self.filter).invalidate_above(max_segment);
                 drop(evicted);
             }
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2303,8 +2313,8 @@ impl ReaderSegmentCache {
                 let evicted = lock_segment_lru(&self.filter).invalidate_below(min_segment);
                 drop(evicted);
             }
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2315,8 +2325,8 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).len(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).len(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).len(),
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2327,8 +2337,8 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).contains(segment),
             SegmentKind::Undo => lock_segment_lru(&self.undo).contains(segment),
             SegmentKind::Filter => lock_segment_lru(&self.filter).contains(segment),
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2339,8 +2349,8 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).invalidation_epoch(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).invalidation_epoch(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).invalidation_epoch(),
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
     }
@@ -2363,8 +2373,8 @@ impl ReaderSegmentCache {
             SegmentKind::Filter => {
                 lock_segment_lru(&self.filter).insert_if_epoch(segment, handle, observed_epoch)
             }
-            SegmentKind::UtreexoProof => {
-                panic!("utreexo proof segments are not in ReaderSegmentCache")
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+                panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         };
         drop(displaced);
@@ -3719,6 +3729,7 @@ pub(crate) struct PosixStorage {
     #[cfg(test)]
     reader_io_scratch: std::sync::Arc<IoScratchPool>,
     cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
+    active_swiftsync_run: std::sync::Mutex<Option<(u32, std::sync::Arc<std::fs::File>)>>,
     io_scratch: IoScratch,
 }
 
@@ -3841,6 +3852,7 @@ impl PosixStorage {
             #[cfg(test)]
             reader_io_scratch,
             cached_read_segments,
+            active_swiftsync_run: std::sync::Mutex::new(None),
             io_scratch: IoScratch::default(),
         })
     }
@@ -3887,6 +3899,98 @@ impl PosixStorage {
         }
     }
 
+    fn ensure_swiftsync_run_dir(&self) -> Result<std::path::PathBuf, StorageError> {
+        let dir_path = self.dir.join(SegmentKind::SwiftSyncRun.dir_name());
+        let existed = dir_path.try_exists().map_err(|error| {
+            StorageError::from_io(FileId::Directory, Operation::Metadata, &error)
+        })?;
+        if !existed {
+            std::fs::create_dir_all(&dir_path).map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
+            })?;
+            sync_dir(&self.dir)?;
+            sync_dir(&dir_path)?;
+        }
+        Ok(dir_path)
+    }
+
+    fn open_swiftsync_run_for_write(
+        &self,
+        segment: u32,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        assert!(segment >= 1);
+        {
+            let guard = self
+                .active_swiftsync_run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_segment, handle)) = guard.as_ref()
+                && *cached_segment == segment
+            {
+                return Ok(std::sync::Arc::clone(handle));
+            }
+        }
+        let dir_path = self.ensure_swiftsync_run_dir()?;
+        let path = dir_path.join(SegmentKind::SwiftSyncRun.file_name(segment));
+        let opened = std::sync::Arc::new(open_segment_file(
+            &path,
+            &dir_path,
+            FileId::SwiftSyncRun(segment),
+        )?);
+        let mut guard = self
+            .active_swiftsync_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((segment, std::sync::Arc::clone(&opened)));
+        Ok(opened)
+    }
+
+    fn with_swiftsync_run_read_handle<R>(
+        &self,
+        segment: u32,
+        read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        assert!(segment >= 1);
+        let cached = {
+            let guard = self
+                .active_swiftsync_run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref() {
+                Some((cached_segment, handle)) if *cached_segment == segment => {
+                    Some(std::sync::Arc::clone(handle))
+                }
+                _ => None,
+            }
+        };
+        if let Some(handle) = cached {
+            return read(handle.as_ref());
+        }
+        let path = self.segment_path(SegmentKind::SwiftSyncRun, segment);
+        let opened = open_existing_data_file(&path, FileId::SwiftSyncRun(segment))?;
+        read(&opened)
+    }
+
+    fn invalidate_swiftsync_runs_above(&self, max_segment: u32) {
+        let mut guard = self
+            .active_swiftsync_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(guard.as_ref(), Some((segment, _)) if *segment > max_segment) {
+            *guard = None;
+        }
+    }
+
+    fn invalidate_swiftsync_runs_below(&self, min_segment: u32) {
+        let mut guard = self
+            .active_swiftsync_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(guard.as_ref(), Some((segment, _)) if *segment < min_segment) {
+            *guard = None;
+        }
+    }
+
     fn fixed_file(&self, file: FileId) -> &std::fs::File {
         match file {
             FileId::Superblock => &self.superblock,
@@ -3910,7 +4014,8 @@ impl PosixStorage {
             | FileId::BlockSegment(_)
             | FileId::UndoSegment(_)
             | FileId::FilterSegment(_)
-            | FileId::UtreexoProofSegment(_) => {
+            | FileId::UtreexoProofSegment(_)
+            | FileId::SwiftSyncRun(_) => {
                 panic!("not a fixed data file: {file:?}")
             }
         }
@@ -3979,6 +4084,7 @@ impl PosixStorage {
             FileId::FilterSegment(segment) => {
                 self.with_segment_read_handle(SegmentKind::Filter, segment, read)
             }
+            FileId::SwiftSyncRun(segment) => self.with_swiftsync_run_read_handle(segment, read),
             other => read(self.fixed_file(other)),
         }
     }
@@ -3988,6 +4094,12 @@ impl PosixStorage {
         match file {
             file if file.is_index_file() => self.index_files.sync(file),
             file if file.is_block_storage_file() => self.block_files.sync(file),
+            FileId::SwiftSyncRun(segment) => {
+                let handle = self.open_swiftsync_run_for_write(segment)?;
+                handle
+                    .sync_all()
+                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+            }
             other => self
                 .fixed_file(other)
                 .sync_all()
@@ -5201,6 +5313,12 @@ impl Storage for PosixStorage {
                 .block_files
                 .write_sectors(&self.io_scratch, file, start_sector, data);
         }
+        if let FileId::SwiftSyncRun(segment) = file {
+            assert!(!data.is_empty());
+            let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+            let handle = self.open_swiftsync_run_for_write(segment)?;
+            return write_sectors_to_handle(handle.as_ref(), file, range, data, &self.io_scratch);
+        }
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
@@ -5224,6 +5342,12 @@ impl Storage for PosixStorage {
                 .block_files
                 .write_aligned_bytes(file, start_sector, data);
         }
+        if let FileId::SwiftSyncRun(segment) = file {
+            let range =
+                SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+            let handle = self.open_swiftsync_run_for_write(segment)?;
+            return write_aligned_bytes_to_handle(handle.as_ref(), file, range, data);
+        }
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         let (handle, _) = self.write_handle(file)?;
         write_aligned_bytes_to_handle(handle, file, range, data)
@@ -5245,6 +5369,19 @@ impl Storage for PosixStorage {
             return self
                 .block_files
                 .write_padded_bytes(&self.io_scratch, file, start_sector, data);
+        }
+        if let FileId::SwiftSyncRun(segment) = file {
+            assert!(!data.is_empty());
+            let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+            let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+            let handle = self.open_swiftsync_run_for_write(segment)?;
+            return write_padded_bytes_to_handle(
+                handle.as_ref(),
+                file,
+                range,
+                data,
+                &self.io_scratch,
+            );
         }
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
@@ -5275,6 +5412,12 @@ impl Storage for PosixStorage {
             return self.block_files.truncate_sectors(file, sector_count);
         }
         let byte_len = sector_byte_offset(sector_count);
+        if let FileId::SwiftSyncRun(segment) = file {
+            let handle = self.open_swiftsync_run_for_write(segment)?;
+            return handle
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error));
+        }
         let (handle, _) = self.write_handle(file)?;
         handle
             .set_len(byte_len)
@@ -5285,6 +5428,33 @@ impl Storage for PosixStorage {
         match file {
             file if file.is_index_file() => self.index_files.file_bytes(file),
             file if file.is_block_storage_file() => self.block_files.file_bytes(file),
+            FileId::SwiftSyncRun(segment) => {
+                assert!(segment >= 1);
+                let cached = {
+                    let guard = self
+                        .active_swiftsync_run
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.as_ref() {
+                        Some((cached_segment, handle)) if *cached_segment == segment => {
+                            Some(std::sync::Arc::clone(handle))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(handle) = cached {
+                    let metadata = handle.metadata().map_err(|error| {
+                        StorageError::from_io(file, Operation::Metadata, &error)
+                    })?;
+                    return Ok(metadata.len());
+                }
+                let path = self.segment_path(SegmentKind::SwiftSyncRun, segment);
+                match std::fs::metadata(&path) {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+                }
+            }
             other => {
                 let metadata = self
                     .fixed_file(other)
@@ -5300,6 +5470,18 @@ impl Storage for PosixStorage {
         kind: SegmentKind,
         max_segment: u32,
     ) -> Result<(), StorageError> {
+        if kind == SegmentKind::SwiftSyncRun {
+            self.invalidate_swiftsync_runs_above(max_segment);
+            let segment_dir = self.dir.join(kind.dir_name());
+            let removed_any =
+                self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
+                    segment > max_segment
+                })?;
+            if removed_any {
+                sync_dir(&segment_dir)?;
+            }
+            return Ok(());
+        }
         self.invalidate_cached_read_segments_above(kind, max_segment);
         self.reader_segment_cache
             .invalidate_above(kind, max_segment);
@@ -5331,6 +5513,21 @@ impl Storage for PosixStorage {
         kind: SegmentKind,
         min_segment: u32,
     ) -> Result<(), StorageError> {
+        if kind == SegmentKind::SwiftSyncRun {
+            if min_segment == 0 {
+                return Ok(());
+            }
+            self.invalidate_swiftsync_runs_below(min_segment);
+            let segment_dir = self.dir.join(kind.dir_name());
+            let removed_any =
+                self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
+                    segment < min_segment
+                })?;
+            if removed_any {
+                sync_dir(&segment_dir)?;
+            }
+            return Ok(());
+        }
         assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
         if min_segment == 0 {
             return Ok(());
@@ -11678,6 +11875,7 @@ fn load_verified_store_files(
     )?;
     storage.remove_segments_above(SegmentKind::Block, active.blocks.blk_active_segment)?;
     storage.remove_segments_above(SegmentKind::Undo, active.blocks.undo_active_segment)?;
+    storage.remove_segments_above(SegmentKind::SwiftSyncRun, 0)?;
     if active.prune.blk_min_segment() > 0 {
         storage.remove_segments_below(SegmentKind::Block, active.prune.blk_min_segment())?;
     }
@@ -13466,13 +13664,75 @@ impl HeaderStore {
             }))
     }
 
-    #[cfg(test)]
     pub(crate) fn prepare_staged_blocks_for_commit(
         &mut self,
     ) -> Result<PreparedBlocksCommit, StorageError> {
         self.ensure_healthy()?;
         let snapshot = self.staged_blocks_prepare_snapshot();
         Self::write_staged_blocks(snapshot, self.storage.as_mut())?.sync(self.storage.as_mut())
+    }
+
+    pub(crate) fn commit_swiftsync_blocks_and_utxo(
+        &mut self,
+        prepared: PreparedBlocksCommit,
+        utxo: UtxoCheckpoint,
+    ) -> Result<(), StorageError> {
+        self.commit_prepared_blocks_and_utxo(prepared, utxo)?;
+        if let Err(error) = self
+            .storage
+            .remove_segments_above(SegmentKind::SwiftSyncRun, 0)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_swiftsync_runs(&mut self) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        self.storage
+            .remove_segments_above(SegmentKind::SwiftSyncRun, 0)
+    }
+
+    pub(crate) fn cleanup_aborted_swiftsync(&mut self) {
+        assert_eq!(self.blocks_height(), 0);
+        assert!(self.utxo.grid.is_none());
+        self.discard_staged_blocks_to(0);
+        let mut cleanup_failed = false;
+        for kind in [
+            SegmentKind::SwiftSyncRun,
+            SegmentKind::Block,
+            SegmentKind::Undo,
+        ] {
+            if self.storage.remove_segments_above(kind, 0).is_err() {
+                cleanup_failed = true;
+            }
+        }
+        for file in [
+            FileId::BlockSegment(0),
+            FileId::UndoSegment(0),
+            FileId::BlockMeta,
+            FileId::UtxoGrid,
+        ] {
+            match self.storage.file_bytes(file) {
+                Ok(0) => {}
+                Ok(_) => {
+                    if self.storage.truncate_sectors(file, 0).is_err() {
+                        cleanup_failed = true;
+                    }
+                    if self.storage.sync(file).is_err() {
+                        cleanup_failed = true;
+                    }
+                }
+                Err(_) => {
+                    cleanup_failed = true;
+                }
+            }
+        }
+        if cleanup_failed {
+            self.needs_recovery = true;
+        }
+        self.refresh_cached_size_on_disk();
     }
 
     pub(crate) fn commit_prepared_blocks_and_utxo(
@@ -13850,7 +14110,6 @@ impl HeaderStore {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn read_block(
         &self,
         height: std::num::NonZeroUsize,
@@ -17429,6 +17688,7 @@ pub(crate) mod test_support {
         UndoSegment(u32),
         FilterSegment(u32),
         UtreexoProofSegment(u32),
+        SwiftSyncRun(u32),
     }
 
     impl FileKey {
@@ -17456,6 +17716,7 @@ pub(crate) mod test_support {
                 super::FileId::UtreexoProofSegment(segment) => {
                     FileKey::UtreexoProofSegment(segment)
                 }
+                super::FileId::SwiftSyncRun(segment) => FileKey::SwiftSyncRun(segment),
                 super::FileId::Directory | super::FileId::Lock => panic!("not a data file"),
             }
         }
@@ -17586,6 +17847,7 @@ pub(crate) mod test_support {
                         (super::SegmentKind::UtreexoProof, FileKey::UtreexoProofSegment(id)) => {
                             Some(id)
                         }
+                        (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id)) => Some(id),
                         _ => None,
                     }
                 })
@@ -17792,6 +18054,7 @@ pub(crate) mod test_support {
                     | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
                     | (super::SegmentKind::Filter, FileKey::FilterSegment(id))
                     | (super::SegmentKind::UtreexoProof, FileKey::UtreexoProofSegment(id))
+                    | (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id))
                         if id > max_segment
                 )
             });
@@ -17803,6 +18066,7 @@ pub(crate) mod test_support {
                     (kind, *key),
                     (super::SegmentKind::Block, FileKey::BlockSegment(id))
                     | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
+                    | (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id))
                         if id < min_segment
                 )
             });
@@ -18353,7 +18617,9 @@ pub(crate) mod test_support {
         ) -> Result<(), super::StorageError> {
             assert!(matches!(
                 kind,
-                super::SegmentKind::Block | super::SegmentKind::Undo
+                super::SegmentKind::Block
+                    | super::SegmentKind::Undo
+                    | super::SegmentKind::SwiftSyncRun
             ));
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(super::FileId::Directory, super::Operation::Remove)?;
@@ -35869,7 +36135,7 @@ mod tests {
                     super::SegmentKind::Filter => {
                         index_reader.read_filter_payload(seg, 0, 64).unwrap()
                     }
-                    super::SegmentKind::UtreexoProof => {
+                    super::SegmentKind::UtreexoProof | super::SegmentKind::SwiftSyncRun => {
                         unreachable!("test exercises PosixStorage segment kinds only")
                     }
                 }

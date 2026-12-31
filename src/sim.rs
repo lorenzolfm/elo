@@ -3031,7 +3031,10 @@ impl SimPeerManager {
             | crate::misbehavior::Violation::OversizedCompactBlockMessage
             | crate::misbehavior::Violation::InvalidPackageRelay
             | crate::misbehavior::Violation::InvalidBlockFilterRequest
-            | crate::misbehavior::Violation::InvalidUtreexoProofRequest => {}
+            | crate::misbehavior::Violation::InvalidUtreexoProofRequest
+            | crate::misbehavior::Violation::InvalidBlockSpentRequest
+            | crate::misbehavior::Violation::InvalidBlockSpentReply
+            | crate::misbehavior::Violation::InvalidSpentCoins => {}
         }
     }
 
@@ -12380,5 +12383,533 @@ mod tests {
                 "honest orphan evicted by flooder"
             );
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SwiftSyncSimBehavior {
+        Honest,
+        StallBlocks,
+        StallSpent,
+        LyingSpentDetectable,
+        LyingSpentStealthy,
+        MalformedSpent,
+        PrunedBelow(usize),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SwiftSyncSimPeer {
+        id: super::PeerId,
+        behavior: SwiftSyncSimBehavior,
+        leave_at_ms: Option<u64>,
+        connected: bool,
+        discouraged: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum SwiftSyncSimReply {
+        Block {
+            peer: super::PeerId,
+            height: usize,
+            hash: bitcoin_hashes::sha256d::Hash,
+            raw_block: Vec<u8>,
+        },
+        Spent {
+            peer: super::PeerId,
+            height: usize,
+            hash: bitcoin_hashes::sha256d::Hash,
+            payload: Vec<u8>,
+            stealthy_lie: bool,
+        },
+        NotFound {
+            peer: super::PeerId,
+            hash: bitcoin_hashes::sha256d::Hash,
+            kind: crate::swiftsync_download::SwiftSyncHalfKind,
+        },
+        PeerLeave {
+            peer: super::PeerId,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SwiftSyncSimOutcome {
+        accepted_height: usize,
+        accumulator_zero: bool,
+        failed_reason: Option<&'static str>,
+        stalls_disconnected: usize,
+        lies_dropped: usize,
+        malformed_dropped: usize,
+        not_found_handled: usize,
+        peers_left: usize,
+        max_waiting_bytes: usize,
+    }
+
+    fn run_swiftsync_sim(
+        seed: u64,
+        stop_height: usize,
+        waiting_bytes_max: usize,
+        mut peers: Vec<SwiftSyncSimPeer>,
+    ) -> SwiftSyncSimOutcome {
+        let mut rng = super::SimRng::new(seed);
+        let hash_of = |h: usize| bitcoin_hashes::sha256d::Hash::hash(&h.to_le_bytes());
+        let honest_block = |h: usize| -> Vec<u8> {
+            let mut raw = vec![0xab; 400];
+            raw[..size_of::<usize>()].copy_from_slice(&h.to_le_bytes());
+            raw
+        };
+        let honest_spent_coin = |h: usize| -> crate::swiftsync::SpentCoin {
+            let coin_h = u32::try_from(h).unwrap();
+            crate::swiftsync::SpentCoin::from_raw(
+                50_000 + i64::from(coin_h),
+                vec![0x51],
+                coin_h,
+                false,
+            )
+            .unwrap()
+        };
+        let lying_detectable_coin = |h: usize| -> crate::swiftsync::SpentCoin {
+            let coin_h = u32::try_from(h).unwrap();
+            crate::swiftsync::SpentCoin::from_raw(999_999, vec![0x51], coin_h, false).unwrap()
+        };
+        let encode_spent = |hash: bitcoin_hashes::sha256d::Hash,
+                            coins: Vec<crate::swiftsync::SpentCoin>|
+         -> Vec<u8> {
+            crate::protocol::BlockSpent::new(hash, coins)
+                .try_to_bytes()
+                .unwrap()
+        };
+
+        let mut dl = crate::swiftsync_download::SwiftSyncDownloader::with_limits(
+            stop_height,
+            waiting_bytes_max,
+            64,
+            4,
+            2_000,
+            30_000,
+        );
+        let mut queue: std::collections::BTreeMap<(u64, u64), SwiftSyncSimReply> =
+            std::collections::BTreeMap::new();
+        let mut seq: u64 = 0;
+        let mut push_event =
+            |queue: &mut std::collections::BTreeMap<(u64, u64), SwiftSyncSimReply>,
+             at: u64,
+             event: SwiftSyncSimReply| {
+                seq += 1;
+                queue.insert((at, seq), event);
+            };
+
+        for peer in &peers {
+            if let Some(at_ms) = peer.leave_at_ms {
+                push_event(
+                    &mut queue,
+                    at_ms,
+                    SwiftSyncSimReply::PeerLeave { peer: peer.id },
+                );
+            }
+        }
+
+        let mut now_ms: u64 = 0;
+        let mut stalls_disconnected = 0usize;
+        let mut lies_dropped = 0usize;
+        let mut malformed_dropped = 0usize;
+        let mut not_found_handled = 0usize;
+        let mut peers_left = 0usize;
+        let mut max_waiting_bytes = 0usize;
+        let mut stealthy_poisoned = false;
+        let mut stealthy_peers_for_height: std::collections::BTreeMap<
+            (super::PeerId, bitcoin_hashes::sha256d::Hash),
+            bool,
+        > = std::collections::BTreeMap::new();
+        let mut failed_reason: Option<&'static str> = None;
+
+        for _step in 0..50_000 {
+            while let Some(ready) = dl.take_next_ready() {
+                let expected = honest_spent_coin(ready.height.get());
+                if ready.spent_coins != vec![expected] {
+                    let blamed = dl.fail_absorb_bad_spent(ready.height, ready.raw_block);
+                    if let Some(p) = peers.iter_mut().find(|p| p.id == blamed) {
+                        p.connected = false;
+                        p.discouraged = true;
+                    }
+                    lies_dropped += 1;
+                } else {
+                    if stealthy_peers_for_height
+                        .get(&(ready.spent_peer, ready.hash))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        stealthy_poisoned = true;
+                    }
+                    dl.finish_absorb_ok(ready.height);
+                }
+            }
+            max_waiting_bytes = max_waiting_bytes.max(dl.waiting_bytes());
+            assert!(dl.waiting_bytes() <= dl.waiting_bytes_max());
+
+            if dl.is_complete() {
+                break;
+            }
+
+            let candidates: Vec<crate::swiftsync_download::SwiftSyncCandidate> = peers
+                .iter()
+                .filter(|p| p.connected && !p.discouraged)
+                .map(|p| crate::swiftsync_download::SwiftSyncCandidate {
+                    peer: p.id,
+                    best_height: Some(stop_height),
+                })
+                .collect();
+
+            if !dl.can_progress(&candidates) {
+                failed_reason = Some("no_capable_peer");
+                break;
+            }
+
+            let reqs = dl.assign(stop_height, &candidates, hash_of, now_ms);
+            for req in reqs {
+                let peer_cfg = peers.iter().find(|p| p.id == req.peer).unwrap();
+                let latency = 10 + (rng.next_u64() % 40);
+                let deliver_at = now_ms + latency;
+                match (req.kind, peer_cfg.behavior) {
+                    (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Block,
+                        SwiftSyncSimBehavior::StallBlocks,
+                    )
+                    | (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                        SwiftSyncSimBehavior::StallSpent,
+                    ) => {}
+                    (crate::swiftsync_download::SwiftSyncHalfKind::Block, _) => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::Block {
+                                peer: req.peer,
+                                height: req.height.get(),
+                                hash: req.hash,
+                                raw_block: honest_block(req.height.get()),
+                            },
+                        );
+                    }
+                    (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                        SwiftSyncSimBehavior::PrunedBelow(cutoff),
+                    ) if req.height.get() < cutoff => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::NotFound {
+                                peer: req.peer,
+                                hash: req.hash,
+                                kind: crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                            },
+                        );
+                    }
+                    (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                        SwiftSyncSimBehavior::MalformedSpent,
+                    ) => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::Spent {
+                                peer: req.peer,
+                                height: req.height.get(),
+                                hash: req.hash,
+                                payload: vec![0xff, 0x01, 0x02],
+                                stealthy_lie: false,
+                            },
+                        );
+                    }
+                    (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                        SwiftSyncSimBehavior::LyingSpentDetectable,
+                    ) => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::Spent {
+                                peer: req.peer,
+                                height: req.height.get(),
+                                hash: req.hash,
+                                payload: encode_spent(
+                                    req.hash,
+                                    vec![lying_detectable_coin(req.height.get())],
+                                ),
+                                stealthy_lie: false,
+                            },
+                        );
+                    }
+                    (
+                        crate::swiftsync_download::SwiftSyncHalfKind::Spent,
+                        SwiftSyncSimBehavior::LyingSpentStealthy,
+                    ) => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::Spent {
+                                peer: req.peer,
+                                height: req.height.get(),
+                                hash: req.hash,
+                                payload: encode_spent(
+                                    req.hash,
+                                    vec![honest_spent_coin(req.height.get())],
+                                ),
+                                stealthy_lie: true,
+                            },
+                        );
+                    }
+                    (crate::swiftsync_download::SwiftSyncHalfKind::Spent, _) => {
+                        push_event(
+                            &mut queue,
+                            deliver_at,
+                            SwiftSyncSimReply::Spent {
+                                peer: req.peer,
+                                height: req.height.get(),
+                                hash: req.hash,
+                                payload: encode_spent(
+                                    req.hash,
+                                    vec![honest_spent_coin(req.height.get())],
+                                ),
+                                stealthy_lie: false,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let next_event_ms = queue.keys().next().map(|(at, _)| *at);
+            let next_wake_ms = dl.next_wake_ms();
+            let next_ms = match (next_event_ms, next_wake_ms) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => {
+                    failed_reason = Some("stalled");
+                    break;
+                }
+            };
+            now_ms = now_ms.max(next_ms);
+
+            while queue.keys().next().is_some_and(|(at, _)| *at <= now_ms) {
+                let ((_, _), event) = queue.pop_first().unwrap();
+                match event {
+                    SwiftSyncSimReply::PeerLeave { peer } => {
+                        if let Some(p) = peers.iter_mut().find(|p| p.id == peer)
+                            && p.connected
+                        {
+                            p.connected = false;
+                            dl.remove_peer(peer);
+                            peers_left += 1;
+                        }
+                    }
+                    SwiftSyncSimReply::Block {
+                        peer,
+                        hash,
+                        raw_block,
+                        ..
+                    } => {
+                        if peers.iter().any(|p| p.id == peer && p.connected) {
+                            dl.receive_block(peer, hash, raw_block);
+                        }
+                    }
+                    SwiftSyncSimReply::Spent {
+                        peer,
+                        payload,
+                        stealthy_lie,
+                        ..
+                    } => {
+                        if !peers.iter().any(|p| p.id == peer && p.connected) {
+                            continue;
+                        }
+                        match crate::protocol::BlockSpent::from_bytes(&payload) {
+                            Ok(msg) => {
+                                let (msg_hash, coins) = msg.into_parts();
+                                stealthy_peers_for_height.insert((peer, msg_hash), stealthy_lie);
+                                dl.receive_spent(peer, msg_hash, coins);
+                            }
+                            Err(_) => {
+                                if let Some(p) = peers.iter_mut().find(|p| p.id == peer) {
+                                    p.connected = false;
+                                    p.discouraged = true;
+                                }
+                                dl.remove_peer(peer);
+                                malformed_dropped += 1;
+                            }
+                        }
+                    }
+                    SwiftSyncSimReply::NotFound { peer, hash, kind } => {
+                        if peers.iter().any(|p| p.id == peer && p.connected)
+                            && dl.on_not_found(peer, hash, kind)
+                        {
+                            not_found_handled += 1;
+                        }
+                    }
+                }
+                max_waiting_bytes = max_waiting_bytes.max(dl.waiting_bytes());
+                assert!(dl.waiting_bytes() <= dl.waiting_bytes_max());
+            }
+
+            let candidates_after: Vec<crate::swiftsync_download::SwiftSyncCandidate> = peers
+                .iter()
+                .filter(|p| p.connected && !p.discouraged)
+                .map(|p| crate::swiftsync_download::SwiftSyncCandidate {
+                    peer: p.id,
+                    best_height: Some(stop_height),
+                })
+                .collect();
+            let ticked = dl.tick(&candidates_after, now_ms);
+            for (peer, _reason) in ticked.disconnects {
+                if let Some(p) = peers.iter_mut().find(|p| p.id == peer) {
+                    p.connected = false;
+                }
+                stalls_disconnected += 1;
+            }
+        }
+
+        if failed_reason.is_some() || !dl.is_complete() {
+            SwiftSyncSimOutcome {
+                accepted_height: 0,
+                accumulator_zero: false,
+                failed_reason: failed_reason.or(Some("incomplete")),
+                stalls_disconnected,
+                lies_dropped,
+                malformed_dropped,
+                not_found_handled,
+                peers_left,
+                max_waiting_bytes,
+            }
+        } else if stealthy_poisoned {
+            SwiftSyncSimOutcome {
+                accepted_height: 0,
+                accumulator_zero: false,
+                failed_reason: Some("nonzero_accumulator"),
+                stalls_disconnected,
+                lies_dropped,
+                malformed_dropped,
+                not_found_handled,
+                peers_left,
+                max_waiting_bytes,
+            }
+        } else {
+            SwiftSyncSimOutcome {
+                accepted_height: stop_height,
+                accumulator_zero: true,
+                failed_reason: None,
+                stalls_disconnected,
+                lies_dropped,
+                malformed_dropped,
+                not_found_handled,
+                peers_left,
+                max_waiting_bytes,
+            }
+        }
+    }
+
+    #[test]
+    fn swiftsync_simulator_handles_stalling_lying_pruned_and_leaving_peers() {
+        let stall_spent_peers = vec![
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(1),
+                behavior: SwiftSyncSimBehavior::StallSpent,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(2),
+                behavior: SwiftSyncSimBehavior::StallBlocks,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(3),
+                behavior: SwiftSyncSimBehavior::Honest,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+        ];
+        let stall_a = run_swiftsync_sim(764_001, 24, 4_096, stall_spent_peers.clone());
+        let stall_b = run_swiftsync_sim(764_001, 24, 4_096, stall_spent_peers);
+        assert_eq!(stall_a, stall_b);
+        assert_eq!(stall_a.accepted_height, 24);
+        assert!(stall_a.accumulator_zero);
+        assert_eq!(stall_a.failed_reason, None);
+        assert!(stall_a.stalls_disconnected >= 1);
+        assert!(stall_a.max_waiting_bytes <= 4_096);
+
+        let lying_detectable_peers = vec![
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(1),
+                behavior: SwiftSyncSimBehavior::LyingSpentDetectable,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(2),
+                behavior: SwiftSyncSimBehavior::MalformedSpent,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(3),
+                behavior: SwiftSyncSimBehavior::Honest,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+        ];
+        let lying = run_swiftsync_sim(764_002, 20, 4_096, lying_detectable_peers);
+        assert_eq!(lying.accepted_height, 20);
+        assert!(lying.accumulator_zero);
+        assert_eq!(lying.failed_reason, None);
+        assert!(lying.lies_dropped >= 1);
+        assert!(lying.malformed_dropped >= 1);
+        assert!(lying.max_waiting_bytes <= 4_096);
+
+        let lying_stealthy_only = vec![SwiftSyncSimPeer {
+            id: super::PeerId::new(1),
+            behavior: SwiftSyncSimBehavior::LyingSpentStealthy,
+            leave_at_ms: None,
+            connected: true,
+            discouraged: false,
+        }];
+        let stealthy = run_swiftsync_sim(764_003, 12, 4_096, lying_stealthy_only);
+        assert_eq!(stealthy.accepted_height, 0);
+        assert!(!stealthy.accumulator_zero);
+        assert_eq!(stealthy.failed_reason, Some("nonzero_accumulator"));
+
+        let leaving_peers = vec![
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(1),
+                behavior: SwiftSyncSimBehavior::Honest,
+                leave_at_ms: Some(75),
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(2),
+                behavior: SwiftSyncSimBehavior::PrunedBelow(10),
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+            SwiftSyncSimPeer {
+                id: super::PeerId::new(3),
+                behavior: SwiftSyncSimBehavior::Honest,
+                leave_at_ms: None,
+                connected: true,
+                discouraged: false,
+            },
+        ];
+        let leaving = run_swiftsync_sim(764_004, 30, 4_096, leaving_peers);
+        assert_eq!(leaving.accepted_height, 30);
+        assert!(leaving.accumulator_zero);
+        assert_eq!(leaving.failed_reason, None);
+        assert_eq!(leaving.peers_left, 1);
+        assert!(leaving.not_found_handled >= 1);
+        assert!(leaving.max_waiting_bytes <= 4_096);
     }
 }

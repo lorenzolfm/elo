@@ -2587,6 +2587,35 @@ impl QueuedUProof {
     }
 }
 
+pub(crate) struct QueuedBspent {
+    payload: Vec<u8>,
+    _permit: ProofQueuedPermit,
+}
+
+impl std::fmt::Debug for QueuedBspent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedBspent")
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl QueuedBspent {
+    pub(crate) fn new(payload: Vec<u8>, permit: ProofQueuedPermit) -> Self {
+        assert!(payload.len() >= crate::protocol::BSPENT_PAYLOAD_MIN_BYTES);
+        assert!(payload.len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
+        assert_eq!(payload.len(), permit.bytes);
+        Self {
+            payload,
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
 pub(crate) const OWNER_INBOX_CAPACITY: usize = 1024;
 
 pub(crate) const PEER_INBOX_MESSAGES_MAX: usize = 2;
@@ -3218,6 +3247,15 @@ impl PeerSocket {
                         std::borrow::Cow::Borrowed(queued.payload()),
                     )
                 }
+                crate::net_processing::PeerOutbound::GetBlockSpent(request) => {
+                    let mut payload = Vec::with_capacity(crate::protocol::GETBSPENT_PAYLOAD_BYTES);
+                    request.encode(&mut payload);
+                    (crate::protocol::GETBSPENT, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::BlockSpent(queued) => (
+                    crate::protocol::BSPENT,
+                    std::borrow::Cow::Borrowed(queued.payload()),
+                ),
                 crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
                     let mut payload = Vec::new();
                     get_block_txn.encode(&mut payload);
