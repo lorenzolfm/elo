@@ -1418,6 +1418,13 @@ fn check_electrum_limits_table(rows: &[Vec<String>]) -> Result<(), String> {
             ),
         ),
         (
+            "Checkpoint requests per JSON-RPC batch".to_owned(),
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::BATCH_CHECKPOINT_REQUESTS_MAX)
+            ),
+        ),
+        (
             "Request line cap".to_owned(),
             format_exact_mib(elo::electrum::REQUEST_LINE_BYTES_MAX),
         ),
@@ -2755,6 +2762,10 @@ fn drift_checks_detect_removed_interfaces() {
         (
             "| Batch requests per JSON-RPC batch | `4,096` |",
             "| Batch requests per JSON-RPC batch | `2,048` |",
+        ),
+        (
+            "| Checkpoint requests per JSON-RPC batch | `16` |",
+            "| Checkpoint requests per JSON-RPC batch | `8` |",
         ),
         (
             "| Request line cap | `1 MiB` |",

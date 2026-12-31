@@ -4633,45 +4633,109 @@ impl ChainInner {
         (height, *self.header_at(height))
     }
 
-    pub(crate) fn headers_with_checkpoint(
+    fn headers_take_count(&self, start_height: usize, count: usize) -> usize {
+        let tip_height = self.connected_height();
+        if start_height > tip_height || count == 0 {
+            return 0;
+        }
+        let available = tip_height - start_height + 1;
+        let take = count.min(available);
+        assert!(take >= 1);
+        assert!(take <= count);
+        assert!(take <= available);
+        take
+    }
+
+    fn collect_headers(&self, start_height: usize, take: usize) -> Vec<crate::block::BlockHeader> {
+        let mut headers = Vec::with_capacity(take);
+        for height in start_height..start_height + take {
+            headers.push(*self.header_at(height));
+        }
+        assert_eq!(headers.len(), take);
+        headers
+    }
+
+    pub(crate) fn headers_range(
         &self,
         start_height: usize,
         count: usize,
-        checkpoint_height: Option<std::num::NonZeroUsize>,
-    ) -> Option<HeadersWithCheckpoint> {
+    ) -> Vec<crate::block::BlockHeader> {
+        let take = self.headers_take_count(start_height, count);
+        let headers = self.collect_headers(start_height, take);
+        assert!(headers.len() <= count);
+        headers
+    }
+
+    fn validate_checkpoint_range(
+        &self,
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+    ) -> Result<(usize, usize), CheckpointHeadersError> {
         let tip_height = self.connected_height();
-        if let Some(cp) = checkpoint_height
-            && cp.get() > tip_height
-        {
-            return None;
+        if checkpoint_height.get() > tip_height {
+            return Err(CheckpointHeadersError::ExceedsTip);
         }
-        let headers = if start_height > tip_height || count == 0 {
-            Vec::new()
-        } else {
-            let available = tip_height - start_height + 1;
-            let take = count.min(available);
-            let mut headers = Vec::with_capacity(take);
-            for height in start_height..start_height + take {
-                headers.push(*self.header_at(height));
-            }
-            assert_eq!(headers.len(), take);
-            headers
-        };
-        let checkpoint_hashes = checkpoint_height.map(|cp| {
-            let cp_height = cp.get();
-            assert!(cp_height <= tip_height);
-            let hash_count = cp_height + 1;
-            let mut hashes = Vec::with_capacity(hash_count);
-            for height in 0..cp_height {
-                hashes.push(self.header_at(height + 1).prev.to_byte_array());
-            }
-            hashes.push(self.header_at(cp_height).hash().to_byte_array());
-            assert_eq!(hashes.len(), hash_count);
-            hashes
-        });
-        Some(HeadersWithCheckpoint {
+        let take = self.headers_take_count(start_height, count);
+        if take == 0 {
+            return Err(CheckpointHeadersError::RequiresHeaders);
+        }
+        let last_height = start_height + (take - 1);
+        assert!(last_height <= tip_height);
+        if last_height > checkpoint_height.get() {
+            return Err(CheckpointHeadersError::BelowRange);
+        }
+        assert!(take <= count);
+        assert!(checkpoint_height.get() <= tip_height);
+        Ok((take, last_height))
+    }
+
+    pub(crate) fn checkpoint_headers_probe(
+        &self,
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+    ) -> Result<CheckpointProbe, CheckpointHeadersError> {
+        let (take, last_height) =
+            self.validate_checkpoint_range(start_height, count, checkpoint_height)?;
+        let headers = self.collect_headers(start_height, take);
+        assert!(!headers.is_empty());
+        let checkpoint_hash = self
+            .header_at(checkpoint_height.get())
+            .hash()
+            .to_byte_array();
+        Ok(CheckpointProbe {
             headers,
-            checkpoint_hashes,
+            checkpoint_hash,
+            last_height,
+        })
+    }
+
+    pub(crate) fn checkpoint_headers_with_hashes(
+        &self,
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+    ) -> Result<CheckpointHashes, CheckpointHeadersError> {
+        let (take, last_height) =
+            self.validate_checkpoint_range(start_height, count, checkpoint_height)?;
+        let headers = self.collect_headers(start_height, take);
+        assert!(!headers.is_empty());
+        let checkpoint_height = checkpoint_height.get();
+        let hash_count = checkpoint_height + 1;
+        let mut hashes = Vec::with_capacity(hash_count);
+        for height in 0..checkpoint_height {
+            hashes.push(self.header_at(height + 1).prev.to_byte_array());
+        }
+        let checkpoint_hash = self.header_at(checkpoint_height).hash().to_byte_array();
+        hashes.push(checkpoint_hash);
+        assert_eq!(hashes.len(), hash_count);
+        assert_eq!(hashes[checkpoint_height], checkpoint_hash);
+        Ok(CheckpointHashes {
+            headers,
+            checkpoint_hash,
+            last_height,
+            hashes,
         })
     }
 
@@ -10435,10 +10499,26 @@ impl ElectrumLookupPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointHeadersError {
+    ExceedsTip,
+    RequiresHeaders,
+    BelowRange,
+}
+
 #[derive(Debug)]
-pub(crate) struct HeadersWithCheckpoint {
+pub(crate) struct CheckpointProbe {
     pub(crate) headers: Vec<crate::block::BlockHeader>,
-    pub(crate) checkpoint_hashes: Option<Vec<[u8; 32]>>,
+    pub(crate) checkpoint_hash: [u8; 32],
+    pub(crate) last_height: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckpointHashes {
+    pub(crate) headers: Vec<crate::block::BlockHeader>,
+    pub(crate) checkpoint_hash: [u8; 32],
+    pub(crate) last_height: usize,
+    pub(crate) hashes: Vec<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24152,5 +24232,83 @@ mod tests {
             super::VerifyChainLevel::new(1).unwrap(),
             super::VerifyChainBlocks::from_count(1),
         ));
+    }
+
+    #[test]
+    fn checkpoint_headers_validate_bounds_before_fetching_hashes() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_blocks(network, 5);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let mut expected_hashes = vec![network.genesis().hash().to_byte_array()];
+        for header in &headers {
+            expected_hashes.push(header.hash().to_byte_array());
+        }
+        let clock = u64::from(headers.last().unwrap().time);
+        let mut chain = super::Chain::new(network);
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks) {
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        let cp3 = std::num::NonZeroUsize::new(3).unwrap();
+        let cp5 = std::num::NonZeroUsize::new(5).unwrap();
+        let cp6 = std::num::NonZeroUsize::new(6).unwrap();
+
+        let inner = chain.inner.borrow();
+
+        let plain = inner.headers_range(0, 3);
+        assert_eq!(plain.len(), 3);
+
+        let empty_plain = inner.headers_range(10, 3);
+        assert!(empty_plain.is_empty());
+
+        assert_eq!(
+            inner.checkpoint_headers_probe(0, 10, cp6).unwrap_err(),
+            super::CheckpointHeadersError::ExceedsTip
+        );
+        assert_eq!(
+            inner
+                .checkpoint_headers_with_hashes(0, 10, cp6)
+                .unwrap_err(),
+            super::CheckpointHeadersError::ExceedsTip
+        );
+
+        assert_eq!(
+            inner.checkpoint_headers_probe(0, 0, cp3).unwrap_err(),
+            super::CheckpointHeadersError::RequiresHeaders
+        );
+        assert_eq!(
+            inner.checkpoint_headers_with_hashes(0, 0, cp3).unwrap_err(),
+            super::CheckpointHeadersError::RequiresHeaders
+        );
+        assert_eq!(
+            inner.checkpoint_headers_probe(6, 1, cp3).unwrap_err(),
+            super::CheckpointHeadersError::RequiresHeaders
+        );
+        assert_eq!(
+            inner.checkpoint_headers_with_hashes(6, 1, cp3).unwrap_err(),
+            super::CheckpointHeadersError::RequiresHeaders
+        );
+        assert_eq!(
+            inner.checkpoint_headers_probe(0, 5, cp3).unwrap_err(),
+            super::CheckpointHeadersError::BelowRange
+        );
+        assert_eq!(
+            inner.checkpoint_headers_with_hashes(0, 5, cp3).unwrap_err(),
+            super::CheckpointHeadersError::BelowRange
+        );
+
+        let probe = inner.checkpoint_headers_probe(4, 10, cp5).unwrap();
+        assert_eq!(probe.headers.len(), 2);
+        assert_eq!(probe.last_height, 5);
+        assert_eq!(probe.checkpoint_hash, expected_hashes[5]);
+
+        let full = inner.checkpoint_headers_with_hashes(4, 10, cp5).unwrap();
+        assert_eq!(full.headers.len(), 2);
+        assert_eq!(full.last_height, 5);
+        assert_eq!(full.checkpoint_hash, expected_hashes[5]);
+        assert_eq!(full.hashes, expected_hashes);
     }
 }

@@ -260,11 +260,26 @@ enum ChainCommand {
     ConnectedTipHeader {
         reply: tokio::sync::oneshot::Sender<(usize, crate::block::BlockHeader)>,
     },
-    HeadersWithCheckpoint {
+    HeadersRange {
         start_height: usize,
         count: usize,
-        checkpoint_height: Option<std::num::NonZeroUsize>,
-        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeadersWithCheckpoint>>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
+    },
+    CheckpointHeadersProbe {
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::CheckpointProbe, crate::chain::CheckpointHeadersError>,
+        >,
+    },
+    CheckpointHeadersWithHashes {
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::CheckpointHashes, crate::chain::CheckpointHeadersError>,
+        >,
     },
     BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
@@ -668,7 +683,9 @@ impl ChainCommand {
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
             | ChainCommand::ConnectedTipHeader { .. }
-            | ChainCommand::HeadersWithCheckpoint { .. }
+            | ChainCommand::HeadersRange { .. }
+            | ChainCommand::CheckpointHeadersProbe { .. }
+            | ChainCommand::CheckpointHeadersWithHashes { .. }
             | ChainCommand::BlockReadPlan { .. }
             | ChainCommand::BlockReadPlanByHeight { .. }
             | ChainCommand::FilterHeight { .. }
@@ -1254,13 +1271,47 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn headers_with_checkpoint(
+    pub(crate) async fn headers_range(
         &self,
         start_height: usize,
         count: usize,
-        checkpoint_height: Option<std::num::NonZeroUsize>,
-    ) -> Result<Option<crate::chain::HeadersWithCheckpoint>, ChainCallError> {
-        self.call(|reply| ChainCommand::HeadersWithCheckpoint {
+    ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeadersRange {
+            start_height,
+            count,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn checkpoint_headers_probe(
+        &self,
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+    ) -> Result<
+        Result<crate::chain::CheckpointProbe, crate::chain::CheckpointHeadersError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::CheckpointHeadersProbe {
+            start_height,
+            count,
+            checkpoint_height,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn checkpoint_headers_with_hashes(
+        &self,
+        start_height: usize,
+        count: usize,
+        checkpoint_height: std::num::NonZeroUsize,
+    ) -> Result<
+        Result<crate::chain::CheckpointHashes, crate::chain::CheckpointHeadersError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::CheckpointHeadersWithHashes {
             start_height,
             count,
             checkpoint_height,
@@ -3482,13 +3533,32 @@ impl Owner {
             ChainCommand::ConnectedTipHeader { reply } => {
                 let _ = reply.send(inner.connected_tip_header());
             }
-            ChainCommand::HeadersWithCheckpoint {
+            ChainCommand::HeadersRange {
+                start_height,
+                count,
+                reply,
+            } => {
+                let _ = reply.send(inner.headers_range(start_height, count));
+            }
+            ChainCommand::CheckpointHeadersProbe {
                 start_height,
                 count,
                 checkpoint_height,
                 reply,
             } => {
-                let _ = reply.send(inner.headers_with_checkpoint(
+                let _ = reply.send(inner.checkpoint_headers_probe(
+                    start_height,
+                    count,
+                    checkpoint_height,
+                ));
+            }
+            ChainCommand::CheckpointHeadersWithHashes {
+                start_height,
+                count,
+                checkpoint_height,
+                reply,
+            } => {
+                let _ = reply.send(inner.checkpoint_headers_with_hashes(
                     start_height,
                     count,
                     checkpoint_height,
