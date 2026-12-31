@@ -8272,11 +8272,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             session.sync.record_announced_tip(tip_hash);
         }
+        let bridge_announces_inbound = self.bridge_watch.is_some() && self.p2p_listener.is_some();
         let peer_ids: Vec<crate::peer_manager::PeerId> = self
             .connected
             .iter()
             .filter_map(|(&peer_id, session)| {
-                (session.sync.last_announced_tip() != Some(tip_hash)
+                let bridge_managed = bridge_announces_inbound
+                    && session.meta.role == crate::peer_manager::PeerRole::Inbound;
+                (!bridge_managed
+                    && session.sync.last_announced_tip() != Some(tip_hash)
                     && session.meta.tx.capacity() > 0)
                     .then_some(peer_id)
             })
