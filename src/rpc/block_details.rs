@@ -2263,6 +2263,24 @@ mod tests {
         assert!(stats.contains(r#""window_block_count":119"#), "{stats}");
         assert!(stats.contains(r#""window_tx_count":119"#), "{stats}");
 
+        let number = |json: &str, key: &str| {
+            let (_, rest) = json.split_once(&format!(r#""{key}":"#)).unwrap();
+            let end = rest.find([',', '}']).unwrap();
+            rest[..end].parse::<i64>().unwrap()
+        };
+        let hash_at = |height: usize| rpc.result("getblockhash", &format!("[{height}]"));
+        let median_time = |height: usize| {
+            let header = rpc.result("getblockheader", &format!("[{}]", hash_at(height)));
+            number(&header, "mediantime")
+        };
+        let window = rpc.result("getchaintxstats", &format!("[30,{}]", hash_at(100)));
+        assert_eq!(number(&window, "txcount"), 101, "{window}");
+        assert_eq!(number(&window, "window_block_count"), 30, "{window}");
+        assert_eq!(number(&window, "window_tx_count"), 30, "{window}");
+        let interval = median_time(100) - median_time(70);
+        assert!(interval > 0);
+        assert_eq!(number(&window, "window_interval"), interval, "{window}");
+
         let genesis_hash =
             crate::chain::hash_display(crate::chainparams::Network::Regtest.genesis().hash())
                 .to_string();

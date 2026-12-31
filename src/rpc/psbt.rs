@@ -7618,6 +7618,20 @@ mod tests {
     }
 
     #[test]
+    fn signrawtransactionwithkey_finds_a_coin_that_the_mempool_spends() {
+        let rpc = Rpc::new();
+        let first = spend(&[coin(0)], vec![output(9_990_000)]);
+        rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&first)));
+        let replacement = spend(&[coin(0)], vec![output(9_900_000)]);
+        let signed = rpc.result(
+            "signrawtransactionwithkey",
+            &format!(r#"["{}",[]]"#, hex(&replacement)),
+        );
+        assert!(signed.contains(r#""complete":true"#), "{signed}");
+        assert_eq!(signed_hex(&signed), hex(&replacement));
+    }
+
+    #[test]
     fn signrawtransactionwithkey_never_signs_single_without_an_output() {
         let rpc = Rpc::new();
         let [wif, ..] = SIGNING_WIFS;

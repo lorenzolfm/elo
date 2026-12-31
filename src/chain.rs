@@ -6394,6 +6394,7 @@ impl ChainInner {
         blocks_count: Option<i32>,
     ) -> Result<ChainTxStats, ChainTxStatsError> {
         const WINDOW_BLOCKS_DEFAULT: usize = 30 * 24 * 60 * 60 / 600;
+        const { assert!(WINDOW_BLOCKS_DEFAULT == 4_320) };
         let connected_height = self.connected_height();
         let final_height = match block_hash {
             None => connected_height,
