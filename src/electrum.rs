@@ -69,6 +69,7 @@ const WS_OPCODE_PING: u8 = 0x9;
 const WS_OPCODE_PONG: u8 = 0xA;
 
 const WS_CLOSE_NORMAL: u16 = 1000;
+const WS_CLOSE_GOING_AWAY: u16 = 1001;
 const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const WS_CLOSE_UNSUPPORTED_DATA: u16 = 1003;
 const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007;
@@ -79,6 +80,10 @@ pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::
 pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
 
 const TLS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+const WS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+const ENDPOINTS_MAX: usize = 4;
 
 const PEM_FILE_BYTES_MAX: u64 = 1_048_576;
 
@@ -287,7 +292,11 @@ const _: () = assert!(
 );
 const _: () = assert!(WS_KEY_DECODED_BYTES == 16);
 const _: () = assert!(!TLS_CLOSE_TIMEOUT.is_zero());
-const _: () = assert!(TLS_CLOSE_TIMEOUT.as_secs() < SHUTDOWN_DRAIN_TIMEOUT.as_secs());
+const _: () = assert!(!WS_CLOSE_TIMEOUT.is_zero());
+const _: () = assert!(
+    WS_CLOSE_TIMEOUT.as_secs() + TLS_CLOSE_TIMEOUT.as_secs() < SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+);
+const _: () = assert!(ENDPOINTS_MAX >= 1);
 const _: () = assert!(PEM_FILE_BYTES_MAX >= 1024);
 const _: () = assert!(TLS_CERT_CHAIN_MAX >= 1);
 const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
@@ -636,28 +645,23 @@ fn load_tls_acceptor_for(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdvertisedHost {
     pub host: crate::config::ElectrumPublicHost,
-    pub ports: Endpoints<
-        std::num::NonZeroU16,
-        std::num::NonZeroU16,
-        std::num::NonZeroU16,
-        std::num::NonZeroU16,
-    >,
+    pub ports: Endpoints<std::num::NonZeroU16, std::num::NonZeroU16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Endpoints<Tcp, Tls, Ws, Wss> {
-    tcp: Option<Tcp>,
+pub struct Endpoints<Plain, Tls> {
+    tcp: Option<Plain>,
     tls: Option<Tls>,
-    ws: Option<Ws>,
-    wss: Option<Wss>,
+    ws: Option<Plain>,
+    wss: Option<Tls>,
 }
 
-impl<Tcp, Tls, Ws, Wss> Endpoints<Tcp, Tls, Ws, Wss> {
+impl<Plain, Tls> Endpoints<Plain, Tls> {
     pub fn new(
-        tcp: Option<Tcp>,
+        tcp: Option<Plain>,
         tls: Option<Tls>,
-        ws: Option<Ws>,
-        wss: Option<Wss>,
+        ws: Option<Plain>,
+        wss: Option<Tls>,
     ) -> Option<Self> {
         if tcp.is_none() && tls.is_none() && ws.is_none() && wss.is_none() {
             return None;
@@ -665,7 +669,7 @@ impl<Tcp, Tls, Ws, Wss> Endpoints<Tcp, Tls, Ws, Wss> {
         Some(Self { tcp, tls, ws, wss })
     }
 
-    pub fn tcp(&self) -> Option<&Tcp> {
+    pub fn tcp(&self) -> Option<&Plain> {
         self.tcp.as_ref()
     }
 
@@ -673,15 +677,15 @@ impl<Tcp, Tls, Ws, Wss> Endpoints<Tcp, Tls, Ws, Wss> {
         self.tls.as_ref()
     }
 
-    pub fn ws(&self) -> Option<&Ws> {
+    pub fn ws(&self) -> Option<&Plain> {
         self.ws.as_ref()
     }
 
-    pub fn wss(&self) -> Option<&Wss> {
+    pub fn wss(&self) -> Option<&Tls> {
         self.wss.as_ref()
     }
 
-    pub fn as_ref(&self) -> Endpoints<&Tcp, &Tls, &Ws, &Wss> {
+    pub fn as_ref(&self) -> Endpoints<&Plain, &Tls> {
         Endpoints {
             tcp: self.tcp.as_ref(),
             tls: self.tls.as_ref(),
@@ -690,18 +694,16 @@ impl<Tcp, Tls, Ws, Wss> Endpoints<Tcp, Tls, Ws, Wss> {
         }
     }
 
-    pub fn map<TcpNext, TlsNext, WsNext, WssNext>(
+    pub fn map<PlainNext, TlsNext>(
         self,
-        map_tcp: impl FnOnce(Tcp) -> TcpNext,
-        map_tls: impl FnOnce(Tls) -> TlsNext,
-        map_ws: impl FnOnce(Ws) -> WsNext,
-        map_wss: impl FnOnce(Wss) -> WssNext,
-    ) -> Endpoints<TcpNext, TlsNext, WsNext, WssNext> {
+        map_plain: impl Fn(Plain) -> PlainNext,
+        map_tls: impl Fn(Tls) -> TlsNext,
+    ) -> Endpoints<PlainNext, TlsNext> {
         Endpoints {
-            tcp: self.tcp.map(map_tcp),
-            tls: self.tls.map(map_tls),
-            ws: self.ws.map(map_ws),
-            wss: self.wss.map(map_wss),
+            tcp: self.tcp.map(&map_plain),
+            tls: self.tls.map(&map_tls),
+            ws: self.ws.map(&map_plain),
+            wss: self.wss.map(&map_tls),
         }
     }
 }
@@ -858,15 +860,7 @@ impl Server {
             .insert(key, branch);
     }
 
-    pub fn into_runner(
-        self,
-        listeners: Endpoints<
-            tokio::net::TcpListener,
-            TlsListener,
-            tokio::net::TcpListener,
-            TlsListener,
-        >,
-    ) -> Runner {
+    pub fn into_runner(self, listeners: Endpoints<tokio::net::TcpListener, TlsListener>) -> Runner {
         Runner::new(self, listeners)
     }
 
@@ -899,12 +893,10 @@ impl Server {
     }
 }
 
-#[derive(Clone)]
-enum AcceptKind {
-    Tcp,
-    Tls(tokio_rustls::TlsAcceptor),
-    Ws,
-    Wss(tokio_rustls::TlsAcceptor),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    Newline,
+    WebSocket,
 }
 
 enum AcceptPoll {
@@ -913,45 +905,33 @@ enum AcceptPoll {
     Error,
     Accepted {
         stream: tokio::net::TcpStream,
-        kind: AcceptKind,
+        framing: Framing,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     },
 }
 
 struct AcceptSource {
     listener: tokio::net::TcpListener,
-    kind: AcceptKind,
+    framing: Framing,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl AcceptSource {
-    fn tcp(listener: tokio::net::TcpListener) -> Self {
+    fn plain(listener: tokio::net::TcpListener, framing: Framing) -> Self {
         Self {
             listener,
-            kind: AcceptKind::Tcp,
+            framing,
+            tls_acceptor: None,
             backoff: None,
         }
     }
 
-    fn tls(tls: TlsListener) -> Self {
+    fn tls(tls: TlsListener, framing: Framing) -> Self {
         Self {
             listener: tls.listener,
-            kind: AcceptKind::Tls(tls.acceptor),
-            backoff: None,
-        }
-    }
-
-    fn ws(listener: tokio::net::TcpListener) -> Self {
-        Self {
-            listener,
-            kind: AcceptKind::Ws,
-            backoff: None,
-        }
-    }
-
-    fn wss(wss: TlsListener) -> Self {
-        Self {
-            listener: wss.listener,
-            kind: AcceptKind::Wss(wss.acceptor),
+            framing,
+            tls_acceptor: Some(tls.acceptor),
             backoff: None,
         }
     }
@@ -973,7 +953,8 @@ impl AcceptSource {
             }
             std::task::Poll::Ready(Ok((stream, _peer))) => AcceptPoll::Accepted {
                 stream,
-                kind: self.kind.clone(),
+                framing: self.framing,
+                tls_acceptor: self.tls_acceptor.clone(),
             },
         }
     }
@@ -1003,7 +984,8 @@ impl ActiveRunner {
     fn spawn_or_reject<E>(
         &mut self,
         stream: tokio::net::TcpStream,
-        kind: AcceptKind,
+        framing: Framing,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
         metrics: &crate::metrics::Metrics,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -1012,30 +994,19 @@ impl ActiveRunner {
             assert!(!self.is_saturated);
             let server = self.server.clone();
             let conn_shutdown = self.shutdown_rx.clone();
-            match kind {
-                AcceptKind::Tcp => {
-                    self.active
-                        .spawn(serve_connection(server, stream, conn_shutdown));
-                }
-                AcceptKind::Tls(acceptor) => {
+            match tls_acceptor {
+                Some(acceptor) => {
                     self.active.spawn(serve_tls_connection(
                         server,
                         stream,
                         acceptor,
+                        framing,
                         conn_shutdown,
                     ));
                 }
-                AcceptKind::Ws => {
+                None => {
                     self.active
-                        .spawn(serve_ws_connection(server, stream, conn_shutdown));
-                }
-                AcceptKind::Wss(acceptor) => {
-                    self.active.spawn(serve_wss_connection(
-                        server,
-                        stream,
-                        acceptor,
-                        conn_shutdown,
-                    ));
+                        .spawn(serve_connection(server, stream, framing, conn_shutdown));
                 }
             }
             assert!(self.active.len() <= CONNECTIONS_MAX);
@@ -1071,9 +1042,11 @@ impl ActiveRunner {
                 tokio::time::Instant::now(),
                 on_log,
             )?,
-            AcceptPoll::Accepted { stream, kind } => {
-                self.spawn_or_reject(stream, kind, metrics, on_log)?;
-            }
+            AcceptPoll::Accepted {
+                stream,
+                framing,
+                tls_acceptor,
+            } => self.spawn_or_reject(stream, framing, tls_acceptor, metrics, on_log)?,
         }
         Ok(true)
     }
@@ -1085,7 +1058,7 @@ impl ActiveRunner {
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         assert!(!self.sources.is_empty());
-        assert!(self.sources.len() <= 4);
+        assert!(self.sources.len() <= ENDPOINTS_MAX);
         assert!(self.active.len() <= CONNECTIONS_MAX);
         if self.is_saturated {
             assert_eq!(self.active.len(), CONNECTIONS_MAX);
@@ -1129,30 +1102,19 @@ pub struct Runner {
 }
 
 impl Runner {
-    fn new(
-        server: Server,
-        listeners: Endpoints<
-            tokio::net::TcpListener,
-            TlsListener,
-            tokio::net::TcpListener,
-            TlsListener,
-        >,
-    ) -> Self {
-        let mut sources = Vec::with_capacity(4);
-        if let Some(tcp) = listeners.tcp {
-            sources.push(AcceptSource::tcp(tcp));
-        }
-        if let Some(tls) = listeners.tls {
-            sources.push(AcceptSource::tls(tls));
-        }
-        if let Some(ws) = listeners.ws {
-            sources.push(AcceptSource::ws(ws));
-        }
-        if let Some(wss) = listeners.wss {
-            sources.push(AcceptSource::wss(wss));
-        }
+    fn new(server: Server, listeners: Endpoints<tokio::net::TcpListener, TlsListener>) -> Self {
+        let Endpoints { tcp, tls, ws, wss } = listeners;
+        let sources: Vec<AcceptSource> = [
+            tcp.map(|listener| AcceptSource::plain(listener, Framing::Newline)),
+            tls.map(|listener| AcceptSource::tls(listener, Framing::Newline)),
+            ws.map(|listener| AcceptSource::plain(listener, Framing::WebSocket)),
+            wss.map(|listener| AcceptSource::tls(listener, Framing::WebSocket)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         assert!(!sources.is_empty());
-        assert!(sources.len() <= 4);
+        assert!(sources.len() <= ENDPOINTS_MAX);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         Self {
             state: RunnerState::Active(Box::new(ActiveRunner {
@@ -1344,15 +1306,37 @@ enum LineProcessOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Framing {
-    Newline,
-    WebSocket,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WsHandshakeError {
     BadRequest,
     UnsupportedVersion,
+    HeadTooLarge,
+}
+
+impl WsHandshakeError {
+    const fn response(self) -> &'static [u8] {
+        match self {
+            Self::BadRequest => {
+                b"HTTP/1.1 400 Bad Request\r\n\
+                  Connection: close\r\n\
+                  Content-Length: 0\r\n\
+                  \r\n"
+            }
+            Self::UnsupportedVersion => {
+                b"HTTP/1.1 426 Upgrade Required\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\n\
+                  Connection: Upgrade, close\r\n\
+                  Content-Length: 0\r\n\
+                  \r\n"
+            }
+            Self::HeadTooLarge => {
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
+                  Connection: close\r\n\
+                  Content-Length: 0\r\n\
+                  \r\n"
+            }
+        }
+    }
 }
 
 fn header_contains_token(value: &str, expected: &str) -> bool {
@@ -1482,28 +1466,22 @@ async fn write_raw_bytes<S: AsyncWrite + Unpin>(
 async fn perform_ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<Vec<u8>, ConnectionClose> {
+    const HEAD_END: &[u8] = b"\r\n\r\n";
+
     let mut buffer = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
+    let mut search_start = 0usize;
     let head_end = loop {
-        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            if pos > WS_HANDSHAKE_HEAD_BYTES_MAX {
-                let _ = write_raw_bytes(
-                    stream,
-                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await;
-                return Err(ConnectionClose::Clean);
-            }
-            break pos;
+        let found = buffer[search_start..]
+            .windows(HEAD_END.len())
+            .position(|window| window == HEAD_END);
+        if let Some(position) = found {
+            break Some(search_start + position);
         }
-        if buffer.len() >= WS_HANDSHAKE_HEAD_BYTES_MAX + 4 {
-            let _ = write_raw_bytes(
-                stream,
-                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await;
-            return Err(ConnectionClose::Clean);
+        if buffer.len() >= WS_HANDSHAKE_HEAD_BYTES_MAX + HEAD_END.len() {
+            break None;
         }
+        search_start = buffer.len().saturating_sub(HEAD_END.len() - 1);
         match stream.read(&mut chunk).await {
             Ok(0) => return Err(ConnectionClose::Clean),
             Ok(n) => {
@@ -1517,22 +1495,17 @@ async fn perform_ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let accept = match parse_ws_handshake_head(&buffer[..head_end]) {
-        Ok(accept) => accept,
-        Err(WsHandshakeError::BadRequest) => {
-            let _ = write_raw_bytes(
-                stream,
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await;
-            return Err(ConnectionClose::Clean);
+    let handshake = match head_end {
+        Some(head_end) if head_end <= WS_HANDSHAKE_HEAD_BYTES_MAX => {
+            parse_ws_handshake_head(&buffer[..head_end])
+                .map(|accept| (accept, buffer[head_end + HEAD_END.len()..].to_vec()))
         }
-        Err(WsHandshakeError::UnsupportedVersion) => {
-            let _ = write_raw_bytes(
-                stream,
-                b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await;
+        Some(_) | None => Err(WsHandshakeError::HeadTooLarge),
+    };
+    let (accept, leftover) = match handshake {
+        Ok(handshake) => handshake,
+        Err(error) => {
+            let _ = write_raw_bytes(stream, error.response()).await;
             return Err(ConnectionClose::Clean);
         }
     };
@@ -1547,16 +1520,34 @@ async fn perform_ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     write_raw_bytes(stream, response.as_bytes())
         .await
         .map_err(ConnectionClose::Failed)?;
-    let leftover = buffer[head_end + 4..].to_vec();
-    assert!(leftover.len() <= WS_READ_BUFFER_BYTES_MAX);
+    assert!(leftover.len() <= chunk.len());
     Ok(leftover)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum WsOpcode {
+    Continuation = WS_OPCODE_CONTINUATION,
+    Text = WS_OPCODE_TEXT,
+    Close = WS_OPCODE_CLOSE,
+    Ping = WS_OPCODE_PING,
+    Pong = WS_OPCODE_PONG,
+}
+
+impl WsOpcode {
+    const fn is_control(self) -> bool {
+        match self {
+            Self::Continuation | Self::Text => false,
+            Self::Close | Self::Ping | Self::Pong => true,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum WsFrameDecode {
     Incomplete,
     Frame {
-        opcode: u8,
+        opcode: WsOpcode,
         fin: bool,
         payload: Vec<u8>,
         consumed: usize,
@@ -1572,26 +1563,25 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
     let b1 = buffer[1];
     let fin = (b0 & 0x80) != 0;
     let rsv = b0 & 0x70;
-    let opcode = b0 & 0x0f;
     let masked = (b1 & 0x80) != 0;
     let len7 = b1 & 0x7f;
 
     if rsv != 0 {
         return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
     }
-    match opcode {
+    let opcode = match b0 & 0x0f {
+        WS_OPCODE_CONTINUATION => WsOpcode::Continuation,
+        WS_OPCODE_TEXT => WsOpcode::Text,
         WS_OPCODE_BINARY => return WsFrameDecode::Error(WS_CLOSE_UNSUPPORTED_DATA),
-        WS_OPCODE_CONTINUATION
-        | WS_OPCODE_TEXT
-        | WS_OPCODE_CLOSE
-        | WS_OPCODE_PING
-        | WS_OPCODE_PONG => {}
+        WS_OPCODE_CLOSE => WsOpcode::Close,
+        WS_OPCODE_PING => WsOpcode::Ping,
+        WS_OPCODE_PONG => WsOpcode::Pong,
         _ => return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR),
-    }
+    };
     if !masked {
         return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
     }
-    let is_control = opcode >= 0x8;
+    let is_control = opcode.is_control();
     if is_control && (!fin || len7 > WS_CONTROL_PAYLOAD_BYTES_MAX as u8) {
         return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
     }
@@ -1681,10 +1671,13 @@ fn validate_ws_close_payload(payload: &[u8]) -> u16 {
     code
 }
 
-fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() <= RESPONSE_BYTES_MAX);
+    if opcode.is_control() {
+        assert!(payload.len() <= WS_CONTROL_PAYLOAD_BYTES_MAX);
+    }
     let mut frame = Vec::with_capacity(10 + payload.len());
-    frame.push(0x80 | opcode);
+    frame.push(0x80 | opcode as u8);
     if payload.len() <= 125 {
         frame.push(payload.len() as u8);
     } else if payload.len() <= usize::from(u16::MAX) {
@@ -1703,35 +1696,73 @@ fn encode_ws_close_frame(code: u16) -> [u8; 4] {
     [0x80 | WS_OPCODE_CLOSE, 2, bytes[0], bytes[1]]
 }
 
-async fn send_ws_close_bounded<S: AsyncWrite + Unpin>(stream: &mut S, code: u16) {
-    let frame = encode_ws_close_frame(code);
-    let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, async {
-        stream.write_all(&frame).await?;
-        stream.flush().await
-    })
-    .await;
+struct MessageStream<'a, S> {
+    stream: &'a mut S,
+    framing: Framing,
+    is_mid_write: bool,
+}
+
+impl<'a, S: AsyncWrite + Unpin> MessageStream<'a, S> {
+    fn new(stream: &'a mut S, framing: Framing) -> Self {
+        Self {
+            stream,
+            framing,
+            is_mid_write: false,
+        }
+    }
+
+    async fn write_message(&mut self, message: &str) -> Result<(), ConnectionFailure> {
+        assert!(!message.is_empty());
+        let bytes = match self.framing {
+            Framing::Newline => {
+                let mut line = Vec::with_capacity(message.len() + 1);
+                line.extend_from_slice(message.as_bytes());
+                line.push(b'\n');
+                line
+            }
+            Framing::WebSocket => encode_ws_frame(WsOpcode::Text, message.as_bytes()),
+        };
+        self.write_bytes(&bytes).await
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ConnectionFailure> {
+        assert!(!self.is_mid_write);
+        self.is_mid_write = true;
+        write_raw_bytes(self.stream, bytes).await?;
+        self.is_mid_write = false;
+        Ok(())
+    }
+
+    async fn send_going_away(&mut self) {
+        match self.framing {
+            Framing::Newline => {}
+            Framing::WebSocket => {
+                if !self.is_mid_write {
+                    let frame = encode_ws_close_frame(WS_CLOSE_GOING_AWAY);
+                    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.write_bytes(&frame)).await;
+                }
+            }
+        }
+    }
 }
 
 async fn serve_connection(
     server: Server,
     mut stream: tokio::net::TcpStream,
+    framing: Framing,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> ConnectionClose {
     if stream.set_nodelay(true).is_err() {
         return ConnectionClose::Failed(ConnectionFailure::Io);
     }
-    race_shutdown(
-        &mut shutdown,
-        run_connection(&server, &mut stream, Framing::Newline, Vec::new()),
-    )
-    .await
-    .unwrap_or(ConnectionClose::Clean)
+    serve_stream(&server, &mut stream, framing, &mut shutdown).await
 }
 
 async fn serve_tls_connection(
     server: Server,
     stream: tokio::net::TcpStream,
     acceptor: tokio_rustls::TlsAcceptor,
+    framing: Framing,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> ConnectionClose {
     if stream.set_nodelay(true).is_err() {
@@ -1744,98 +1775,43 @@ async fn serve_tls_connection(
         Some(Ok(Err(_))) => return ConnectionClose::Failed(ConnectionFailure::Io),
         Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
     };
-    let close = race_shutdown(
-        &mut shutdown,
-        run_connection(&server, &mut tls_stream, Framing::Newline, Vec::new()),
-    )
-    .await
-    .unwrap_or(ConnectionClose::Clean);
+    let close = serve_stream(&server, &mut tls_stream, framing, &mut shutdown).await;
     let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
     close
 }
 
-async fn serve_ws_connection(
-    server: Server,
-    mut stream: tokio::net::TcpStream,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    server: &Server,
+    stream: &mut S,
+    framing: Framing,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> ConnectionClose {
-    if stream.set_nodelay(true).is_err() {
-        return ConnectionClose::Failed(ConnectionFailure::Io);
-    }
-    let handshake = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, perform_ws_handshake(&mut stream));
-    let initial_buffer = match race_shutdown(&mut shutdown, handshake).await {
-        None => return ConnectionClose::Clean,
-        Some(Ok(Ok(leftover))) => leftover,
-        Some(Ok(Err(close))) => return close,
-        Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
+    let buffer = match framing {
+        Framing::Newline => Vec::new(),
+        Framing::WebSocket => {
+            let handshake =
+                tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, perform_ws_handshake(stream));
+            match race_shutdown(shutdown, handshake).await {
+                None => return ConnectionClose::Clean,
+                Some(Ok(Ok(leftover))) => leftover,
+                Some(Ok(Err(close))) => return close,
+                Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
+            }
+        }
     };
-    match race_shutdown(
-        &mut shutdown,
-        run_connection(&server, &mut stream, Framing::WebSocket, initial_buffer),
-    )
-    .await
-    {
+    let mut stream = MessageStream::new(stream, framing);
+    match race_shutdown(shutdown, run_connection(server, &mut stream, buffer)).await {
         Some(close) => close,
         None => {
-            send_ws_close_bounded(&mut stream, WS_CLOSE_NORMAL).await;
+            stream.send_going_away().await;
             ConnectionClose::Clean
         }
     }
-}
-
-async fn serve_wss_connection(
-    server: Server,
-    stream: tokio::net::TcpStream,
-    acceptor: tokio_rustls::TlsAcceptor,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> ConnectionClose {
-    if stream.set_nodelay(true).is_err() {
-        return ConnectionClose::Failed(ConnectionFailure::Io);
-    }
-    let tls_handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
-    let mut tls_stream = match race_shutdown(&mut shutdown, tls_handshake).await {
-        None => return ConnectionClose::Clean,
-        Some(Ok(Ok(tls_stream))) => tls_stream,
-        Some(Ok(Err(_))) => return ConnectionClose::Failed(ConnectionFailure::Io),
-        Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
-    };
-    let ws_handshake =
-        tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, perform_ws_handshake(&mut tls_stream));
-    let initial_buffer = match race_shutdown(&mut shutdown, ws_handshake).await {
-        None => {
-            let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
-            return ConnectionClose::Clean;
-        }
-        Some(Ok(Ok(leftover))) => leftover,
-        Some(Ok(Err(close))) => {
-            let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
-            return close;
-        }
-        Some(Err(_)) => {
-            let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
-            return ConnectionClose::Failed(ConnectionFailure::Timeout);
-        }
-    };
-    let close = match race_shutdown(
-        &mut shutdown,
-        run_connection(&server, &mut tls_stream, Framing::WebSocket, initial_buffer),
-    )
-    .await
-    {
-        Some(close) => close,
-        None => {
-            send_ws_close_bounded(&mut tls_stream, WS_CLOSE_NORMAL).await;
-            ConnectionClose::Clean
-        }
-    };
-    let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
-    close
 }
 
 async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
     server: &Server,
-    stream: &mut S,
-    framing: Framing,
+    stream: &mut MessageStream<'_, S>,
     mut buffer: Vec<u8>,
 ) -> ConnectionClose {
     let mut snapshot_rx = server.chain.watch_receiver();
@@ -1843,11 +1819,10 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut state = ConnectionState::default();
     let mut ws_fragment: Option<Vec<u8>> = None;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
-    let mut idle_deadline = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
 
     if !buffer.is_empty() {
-        assert_eq!(framing, Framing::WebSocket);
-        match process_buffered_ws_frames(
+        assert_eq!(stream.framing, Framing::WebSocket);
+        let outcome = process_buffered_ws_frames(
             server,
             &mut state,
             &mut deltas_rx,
@@ -1855,23 +1830,16 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
             &mut buffer,
             &mut ws_fragment,
         )
-        .await
-        {
-            LineProcessOutcome::Close(close) => return close,
-            LineProcessOutcome::NoRequest => {}
-            LineProcessOutcome::Processed => {
-                let timeout = state.idle_timeout();
-                assert!(!timeout.is_zero());
-                idle_deadline
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + timeout);
-            }
+        .await;
+        if let LineProcessOutcome::Close(close) = outcome {
+            return close;
         }
     }
+    let mut idle_deadline = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
 
     loop {
         let event = next_connection_event(
-            stream,
+            stream.stream,
             &mut chunk,
             &mut snapshot_rx,
             deltas_rx.as_mut(),
@@ -1883,12 +1851,13 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match event {
             ConnectionEvent::SnapshotClosed => return ConnectionClose::Clean,
             ConnectionEvent::IdleTimeout => {
+                stream.send_going_away().await;
                 return ConnectionClose::Failed(ConnectionFailure::Timeout);
             }
             ConnectionEvent::Read(Ok(0)) => return ConnectionClose::Clean,
             ConnectionEvent::Read(Ok(n)) => {
                 assert!(n <= chunk.len());
-                let outcome = match framing {
+                let outcome = match stream.framing {
                     Framing::Newline => {
                         assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
                         buffer.extend_from_slice(&chunk[..n]);
@@ -1943,16 +1912,12 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 return ConnectionClose::Failed(ConnectionFailure::Io);
             }
             ConnectionEvent::SnapshotChanged => {
-                if let Err(close) =
-                    handle_snapshot_change(server, &mut state, stream, framing).await
-                {
+                if let Err(close) = handle_snapshot_change(server, &mut state, stream).await {
                     return close;
                 }
             }
             ConnectionEvent::MempoolDelta(delta) => {
-                if let Err(close) =
-                    handle_mempool_delta(server, &mut state, stream, framing, delta).await
-                {
+                if let Err(close) = handle_mempool_delta(server, &mut state, stream, delta).await {
                     return close;
                 }
             }
@@ -2009,7 +1974,7 @@ async fn process_buffered_lines<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    stream: &mut S,
+    stream: &mut MessageStream<'_, S>,
     buffer: &mut Vec<u8>,
 ) -> LineProcessOutcome {
     assert!(buffer.len() <= READ_BUFFER_BYTES_MAX);
@@ -2027,7 +1992,7 @@ async fn process_buffered_lines<S: AsyncWrite + Unpin>(
                 &request_line_length_exceeded_message(),
                 server.response_bytes_max,
             );
-            let close = match write_line(stream, &error).await {
+            let close = match stream.write_message(&error).await {
                 Ok(()) => ConnectionClose::Clean,
                 Err(failure) => ConnectionClose::Failed(failure),
             };
@@ -2037,7 +2002,7 @@ async fn process_buffered_lines<S: AsyncWrite + Unpin>(
             continue;
         }
         let reply = handle_request_line(server, state, deltas_rx, &line).await;
-        if let Err(failure) = write_line(stream, &reply).await {
+        if let Err(failure) = stream.write_message(&reply).await {
             return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
         }
         processed = true;
@@ -2054,7 +2019,7 @@ async fn process_buffered_lines<S: AsyncWrite + Unpin>(
             &request_line_length_exceeded_message(),
             server.response_bytes_max,
         );
-        let close = match write_line(stream, &error).await {
+        let close = match stream.write_message(&error).await {
             Ok(()) => ConnectionClose::Clean,
             Err(failure) => ConnectionClose::Failed(failure),
         };
@@ -2072,7 +2037,7 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    stream: &mut S,
+    stream: &mut MessageStream<'_, S>,
     buffer: &mut Vec<u8>,
     fragment: &mut Option<Vec<u8>>,
 ) -> LineProcessOutcome {
@@ -2082,15 +2047,9 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
         let fragment_len = fragment.as_ref().map_or(0, Vec::len);
         assert!(fragment_len <= REQUEST_LINE_BYTES_MAX);
         let data_budget = REQUEST_LINE_BYTES_MAX - fragment_len;
-        match decode_ws_frame(buffer, data_budget) {
+        let (opcode, fin, payload) = match decode_ws_frame(buffer, data_budget) {
             WsFrameDecode::Incomplete => break,
-            WsFrameDecode::Error(code) => {
-                let close = match write_raw_bytes(stream, &encode_ws_close_frame(code)).await {
-                    Ok(()) => ConnectionClose::Clean,
-                    Err(failure) => ConnectionClose::Failed(failure),
-                };
-                return LineProcessOutcome::Close(close);
-            }
+            WsFrameDecode::Error(code) => return close_ws(stream, code).await,
             WsFrameDecode::Frame {
                 opcode,
                 fin,
@@ -2098,111 +2057,52 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
                 consumed,
             } => {
                 buffer.drain(..consumed);
-                match opcode {
-                    WS_OPCODE_PING => {
-                        let pong = encode_ws_frame(WS_OPCODE_PONG, &payload);
-                        if let Err(failure) = write_raw_bytes(stream, &pong).await {
-                            return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
-                        }
-                        processed = true;
-                    }
-                    WS_OPCODE_PONG => {}
-                    WS_OPCODE_CLOSE => {
-                        let reply_code = validate_ws_close_payload(&payload);
-                        let close =
-                            match write_raw_bytes(stream, &encode_ws_close_frame(reply_code)).await
-                            {
-                                Ok(()) => ConnectionClose::Clean,
-                                Err(failure) => ConnectionClose::Failed(failure),
-                            };
-                        return LineProcessOutcome::Close(close);
-                    }
-                    WS_OPCODE_TEXT => {
-                        if fragment.is_some() {
-                            let close = match write_raw_bytes(
-                                stream,
-                                &encode_ws_close_frame(WS_CLOSE_PROTOCOL_ERROR),
-                            )
-                            .await
-                            {
-                                Ok(()) => ConnectionClose::Clean,
-                                Err(failure) => ConnectionClose::Failed(failure),
-                            };
-                            return LineProcessOutcome::Close(close);
-                        }
-                        if !fin {
-                            *fragment = Some(payload);
-                            continue;
-                        }
-                        if std::str::from_utf8(&payload).is_err() {
-                            let close = match write_raw_bytes(
-                                stream,
-                                &encode_ws_close_frame(WS_CLOSE_INVALID_PAYLOAD),
-                            )
-                            .await
-                            {
-                                Ok(()) => ConnectionClose::Clean,
-                                Err(failure) => ConnectionClose::Failed(failure),
-                            };
-                            return LineProcessOutcome::Close(close);
-                        }
-                        if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
-                            continue;
-                        }
-                        let reply = handle_request_line(server, state, deltas_rx, &payload).await;
-                        if let Err(failure) =
-                            write_message(stream, Framing::WebSocket, &reply).await
-                        {
-                            return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
-                        }
-                        processed = true;
-                    }
-                    WS_OPCODE_CONTINUATION => {
-                        let Some(assembled) = fragment.as_mut() else {
-                            let close = match write_raw_bytes(
-                                stream,
-                                &encode_ws_close_frame(WS_CLOSE_PROTOCOL_ERROR),
-                            )
-                            .await
-                            {
-                                Ok(()) => ConnectionClose::Clean,
-                                Err(failure) => ConnectionClose::Failed(failure),
-                            };
-                            return LineProcessOutcome::Close(close);
-                        };
-                        assert!(assembled.len() + payload.len() <= REQUEST_LINE_BYTES_MAX);
-                        assembled.extend_from_slice(&payload);
-                        if !fin {
-                            continue;
-                        }
-                        let message = fragment.take().expect("fragment is Some");
-                        if std::str::from_utf8(&message).is_err() {
-                            let close = match write_raw_bytes(
-                                stream,
-                                &encode_ws_close_frame(WS_CLOSE_INVALID_PAYLOAD),
-                            )
-                            .await
-                            {
-                                Ok(()) => ConnectionClose::Clean,
-                                Err(failure) => ConnectionClose::Failed(failure),
-                            };
-                            return LineProcessOutcome::Close(close);
-                        }
-                        if message.iter().all(|byte| byte.is_ascii_whitespace()) {
-                            continue;
-                        }
-                        let reply = handle_request_line(server, state, deltas_rx, &message).await;
-                        if let Err(failure) =
-                            write_message(stream, Framing::WebSocket, &reply).await
-                        {
-                            return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
-                        }
-                        processed = true;
-                    }
-                    _ => unreachable!(),
-                }
+                (opcode, fin, payload)
             }
+        };
+        let message = match opcode {
+            WsOpcode::Ping => {
+                let pong = encode_ws_frame(WsOpcode::Pong, &payload);
+                if let Err(failure) = stream.write_bytes(&pong).await {
+                    return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
+                }
+                processed = true;
+                continue;
+            }
+            WsOpcode::Pong => continue,
+            WsOpcode::Close => {
+                return close_ws(stream, validate_ws_close_payload(&payload)).await;
+            }
+            WsOpcode::Text => {
+                if fragment.is_some() {
+                    return close_ws(stream, WS_CLOSE_PROTOCOL_ERROR).await;
+                }
+                payload
+            }
+            WsOpcode::Continuation => {
+                let Some(mut assembled) = fragment.take() else {
+                    return close_ws(stream, WS_CLOSE_PROTOCOL_ERROR).await;
+                };
+                assembled.extend_from_slice(&payload);
+                assembled
+            }
+        };
+        assert!(message.len() <= REQUEST_LINE_BYTES_MAX);
+        if !fin {
+            *fragment = Some(message);
+            continue;
         }
+        if std::str::from_utf8(&message).is_err() {
+            return close_ws(stream, WS_CLOSE_INVALID_PAYLOAD).await;
+        }
+        if message.iter().all(|byte| byte.is_ascii_whitespace()) {
+            continue;
+        }
+        let reply = handle_request_line(server, state, deltas_rx, &message).await;
+        if let Err(failure) = stream.write_message(&reply).await {
+            return LineProcessOutcome::Close(ConnectionClose::Failed(failure));
+        }
+        processed = true;
     }
     assert!(buffer.len() <= WS_FRAME_HEADER_BYTES_MAX + REQUEST_LINE_BYTES_MAX);
     if processed {
@@ -2212,37 +2112,22 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
     }
 }
 
-async fn write_message<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    framing: Framing,
-    message: &str,
-) -> Result<(), ConnectionFailure> {
-    assert!(!message.is_empty());
-    match framing {
-        Framing::Newline => write_line(stream, message).await,
-        Framing::WebSocket => {
-            let frame = encode_ws_frame(WS_OPCODE_TEXT, message.as_bytes());
-            write_raw_bytes(stream, &frame).await
-        }
-    }
-}
-
-async fn write_line<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    line: &str,
-) -> Result<(), ConnectionFailure> {
-    assert!(!line.is_empty());
-    let mut payload = Vec::with_capacity(line.len() + 1);
-    payload.extend_from_slice(line.as_bytes());
-    payload.push(b'\n');
-    write_raw_bytes(stream, &payload).await
+async fn close_ws<S: AsyncWrite + Unpin>(
+    stream: &mut MessageStream<'_, S>,
+    code: u16,
+) -> LineProcessOutcome {
+    assert_eq!(stream.framing, Framing::WebSocket);
+    let close = match stream.write_bytes(&encode_ws_close_frame(code)).await {
+        Ok(()) => ConnectionClose::Clean,
+        Err(failure) => ConnectionClose::Failed(failure),
+    };
+    LineProcessOutcome::Close(close)
 }
 
 async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut S,
-    framing: Framing,
+    stream: &mut MessageStream<'_, S>,
 ) -> Result<(), ConnectionClose> {
     if let Some(last_tip) = state.header_subscription {
         let Ok((tip_height, header)) = server.chain.connected_tip_header().await else {
@@ -2257,7 +2142,8 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
                 server.response_bytes_max,
             );
             if let Some(line) = notification {
-                write_message(stream, framing, &line)
+                stream
+                    .write_message(&line)
                     .await
                     .map_err(ConnectionClose::Failed)?;
             }
@@ -2270,7 +2156,7 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
     if state.last_electrum_state != Some(electrum_state) {
         let subscribed: Vec<crate::mempool::ScriptHash> =
             state.script_subscriptions.keys().copied().collect();
-        notify_script_hashes(server, state, stream, framing, &subscribed).await?;
+        notify_script_hashes(server, state, stream, &subscribed).await?;
         if state.dirty_scripts.is_empty() {
             state.last_electrum_state = Some(electrum_state);
         }
@@ -2278,7 +2164,7 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
     }
     if !state.dirty_scripts.is_empty() {
         let dirty: Vec<crate::mempool::ScriptHash> = state.dirty_scripts.iter().copied().collect();
-        return notify_script_hashes(server, state, stream, framing, &dirty).await;
+        return notify_script_hashes(server, state, stream, &dirty).await;
     }
     Ok(())
 }
@@ -2286,8 +2172,7 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
 async fn handle_mempool_delta<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut S,
-    framing: Framing,
+    stream: &mut MessageStream<'_, S>,
     delta: Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>,
 ) -> Result<(), ConnectionClose> {
     if state.script_subscriptions.is_empty() {
@@ -2307,7 +2192,7 @@ async fn handle_mempool_delta<S: AsyncWrite + Unpin>(
             return Err(ConnectionClose::Clean);
         }
     };
-    notify_script_hashes(server, state, stream, framing, &targets).await
+    notify_script_hashes(server, state, stream, &targets).await
 }
 
 enum StatusFailure {
@@ -2353,8 +2238,7 @@ async fn compute_script_hash_status_for_notify(
 async fn notify_script_hashes<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    stream: &mut S,
-    framing: Framing,
+    stream: &mut MessageStream<'_, S>,
     targets: &[crate::mempool::ScriptHash],
 ) -> Result<(), ConnectionClose> {
     assert!(targets.len() <= server.subscriptions_max);
@@ -2389,7 +2273,8 @@ async fn notify_script_hashes<S: AsyncWrite + Unpin>(
             server.response_bytes_max,
         );
         if let Some(line) = notification {
-            write_message(stream, framing, &line)
+            stream
+                .write_message(&line)
                 .await
                 .map_err(ConnectionClose::Failed)?;
         }
@@ -4692,7 +4577,7 @@ pub mod fuzz {
                 } => {
                     assert!(consumed > 0);
                     assert!(ws_offset + consumed <= data.len());
-                    if opcode == WS_OPCODE_CLOSE {
+                    if opcode == WsOpcode::Close {
                         let code = validate_ws_close_payload(&payload);
                         let _ = encode_ws_close_frame(code);
                     } else if payload.len() <= RESPONSE_BYTES_MAX {
@@ -7056,7 +6941,9 @@ mod tests {
             drop(client_stream);
             let mut io_result = Ok(());
             for _ in 0..16 {
-                io_result = write_line(&mut server_stream, "ping").await;
+                io_result = MessageStream::new(&mut server_stream, Framing::Newline)
+                    .write_message("ping")
+                    .await;
                 if io_result.is_err() {
                     break;
                 }
@@ -7067,7 +6954,8 @@ mod tests {
             let _stalled_client = tokio::net::TcpStream::connect(bound).await.unwrap();
             let (mut server_stream, _) = listener.accept().await.unwrap();
             let oversized = "x".repeat(RESPONSE_BYTES_MAX);
-            let write_fut = write_line(&mut server_stream, &oversized);
+            let mut message_stream = MessageStream::new(&mut server_stream, Framing::Newline);
+            let write_fut = message_stream.write_message(&oversized);
             let mut write_fut = std::pin::pin!(write_fut);
             let mut timeout_result = None;
             for _ in 0..8 {
@@ -9249,7 +9137,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     consumed,
                 } => {
                     assert!(fin);
-                    assert_eq!(opcode, WS_OPCODE_TEXT);
+                    assert_eq!(opcode, WsOpcode::Text);
                     assert_eq!(decoded, payload);
                     assert_eq!(consumed, frame.len());
                 }
@@ -9336,12 +9224,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             WS_CLOSE_INVALID_PAYLOAD
         );
 
-        let encoded = encode_ws_frame(WS_OPCODE_TEXT, b"hello");
+        let encoded = encode_ws_frame(WsOpcode::Text, b"hello");
         assert_eq!(encoded, b"\x81\x05hello");
-        let encoded = encode_ws_frame(WS_OPCODE_TEXT, &[b'a'; 126]);
+        let encoded = encode_ws_frame(WsOpcode::Text, &[b'a'; 126]);
         assert_eq!(&encoded[..4], &[0x81, 126, 0, 126]);
         assert_eq!(encoded.len(), 4 + 126);
-        let encoded = encode_ws_frame(WS_OPCODE_TEXT, &[b'b'; 65_536]);
+        let encoded = encode_ws_frame(WsOpcode::Text, &[b'b'; 65_536]);
         assert_eq!(&encoded[..10], &[0x81, 127, 0, 0, 0, 0, 0, 1, 0, 0]);
         assert_eq!(encoded.len(), 10 + 65_536);
     }
@@ -9663,7 +9551,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             reply.clear();
             bad_ver.read_to_end(&mut reply).await.unwrap();
             assert!(reply.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
-            assert!(std::str::from_utf8(&reply).unwrap().contains("Sec-WebSocket-Version: 13\r\n"));
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            assert!(refusal.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{refusal}");
+            assert!(refusal.contains("\r\nUpgrade: websocket\r\n"), "{refusal}");
+            assert!(refusal.contains("\r\nConnection: Upgrade, close\r\n"), "{refusal}");
 
             let mut big_hdr = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
             let oversized = vec![b'A'; WS_HANDSHAKE_HEAD_BYTES_MAX + 64];
@@ -9693,6 +9584,39 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                         mask,
                         &vec![b'a'; REQUEST_LINE_BYTES_MAX + 1],
                     ),
+                    WS_CLOSE_MESSAGE_TOO_BIG,
+                ),
+                (
+                    ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"{}"),
+                    WS_CLOSE_PROTOCOL_ERROR,
+                ),
+                (
+                    [
+                        ws_build_client_frame(false, WS_OPCODE_TEXT, mask, b"{"),
+                        ws_build_client_frame(true, WS_OPCODE_TEXT, mask, b"}"),
+                    ]
+                    .concat(),
+                    WS_CLOSE_PROTOCOL_ERROR,
+                ),
+                (
+                    [
+                        ws_build_client_frame(false, WS_OPCODE_TEXT, mask, b"\"\xc3"),
+                        ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"\""),
+                    ]
+                    .concat(),
+                    WS_CLOSE_INVALID_PAYLOAD,
+                ),
+                (
+                    [
+                        ws_build_client_frame(
+                            false,
+                            WS_OPCODE_TEXT,
+                            mask,
+                            &vec![b'a'; REQUEST_LINE_BYTES_MAX],
+                        ),
+                        ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"a"),
+                    ]
+                    .concat(),
                     WS_CLOSE_MESSAGE_TOO_BIG,
                 ),
             ] {
@@ -9746,6 +9670,137 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .await
                 .expect("server shutdown timed out")
                 .unwrap();
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    fn spawn_ws_stream(
+        server: &Server,
+        duplex_bytes: usize,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<ConnectionClose>,
+    ) {
+        let (client, mut served) = tokio::io::duplex(duplex_bytes);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = server.clone();
+        let task = tokio::task::spawn_local(async move {
+            serve_stream(&server, &mut served, Framing::WebSocket, &mut shutdown_rx).await
+        });
+        (client, shutdown_tx, task)
+    }
+
+    #[test]
+    fn ws_server_going_away_sends_close_only_between_frames() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const DUPLEX_BYTES: usize = 1024;
+        const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let server = Server::new(handle.clone(), test_clock);
+            let mask = [0x01, 0x02, 0x03, 0x04];
+            let going_away = encode_ws_close_frame(1001);
+
+            let (mut client, shutdown_tx, task) = spawn_ws_stream(&server, DUPLEX_BYTES);
+            ws_client_handshake(&mut client, KEY).await;
+            let ping = ws_build_client_frame(true, WS_OPCODE_PING, mask, b"up");
+            client.write_all(&ping).await.unwrap();
+            assert_eq!(
+                ws_read_server_frame(&mut client).await,
+                (true, WS_OPCODE_PONG, false, b"up".to_vec())
+            );
+            shutdown_tx.send(true).unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, going_away);
+            assert_eq!(task.await.unwrap(), ConnectionClose::Clean);
+
+            let batch = format!("[{}]", [r#"{"id":1,"method":"server.ping"}"#; 64].join(","));
+            let reply = handle_request_line(
+                &server,
+                &mut ConnectionState::default(),
+                &mut None,
+                batch.as_bytes(),
+            )
+            .await;
+            let reply_frame = encode_ws_frame(WsOpcode::Text, reply.as_bytes());
+            assert!(reply_frame.len() > 2 * DUPLEX_BYTES);
+            let (mut client, shutdown_tx, task) = spawn_ws_stream(&server, DUPLEX_BYTES);
+            ws_client_handshake(&mut client, KEY).await;
+            let request = ws_build_client_frame(true, WS_OPCODE_TEXT, mask, batch.as_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut received = vec![0u8; 1];
+            client.read_exact(&mut received).await.unwrap();
+            shutdown_tx.send(true).unwrap();
+            client.read_to_end(&mut received).await.unwrap();
+            assert!(received.len() < reply_frame.len());
+            assert!(reply_frame.starts_with(&received));
+            assert_eq!(task.await.unwrap(), ConnectionClose::Clean);
+
+            tokio::time::pause();
+            let (mut client, _shutdown_tx, task) = spawn_ws_stream(&server, DUPLEX_BYTES);
+            ws_client_handshake(&mut client, KEY).await;
+            received.clear();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, going_away);
+            assert_eq!(
+                task.await.unwrap(),
+                ConnectionClose::Failed(ConnectionFailure::Timeout)
+            );
+            tokio::time::resume();
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn ws_serves_frames_sent_with_the_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let server = Server::new(handle.clone(), test_clock);
+            let mask = [0x0a, 0x0b, 0x0c, 0x0d];
+            let mut sent = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+            sent.extend(ws_build_client_frame(
+                true,
+                WS_OPCODE_TEXT,
+                mask,
+                br#"{"id":7,"method":"server.ping"}"#,
+            ));
+            sent.extend(ws_build_client_frame(true, WS_OPCODE_CLOSE, mask, b""));
+
+            let (mut client, _shutdown_tx, task) = spawn_ws_stream(&server, READ_CHUNK_BYTES);
+            client.write_all(&sent).await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(task.await.unwrap(), ConnectionClose::Clean);
+
+            assert!(received.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+            let head_end = received
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let mut served = &received[head_end..];
+            let (fin, opcode, masked, payload) = ws_read_server_frame(&mut served).await;
+            assert!(fin && opcode == WS_OPCODE_TEXT && !masked);
+            let reply = crate::json::parse(&payload).unwrap();
+            assert_eq!(field(&reply, "id").as_u64(), Some(7));
+            assert_eq!(served, encode_ws_close_frame(WS_CLOSE_NORMAL));
             owner.shutdown_without_flush().await.unwrap();
         });
     }

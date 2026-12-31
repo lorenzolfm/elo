@@ -1348,7 +1348,7 @@ elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). A port alone or `localhost:<port>` binds
+With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). On shutdown and on an idle timeout, elo sends a WebSocket `Close` frame with code `1001`, unless a frame to that client is only partly sent. A port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs `electrum`, `electrum_tls`, `electrum_ws`, and/or `electrum_wss` lines for the bound `address`es (with `electrum_exposed` on non-loopback cleartext `--electrum` or `--electrum-ws` binds).
 
 All Electrum listeners require `--electrumindex`, which in turn requires `--txindex`
@@ -1358,6 +1358,12 @@ and `--datadir` (and cannot be combined with `--prune`). `--electrum-tls` requir
 browser certificate for `wss`), which elo loads and validates at startup before opening the
 listeners. All enabled Electrum listeners can run side by side under one shared 64-connection cap
 and graceful shutdown drain.
+
+elo does not check the `Origin` header of a WebSocket handshake, and browsers do not apply the
+same-origin policy to WebSockets. So a web page that you open may be able to use a `ws` or `wss`
+listener that your browser can reach, also one on `127.0.0.1`: it can read chain and mempool data,
+broadcast transactions, and use up the shared connections. Put a reverse proxy that checks `Origin`
+in front of the listener if you must limit which sites can use it.
 
 To generate a self-signed PEM certificate and private key for LAN or private remote wallet access
 (Electrum wallets pin self-signed certificates on first connect):

@@ -1430,8 +1430,6 @@ async fn run_opened(
                     ports: endpoints.as_ref().map(
                         |tcp| bound_port(tcp.address),
                         |tls| bound_port(tls.tcp.address),
-                        |ws| bound_port(ws.address),
-                        |wss| bound_port(wss.tcp.address),
                     ),
                 });
             }
@@ -1440,11 +1438,6 @@ async fn run_opened(
                 |tls| elo::electrum::TlsListener {
                     listener: tls.tcp.listener,
                     acceptor: tls.acceptor,
-                },
-                |ws| ws.listener,
-                |wss| elo::electrum::TlsListener {
-                    listener: wss.tcp.listener,
-                    acceptor: wss.acceptor,
                 },
             )))
         }
