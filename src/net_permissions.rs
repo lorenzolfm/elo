@@ -42,6 +42,8 @@ impl NetPermissions {
             | Self::IMPLICIT.0,
     );
 
+    const KNOWN_BITS: u32 = Self::ALL.0 | Self::IMPLICIT.0;
+
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -51,10 +53,13 @@ impl NetPermissions {
     }
 
     pub const fn union(self, other: Self) -> Self {
+        assert!((self.0 & !Self::KNOWN_BITS) == 0);
+        assert!((other.0 & !Self::KNOWN_BITS) == 0);
         Self(self.0 | other.0)
     }
 
     pub fn to_strings(self) -> Vec<&'static str> {
+        assert!((self.0 & !Self::KNOWN_BITS) == 0);
         let mut names = Vec::with_capacity(7);
         if self.has(Self::BLOOM_FILTER) {
             names.push("bloomfilter");
@@ -117,25 +122,57 @@ impl NetPermissions {
         assert!(count >= 1);
         assert!(count <= P2P_PERMISSIONS_PER_RULE_MAX);
         assert!(!flags.is_empty());
+        assert!(!flags.has(Self::IMPLICIT));
         Ok(flags)
+    }
+}
+
+const _: () = assert!((NetPermissions::ALL.0 & NetPermissions::IMPLICIT.0) == 0);
+const _: () = assert!(NetPermissions::FORCE_RELAY.has(NetPermissions::RELAY));
+const _: () = assert!(NetPermissions::NO_BAN.has(NetPermissions::DOWNLOAD));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::IMPLICIT));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::NO_BAN));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::MEMPOOL));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::RELAY));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::DOWNLOAD));
+const _: () = assert!(NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::ADDR));
+const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::BLOOM_FILTER));
+const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::FORCE_RELAY));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RulePermissions {
+    Implicit,
+    Explicit(NetPermissions),
+}
+
+impl RulePermissions {
+    const fn to_net_permissions(self) -> NetPermissions {
+        match self {
+            Self::Implicit => NetPermissions::IMPLICIT_DEFAULT,
+            Self::Explicit(permissions) => permissions,
+        }
     }
 
     fn fmt_prefix(self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.has(Self::IMPLICIT) {
-            return Ok(());
-        }
-        if self == Self::ALL {
-            return f.write_str("all@");
-        }
-        let names = self.to_strings();
-        assert!(!names.is_empty());
-        for (index, name) in names.iter().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
+        match self {
+            Self::Implicit => Ok(()),
+            Self::Explicit(permissions) => {
+                assert!(!permissions.is_empty());
+                assert!(!permissions.has(NetPermissions::IMPLICIT));
+                if permissions == NetPermissions::ALL {
+                    return f.write_str("all@");
+                }
+                let names = permissions.to_strings();
+                assert!(!names.is_empty());
+                for (index, name) in names.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(",")?;
+                    }
+                    f.write_str(name)?;
+                }
+                f.write_str("@")
             }
-            f.write_str(name)?;
         }
-        f.write_str("@")
     }
 }
 
@@ -168,19 +205,21 @@ impl std::error::Error for PermissionParseError {}
 
 fn split_permissions_and_target(
     text: &str,
-) -> Result<(NetPermissions, &str), PermissionParseError> {
+) -> Result<(RulePermissions, &str), PermissionParseError> {
     match text.split_once('@') {
         Some((perms_str, target_str)) => {
             let permissions = NetPermissions::parse_list(perms_str)?;
-            Ok((permissions, target_str))
+            assert!(!permissions.is_empty());
+            assert!(!permissions.has(NetPermissions::IMPLICIT));
+            Ok((RulePermissions::Explicit(permissions), target_str))
         }
-        None => Ok((NetPermissions::IMPLICIT_DEFAULT, text)),
+        None => Ok((RulePermissions::Implicit, text)),
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WhitelistEntry {
-    permissions: NetPermissions,
+    permissions: RulePermissions,
     subnet: crate::ban::Subnet,
 }
 
@@ -190,14 +229,16 @@ impl WhitelistEntry {
         let Some(subnet) = crate::ban::Subnet::parse_ip_or_cidr(target) else {
             return Err(PermissionParseError::InvalidTarget(target.to_owned()));
         };
-        Ok(Self {
+        let entry = Self {
             permissions,
             subnet,
-        })
+        };
+        assert!(!entry.permissions().is_empty());
+        Ok(entry)
     }
 
     pub const fn permissions(self) -> NetPermissions {
-        self.permissions
+        self.permissions.to_net_permissions()
     }
 
     pub fn matches_ip(self, ip: std::net::IpAddr) -> bool {
@@ -218,7 +259,7 @@ impl std::fmt::Display for WhitelistEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WhitebindEntry {
-    permissions: NetPermissions,
+    permissions: RulePermissions,
     bind: crate::config::P2pBindAddr,
 }
 
@@ -228,11 +269,13 @@ impl WhitebindEntry {
         let Some(bind) = crate::config::P2pBindAddr::parse(target) else {
             return Err(PermissionParseError::InvalidTarget(target.to_owned()));
         };
-        Ok(Self { permissions, bind })
+        let entry = Self { permissions, bind };
+        assert!(!entry.permissions().is_empty());
+        Ok(entry)
     }
 
     pub const fn permissions(self) -> NetPermissions {
-        self.permissions
+        self.permissions.to_net_permissions()
     }
 
     pub const fn bind(self) -> crate::config::P2pBindAddr {
@@ -243,7 +286,9 @@ impl WhitebindEntry {
         self,
         default_port: std::num::NonZeroU16,
     ) -> (std::net::SocketAddr, NetPermissions) {
-        (self.bind.resolve(default_port), self.permissions)
+        let permissions = self.permissions();
+        assert!(!permissions.is_empty());
+        (self.bind.resolve(default_port), permissions)
     }
 }
 

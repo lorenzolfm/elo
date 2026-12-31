@@ -2335,13 +2335,13 @@ fn p2p_and_standalone_drift_checks_detect_staleness() {
             "'--bind'",
         ),
         (
-            "requires rpc, listen, or bind.",
-            "requires rpc, other, or bind.",
+            "requires rpc, listen, bind, or whitebind.",
+            "requires rpc, other, bind, or whitebind.",
             "'listen'",
         ),
         (
-            "requires rpc, listen, or bind.",
-            "requires rpc, listen, or other.",
+            "requires rpc, listen, bind, or whitebind.",
+            "requires rpc, listen, other, or whitebind.",
             "'bind'",
         ),
     ] {

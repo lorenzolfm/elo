@@ -285,13 +285,15 @@ inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or 
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
 `--whitelist [permissions@]<ip|cidr>` grants P2P permissions to peers matching the given IPv4/IPv6 host,
 CIDR prefix, or netmask (repeatable up to 64 times), while `--no-whitelist` clears `whitelist` set in
-configuration. `--whitebind [permissions@]<ip>[:<port>]` binds an additional inbound P2P listener
-(repeatable up to 16 times, distinct from `--bind` and other `--whitebind` addresses; implies `--listen`
-and cannot be combined with `--no-listen`) and grants the configured permissions to peers accepted on that
-socket, while `--no-whitebind` clears `whitebind` set in configuration. Supported `permissions` are
-`noban`, `relay`, `forcerelay`, `download`, `mempool`, `addr`, `bloomfilter`, and `all` (`bloomfilter` and
-`mempool` are accepted and reported in `getpeerinfo` as no-ops until BIP37 and P2P `mempool` support are
-implemented); omitting `permissions@` grants `noban,mempool,relay,download,addr`.
+configuration. `--whitebind [permissions@]<ip>[:<port>]` binds an inbound P2P listener
+(repeatable up to 16 times, distinct from `--bind` and other `--whitebind` addresses; implies `--listen`,
+replaces the default `0.0.0.0:<port>` bind unless `--bind` is also set, and cannot be combined with `--no-listen`)
+and grants the configured permissions to peers accepted on that socket, while `--no-whitebind` clears
+`whitebind` set in configuration. Supported `permissions` are `noban`, `relay`, `forcerelay`, `download`,
+`mempool`, `addr`, `bloomfilter`, and `all` (`forcerelay` lifts the IBD relay hold and sends `feefilter`
+`0` while keeping standard mempool validation; `bloomfilter` and `mempool` are accepted and reported in
+`getpeerinfo` as no-ops until BIP37 and P2P `mempool` support are implemented); omitting `permissions@`
+grants `noban,mempool,relay,download,addr`.
 `--blockfilterindex`, `--txindex`, `--electrumindex`, `--utreexobridge`, `--serve-bspent`, `--swiftsync <hintsfile>`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--blockfilterindex` advertises `NODE_COMPACT_FILTERS` and serves BIP157 compact filters over P2P only when `--listen`, `--bind`, or `--whitebind` is active (otherwise it serves RPC `getblockfilter` and REST `blockfilter`/`blockfilterheaders` endpoints only). `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex`, `--electrumindex`, or `--utreexobridge`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
