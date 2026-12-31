@@ -340,6 +340,10 @@ pub(crate) enum RejectDetail {
     MissingEphemeralSpend {
         outpoint: crate::transaction::NonNullOutPoint,
     },
+    PackageRbfHasMempoolParents {
+        parent: crate::mempool::Hash,
+    },
+    PackageRbfFeerateNotHigher,
 }
 
 impl RejectDetail {
@@ -358,6 +362,8 @@ impl RejectDetail {
             | RejectDetail::TrucPackageSiblingConflict { .. } => TRUC_VIOLATION,
             RejectDetail::EphemeralDustWithFee { .. } => Rule::Dust.name(),
             RejectDetail::MissingEphemeralSpend { .. } => MISSING_EPHEMERAL_SPENDS,
+            RejectDetail::PackageRbfHasMempoolParents { .. }
+            | RejectDetail::PackageRbfFeerateNotHigher => Rule::DiagramNotBetter.name(),
         }
     }
 }
@@ -481,6 +487,14 @@ impl std::fmt::Display for RejectDetail {
                     outpoint.vout
                 )
             }
+            RejectDetail::PackageRbfHasMempoolParents { parent } => write!(
+                f,
+                "package RBF cannot spend unconfirmed parent {}",
+                crate::chain::hash_display(*parent)
+            ),
+            RejectDetail::PackageRbfFeerateNotHigher => {
+                f.write_str("package feerate does not exceed parent feerate")
+            }
         }
     }
 }
@@ -556,6 +570,10 @@ impl Rejects {
                 | RejectDetail::TrucPackageSiblingConflict { .. } => &mut self.truc,
                 RejectDetail::EphemeralDustWithFee { .. } => &mut self.rules[Rule::Dust as usize],
                 RejectDetail::MissingEphemeralSpend { .. } => &mut self.missing_ephemeral_spends,
+                RejectDetail::PackageRbfHasMempoolParents { .. }
+                | RejectDetail::PackageRbfFeerateNotHigher => {
+                    &mut self.rules[Rule::DiagramNotBetter as usize]
+                }
             },
             Reject::PolicyScript(_) => &mut self.policy_script,
             Reject::ConsensusScript(_) => &mut self.consensus_script,
@@ -1358,14 +1376,14 @@ fn stage_subpackage_tx(
         entry,
         tested,
         dust,
-        mut conflicts,
+        conflicts,
         next,
         coins,
     } = prepare_entry(changes, chain, transaction, now, true)?;
     let transaction = entry.transaction.checked_arc();
     let [checked] = &*transaction;
     if let Some(sibling) = check_truc(changes, checked, tested.virtual_size, &conflicts)? {
-        conflicts.push(sibling);
+        return Err(RejectDetail::TrucPackageSiblingConflict { sibling }.into());
     }
     for &txid in &conflicts {
         changes.remove(txid).map_err(|error| match error {
@@ -1410,10 +1428,9 @@ enum SubPackageAccepted {
 }
 
 enum SubPackageFailure {
-    Parent(Reject),
-    Child(Reject),
+    Parent(PackageTxReject),
+    Child(PackageTxReject),
     Package(Reject),
-    FeeTooHigh(FeeTooHigh),
     Fault(Fault),
 }
 
@@ -1452,6 +1469,47 @@ fn unique_deferred_parent(
         }
     }
     found
+}
+
+fn package_rbf_mempool_parent(
+    changes: &crate::mempool::ChangeSet<'_>,
+    parent: &crate::transaction::CheckedRegularTransaction,
+    child: &crate::transaction::CheckedRegularTransaction,
+) -> Option<crate::mempool::Hash> {
+    let parent_txid = parent.txid();
+    let child_txid = child.txid();
+    assert_ne!(parent_txid, child_txid);
+    if let Some(entry) = changes.unconfirmed_parents(parent).into_iter().next() {
+        let txid = entry.transaction.txid();
+        assert_ne!(txid, parent_txid);
+        assert_ne!(txid, child_txid);
+        return Some(txid);
+    }
+    let entry = changes
+        .unconfirmed_parents(child)
+        .into_iter()
+        .find(|entry| entry.transaction.txid() != parent_txid)?;
+    let txid = entry.transaction.txid();
+    assert_ne!(txid, parent_txid);
+    assert_ne!(txid, child_txid);
+    Some(txid)
+}
+
+fn package_feerate_exceeds_parent(parent: Tested, package: Tested) -> bool {
+    assert!(parent.virtual_size > 0);
+    assert!(package.virtual_size > parent.virtual_size);
+    assert!(parent.fee.satoshis() >= 0);
+    assert!(package.fee.satoshis() >= parent.fee.satoshis());
+    const { assert!(usize::BITS < i128::BITS) };
+    let parent_vsize = i128::try_from(parent.virtual_size).expect("usize fits in i128");
+    let package_vsize = i128::try_from(package.virtual_size).expect("usize fits in i128");
+    let package_lhs = i128::from(package.fee.satoshis())
+        .checked_mul(parent_vsize)
+        .expect("package feerate cross-product fits in i128");
+    let parent_rhs = i128::from(parent.fee.satoshis())
+        .checked_mul(package_vsize)
+        .expect("parent feerate cross-product fits in i128");
+    package_lhs > parent_rhs
 }
 
 fn push_unique_hashes(
@@ -1776,17 +1834,19 @@ impl crate::mempool::Mempool {
             .map_err(|e| SubPackageFailure::Fault(e.into()))?;
         let parent_staged =
             stage_subpackage_tx(&mut changes, chain, parent, now).map_err(|error| match error {
-                Error::Reject(reject) => SubPackageFailure::Parent(reject),
+                Error::Reject(reject) => SubPackageFailure::Parent(PackageTxReject::Policy(reject)),
                 Error::Fault(fault) => SubPackageFailure::Fault(fault),
             })?;
+        FeeTooHigh::check(parent_staged.tested, sat_per_kvb_max)
+            .map_err(|error| SubPackageFailure::Parent(PackageTxReject::FeeTooHigh(error)))?;
         let child_staged =
             stage_subpackage_tx(&mut changes, chain, child, now).map_err(|error| match error {
-                Error::Reject(reject) => SubPackageFailure::Child(reject),
+                Error::Reject(reject) => SubPackageFailure::Child(PackageTxReject::Policy(reject)),
                 Error::Fault(fault) => SubPackageFailure::Fault(fault),
             })?;
         if let Some(outpoint) = child_staged.dust {
-            return Err(SubPackageFailure::Child(Reject::Detailed(
-                RejectDetail::MissingEphemeralSpend { outpoint },
+            return Err(SubPackageFailure::Child(PackageTxReject::Policy(
+                Reject::Detailed(RejectDetail::MissingEphemeralSpend { outpoint }),
             )));
         }
         let package_fee = parent_staged
@@ -1799,8 +1859,9 @@ impl crate::mempool::Mempool {
         let package_vsize = parent_staged
             .tested
             .virtual_size
-            .saturating_add(child_staged.tested.virtual_size);
-        assert!(package_vsize > 0);
+            .checked_add(child_staged.tested.virtual_size)
+            .expect("1p1c virtual size fits in usize");
+        assert!(package_vsize > parent_staged.tested.virtual_size);
         let package_tested = Tested {
             fee: package_fee,
             virtual_size: package_vsize,
@@ -1814,10 +1875,12 @@ impl crate::mempool::Mempool {
             child_staged.tested.virtual_size,
             min_fee_rate,
         ) {
-            return Err(SubPackageFailure::Child(Reject::Detailed(detail)));
+            return Err(SubPackageFailure::Child(PackageTxReject::Policy(
+                Reject::Detailed(detail),
+            )));
         }
-        FeeTooHigh::check(package_tested, sat_per_kvb_max)
-            .map_err(SubPackageFailure::FeeTooHigh)?;
+        FeeTooHigh::check(child_staged.tested, sat_per_kvb_max)
+            .map_err(|error| SubPackageFailure::Child(PackageTxReject::FeeTooHigh(error)))?;
         let mut all_conflicts =
             Vec::with_capacity(parent_staged.conflicts.len() + child_staged.conflicts.len());
         push_unique_hashes(
@@ -1828,12 +1891,26 @@ impl crate::mempool::Mempool {
                 .chain(child_staged.conflicts),
         );
         if !all_conflicts.is_empty() {
+            let [parent_checked] = &*parent_staged.transaction;
+            let [child_checked] = &*child_staged.transaction;
+            if let Some(parent) =
+                package_rbf_mempool_parent(&changes, parent_checked, child_checked)
+            {
+                return Err(SubPackageFailure::Package(Reject::Detailed(
+                    RejectDetail::PackageRbfHasMempoolParents { parent },
+                )));
+            }
             check_replacement_fee(&mut changes, &all_conflicts, package_tested).map_err(
                 |error| match error {
                     Error::Reject(reject) => SubPackageFailure::Package(reject),
                     Error::Fault(fault) => SubPackageFailure::Fault(fault),
                 },
             )?;
+            if !package_feerate_exceeds_parent(parent_staged.tested, package_tested) {
+                return Err(SubPackageFailure::Package(Reject::Detailed(
+                    RejectDetail::PackageRbfFeerateNotHigher,
+                )));
+            }
         }
         if changes.is_oversized() {
             return Err(SubPackageFailure::Package(Reject::Rule(
@@ -1855,14 +1932,14 @@ impl crate::mempool::Mempool {
             &parent_staged.transaction,
             &parent_staged.coins,
         )
-        .map_err(SubPackageFailure::Parent)?;
+        .map_err(|reject| SubPackageFailure::Parent(PackageTxReject::Policy(reject)))?;
         check_scripts(
             chain,
             child_staged.next,
             &child_staged.transaction,
             &child_staged.coins,
         )
-        .map_err(SubPackageFailure::Child)?;
+        .map_err(|reject| SubPackageFailure::Child(PackageTxReject::Policy(reject)))?;
         let replaced = changes.removed_txids();
         changes
             .commit(now)
@@ -2056,34 +2133,23 @@ impl crate::mempool::Mempool {
                                 self.count_accept_error();
                                 return Err(fault);
                             }
-                            Err(SubPackageFailure::FeeTooHigh(fee_too_high)) => {
-                                assert_eq!(Some(fee_too_high.sat_per_kvb_max()), sat_per_kvb_max);
+                            Err(SubPackageFailure::Parent(parent_reject)) => {
+                                match parent_reject {
+                                    PackageTxReject::Policy(policy) => self.count_reject(policy),
+                                    PackageTxReject::FeeTooHigh(fee_too_high) => {
+                                        assert_eq!(
+                                            Some(fee_too_high.sat_per_kvb_max()),
+                                            sat_per_kvb_max
+                                        );
+                                    }
+                                }
+                                self.count_reject(reject);
                                 assert!(tx_results[parent.index].is_none());
                                 assert!(tx_results[index].is_none());
                                 tx_results[parent.index] = Some(PackageTxResult {
                                     txid: parent.txid,
                                     wtxid: parent.wtxid,
-                                    outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh(fee_too_high),
-                                    ),
-                                });
-                                tx_results[index] = Some(PackageTxResult {
-                                    txid,
-                                    wtxid,
-                                    outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh(fee_too_high),
-                                    ),
-                                });
-                            }
-                            Err(SubPackageFailure::Parent(parent_reject)) => {
-                                self.count_reject(parent_reject);
-                                self.count_reject(reject);
-                                tx_results[parent.index] = Some(PackageTxResult {
-                                    txid: parent.txid,
-                                    wtxid: parent.wtxid,
-                                    outcome: PackageTxOutcome::Rejected(PackageTxReject::Policy(
-                                        parent_reject,
-                                    )),
+                                    outcome: PackageTxOutcome::Rejected(parent_reject),
                                 });
                                 tx_results[index] = Some(PackageTxResult {
                                     txid,
@@ -2093,16 +2159,32 @@ impl crate::mempool::Mempool {
                                     )),
                                 });
                             }
-                            Err(
-                                SubPackageFailure::Child(child_reject)
-                                | SubPackageFailure::Package(child_reject),
-                            ) => {
-                                self.count_reject(child_reject);
+                            Err(SubPackageFailure::Child(child_reject)) => {
+                                match child_reject {
+                                    PackageTxReject::Policy(policy) => self.count_reject(policy),
+                                    PackageTxReject::FeeTooHigh(fee_too_high) => {
+                                        assert_eq!(
+                                            Some(fee_too_high.sat_per_kvb_max()),
+                                            sat_per_kvb_max
+                                        );
+                                    }
+                                }
+                                assert!(tx_results[index].is_none());
+                                tx_results[index] = Some(PackageTxResult {
+                                    txid,
+                                    wtxid,
+                                    outcome: PackageTxOutcome::Rejected(child_reject),
+                                });
+                                deferred.push(parent);
+                            }
+                            Err(SubPackageFailure::Package(package_reject)) => {
+                                self.count_reject(package_reject);
+                                assert!(tx_results[index].is_none());
                                 tx_results[index] = Some(PackageTxResult {
                                     txid,
                                     wtxid,
                                     outcome: PackageTxOutcome::Rejected(PackageTxReject::Policy(
-                                        child_reject,
+                                        package_reject,
                                     )),
                                 });
                                 deferred.push(parent);
@@ -5029,6 +5111,8 @@ mod tests {
                 outpoint,
             },
             super::RejectDetail::MissingEphemeralSpend { outpoint },
+            super::RejectDetail::PackageRbfHasMempoolParents { parent },
+            super::RejectDetail::PackageRbfFeerateNotHigher,
         ];
         for detail in details {
             let reject = super::Reject::Detailed(detail);
@@ -5048,7 +5132,7 @@ mod tests {
 
     #[test]
     fn accept_package_fee_too_high_enforces_limit_boundaries_for_single_and_1p1c() {
-        let mut chain = chain_with(&[VALUE; 2]);
+        let mut chain = chain_with(&[VALUE; 4]);
         let mut pool = pool(100_000_000);
         let max_rate = std::num::NonZeroU64::new(10_000).unwrap();
 
@@ -5088,37 +5172,335 @@ mod tests {
         );
         assert!(pool.get(single.txid()).is_none());
 
-        let coin = |tag| (confirmed(tag), vec![vec![OP_TRUE]]);
-        let parent = anchored(3, &[coin(2)], VALUE);
-        let child = spend_with(3, &inputs_of(&parent), plain_outputs(&[VALUE - 50_000]));
-        let package_vsize = parent.weight().div_ceil(4) + child.weight().div_ceil(4);
-        let expected_package = super::FeeTooHigh::check(
+        let big_parent = spend_sized(2, confirmed(2), VALUE, 1_000);
+        let big_parent_vsize = virtual_size(&big_parent);
+        let small_child = spend(&[output_of(&big_parent)], &[VALUE - 2_000]);
+        let small_child_vsize = virtual_size(&small_child);
+        let combined_vsize = big_parent_vsize + small_child_vsize;
+        assert!(!super::exceeds_fee_rate(
+            satoshis(2_000),
+            combined_vsize,
+            max_rate
+        ));
+        let expected_child = super::FeeTooHigh::check(
             super::Tested {
-                fee: satoshis(50_000),
-                virtual_size: package_vsize,
+                fee: satoshis(2_000),
+                virtual_size: small_child_vsize,
             },
             Some(max_rate),
         )
         .unwrap_err();
-        let package_result = pool
+        let child_too_high_result = pool
             .accept_package(
                 &mut chain,
-                vec![parent.clone(), child.clone()],
+                vec![big_parent.clone(), small_child.clone()],
                 max_rate.get(),
                 0,
             )
             .unwrap();
-        assert_eq!(package_result.package_msg(), "transaction failed");
+        assert_eq!(child_too_high_result.package_msg(), "transaction failed");
         assert_eq!(
-            package_result.tx_results()[0].outcome,
-            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_package))
+            child_too_high_result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(
+                super::Reject::Detailed(super::RejectDetail::BelowMinRelayFee {
+                    fee: satoshis(0),
+                    fee_sats_min: crate::policy::min_relay_fee(big_parent_vsize),
+                })
+            ))
         );
         assert_eq!(
-            package_result.tx_results()[1].outcome,
-            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_package))
+            child_too_high_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_child))
         );
+        assert!(pool.get(big_parent.txid()).is_none());
+        assert!(pool.get(small_child.txid()).is_none());
+
+        let victim = spend_sized(2, confirmed(3), VALUE - 20_000, 1_000);
+        assert_eq!(pool.accept(&mut chain, victim.clone(), 0), Ok(()));
+        let hot_parent = spend(&[confirmed(3)], &[VALUE - 15_000]);
+        let hot_parent_vsize = virtual_size(&hot_parent);
+        let big_child = spend_sized(2, output_of(&hot_parent), VALUE - 15_000 - 1_000, 2_000);
+        let hot_combined_vsize = hot_parent_vsize + virtual_size(&big_child);
+        assert!(!super::exceeds_fee_rate(
+            satoshis(16_000),
+            hot_combined_vsize,
+            max_rate
+        ));
+        let expected_parent = super::FeeTooHigh::check(
+            super::Tested {
+                fee: satoshis(15_000),
+                virtual_size: hot_parent_vsize,
+            },
+            Some(max_rate),
+        )
+        .unwrap_err();
+        let parent_too_high_result = pool
+            .accept_package(
+                &mut chain,
+                vec![hot_parent.clone(), big_child.clone()],
+                max_rate.get(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(parent_too_high_result.package_msg(), "transaction failed");
+        assert_eq!(
+            parent_too_high_result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_parent))
+        );
+        assert_eq!(
+            parent_too_high_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(super::Reject::Rule(
+                super::Rule::MissingInputs
+            )))
+        );
+        assert!(pool.get(victim.txid()).is_some());
+        assert!(pool.get(hot_parent.txid()).is_none());
+        assert!(pool.get(big_child.txid()).is_none());
+
+        let split_parent = spend(&[confirmed(4)], &[VALUE / 2, VALUE / 2]);
+        let [first_out, second_out] = outputs_of(&split_parent);
+        let expensive_child = spend(&[first_out], &[VALUE / 2 - 2_000]);
+        let expected_expensive_child = super::FeeTooHigh::check(
+            super::Tested {
+                fee: satoshis(2_000),
+                virtual_size: virtual_size(&expensive_child),
+            },
+            Some(max_rate),
+        )
+        .unwrap_err();
+        let rescue_child = spend(&[second_out], &[VALUE / 2 - 500]);
+        let rescued_result = pool
+            .accept_package(
+                &mut chain,
+                vec![
+                    split_parent.clone(),
+                    expensive_child.clone(),
+                    rescue_child.clone(),
+                ],
+                max_rate.get(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(rescued_result.package_msg(), "transaction failed");
+        assert!(matches!(
+            rescued_result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            rescued_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(
+                expected_expensive_child
+            ))
+        );
+        assert!(matches!(
+            rescued_result.tx_results()[2].outcome,
+            super::PackageTxOutcome::Accepted { .. }
+        ));
+        assert!(pool.get(split_parent.txid()).is_some());
+        assert!(pool.get(expensive_child.txid()).is_none());
+        assert!(pool.get(rescue_child.txid()).is_some());
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_1p1c_rejects_truc_sibling_conflict_without_eviction() {
+        let mut chain = chain_with(&[VALUE]);
+        let mut pool = pool(100_000_000);
+        let mempool_parent = spend_version(3, &[confirmed(1)], &[VALUE / 2, VALUE / 2 - 1_000]);
+        let [first, second] = outputs_of(&mempool_parent);
+        let sibling = spend_version(3, &[first], &[VALUE / 2 - 5_000]);
+        assert_eq!(pool.accept(&mut chain, mempool_parent.clone(), 0), Ok(()));
+        assert_eq!(pool.accept(&mut chain, sibling.clone(), 0), Ok(()));
+
+        let rival_parent = spend_version(3, &[second], &[VALUE / 2 - 2_000]);
+        let rival_child = spend_version(3, &[output_of(&rival_parent)], &[VALUE / 2 - 22_000]);
+        let result = pool
+            .accept_package(
+                &mut chain,
+                vec![rival_parent.clone(), rival_child.clone()],
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(result.package_msg(), "transaction failed");
+        assert_eq!(
+            result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(
+                super::Reject::Detailed(super::RejectDetail::TrucPackageSiblingConflict {
+                    sibling: sibling.txid(),
+                })
+            ))
+        );
+        assert_eq!(
+            result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(super::Reject::Rule(
+                super::Rule::MissingInputs
+            )))
+        );
+        assert!(pool.get(mempool_parent.txid()).is_some());
+        assert!(pool.get(sibling.txid()).is_some());
+        assert!(pool.get(rival_parent.txid()).is_none());
+        assert!(pool.get(rival_child.txid()).is_none());
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_1p1c_rbf_rejects_in_mempool_parents() {
+        let mut chain = chain_with(&[VALUE; 2]);
+        let mut pool = pool(100_000_000);
+        let mempool_parent = spend(&[confirmed(1)], &[VALUE - 1_000]);
+        let victim = spend_sized(2, confirmed(2), VALUE - 5_000, 1_000);
+        assert_eq!(pool.accept(&mut chain, mempool_parent.clone(), 0), Ok(()));
+        assert_eq!(pool.accept(&mut chain, victim.clone(), 0), Ok(()));
+
+        let expected = super::Reject::Detailed(super::RejectDetail::PackageRbfHasMempoolParents {
+            parent: mempool_parent.txid(),
+        });
+        assert_eq!(expected.reason(), "replacement-failed");
+        assert_eq!(
+            expected.to_string(),
+            format!(
+                "replacement-failed, package RBF cannot spend unconfirmed parent {}",
+                crate::chain::hash_display(mempool_parent.txid())
+            )
+        );
+
+        let parent_with_ancestor = spend(
+            &[output_of(&mempool_parent), confirmed(2)],
+            &[2 * VALUE - 2_000],
+        );
+        let child_of_ancestor = spend(&[output_of(&parent_with_ancestor)], &[2 * VALUE - 22_000]);
+        let parent_ancestor_result = pool
+            .accept_package(
+                &mut chain,
+                vec![parent_with_ancestor.clone(), child_of_ancestor.clone()],
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(parent_ancestor_result.package_msg(), "transaction failed");
+        assert_eq!(
+            parent_ancestor_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(expected))
+        );
+        assert!(pool.get(victim.txid()).is_some());
+        assert!(pool.get(parent_with_ancestor.txid()).is_none());
+        assert!(pool.get(child_of_ancestor.txid()).is_none());
+
+        let clean_parent = spend(&[confirmed(2)], &[VALUE - 1_000]);
+        let child_with_ancestor = spend(
+            &[output_of(&clean_parent), output_of(&mempool_parent)],
+            &[2 * VALUE - 22_000],
+        );
+        let child_ancestor_result = pool
+            .accept_package(
+                &mut chain,
+                vec![clean_parent.clone(), child_with_ancestor.clone()],
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(child_ancestor_result.package_msg(), "transaction failed");
+        assert_eq!(
+            child_ancestor_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(expected))
+        );
+        assert!(pool.get(victim.txid()).is_some());
+        assert!(pool.get(clean_parent.txid()).is_none());
+        assert!(pool.get(child_with_ancestor.txid()).is_none());
+
+        let non_rbf_parent = spend(&[output_of(&mempool_parent)], &[VALUE - 1_000]);
+        let non_rbf_child = spend(&[output_of(&non_rbf_parent)], &[VALUE - 3_000]);
+        let non_rbf_result = pool
+            .accept_package(
+                &mut chain,
+                vec![non_rbf_parent.clone(), non_rbf_child.clone()],
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(non_rbf_result.package_msg(), "success");
+        assert!(pool.get(non_rbf_parent.txid()).is_some());
+        assert!(pool.get(non_rbf_child.txid()).is_some());
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_1p1c_rbf_requires_package_feerate_above_parent() {
+        let parent_tested = super::Tested {
+            fee: satoshis(1_001),
+            virtual_size: 500,
+        };
+        assert!(!super::package_feerate_exceeds_parent(
+            parent_tested,
+            super::Tested {
+                fee: satoshis(2_001),
+                virtual_size: 1_000,
+            }
+        ));
+        assert!(!super::package_feerate_exceeds_parent(
+            parent_tested,
+            super::Tested {
+                fee: satoshis(2_002),
+                virtual_size: 1_000,
+            }
+        ));
+        assert!(super::package_feerate_exceeds_parent(
+            parent_tested,
+            super::Tested {
+                fee: satoshis(2_003),
+                virtual_size: 1_000,
+            }
+        ));
+
+        let mut chain = chain_with(&[VALUE]);
+        let mut pool = pool(100_000_000);
+        let victim = spend_sized(2, confirmed(1), VALUE - 5_000, 1_000);
+        assert_eq!(pool.accept(&mut chain, victim.clone(), 0), Ok(()));
+
+        let expected = super::Reject::Detailed(super::RejectDetail::PackageRbfFeerateNotHigher);
+        assert_eq!(expected.reason(), "replacement-failed");
+        assert_eq!(
+            expected.to_string(),
+            "replacement-failed, package feerate does not exceed parent feerate"
+        );
+
+        let parent = spend_sized(2, confirmed(1), VALUE - 4_000, 500);
+        let child_lower = spend_sized(2, output_of(&parent), VALUE - 4_000 - 3_999, 500);
+        let lower_result = pool
+            .accept_package(&mut chain, vec![parent.clone(), child_lower.clone()], 0, 0)
+            .unwrap();
+        assert_eq!(lower_result.package_msg(), "transaction failed");
+        assert_eq!(
+            lower_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(expected))
+        );
+        assert!(pool.get(victim.txid()).is_some());
         assert!(pool.get(parent.txid()).is_none());
-        assert!(pool.get(child.txid()).is_none());
+        assert!(pool.get(child_lower.txid()).is_none());
+
+        let child_equal = spend_sized(2, output_of(&parent), VALUE - 4_000 - 4_000, 500);
+        let equal_result = pool
+            .accept_package(&mut chain, vec![parent.clone(), child_equal.clone()], 0, 0)
+            .unwrap();
+        assert_eq!(equal_result.package_msg(), "transaction failed");
+        assert_eq!(
+            equal_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(expected))
+        );
+        assert!(pool.get(victim.txid()).is_some());
+        assert!(pool.get(parent.txid()).is_none());
+        assert!(pool.get(child_equal.txid()).is_none());
+
+        let child_higher = spend_sized(2, output_of(&parent), VALUE - 4_000 - 4_001, 500);
+        let higher_result = pool
+            .accept_package(&mut chain, vec![parent.clone(), child_higher.clone()], 0, 0)
+            .unwrap();
+        assert_eq!(higher_result.package_msg(), "success");
+        assert_eq!(higher_result.replaced_transactions(), &[victim.txid()]);
+        assert!(pool.get(victim.txid()).is_none());
+        assert!(pool.get(parent.txid()).is_some());
+        assert!(pool.get(child_higher.txid()).is_some());
         pool.assert_consistent();
     }
 }
