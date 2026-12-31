@@ -1250,3 +1250,161 @@ fn electrum_tls_non_loopback_omits_exposed_warning_and_rejects_mismatched_key() 
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn electrum_ws_and_wss_startup_logs_and_exposed_warning() {
+    use std::io::BufRead;
+
+    let dir = temp_dir("electrum-ws-wss-startup");
+    let cert_path = dir.join("electrum.crt");
+    let key_path = dir.join("electrum.key");
+    let mismatch_key_path = dir.join("mismatch.key");
+    std::fs::write(&cert_path, TEST_ELECTRUM_TLS_CERT).unwrap();
+    std::fs::write(&key_path, TEST_ELECTRUM_TLS_KEY).unwrap();
+    std::fs::write(&mismatch_key_path, TEST_ELECTRUM_TLS_MISMATCH_KEY).unwrap();
+
+    let mismatch = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-wss",
+            "127.0.0.1:0",
+            "--electrum-wss-cert",
+        ])
+        .arg(&cert_path)
+        .arg("--electrum-wss-key")
+        .arg(&mismatch_key_path)
+        .args(["--no-asmap", "--script-threads", "1", "regtest"])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
+    let mismatch_stdout = String::from_utf8(mismatch.stdout).unwrap();
+    assert!(
+        mismatch_stdout.contains("level=error event=exit reason=\"electrum-wss: "),
+        "{mismatch_stdout}"
+    );
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-wss",
+            "0.0.0.0:0",
+            "--electrum-wss-cert",
+        ])
+        .arg(&cert_path)
+        .arg("--electrum-wss-key")
+        .arg(&key_path)
+        .args(["--no-asmap", "--script-threads", "1", "regtest"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    let mut saw_ready = false;
+    for _ in 0..32 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(read > 0, "elo exited before event=ready: {lines:?}");
+        let trimmed = line.trim_end().to_owned();
+        let is_ready = trimmed.starts_with("level=info event=ready ");
+        lines.push(trimmed);
+        if is_ready {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready, "did not observe event=ready: {lines:?}");
+
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+    let exit_status = child.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0), "{lines:?}");
+
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("level=info event=electrum_wss address=0.0.0.0:")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("event=electrum_exposed")),
+        "{lines:?}"
+    );
+
+    let mut ws_child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-ws",
+            "0.0.0.0:0",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut ws_reader = std::io::BufReader::new(ws_child.stdout.take().unwrap());
+    let mut ws_lines = Vec::new();
+    let mut saw_ws_ready = false;
+    for _ in 0..32 {
+        let mut line = String::new();
+        let read = ws_reader.read_line(&mut line).unwrap();
+        assert!(read > 0, "elo exited before event=ready: {ws_lines:?}");
+        let trimmed = line.trim_end().to_owned();
+        let is_ready = trimmed.starts_with("level=info event=ready ");
+        ws_lines.push(trimmed);
+        if is_ready {
+            saw_ws_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ws_ready, "did not observe event=ready: {ws_lines:?}");
+
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(ws_child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+    let exit_status = ws_child.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0), "{ws_lines:?}");
+
+    assert!(
+        ws_lines
+            .iter()
+            .any(|line| line.starts_with("level=info event=electrum_ws address=0.0.0.0:")),
+        "{ws_lines:?}"
+    );
+    assert!(
+        ws_lines
+            .iter()
+            .any(|line| line.starts_with("level=warn event=electrum_exposed address=0.0.0.0:")),
+        "{ws_lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

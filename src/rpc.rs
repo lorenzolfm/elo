@@ -7017,7 +7017,7 @@ pub(crate) fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
     hex_lower(&reversed)
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, remainder) = input.as_chunks::<3>();
@@ -7047,7 +7047,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
     if !remainder.is_empty() {
         return None;
