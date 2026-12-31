@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import signal
+import sys
 import tempfile
+from typing import Any, Iterator
 import unittest
 from unittest import mock
 
@@ -265,6 +269,27 @@ class ProcAndLogTests(unittest.TestCase):
             self.assertIn("TAIL-MARKER-END", tail)
             self.assertLessEqual(
                 len(tail.encode("utf-8")), sync_bench.LOG_TAIL_BYTES_MAX + 64
+            )
+
+    def test_format_with_log_tail_handles_present_empty_and_missing_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr_log = Path(tmp) / "stderr.log"
+            empty_log = Path(tmp) / "empty.log"
+            missing_log = Path(tmp) / "missing.log"
+            empty_log.write_bytes(b"   \n")
+
+            self.assertEqual(
+                sync_bench.format_with_log_tail("bare failure", [empty_log, missing_log]),
+                "bare failure",
+            )
+
+            stderr_log.write_text("peer handshake failed\n", encoding="utf-8")
+            formatted = sync_bench.format_with_log_tail(
+                "live failure", [stderr_log, missing_log]
+            )
+            self.assertEqual(
+                formatted,
+                "live failure\n--- stderr.log ---\npeer handshake failed",
             )
 
     def test_directory_size_deduplicates_hardlinks_and_skips_symlinks(self) -> None:
@@ -707,6 +732,153 @@ class CommandAndExecutionTests(unittest.TestCase):
             first = json.loads(lines[0])
             self.assertEqual(first["node"], "elo")
             self.assertEqual(first["block_hash"], SAMPLE_HASH_A)
+
+
+class RunSingleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work_dir = Path(tmp.name).resolve()
+
+    def run_elo(self, *extra_args: str) -> sync_bench.RunResult:
+        config = sync_bench.parse_config(
+            [
+                "--network",
+                "regtest",
+                "--height",
+                "10",
+                "--peer",
+                "127.0.0.1:18444",
+                "--node",
+                "elo",
+                "--work-dir",
+                str(self.work_dir),
+                *extra_args,
+            ]
+        )
+        return sync_bench.run_single(
+            run_index=1,
+            run_seq=1,
+            node=sync_bench.NodeKind.ELO,
+            binary=Path("/bin/elo"),
+            version="0.1.0",
+            config=config,
+            cgroup=sync_bench.NoCgroup(),
+        )
+
+    @contextlib.contextmanager
+    def fake_live_node(self, **overrides: object) -> Iterator[None]:
+        def fake_popen(*_args: object, **kwargs: Any) -> mock.Mock:
+            kwargs["stderr"].write(b"node diagnostic line\n")
+            return mock.Mock(pid=12345, returncode=None)
+
+        behaviors: dict[str, object] = {
+            "wait_for_rpc_ready": None,
+            "wait_for_target_height": 0.25,
+            "shutdown_and_collect_rusage": None,
+            "force_stop_child": None,
+            "try_reap_child": None,
+            "read_proc_metrics": (2048, 512, 1024),
+            "directory_size_bytes": 4096,
+            "rpc_call": SAMPLE_HASH_A,
+            **overrides,
+        }
+        mocks = {
+            name: mock.Mock(side_effect=behavior)
+            if isinstance(behavior, Exception)
+            else mock.Mock(return_value=behavior)
+            for name, behavior in behaviors.items()
+        }
+        with (
+            mock.patch.object(sync_bench.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(sync_bench.RpcClient, "call", mocks.pop("rpc_call")),
+            mock.patch.multiple(sync_bench, **mocks),
+        ):
+            yield
+
+    def test_every_failure_of_a_live_node_carries_one_log_tail(self) -> None:
+        cases: tuple[tuple[str, object, str], ...] = (
+            (
+                "wait_for_rpc_ready",
+                sync_bench.BenchError("elo timed out waiting for RPC readiness"),
+                "elo timed out waiting for RPC readiness",
+            ),
+            (
+                "wait_for_target_height",
+                sync_bench.BenchError("RPC waitforblockheight returned non-JSON HTTP 503: b''"),
+                "RPC waitforblockheight returned non-JSON HTTP 503: b''",
+            ),
+            (
+                "rpc_call",
+                sync_bench.RpcError(-8, "block height out of range"),
+                "elo getblockhash(10) RPC failed: RPC error -8: block height out of range",
+            ),
+            (
+                "rpc_call",
+                "not-a-hash",
+                "elo getblockhash(10) returned invalid hash: 'not-a-hash'",
+            ),
+            (
+                "shutdown_and_collect_rusage",
+                sync_bench.BenchError("elo did not shut down cleanly within 600.0s"),
+                "elo did not shut down cleanly within 600.0s",
+            ),
+        )
+        for name, behavior, message in cases:
+            with self.subTest(message=message):
+                with self.fake_live_node(**{name: behavior}):
+                    with self.assertRaises(sync_bench.BenchError) as ctx:
+                        self.run_elo()
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"{message}\n--- stderr.log ---\nnode diagnostic line",
+                )
+                self.assertEqual(list(self.work_dir.iterdir()), [])
+
+    def test_exited_node_reports_status_and_one_log_tail(self) -> None:
+        command = [
+            sys.executable,
+            "-c",
+            "import sys; print('database is corrupt', file=sys.stderr); sys.exit(3)",
+        ]
+        with mock.patch.object(sync_bench, "build_elo_command", return_value=command):
+            with self.assertRaises(sync_bench.BenchError) as ctx:
+                self.run_elo()
+        self.assertEqual(
+            str(ctx.exception),
+            "elo exited before RPC became ready: elo exited with status 3\n"
+            "--- stderr.log ---\ndatabase is corrupt",
+        )
+
+    def test_keep_datadir_reports_path_only_to_stderr(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            self.fake_live_node(),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = self.run_elo("--keep-datadir")
+        self.assertEqual(result.block_hash, SAMPLE_HASH_A)
+        self.assertEqual(stdout.getvalue(), "")
+        (run_root,) = self.work_dir.iterdir()
+        self.assertEqual(
+            stderr.getvalue(), f"sync-bench: keeping datadir for elo run 1: {run_root}\n"
+        )
+
+    def test_keep_datadir_reports_path_when_cleanup_is_interrupted(self) -> None:
+        stderr = io.StringIO()
+        with (
+            self.fake_live_node(
+                wait_for_target_height=sync_bench.SignalInterrupt(signal.SIGINT),
+                force_stop_child=sync_bench.SignalInterrupt(signal.SIGINT),
+            ),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(sync_bench.SignalInterrupt):
+                self.run_elo("--keep-datadir")
+        (run_root,) = self.work_dir.iterdir()
+        self.assertIn(str(run_root), stderr.getvalue())
 
 
 if __name__ == "__main__":

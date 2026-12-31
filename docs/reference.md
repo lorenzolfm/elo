@@ -1786,13 +1786,14 @@ nix run .#sync-bench -- --network signet --height 200000 --peer 127.0.0.1:38333 
 | `--timeout <seconds>` | `0` | Overall timeout per run in seconds (`0` disables). |
 | `--stall-timeout <seconds>` | `300` | Fail if block height does not advance for this many seconds (`0` disables). |
 | `--work-dir <path>` | system temp dir | Parent directory for per-run temporary data directories. |
-| `--keep-datadir` | off | Keep per-run data directories after measuring `datadir_bytes`. |
+| `--keep-datadir` | off | Keep each per-run directory (data directory and node logs) and print its path to stderr when the run starts. |
 | `--elo <path>` | flake `elo` | Override the `elo` binary path. |
 | `--bitcoind <path>` | flake `bitcoind` | Override the `bitcoind` binary path. |
 | `--cgroup-dir <path>` | *(auto)* | Writable cgroup v2 directory with the `memory` controller enabled for per-run child cgroups. |
 
 A node that exits early, stalls below `--height`, or ends on a different block hash at `--height`
-makes `sync-bench` exit non-zero.
+makes `sync-bench` exit non-zero. When a run fails, the error on stderr ends with the last 4 KiB of
+each of the node's logs. A block hash mismatch prints no logs.
 
 ### Output fields
 
