@@ -242,6 +242,17 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
+    ChainTxStats {
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        blocks_count: Option<i32>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::ChainTxStats, crate::chain::ChainTxStatsError>,
+        >,
+    },
+    DeploymentInfo {
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::DeploymentInfo>>,
+    },
     ConnectedHeaderInfoByHeight {
         height: usize,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
@@ -679,6 +690,8 @@ impl ChainCommand {
             ChainCommand::BlockHash { .. }
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
+            | ChainCommand::ChainTxStats { .. }
+            | ChainCommand::DeploymentInfo { .. }
             | ChainCommand::ConnectedHeaderInfoByHeight { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
@@ -1253,6 +1266,28 @@ impl ChainHandle {
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::HeaderInfo { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn chain_tx_stats(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        blocks_count: Option<i32>,
+    ) -> Result<Result<crate::chain::ChainTxStats, crate::chain::ChainTxStatsError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::ChainTxStats {
+            block_hash,
+            blocks_count,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn deployment_info(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+    ) -> Result<Option<crate::chain::DeploymentInfo>, ChainCallError> {
+        self.call(|reply| ChainCommand::DeploymentInfo { block_hash, reply })
             .await
     }
 
@@ -3527,6 +3562,16 @@ impl Owner {
             }
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
+            }
+            ChainCommand::ChainTxStats {
+                block_hash,
+                blocks_count,
+                reply,
+            } => {
+                let _ = reply.send(inner.chain_tx_stats(block_hash, blocks_count));
+            }
+            ChainCommand::DeploymentInfo { block_hash, reply } => {
+                let _ = reply.send(inner.deployment_info(block_hash));
             }
             ChainCommand::ConnectedHeaderInfoByHeight { height, reply } => {
                 let _ = reply.send(inner.connected_header_info_by_height(height));

@@ -355,12 +355,12 @@ const _: () = assert!(OP_16 == OP_1_OFFSET + 16);
 const _: () = assert!(OP_1NEGATE + 1 == OP_1_OFFSET);
 const _: () = assert!(P2SH_HASH_SIZE < OP_PUSHDATA1);
 
-mod bounded_script {
+pub(crate) mod bounded_script {
     #[derive(Clone, Copy, Debug)]
-    pub(super) struct BoundedScript<'a>(&'a [u8]);
+    pub(crate) struct BoundedScript<'a>(&'a [u8]);
 
     impl<'a> BoundedScript<'a> {
-        pub(super) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
+        pub(crate) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
             if bytes.len() > super::SCRIPT_SIZE_MAX {
                 return Err(super::ScriptError::ScriptSize);
             }
@@ -532,8 +532,8 @@ mod control_block {
     }
 }
 
-fn p2sh_hash(script: bounded_script::BoundedScript<'_>) -> Option<[u8; P2SH_HASH_SIZE as usize]> {
-    let bytes: &[u8; P2SH_SCRIPT_SIZE] = script.as_slice().try_into().ok()?;
+pub(crate) fn p2sh_hash(script: &[u8]) -> Option<[u8; P2SH_HASH_SIZE as usize]> {
+    let bytes: &[u8; P2SH_SCRIPT_SIZE] = script.try_into().ok()?;
     match bytes {
         [OP_HASH160, P2SH_HASH_SIZE, hash @ .., OP_EQUAL] => Some(*hash),
         _ => None,
@@ -541,7 +541,7 @@ fn p2sh_hash(script: bounded_script::BoundedScript<'_>) -> Option<[u8; P2SH_HASH
 }
 
 pub(crate) fn is_p2sh(script: &crate::transaction::SpendableScript) -> bool {
-    p2sh_hash(bounded_script::BoundedScript::from_spendable(script)).is_some()
+    p2sh_hash(script.as_slice()).is_some()
 }
 
 pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
@@ -550,13 +550,7 @@ pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
     script.push(P2SH_HASH_SIZE);
     script.extend_from_slice(&hash);
     script.push(OP_EQUAL);
-    assert_eq!(
-        p2sh_hash(
-            bounded_script::BoundedScript::new(&script)
-                .expect("P2SH script fits in SCRIPT_SIZE_MAX")
-        ),
-        Some(hash)
-    );
+    assert_eq!(p2sh_hash(&script), Some(hash));
     script
 }
 
@@ -1436,7 +1430,7 @@ struct Checker<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SignedOutputs {
+pub(crate) enum SignedOutputs {
     All,
     None,
     Single,
@@ -1504,7 +1498,7 @@ fn signed_outputs(hash_type: u32) -> SignedOutputs {
     }
 }
 
-fn witness_v0_signature_hash(
+pub(crate) fn witness_v0_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,
@@ -1563,7 +1557,7 @@ fn witness_v0_signature_hash(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SchnorrHashType {
+pub(crate) enum SchnorrHashType {
     Default,
     Explicit {
         outputs: SignedOutputs,
@@ -1589,8 +1583,7 @@ impl SchnorrHashType {
         })
     }
 
-    #[cfg(test)]
-    fn from_byte(byte: u8) -> Option<SchnorrHashType> {
+    pub(crate) fn from_byte(byte: u8) -> Option<SchnorrHashType> {
         if byte == SIGHASH_DEFAULT {
             Some(SchnorrHashType::Default)
         } else {
@@ -1676,7 +1669,7 @@ impl SchnorrSignature {
     }
 }
 
-enum SchnorrSpend<'a> {
+pub(crate) enum SchnorrSpend<'a> {
     KeyPath,
     Tapscript {
         tapleaf_hash: [u8; 32],
@@ -1685,7 +1678,7 @@ enum SchnorrSpend<'a> {
     },
 }
 
-fn schnorr_signature_hash(
+pub(crate) fn schnorr_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     hash_type: SchnorrHashType,
     mut spend: SchnorrSpend<'_>,
@@ -1833,6 +1826,12 @@ fn compute_taproot_merkle_root(
     })
 }
 
+pub(crate) fn taproot_key_path_tweak(internal_key: [u8; SCHNORR_PUBLIC_KEY_SIZE]) -> [u8; 32] {
+    let mut engine = TAP_TWEAK_MIDSTATE.to_engine();
+    engine.input(&internal_key);
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
 fn compute_taptweak_hash(
     internal_key: [u8; SCHNORR_PUBLIC_KEY_SIZE],
     merkle_root: [u8; 32],
@@ -1863,7 +1862,7 @@ pub(crate) fn verify_taproot_commitment(
     internal_key.tweak_add_check(&output_key, control.parity(), tweak)
 }
 
-fn legacy_signature_hash(
+pub(crate) fn legacy_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,
@@ -2258,6 +2257,24 @@ impl SighashCache {
         self.len += 1;
         digest
     }
+}
+
+pub(crate) fn is_ecdsa_signature_of(
+    signature: &[u8],
+    public_key: &[u8],
+    sighash: impl FnOnce(u8) -> [u8; 32],
+) -> bool {
+    let Some((&hash_type, der)) = signature.split_last() else {
+        return false;
+    };
+    let Some(signature) = parse_ecdsa_signature(der) else {
+        return false;
+    };
+    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key) else {
+        return false;
+    };
+    let message = secp256k1::Message::from_digest(sighash(hash_type));
+    secp256k1::ecdsa::verify(&signature, message, &public_key).is_ok()
 }
 
 fn check_ecdsa_signature(
@@ -2922,7 +2939,9 @@ fn verify_taproot(
     execute_tapscript(stack_items, script, spending, flags, &mut state)
 }
 
-fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT_CODE_SIZE] {
+pub(crate) fn p2wpkh_script_code(
+    hash: [u8; WITNESS_V0_KEYHASH_SIZE],
+) -> [u8; P2WPKH_SCRIPT_CODE_SIZE] {
     let mut script = [0; P2WPKH_SCRIPT_CODE_SIZE];
     let [dup, hash160, size, middle @ .., equal_verify, checksig] = &mut script;
     *dup = OP_DUP;
@@ -3053,7 +3072,7 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
     eval_script(&mut stack, EvalTarget::Base(script_sig), spending, flags)?;
     assert!(stack.len() <= STACK_COUNT_MAX);
     let p2sh = !matches!(flags.redeem, Redeem::Bare);
-    let source = match p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
+    let source = match p2sh.then(|| p2sh_hash(script_pubkey.as_slice())).flatten() {
         None => {
             eval_script(&mut stack, EvalTarget::Base(script_pubkey), spending, flags)?;
             pop_true(&mut stack)?;

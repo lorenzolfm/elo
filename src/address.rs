@@ -746,6 +746,47 @@ fn base58check_payload(address: &[u8]) -> Result<[u8; BASE58_PAYLOAD_LENGTH], Ad
     }
 }
 
+pub(crate) fn decode_base58check(encoded: &str, max_payload_bytes: usize) -> Option<Vec<u8>> {
+    assert!(max_payload_bytes > 0);
+    let max_bytes = max_payload_bytes.checked_add(BASE58_CHECKSUM_LENGTH)?;
+    let max_chars = max_bytes.checked_mul(138)? / 100 + 2;
+    if encoded.is_empty() || encoded.len() > max_chars {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(max_bytes);
+    for &symbol in encoded.as_bytes() {
+        let digit = BASE58_ALPHABET.iter().position(|byte| *byte == symbol)?;
+        let mut carry = u32::try_from(digit).ok()?;
+        for byte in digits.iter_mut().rev() {
+            carry += u32::from(*byte) * 58;
+            *byte = carry.to_le_bytes()[0];
+            carry >>= 8;
+        }
+        while carry > 0 {
+            if digits.len() >= max_bytes {
+                return None;
+            }
+            digits.insert(0, carry.to_le_bytes()[0]);
+            carry >>= 8;
+        }
+    }
+    let leading_ones = encoded.bytes().take_while(|byte| *byte == b'1').count();
+    let total_len = leading_ones.checked_add(digits.len())?;
+    if total_len < BASE58_CHECKSUM_LENGTH || total_len > max_bytes {
+        return None;
+    }
+    let mut decoded = vec![0_u8; leading_ones];
+    decoded.extend_from_slice(&digits);
+    let payload_len = decoded.len() - BASE58_CHECKSUM_LENGTH;
+    let (payload, checksum) = decoded.split_at(payload_len);
+    let hash = bitcoin_hashes::sha256d::Hash::hash(payload).to_byte_array();
+    if hash.starts_with(checksum) {
+        Some(payload.to_vec())
+    } else {
+        None
+    }
+}
+
 fn base32_from_bytes(bytes: &[u8]) -> Vec<u8> {
     let bit = |index: usize| {
         bytes

@@ -308,6 +308,7 @@ const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(388_381).expect("not 0");
 const CSV_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(419_328).expect("not 0");
+const TAPROOT_HEIGHT_MAINNET: usize = 709_632;
 
 const _: () = assert!(!matches!(BIP34_HASH_MAINNET, ZERO_HASH));
 const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP34_IMPLIES_BIP30_LIMIT.get());
@@ -315,6 +316,7 @@ const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP66_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP66_HEIGHT_MAINNET.get() < BIP65_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP65_HEIGHT_MAINNET.get() < CSV_HEIGHT_MAINNET.get());
 const _: () = assert!(CSV_HEIGHT_MAINNET.get() < Network::Mainnet.segwit_height());
+const _: () = assert!(Network::Mainnet.segwit_height() < TAPROOT_HEIGHT_MAINNET);
 
 const SUBSIDY_HALVING_INTERVAL_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(210_000).expect("not 0");
@@ -817,6 +819,66 @@ impl Network {
         }
     }
 
+    pub(crate) const fn taproot_height(self) -> usize {
+        match self {
+            Network::Mainnet => TAPROOT_HEIGHT_MAINNET,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => 0,
+        }
+    }
+
+    pub(crate) fn signalled_deployments(self) -> Vec<crate::versionbits::Deployment> {
+        const PERIOD: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(crate::versionbits::PERIOD_BLOCKS_MAX).expect("not 0");
+        const PERIOD_REGTEST: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(144).expect("not 0");
+        let taproot = |period, threshold, schedule| crate::versionbits::Deployment {
+            name: "taproot",
+            bit: 2,
+            period,
+            threshold,
+            schedule,
+        };
+        match self {
+            Network::Mainnet => vec![taproot(
+                PERIOD,
+                1815,
+                crate::versionbits::Schedule::Signalled {
+                    start_time: 1_619_222_400,
+                    timeout: 1_628_640_000,
+                    activation_height_min: TAPROOT_HEIGHT_MAINNET,
+                },
+            )],
+            Network::Testnet4 => vec![taproot(
+                PERIOD,
+                1512,
+                crate::versionbits::Schedule::AlwaysActive,
+            )],
+            Network::Signet | Network::CustomSignet(_) => vec![taproot(
+                PERIOD,
+                1815,
+                crate::versionbits::Schedule::AlwaysActive,
+            )],
+            Network::Regtest => vec![
+                crate::versionbits::Deployment {
+                    name: "testdummy",
+                    bit: 28,
+                    period: PERIOD_REGTEST,
+                    threshold: 108,
+                    schedule: crate::versionbits::Schedule::Signalled {
+                        start_time: 0,
+                        timeout: i64::MAX,
+                        activation_height_min: 0,
+                    },
+                },
+                taproot(
+                    PERIOD_REGTEST,
+                    108,
+                    crate::versionbits::Schedule::AlwaysActive,
+                ),
+            ],
+        }
+    }
+
     pub(crate) const fn subsidy_halving_interval(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet | Network::Testnet4 | Network::Signet | Network::CustomSignet(_) => {
@@ -944,11 +1006,12 @@ pub(crate) fn is_bip30_repeat(position: crate::chain::BlockPosition) -> bool {
     bip30_repeat_prior_height(position).is_some()
 }
 
-pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::script::ScriptFlags {
-    let network = position.network();
-    let height = position.height();
-    let hash = position.hash();
-    let redeem = match (network, height.get()) {
+fn redeem_at(
+    network: Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> crate::script::Redeem {
+    match (network, height) {
         (Network::Mainnet, BIP16_EXCEPTION_HEIGHT)
             if *hash.as_byte_array() == BIP16_EXCEPTION_HASH =>
         {
@@ -967,7 +1030,13 @@ pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::scri
             | Network::CustomSignet(_),
             _,
         ) => crate::script::Redeem::P2shWitnessAndTaproot,
-    };
+    }
+}
+
+pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::script::ScriptFlags {
+    let network = position.network();
+    let height = position.height();
+    let redeem = redeem_at(network, height.get(), position.hash());
     script_flags_at(network, height, redeem)
 }
 
@@ -980,6 +1049,35 @@ pub(crate) fn next_script_flags(
         height,
         crate::script::Redeem::P2shWitnessAndTaproot,
     )
+}
+
+pub(crate) fn script_flag_names(
+    network: Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> Vec<&'static str> {
+    let (p2sh, witness, taproot) = match redeem_at(network, height, hash) {
+        crate::script::Redeem::Bare => (false, false, false),
+        #[cfg(test)]
+        crate::script::Redeem::P2sh => (true, false, false),
+        crate::script::Redeem::P2shAndWitness => (true, true, false),
+        crate::script::Redeem::P2shWitnessAndTaproot => (true, true, true),
+    };
+    [
+        (
+            "CHECKLOCKTIMEVERIFY",
+            height >= network.bip65_height().get(),
+        ),
+        ("CHECKSEQUENCEVERIFY", height >= network.csv_height().get()),
+        ("DERSIG", height >= network.bip66_height().get()),
+        ("NULLDUMMY", height >= network.segwit_height()),
+        ("P2SH", p2sh),
+        ("TAPROOT", taproot),
+        ("WITNESS", witness),
+    ]
+    .into_iter()
+    .filter_map(|(name, is_active)| is_active.then_some(name))
+    .collect()
 }
 
 fn script_flags_at(

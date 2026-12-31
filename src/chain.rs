@@ -151,6 +151,36 @@ pub(crate) struct HeaderInfo {
     pub(crate) prev_hash: Option<bitcoin_hashes::sha256d::Hash>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTxWindow {
+    pub(crate) blocks_count: std::num::NonZeroUsize,
+    pub(crate) interval_seconds: i64,
+    pub(crate) tx_count: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTxStats {
+    pub(crate) time: u32,
+    pub(crate) tx_count: Option<u64>,
+    pub(crate) final_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) final_height: usize,
+    pub(crate) window: Option<ChainTxWindow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainTxStatsError {
+    BlockNotFound,
+    NotInMainChain,
+    InvalidBlockCount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeploymentInfo {
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) height: usize,
+    pub(crate) signalled: Vec<(crate::versionbits::Deployment, crate::versionbits::Status)>,
+}
+
 const IBD_TIP_AGE_SECONDS_MAX: u64 = 24 * 60 * 60;
 
 const FEE_ESTIMATE_TIP_AGE_SECONDS_MAX: u64 = 3 * 60 * 60;
@@ -6343,6 +6373,90 @@ impl ChainInner {
         self.connected_tx_total
     }
 
+    fn tx_count_through(&self, height: usize) -> Option<u64> {
+        let connected_height = self.connected_height();
+        assert!(height <= connected_height);
+        if height == connected_height {
+            return Some(self.connected_tx_total);
+        }
+        let tx_counts = self.connected_tx_counts.get(..=height)?;
+        Some(
+            tx_counts
+                .iter()
+                .map(|tx_count| u64::from(tx_count.get()))
+                .sum(),
+        )
+    }
+
+    pub(crate) fn chain_tx_stats(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+        blocks_count: Option<i32>,
+    ) -> Result<ChainTxStats, ChainTxStatsError> {
+        const WINDOW_BLOCKS_DEFAULT: usize = 30 * 24 * 60 * 60 / 600;
+        const { assert!(WINDOW_BLOCKS_DEFAULT == 4_320) };
+        let connected_height = self.connected_height();
+        let final_height = match block_hash {
+            None => connected_height,
+            Some(hash) => self
+                .header_height(hash)
+                .ok_or(ChainTxStatsError::BlockNotFound)?,
+        };
+        if final_height > connected_height {
+            return Err(ChainTxStatsError::NotInMainChain);
+        }
+        let blocks_count = match blocks_count {
+            None => WINDOW_BLOCKS_DEFAULT.min(final_height.saturating_sub(1)),
+            Some(blocks_count) => usize::try_from(blocks_count)
+                .ok()
+                .filter(|&count| count == 0 || count < final_height)
+                .ok_or(ChainTxStatsError::InvalidBlockCount)?,
+        };
+        let tx_count = self.tx_count_through(final_height);
+        let window = std::num::NonZeroUsize::new(blocks_count).map(|blocks_count| {
+            assert!(blocks_count.get() < final_height);
+            let start_height = final_height - blocks_count.get();
+            let start_tx_count = self.tx_count_through(start_height);
+            ChainTxWindow {
+                blocks_count,
+                interval_seconds: i64::from(self.median_time_past(final_height))
+                    - i64::from(self.median_time_past(start_height)),
+                tx_count: tx_count
+                    .zip(start_tx_count)
+                    .and_then(|(end, start)| end.checked_sub(start)),
+            }
+        });
+        let header = self.header_at(final_height);
+        Ok(ChainTxStats {
+            time: header.time,
+            tx_count,
+            final_hash: header.hash(),
+            final_height,
+            window,
+        })
+    }
+
+    pub(crate) fn deployment_info(
+        &self,
+        block_hash: Option<bitcoin_hashes::sha256d::Hash>,
+    ) -> Option<DeploymentInfo> {
+        let height = match block_hash {
+            None => self.connected_height(),
+            Some(hash) => self.header_height(hash)?,
+        };
+        let signalled = self
+            .network()
+            .signalled_deployments()
+            .into_iter()
+            .map(|deployment| (deployment, deployment.status(self, height)))
+            .collect();
+        Some(DeploymentInfo {
+            hash: self.header_at(height).hash(),
+            height,
+            signalled,
+        })
+    }
+
     pub(crate) fn utxo_scan(
         &self,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -11059,6 +11173,16 @@ fn is_initial_download(
 ) -> bool {
     connected_work < work_min
         || u64::from(best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX)
+}
+
+impl crate::versionbits::Headers for ChainInner {
+    fn version(&self, height: usize) -> i32 {
+        self.header_at(height).version
+    }
+
+    fn median_time_past(&self, height: usize) -> u32 {
+        ChainInner::median_time_past(self, height)
+    }
 }
 
 fn header_at<'a>(

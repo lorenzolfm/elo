@@ -82,6 +82,7 @@ mod utreexo_forest;
 mod utxo;
 mod utxo_forest;
 mod utxo_worker;
+mod versionbits;
 pub mod zmq;
 
 #[cfg(test)]

@@ -177,6 +177,7 @@ pub(crate) struct Amount(i64);
 
 impl Amount {
     pub(crate) const ZERO: Amount = Amount(0);
+    pub(crate) const MAX: Amount = Amount(MONEY_MAX);
 
     pub(crate) fn from_satoshis(value: i64) -> Result<Amount, TransactionError> {
         if value < 0 {

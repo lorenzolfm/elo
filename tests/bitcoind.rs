@@ -9082,6 +9082,251 @@ fn bip157_p2p_filters_match_bitcoind() {
 }
 
 #[test]
+fn signing_and_telemetry_rpcs_match_bitcoind() {
+    const REGTEST_WIF_COMPRESSED: &str = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+    const REGTEST_WIF_UNCOMPRESSED: &str = "91avARGdfge8E4tZfYLoxeJ5sGBdNJQH4kvjJoQFacbgwmaKkrx";
+    const MAINNET_WIF_COMPRESSED: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    const ADDR_COMPRESSED: &str = "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r";
+    const ADDR_UNCOMPRESSED: &str = "mtoKs9V381UAhUia3d7Vb9GNak8Qvmcsme";
+    const BECH32_ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    const UNKNOWN_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    let pair = RelayPair::start(5);
+    pair.wait_for_same(&["getbestblockhash"]);
+
+    let genesis_hash = pair.bitcoind.cli(&["getblockhash", "0"]);
+    let genesis_hash = genesis_hash.trim();
+    let tip_hash = pair.bitcoind.cli(&["getbestblockhash"]);
+    let tip_hash = tip_hash.trim();
+
+    pair.assert_same(&["getdeploymentinfo"]);
+    pair.assert_same(&["getdeploymentinfo", genesis_hash]);
+    pair.assert_same(&["getdeploymentinfo", tip_hash]);
+    pair.assert_same(&["getdeploymentinfo", UNKNOWN_HASH]);
+
+    pair.assert_same(&["getchaintxstats"]);
+    pair.assert_same(&["getchaintxstats", "0"]);
+    pair.assert_same(&["getchaintxstats", "2"]);
+    pair.assert_same(&["getchaintxstats", "2", tip_hash]);
+    pair.assert_same(&["getchaintxstats", "0", genesis_hash]);
+    pair.assert_same(&["getchaintxstats", "1000"]);
+    pair.assert_same(&["getchaintxstats", "-1"]);
+    pair.assert_same(&["getchaintxstats", "0", UNKNOWN_HASH]);
+
+    for (wif, addr) in [
+        (REGTEST_WIF_COMPRESSED, ADDR_COMPRESSED),
+        (REGTEST_WIF_UNCOMPRESSED, ADDR_UNCOMPRESSED),
+    ] {
+        let elo_sig = pair.elo_cli(&["signmessagewithprivkey", wif, "elo parity test"]);
+        let elo_sig = elo_sig.trim();
+        let btc_sig = pair
+            .bitcoind
+            .cli(&["signmessagewithprivkey", wif, "elo parity test"]);
+        let btc_sig = btc_sig.trim();
+        assert_eq!(elo_sig, btc_sig);
+        assert_eq!(
+            pair.bitcoind
+                .cli(&["verifymessage", addr, elo_sig, "elo parity test"])
+                .trim(),
+            "true"
+        );
+        assert_eq!(
+            pair.elo_cli(&["verifymessage", addr, btc_sig, "elo parity test"])
+                .trim(),
+            "true"
+        );
+        pair.assert_same(&["verifymessage", addr, elo_sig, "different message"]);
+        pair.assert_same(&["verifymessage", addr, btc_sig, "elo parity test"]);
+    }
+
+    pair.assert_same(&["verifymessage", BECH32_ADDR, "AAAA", "hi"]);
+    pair.assert_same(&["verifymessage", "notanaddress", "AAAA", "hi"]);
+    pair.assert_same(&["verifymessage", ADDR_COMPRESSED, "!!!", "hi"]);
+    pair.assert_same(&["signmessagewithprivkey", MAINNET_WIF_COMPRESSED, "hi"]);
+
+    pair.bitcoind
+        .cli(&["generatetoaddress", "1", ADDR_COMPRESSED]);
+    pair.bitcoind
+        .cli(&["generatetoaddress", "100", BECH32_ADDR]);
+    pair.wait_for_same(&["getbestblockhash"]);
+
+    let funding_height = pair
+        .bitcoind
+        .cli(&["getblockcount"])
+        .trim()
+        .parse::<u64>()
+        .unwrap()
+        - 100;
+    let funding_hash = pair
+        .bitcoind
+        .cli(&["getblockhash", &funding_height.to_string()]);
+    let funding_block = pair.bitcoind.cli(&["getblock", funding_hash.trim(), "1"]);
+    let funding_txid = array_string(&funding_block, "tx", 0);
+    let raw_unsigned = pair.elo_cli(&[
+        "createrawtransaction",
+        &format!(r#"[{{"txid":"{funding_txid}","vout":0}}]"#),
+        &format!(r#"[{{"{BECH32_ADDR}":49.999}}]"#),
+    ]);
+    let raw_unsigned = raw_unsigned.trim();
+    let elo_signed = pair.elo_cli(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{REGTEST_WIF_COMPRESSED}"]"#),
+    ]);
+    assert!(
+        elo_signed.contains(r#""complete": true"#) || elo_signed.contains(r#""complete":true"#),
+        "{elo_signed}"
+    );
+    let signed_hex = string_field(&elo_signed, "hex");
+    let accept = pair
+        .bitcoind
+        .cli(&["testmempoolaccept", &format!(r#"["{signed_hex}"]"#)]);
+    assert!(accept.contains(r#""allowed": true"#), "{accept}");
+
+    let keys = format!(r#"["{REGTEST_WIF_COMPRESSED}"]"#);
+    let sign = ["signrawtransactionwithkey", raw_unsigned, keys.as_str()];
+    pair.assert_same(&sign);
+    pair.elo_cli(&["sendrawtransaction", signed_hex]);
+    pair.wait_for_same(&["getrawmempool"]);
+    pair.assert_same(&sign);
+
+    pair.assert_same(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{REGTEST_WIF_COMPRESSED}"]"#),
+        "[]",
+        "BOGUS",
+    ]);
+    pair.assert_same(&[
+        "signrawtransactionwithkey",
+        raw_unsigned,
+        &format!(r#"["{MAINNET_WIF_COMPRESSED}"]"#),
+    ]);
+}
+
+#[test]
+fn deployment_info_follows_the_test_deployment_like_bitcoind() {
+    let pair = RelayPair::start(395);
+    pair.wait_for_same(&["getbestblockhash"]);
+    for height in [
+        1, 101, 142, 143, 144, 145, 250, 251, 252, 286, 287, 288, 300, 430, 431, 432, 494, 495,
+    ] {
+        let hash = pair.bitcoind.cli(&["getblockhash", &height.to_string()]);
+        pair.assert_same(&["getdeploymentinfo", hash.trim()]);
+        pair.assert_same(&["getchaintxstats", "1", hash.trim()]);
+    }
+    pair.assert_same(&["getchaintxstats", "2147483648"]);
+}
+
+#[test]
+fn signed_transactions_match_bitcoind() {
+    const WIFS: [&str; 3] = [
+        "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA",
+        "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87K7XCyj5v",
+        "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87KcLPVfXz",
+    ];
+    const PUBLIC_KEYS: [&str; 3] = [
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+    ];
+    let pair = RelayPair::start(1);
+    pair.wait_for_same(&["getbestblockhash"]);
+    let bitcoind = &pair.bitcoind;
+    let [public_key, ..] = PUBLIC_KEYS;
+    let derive = |descriptor: &str| {
+        let info = bitcoind.cli(&["getdescriptorinfo", descriptor]);
+        let descriptor = String::from(string_field(&info, "descriptor"));
+        let addresses = bitcoind.cli(&["deriveaddresses", &descriptor]);
+        String::from(addresses.split('"').nth(1).unwrap())
+    };
+    let script_of = |address: &str| {
+        let info = bitcoind.cli(&["validateaddress", address]);
+        String::from(string_field(&info, "scriptPubKey"))
+    };
+    let mut scripts = Vec::new();
+    for descriptor in [
+        format!("pkh({public_key})"),
+        format!("wpkh({public_key})"),
+        format!("rawtr({})", &public_key[2..]),
+    ] {
+        scripts.push((script_of(&derive(&descriptor)), String::new()));
+    }
+    let nested = script_of(&derive(&format!("sh(wpkh({public_key}))")));
+    let redeem = scripts[1].0.clone();
+    scripts.push((nested, format!(r#","redeemScript":"{redeem}""#)));
+    let public_keys = format!(r#"["{}"]"#, PUBLIC_KEYS.join(r#"",""#));
+    for kind in ["legacy", "p2sh-segwit", "bech32"] {
+        let multisig = bitcoind.cli(&["createmultisig", "2", &public_keys, kind]);
+        let script = string_field(&multisig, "redeemScript");
+        let address = string_field(&multisig, "address");
+        scripts.push((
+            script_of(address),
+            format!(r#","witnessScript":"{script}""#),
+        ));
+        scripts.push((script_of(address), format!(r#","redeemScript":"{script}""#)));
+        if kind == "legacy" {
+            scripts.push((String::from(script), String::new()));
+        }
+    }
+
+    let txid = |index: usize| format!("{:02x}", index + 1).repeat(32);
+    let inputs: Vec<String> = (0..scripts.len())
+        .map(|index| format!(r#"{{"txid":"{}","vout":0}}"#, txid(index)))
+        .collect();
+    let prevtxs: Vec<String> = scripts
+        .iter()
+        .enumerate()
+        .map(|(index, (script, rest))| {
+            format!(
+                r#"{{"txid":"{}","vout":0,"scriptPubKey":"{script}","amount":1.5{rest}}}"#,
+                txid(index)
+            )
+        })
+        .collect();
+    let prevtxs = format!("[{}]", prevtxs.join(","));
+    let raw = pair.elo_cli(&[
+        "createrawtransaction",
+        &format!("[{}]", inputs.join(",")),
+        r#"[{"data":"00"},{"data":"01"}]"#,
+    ]);
+    let raw = raw.trim();
+    let keys = |wifs: &[&str]| format!(r#"["{}"]"#, wifs.join(r#"",""#));
+    for hash_type in [
+        "DEFAULT",
+        "ALL",
+        "NONE",
+        "SINGLE",
+        "ALL|ANYONECANPAY",
+        "NONE|ANYONECANPAY",
+        "SINGLE|ANYONECANPAY",
+    ] {
+        let sign = |hex: &str, wifs: &[&str]| {
+            let args = [
+                "signrawtransactionwithkey",
+                hex,
+                &keys(wifs),
+                &prevtxs,
+                hash_type,
+            ];
+            pair.assert_same(&args);
+            pair.elo_cli(&args)
+        };
+        let all = sign(raw, &WIFS);
+        let is_complete = all.contains(r#""complete": true"#);
+        assert_eq!(is_complete, !hash_type.starts_with("SINGLE"), "{all}");
+        let partial = sign(raw, &WIFS[..1]);
+        assert!(partial.contains(r#""complete": false"#), "{partial}");
+        let second = sign(string_field(&partial, "hex"), &WIFS[2..]);
+        assert_eq!(
+            second.contains(r#""complete": true"#),
+            is_complete,
+            "{second}"
+        );
+    }
+}
+
+#[test]
 fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_and_inv() {
     use std::io::{Read, Write};
 
