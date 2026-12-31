@@ -102,6 +102,12 @@ pub(crate) enum MempoolRelatives {
     Entries(Vec<crate::mempool::EntryInfo>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockTemplateError {
+    UnsettledReorg,
+    Mempool(crate::mempool::Error),
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -287,16 +293,17 @@ impl MempoolDesk {
             .reset_to_chain(chain, &mut self.mempool, clock)
     }
 
-    pub(crate) fn has_unsettled_reorg(&self) -> bool {
-        self.follower.has_unsettled_reorg()
-    }
-
     pub(crate) fn block_template(
         &mut self,
         height: usize,
         prev_median_time_past: u64,
-    ) -> Result<crate::mempool::TemplateSelection, crate::mempool::Error> {
-        self.mempool.block_template(height, prev_median_time_past)
+    ) -> Result<crate::mempool::TemplateSelection, BlockTemplateError> {
+        if self.follower.has_unsettled_reorg() {
+            return Err(BlockTemplateError::UnsettledReorg);
+        }
+        self.mempool
+            .block_template(height, prev_median_time_past)
+            .map_err(BlockTemplateError::Mempool)
     }
 
     fn announcement_of(&self, entry: &crate::mempool::Entry) -> crate::tx_relay::Announcement {

@@ -1006,13 +1006,13 @@ fn proposal_storage_error(error: &crate::storage::StorageError) -> super::RpcErr
     internal_mining_error("Block proposal check failed due to storage error", error)
 }
 
-fn template_assembly_error(error: &crate::chain_owner::BlockTemplateError) -> super::RpcError {
+fn template_assembly_error(error: &crate::mempool_desk::BlockTemplateError) -> super::RpcError {
     match error {
-        crate::chain_owner::BlockTemplateError::UnsettledReorg => super::RpcError::new(
+        crate::mempool_desk::BlockTemplateError::UnsettledReorg => super::RpcError::new(
             RPC_CLIENT_IN_INITIAL_DOWNLOAD,
             "elo is waiting for blocks to settle a chain reorganization...",
         ),
-        crate::chain_owner::BlockTemplateError::Mempool(error) => {
+        crate::mempool_desk::BlockTemplateError::Mempool(error) => {
             internal_mining_error("Failed to assemble block template", error)
         }
     }
@@ -1874,14 +1874,36 @@ mod tests {
         let new_3 =
             crate::submission::support::block_on(new_2.header, fork_height + 3, 1, 0, Vec::new());
 
-        chain
-            .block_on(chain.handle.extend_on_locator(
+        let longpollid = field(&before_reorg, "longpollid").as_str().unwrap();
+        let poll_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{longpollid}"}}]}}"#
+        );
+        let auth = basic_auth(&server);
+        let woken = chain.block_on(async {
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: poll_body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("expected longpoll request to enter Wait phase");
+            };
+            let reorg = chain.handle.extend_on_locator(
                 crate::fixtures::headers_batch(&[new_1.header, new_2.header, new_3.header]),
                 clock,
                 crate::pow::Work::ZERO,
-            ))
-            .unwrap()
-            .unwrap();
+            );
+            let (response, extended) = join2(wait.reply, reorg).await;
+            extended.unwrap().unwrap();
+            ok_json(response)
+        });
+        assert_eq!(
+            field(field(&woken, "error"), "code").as_i64(),
+            Some(super::RPC_CLIENT_IN_INITIAL_DOWNLOAD)
+        );
 
         let (code, message) = rpc_error(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
         assert_eq!(code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
@@ -1971,8 +1993,9 @@ mod tests {
             );
         }
 
-        let reorg_err =
-            super::template_assembly_error(&crate::chain_owner::BlockTemplateError::UnsettledReorg);
+        let reorg_err = super::template_assembly_error(
+            &crate::mempool_desk::BlockTemplateError::UnsettledReorg,
+        );
         assert_eq!(reorg_err.code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
         assert!(reorg_err.message.contains("waiting for blocks"));
 
@@ -1981,7 +2004,7 @@ mod tests {
             crate::mempool::Error::Graph(crate::txgraph::Error::UnknownTransaction),
         ] {
             let rpc_err = super::template_assembly_error(
-                &crate::chain_owner::BlockTemplateError::Mempool(mempool_err),
+                &crate::mempool_desk::BlockTemplateError::Mempool(mempool_err),
             );
             assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
             assert_eq!(

@@ -80,12 +80,6 @@ pub enum ChainCallError {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlockTemplateError {
-    UnsettledReorg,
-    Mempool(crate::mempool::Error),
-}
-
 impl std::fmt::Display for ChainCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -555,7 +549,7 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<
             Result<
                 (crate::chain::MiningBase, crate::mempool::TemplateSelection),
-                BlockTemplateError,
+                crate::mempool_desk::BlockTemplateError,
             >,
         >,
     },
@@ -2527,7 +2521,10 @@ impl ChainHandle {
         &self,
         clock: u64,
     ) -> Result<
-        Result<(crate::chain::MiningBase, crate::mempool::TemplateSelection), BlockTemplateError>,
+        Result<
+            (crate::chain::MiningBase, crate::mempool::TemplateSelection),
+            crate::mempool_desk::BlockTemplateError,
+        >,
         ChainCallError,
     > {
         self.call(|reply| ChainCommand::BlockTemplate { clock, reply })
@@ -3927,18 +3924,14 @@ impl Owner {
                 let _ = reply.send(inner.network_hash_ps(window, height));
             }
             ChainCommand::BlockTemplate { clock, reply } => {
-                let result = if self.desk.has_unsettled_reorg() {
-                    Err(BlockTemplateError::UnsettledReorg)
-                } else {
-                    let base = inner.mining_base(clock);
-                    self.desk
-                        .block_template(
-                            base.height.get(),
-                            u64::from(base.recent_times.median_time_past()),
-                        )
-                        .map(|selection| (base, selection))
-                        .map_err(BlockTemplateError::Mempool)
-                };
+                let base = inner.mining_base(clock);
+                let result = self
+                    .desk
+                    .block_template(
+                        base.height.get(),
+                        u64::from(base.recent_times.median_time_past()),
+                    )
+                    .map(|selection| (base, selection));
                 let _ = reply.send(result);
             }
             ChainCommand::CheckBlockOnTip { raw, clock, reply } => {
