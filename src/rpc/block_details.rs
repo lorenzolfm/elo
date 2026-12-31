@@ -2171,6 +2171,10 @@ mod tests {
                 r#""testdummy":{"type":"bip9","active":false,"bip9":{"bit":28,"start_time":0,"timeout":9223372036854775807,"min_activation_height":0,"status":"started","since":144,"status_next":"started","statistics":{"period":144,"elapsed":2,"count":1,"threshold":108,"possible":true},"signalling":"-#"}}"#,
             ),
             (
+                152,
+                r#""elapsed":9,"count":6,"threshold":108,"possible":true}"#,
+            ),
+            (
                 288,
                 r#""status":"locked_in","since":288,"status_next":"locked_in","statistics":{"period":144,"elapsed":1,"count":0},"signalling":"-""#,
             ),
@@ -2280,6 +2284,9 @@ mod tests {
         let interval = median_time(100) - median_time(70);
         assert!(interval > 0);
         assert_eq!(number(&window, "window_interval"), interval, "{window}");
+        let (_, rate) = window.split_once(r#""txrate":"#).unwrap();
+        let rate: f64 = rate.trim_end_matches('}').parse().unwrap();
+        assert!((rate * interval as f64 - 30.0).abs() < 1e-6, "{window}");
 
         let genesis_hash =
             crate::chain::hash_display(crate::chainparams::Network::Regtest.genesis().hash())

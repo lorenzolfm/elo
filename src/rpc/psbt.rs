@@ -7629,6 +7629,81 @@ mod tests {
         );
         assert!(signed.contains(r#""complete":true"#), "{signed}");
         assert_eq!(signed_hex(&signed), hex(&replacement));
+
+        let outpoint = coin(0);
+        let prevtx = |amount: &str| {
+            format!(
+                r#"["{}",[],[{{"txid":"{}","vout":{},"scriptPubKey":"{}","witnessScript":"51"{amount}}}]]"#,
+                hex(&replacement),
+                crate::chain::hash_display(outpoint.txid),
+                outpoint.vout,
+                hex_lower(&output(0).script_pubkey),
+            )
+        };
+        for amount in ["", r#","amount":0.1"#] {
+            assert_eq!(
+                rpc.result("signrawtransactionwithkey", &prevtx(amount)),
+                signed
+            );
+        }
+        assert_eq!(
+            rpc.error("signrawtransactionwithkey", &prevtx(r#","amount":0.2"#)),
+            (
+                super::super::RPC_DESERIALIZATION_ERROR,
+                String::from("Previous output amount mismatch")
+            )
+        );
+    }
+
+    #[test]
+    fn signrawtransactionwithkey_signs_with_an_uncompressed_key_only_without_a_witness() {
+        const WIF: &str = "91avARGdfge8E4tZfYLoxeJ5sGBdNJQH4kvjJoQFacbgwmaKkrx";
+        let rpc = Rpc::new();
+        let key = super::super::signmessage::decode_wif(WIF, crate::chainparams::Network::Regtest)
+            .unwrap();
+        let public_key =
+            secp256k1::PublicKey::from_secret_key(&key.secret_key).serialize_uncompressed();
+        let mut p2pk = Vec::new();
+        push_script_data(&mut p2pk, &public_key);
+        p2pk.push(crate::script::OP_CHECKSIG);
+        let witness_script = format!(r#","witnessScript":"{}","amount":1"#, hex_lower(&p2pk));
+        for (prevtx, is_complete) in [
+            (prevtx(0, &p2pk, ""), true),
+            (prevtx(0, &p2pkh_script(&public_key), ""), true),
+            (prevtx(0, &p2wsh_script(&p2pk), &witness_script), false),
+        ] {
+            let signed = sign_with(&rpc, &transaction_hex(1, 1), WIF, &prevtx, "ALL");
+            assert_eq!(
+                signed.contains(r#""complete":true"#),
+                is_complete,
+                "{signed}"
+            );
+            assert!(is_complete || signed.contains("empty witness"), "{signed}");
+        }
+    }
+
+    #[test]
+    fn signrawtransactionwithkey_signs_taproot_only_over_known_outputs() {
+        let rpc = Rpc::new();
+        let [wif, ..] = SIGNING_WIFS;
+        let public_key = signing_public_key(wif);
+        let xonly: [u8; 32] = public_key[1..].try_into().unwrap();
+        let known = prevtx(0, &p2tr_script(xonly), r#","amount":1"#);
+        let no_amount = format!("{known},{}", prevtx(1, &p2pkh_script(&public_key), ""));
+        for (hash_type, errors_count) in [("DEFAULT", 2), ("ALL", 2), ("ALL|ANYONECANPAY", 1)] {
+            let signed = sign_with(&rpc, &transaction_hex(2, 1), wif, &known, hash_type);
+            assert_eq!(
+                signed.matches(r#""error":"#).count(),
+                errors_count,
+                "{signed}"
+            );
+            let signed = sign_with(&rpc, &transaction_hex(2, 1), wif, &no_amount, hash_type);
+            assert_eq!(
+                signed.matches(r#""error":"#).count(),
+                errors_count - 1,
+                "{signed}"
+            );
+        }
     }
 
     #[test]
