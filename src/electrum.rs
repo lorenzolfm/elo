@@ -3692,7 +3692,7 @@ async fn handle_transaction_broadcast_package(
 
 fn package_compact_json(result: &crate::mempool_accept::PackageResult) -> Value {
     match result {
-        crate::mempool_accept::PackageResult::Invalid(_) => {
+        crate::mempool_accept::PackageResult::Invalid { .. } => {
             assert!(!result.is_success());
             Value::Object(vec![(String::from("success"), Value::Bool(false))])
         }
@@ -4953,9 +4953,10 @@ mod tests {
             &Value::String(crate::chain::hash_display(txid2).to_string())
         );
 
-        let invalid = crate::mempool_accept::PackageResult::Invalid(
-            crate::mempool_accept::PackageError::NotSorted,
-        );
+        let invalid = crate::mempool_accept::PackageResult::Invalid {
+            error: crate::mempool_accept::PackageError::NotSorted,
+            submitted: Vec::new(),
+        };
         let compact_invalid = package_compact_json(&invalid);
         assert_eq!(
             compact_invalid,
@@ -5082,9 +5083,18 @@ mod tests {
                 field(duplicate_verbose_res, "package_msg").as_str(),
                 Some("package-contains-duplicates")
             );
+            let duplicate_entry = field(field(duplicate_verbose_res, "tx-results"), &wtxid_str);
             assert_eq!(
-                field(duplicate_verbose_res, "tx-results"),
-                &Value::Object(Vec::new())
+                field(duplicate_entry, "txid").as_str(),
+                Some(txid_str.as_str())
+            );
+            assert_eq!(
+                field(duplicate_entry, "error").as_str(),
+                Some("package-not-validated")
+            );
+            assert_eq!(
+                field(duplicate_verbose_res, "replaced-transactions"),
+                &Value::Array(Vec::new())
             );
 
             let _ = shutdown_tx.send(true);

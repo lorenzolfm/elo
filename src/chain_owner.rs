@@ -6908,8 +6908,9 @@ mod tests {
                 0,
             )
             .unwrap();
+            let (evicted_raw, evicted_hash) = encoded_and_hash(&evicted_sibling);
             let (winner_raw, winner_hash) = encoded_and_hash(&winner_sibling);
-            let replaced = chain
+            let invalid_siblings = chain
                 .handle
                 .submit_package(
                     vec![evicted_sibling.clone(), winner_sibling.clone()],
@@ -6920,11 +6921,45 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(replaced.package_msg(), "success");
             assert_eq!(
-                replaced.accepted_txids(),
-                &[evicted_sibling.txid(), winner_sibling.txid()]
+                invalid_siblings.package_msg(),
+                "package-not-child-with-parents"
             );
+            assert!(invalid_siblings.accepted_txids().is_empty());
+            assert!(announcements.try_recv().is_err());
+            assert_eq!(published.take(), None);
+
+            let first_sibling = chain
+                .handle
+                .submit_package(vec![evicted_sibling.clone()], 0, true, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first_sibling.package_msg(), "success");
+            assert_eq!(first_sibling.accepted_txids(), &[evicted_sibling.txid()]);
+            assert_eq!(
+                announcements.try_recv().unwrap().txid,
+                evicted_sibling.txid()
+            );
+            assert!(announcements.try_recv().is_err());
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, evicted_raw, 5))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, evicted_hash, 5))
+            );
+            assert_eq!(published.take(), None);
+
+            let replaced = chain
+                .handle
+                .submit_package(vec![winner_sibling.clone()], 0, true, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(replaced.package_msg(), "success");
+            assert_eq!(replaced.accepted_txids(), &[winner_sibling.txid()]);
             assert_eq!(
                 announcements.try_recv().unwrap().txid,
                 winner_sibling.txid()
@@ -6932,11 +6967,11 @@ mod tests {
             assert!(announcements.try_recv().is_err());
             assert_eq!(
                 published.take(),
-                Some((crate::zmq::Topic::RawTx, winner_raw, 5))
+                Some((crate::zmq::Topic::RawTx, winner_raw, 6))
             );
             assert_eq!(
                 published.take(),
-                Some((crate::zmq::Topic::HashTx, winner_hash, 5))
+                Some((crate::zmq::Topic::HashTx, winner_hash, 6))
             );
             assert_eq!(published.take(), None);
 

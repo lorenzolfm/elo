@@ -1445,6 +1445,11 @@ a fee-paying child as a one-parent-one-child (1p1c) package via `submitpackage` 
 low-fee parent is paired with a waiting orphan child, including package RBF when the combined fees
 meet replacement rules and improve the mempool fee rate diagram.
 
+A `submitpackage` package of more than one transaction must be a child with its parents: the child is
+last, it spends an output of each other transaction, and no parent spends an output of another parent.
+elo trims the mempool to its maximum size only after it evaluates the full package. A transaction of
+the package that this trim removes gets `mempool full`, also when it was in the mempool before.
+
 When a block connects, elo removes its transactions from the mempool, and each transaction that
 conflicts with them. After a reorganization, it puts the transactions of the old branch back when
 they are still valid, also without a fee, and without a check of the TRUC rules and of the spent dust.
