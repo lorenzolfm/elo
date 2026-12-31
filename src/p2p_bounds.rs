@@ -96,6 +96,10 @@ pub(crate) const CFCHECKPT_COUNT_MAX: usize = (PAYLOAD_LENGTH_MAX as usize - 1 -
 
 pub(crate) const PEERS_COUNT_MAX: usize = 135;
 
+pub(crate) const PENDING_INBOUND_MAX: usize = 32;
+
+pub(crate) const RECEIVE_BUDGET_PEERS_MAX: usize = PEERS_COUNT_MAX + PENDING_INBOUND_MAX + 1;
+
 pub(crate) const GLOBAL_MEMORY_BYTES_MAX: usize = 128 * 1024 * 1024;
 
 pub(crate) const INV_ENTRY_BYTES: usize = size_of::<u32>() + 32;
@@ -246,6 +250,10 @@ const _: () = assert!(1 + 32 + 5 + (CFCHECKPT_COUNT_MAX + 1) * 32 > PAYLOAD_LENG
 
 const _: () = assert!(PEERS_COUNT_MAX == 135);
 const _: () = assert!(PEERS_COUNT_MAX >= 12);
+const _: () = assert!(PENDING_INBOUND_MAX == 32);
+const _: () = assert!(PENDING_INBOUND_MAX >= 1);
+const _: () = assert!(RECEIVE_BUDGET_PEERS_MAX == PEERS_COUNT_MAX + PENDING_INBOUND_MAX + 1);
+const _: () = assert!(RECEIVE_BUDGET_PEERS_MAX > PEERS_COUNT_MAX);
 
 const _: () = assert!(GLOBAL_MEMORY_BYTES_MAX == 134_217_728);
 const _: () = assert!(GLOBAL_MEMORY_BYTES_MAX >= 12 * RECEIVE_BUFFER_BYTES_MAX);
@@ -530,20 +538,37 @@ impl PeerUsage {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceTracker {
     peers: std::collections::BTreeMap<PeerId, PeerUsage>,
     global_memory_bytes: usize,
+    peers_max: usize,
+}
+
+impl Default for ResourceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ResourceTracker {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_peers_max(PEERS_COUNT_MAX)
+    }
+
+    pub(crate) fn with_peers_max(peers_max: usize) -> Self {
+        assert!(peers_max > 0);
+        Self {
+            peers: std::collections::BTreeMap::new(),
+            global_memory_bytes: 0,
+            peers_max,
+        }
     }
 
     #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
-        assert!(self.peers.len() <= PEERS_COUNT_MAX);
+        assert!(self.peers_max > 0);
+        assert!(self.peers.len() <= self.peers_max);
         assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
         if self.peers.is_empty() {
             assert_eq!(self.global_memory_bytes, 0);
@@ -563,7 +588,7 @@ impl ResourceTracker {
         if self.peers.contains_key(&peer) {
             return Err(RegisterError::AlreadyTracked(peer));
         }
-        if self.peers.len() == PEERS_COUNT_MAX {
+        if self.peers.len() == self.peers_max {
             return Err(RegisterError::TooManyPeers);
         }
         let previous = self.peers.insert(peer, PeerUsage::default());
@@ -591,7 +616,7 @@ impl ResourceTracker {
 
     #[cfg(test)]
     pub(crate) fn peer_count(&self) -> usize {
-        assert!(self.peers.len() <= PEERS_COUNT_MAX);
+        assert!(self.peers.len() <= self.peers_max);
         self.peers.len()
     }
 
