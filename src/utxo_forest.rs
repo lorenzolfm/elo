@@ -5631,7 +5631,7 @@ pub(crate) enum PrefetchSource<'a> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefetchedCoins {
-    entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, Option<ForestCoin>>,
+    entries: Vec<(crate::transaction::NonNullOutPoint, Option<ForestCoin>)>,
     stats: ForestLookupStats,
 }
 
@@ -5640,7 +5640,10 @@ impl PrefetchedCoins {
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<Option<&ForestCoin>> {
-        self.entries.get(&outpoint).map(Option::as_ref)
+        self.entries
+            .binary_search_by_key(&outpoint, |&(key, _)| key)
+            .ok()
+            .map(|index| self.entries[index].1.as_ref())
     }
 
     pub(crate) fn stats(&self) -> ForestLookupStats {
@@ -5739,7 +5742,8 @@ struct PrefetchCandidate {
 struct PrefetchBlockGroup {
     step_rank: usize,
     expectation: TableDataBlockExpectation,
-    candidates: Vec<PrefetchCandidate>,
+    candidate_indices: Vec<usize>,
+    outpoints: Vec<crate::transaction::NonNullOutPoint>,
 }
 
 fn push_prefetch_group_target(
@@ -5750,14 +5754,21 @@ fn push_prefetch_group_target(
     candidate: PrefetchCandidate,
 ) {
     if let Some(&group_index) = group_indices.get(&(step_rank, expectation.pointer)) {
-        groups[group_index].candidates.push(candidate);
+        let group = &mut groups[group_index];
+        assert_eq!(group.candidate_indices.len(), group.outpoints.len());
+        if let Some(&last_outpoint) = group.outpoints.last() {
+            assert!(last_outpoint < candidate.outpoint);
+        }
+        group.candidate_indices.push(candidate.candidate_index);
+        group.outpoints.push(candidate.outpoint);
     } else {
         let group_index = groups.len();
         group_indices.insert((step_rank, expectation.pointer), group_index);
         groups.push(PrefetchBlockGroup {
             step_rank,
             expectation,
-            candidates: vec![candidate],
+            candidate_indices: vec![candidate.candidate_index],
+            outpoints: vec![candidate.outpoint],
         });
     }
 }
@@ -5765,12 +5776,12 @@ fn push_prefetch_group_target(
 fn append_manifest_prefetch_step_groups<'a, F>(
     step_rank: usize,
     candidates: &[PrefetchCandidate],
-    select_table: F,
+    mut select_table: F,
     group_indices: &mut std::collections::HashMap<(usize, crate::grid::BlockPointer), usize>,
     groups: &mut Vec<PrefetchBlockGroup>,
     metadata_errors: &mut Vec<PrefetchGroupResult>,
 ) where
-    F: Fn(crate::transaction::NonNullOutPoint) -> Option<&'a TableMeta>,
+    F: FnMut(crate::transaction::NonNullOutPoint) -> Option<&'a TableMeta>,
 {
     for &candidate in candidates {
         let Some(table) = select_table(candidate.outpoint) else {
@@ -5803,6 +5814,25 @@ fn append_manifest_prefetch_step_groups<'a, F>(
             }
         }
     }
+}
+
+fn advance_level_table_index(
+    level: &[std::sync::Arc<TableMeta>],
+    table_index: usize,
+    outpoint: crate::transaction::NonNullOutPoint,
+) -> usize {
+    assert!(table_index <= level.len());
+    let mut start = table_index;
+    let mut stride = 1usize;
+    while let Some(table) = level.get(start + stride - 1)
+        && table.max_key < outpoint
+    {
+        start += stride;
+        stride <<= 1;
+    }
+    let end = level.len().min(start + stride - 1);
+    assert!(end - start < stride);
+    start + level[start..end].partition_point(|table| table.max_key < outpoint)
 }
 
 fn build_manifest_prefetch_groups(
@@ -5840,13 +5870,14 @@ fn build_manifest_prefetch_groups(
 
     for (level_offset, level) in manifest.levels[1..].iter().enumerate() {
         let step_rank = l0_len + level_offset;
+        let mut table_index = 0usize;
         append_manifest_prefetch_step_groups(
             step_rank,
             &candidates,
             |outpoint| {
-                let idx = level.partition_point(|table| table.max_key < outpoint);
+                table_index = advance_level_table_index(level, table_index, outpoint);
                 level
-                    .get(idx)
+                    .get(table_index)
                     .filter(|table| outpoint >= table.min_key)
                     .map(std::sync::Arc::as_ref)
             },
@@ -5854,12 +5885,6 @@ fn build_manifest_prefetch_groups(
             &mut groups,
             &mut metadata_errors,
         );
-    }
-
-    for group in &mut groups {
-        group
-            .candidates
-            .sort_unstable_by_key(|candidate| candidate.outpoint);
     }
 
     (groups, metadata_errors)
@@ -5870,28 +5895,25 @@ fn execute_prefetch_group<G: GridBlockReader>(
     group: &PrefetchBlockGroup,
     scratch: &mut crate::storage::AlignedSectorBuf,
 ) -> PrefetchGroupResult {
-    assert!(!group.candidates.is_empty());
-    let targets: Vec<crate::transaction::NonNullOutPoint> = group
-        .candidates
-        .iter()
-        .map(|candidate| candidate.outpoint)
-        .collect();
+    assert!(!group.outpoints.is_empty());
+    assert_eq!(group.candidate_indices.len(), group.outpoints.len());
     let outcome = match lookup_targets_in_table_data_block_on_grid(
         grid,
         group.expectation,
-        &targets,
+        &group.outpoints,
         scratch,
     ) {
         Ok(lookups) => {
-            assert_eq!(lookups.len(), targets.len());
+            assert_eq!(lookups.len(), group.outpoints.len());
             let mut filter_false_positives = 0u64;
             let resolved = group
-                .candidates
+                .candidate_indices
                 .iter()
+                .copied()
                 .zip(lookups)
-                .filter_map(|(candidate, lookup)| match lookup {
-                    OwnedTableLookup::Coin(coin) => Some((candidate.candidate_index, Some(coin))),
-                    OwnedTableLookup::Tombstone => Some((candidate.candidate_index, None)),
+                .filter_map(|(candidate_index, lookup)| match lookup {
+                    OwnedTableLookup::Coin(coin) => Some((candidate_index, Some(coin))),
+                    OwnedTableLookup::Tombstone => Some((candidate_index, None)),
                     OwnedTableLookup::Miss => {
                         filter_false_positives = filter_false_positives.saturating_add(1);
                         None
@@ -5899,7 +5921,8 @@ fn execute_prefetch_group<G: GridBlockReader>(
                 })
                 .collect();
             assert!(
-                filter_false_positives <= u64::try_from(targets.len()).expect("usize fits in u64")
+                filter_false_positives
+                    <= u64::try_from(group.outpoints.len()).expect("usize fits in u64")
             );
             Ok(PrefetchGroupSuccess {
                 resolved,
@@ -5907,11 +5930,7 @@ fn execute_prefetch_group<G: GridBlockReader>(
             })
         }
         Err(error) => Err(PrefetchGroupError {
-            candidate_indices: group
-                .candidates
-                .iter()
-                .map(|candidate| candidate.candidate_index)
-                .collect(),
+            candidate_indices: group.candidate_indices.clone(),
             error,
         }),
     };
@@ -6208,18 +6227,22 @@ impl Drop for PrefetchPool {
     }
 }
 
+fn is_strictly_ascending(outpoints: &[crate::transaction::NonNullOutPoint]) -> bool {
+    outpoints.windows(2).all(|pair| pair[0] < pair[1])
+}
+
 fn collect_nursery_misses(
     nursery: &Nursery,
     outpoints: &[crate::transaction::NonNullOutPoint],
 ) -> Vec<crate::transaction::NonNullOutPoint> {
-    let mut seen = std::collections::BTreeSet::new();
-    outpoints
+    let mut misses: Vec<crate::transaction::NonNullOutPoint> = outpoints
         .iter()
         .copied()
-        .filter(|&outpoint| {
-            seen.insert(outpoint) && matches!(nursery.get(outpoint), NurseryLookup::Miss)
-        })
-        .collect()
+        .filter(|&outpoint| matches!(nursery.get(outpoint), NurseryLookup::Miss))
+        .collect();
+    misses.sort_unstable();
+    misses.dedup();
+    misses
 }
 
 fn flatten_prefetch_worker_outputs(
@@ -6317,11 +6340,13 @@ fn merge_manifest_prefetch_results(
         }
     }
 
-    let mut entries = std::collections::BTreeMap::new();
+    let mut entries = Vec::with_capacity(nursery_misses.len());
     for (&outpoint, outcome) in nursery_misses.iter().zip(outcomes) {
         let coin = outcome.transpose()?.flatten();
-        let previous = entries.insert(outpoint, coin);
-        assert!(previous.is_none());
+        if let Some(&(previous, _)) = entries.last() {
+            assert!(previous < outpoint);
+        }
+        entries.push((outpoint, coin));
     }
     let lookups = u64::try_from(nursery_misses.len()).expect("usize fits in u64");
     if lookups == 0 {
@@ -6346,12 +6371,22 @@ fn prefetch_manifest_grouped(
     nursery_misses: &[crate::transaction::NonNullOutPoint],
     execute_groups: impl FnOnce(Vec<PrefetchBlockGroup>) -> Vec<PrefetchGroupResult>,
 ) -> Result<PrefetchedCoins, ForestError> {
-    let (groups, mut group_results) = build_manifest_prefetch_groups(manifest, nursery_misses);
+    let sorted_storage;
+    let sorted_misses = if is_strictly_ascending(nursery_misses) {
+        nursery_misses
+    } else {
+        let mut sorted = nursery_misses.to_vec();
+        sorted.sort_unstable();
+        assert!(is_strictly_ascending(&sorted));
+        sorted_storage = sorted;
+        sorted_storage.as_slice()
+    };
+    let (groups, mut group_results) = build_manifest_prefetch_groups(manifest, sorted_misses);
     let grid_reads = u64::try_from(groups.len()).expect("usize fits in u64");
     if !groups.is_empty() {
         group_results.extend(execute_groups(groups));
     }
-    merge_manifest_prefetch_results(nursery_misses, group_results, grid_reads)
+    merge_manifest_prefetch_results(sorted_misses, group_results, grid_reads)
 }
 
 fn execute_prefetch_groups_on_grid<G: GridReader + Sync>(
@@ -14626,6 +14661,21 @@ mod tests {
             })
         };
 
+        for tables_count in 0..=4usize {
+            let level: Vec<_> = (0..tables_count)
+                .map(|index| make_dummy_meta(0, ops[index * 2], ops[index * 2 + 1], 1))
+                .collect();
+            for &outpoint in &ops {
+                let expected = level.partition_point(|table| table.max_key < outpoint);
+                for table_index in 0..=expected {
+                    assert_eq!(
+                        super::advance_level_table_index(&level, table_index, outpoint),
+                        expected
+                    );
+                }
+            }
+        }
+
         let mut overlap_manifest = super::LevelManifest::empty();
         overlap_manifest.next_table_id = 5;
         std::sync::Arc::make_mut(&mut overlap_manifest.levels[1])
@@ -16074,6 +16124,7 @@ mod tests {
             let offset1 = (t1_block.get() as usize) * crate::grid::BLOCK_SIZE;
             buf[offset1] ^= 0xFF;
         }
+        assert!(k0 < k1);
         let err_a = err_forest.prefetch(&err_storage, &[k0, k1], 2).unwrap_err();
         assert_eq!(
             err_a,
@@ -16082,8 +16133,10 @@ mod tests {
             ))
         );
         let err_b = err_forest.prefetch(&err_storage, &[k1, k0], 2).unwrap_err();
+        assert_eq!(err_b, err_a);
+        let err_k1 = err_forest.prefetch(&err_storage, &[k1], 2).unwrap_err();
         assert_eq!(
-            err_b,
+            err_k1,
             super::ForestError::Grid(crate::grid::GridError::Corrupt(
                 crate::grid::GridCorruptReason::BlockHeader
             ))
@@ -17232,11 +17285,8 @@ mod tests {
                     first_key_bound: super::TableDataFirstKeyBound::Exact(keys[0]),
                     expected_last_key: keys[0],
                 },
-                candidates: vec![super::PrefetchCandidate {
-                    candidate_index: 0,
-                    outpoint: keys[0],
-                    key_hash: super::outpoint_key_hash(keys[0]),
-                }],
+                candidate_indices: vec![0],
+                outpoints: vec![keys[0]],
             }],
             next_index: std::sync::atomic::AtomicUsize::new(1),
         };
@@ -18814,6 +18864,7 @@ mod tests {
         let err_b = super::lookup_manifest_on_grid(&reader, &corrupt_manifest, key_b).unwrap_err();
         assert_ne!(err_a, err_b);
 
+        assert!(key_a < key_b);
         let empty_nursery = super::Nursery::new(1024);
         let pref_ab = super::prefetch_from_reader(
             &reader,
@@ -18833,7 +18884,7 @@ mod tests {
             4,
         )
         .unwrap_err();
-        assert_eq!(pref_ba, err_b);
+        assert_eq!(pref_ba, err_a);
     }
 
     #[test]
@@ -23205,5 +23256,285 @@ mod tests {
         let config = bitcoin_workload_scaled_config(4096);
         let report = run_bitcoin_lifetime_workload(config, 0x0765_0001, 550, 16);
         print_and_check_write_amp_report(4096, config, &report);
+    }
+
+    #[test]
+    fn prefetch_nursery_misses_handles_sorted_unsorted_and_duplicate_from_source() {
+        let (storage, mut forest, mut misses) = build_multi_level_test_forest();
+        misses.push(make_outpoint(900_000, 7));
+        misses.sort_unstable();
+        misses.dedup();
+        assert!(misses.len() >= 6);
+
+        let nursery_key = make_outpoint(900_001, 0);
+        let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+            created: vec![(nursery_key, make_coin(77, vec![0x51], 1, false, 1))],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let unqueried_key = make_outpoint(900_002, 0);
+
+        let mut unsorted_misses = misses.clone();
+        unsorted_misses.reverse();
+        assert_ne!(unsorted_misses, misses);
+
+        let mut duplicated_query = unsorted_misses.clone();
+        duplicated_query.push(nursery_key);
+        duplicated_query.push(misses[0]);
+        duplicated_query.extend_from_slice(&misses);
+        duplicated_query.push(nursery_key);
+
+        for in_flight_max in [1usize, 4usize] {
+            let sorted_result = forest
+                .prefetch_nursery_misses(
+                    super::PrefetchSource::Storage(&storage),
+                    &misses,
+                    in_flight_max,
+                )
+                .unwrap();
+            let unsorted_result = forest
+                .prefetch_nursery_misses(
+                    super::PrefetchSource::Storage(&storage),
+                    &unsorted_misses,
+                    in_flight_max,
+                )
+                .unwrap();
+            let from_source_result = forest
+                .prefetch_from_source(
+                    super::PrefetchSource::Storage(&storage),
+                    &duplicated_query,
+                    in_flight_max,
+                )
+                .unwrap();
+
+            assert_eq!(sorted_result, unsorted_result);
+            assert_eq!(sorted_result, from_source_result);
+            assert_eq!(sorted_result.len(), misses.len());
+            assert_eq!(sorted_result.get(nursery_key), None);
+            assert_eq!(sorted_result.get(unqueried_key), None);
+
+            for &outpoint in &misses {
+                let expected = forest.get(&storage, outpoint).unwrap();
+                assert_eq!(sorted_result.get(outpoint), Some(expected.as_ref()));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "is_strictly_ascending(&sorted)")]
+    fn prefetch_nursery_misses_rejects_sorted_duplicate_keys() {
+        let (storage, forest, mut misses) = build_multi_level_test_forest();
+        misses.sort_unstable();
+        misses.dedup();
+        assert!(misses.len() >= 2);
+        let duplicate_sorted = [misses[0], misses[0], misses[1]];
+        let _ = forest.prefetch_nursery_misses(
+            super::PrefetchSource::Storage(&storage),
+            &duplicate_sorted,
+            1,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is_strictly_ascending(&sorted)")]
+    fn prefetch_nursery_misses_rejects_unsorted_duplicate_keys() {
+        let (storage, forest, mut misses) = build_multi_level_test_forest();
+        misses.sort_unstable();
+        misses.dedup();
+        assert!(misses.len() >= 2);
+        let duplicate_unsorted = [misses[1], misses[0], misses[1]];
+        let _ = forest.prefetch_nursery_misses(
+            super::PrefetchSource::Storage(&storage),
+            &duplicate_unsorted,
+            1,
+        );
+    }
+
+    #[test]
+    fn prefetch_multi_level_shadowing_across_l0_to_l6_matches_point_lookups() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let config = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 64 * 1024,
+            l0_tables_max: 4,
+            l1_bytes_max: 16 * 1024 * 1024,
+            level_size_multiplier: 10,
+            target_table_bytes: 2 * 1024 * 1024,
+            compaction_bytes_max: 32 * 1024 * 1024,
+        };
+        let mut forest =
+            super::ExternalCoinForest::new_empty(crate::storage::FileId::UtxoGrid, 256, config)
+                .unwrap();
+
+        let mut next_table_id = 1u64;
+        let mut levels: [Vec<std::sync::Arc<super::TableMeta>>; super::FOREST_LEVELS_COUNT] =
+            std::array::from_fn(|_| Vec::new());
+
+        let mut all_keys: Vec<crate::transaction::NonNullOutPoint> = (0..18u32)
+            .map(|i| make_outpoint(10, (i + 1) * 10))
+            .collect();
+        all_keys.sort_unstable();
+        all_keys.dedup();
+        assert_eq!(all_keys.len(), 18);
+
+        {
+            let mut writer = forest.grid.as_writer(&mut storage);
+            let mut write_entries = |entries: Vec<super::TableEntry>| {
+                let table = super::Table::build(entries).unwrap();
+                let id = next_table_id;
+                next_table_id += 1;
+                super::write_table_meta_to_grid(&mut writer, id, &table).unwrap()
+            };
+
+            let l0_newer = write_entries(vec![
+                super::TableEntry::new(
+                    all_keys[1],
+                    super::TableValue::Coin(make_coin(1_000, vec![0x51], 10, false, 10)),
+                ),
+                super::TableEntry::new(all_keys[2], super::TableValue::Tombstone),
+            ]);
+            let l0_older = write_entries(vec![
+                super::TableEntry::new(
+                    all_keys[1],
+                    super::TableValue::Coin(make_coin(999, vec![0x52], 9, false, 9)),
+                ),
+                super::TableEntry::new(
+                    all_keys[3],
+                    super::TableValue::Coin(make_coin(1_003, vec![0x53], 11, false, 11)),
+                ),
+            ]);
+            levels[0].push(l0_newer);
+            levels[0].push(l0_older);
+
+            for (level, level_tables) in levels.iter_mut().enumerate().skip(1) {
+                let level_i64 = i64::try_from(level).unwrap();
+                let level_u32 = u32::try_from(level).unwrap();
+                let level_u64 = u64::try_from(level).unwrap();
+                for chunk_index in 0..3usize {
+                    let base = chunk_index * 6;
+                    let k0 = all_keys[base + 1];
+                    let k1 = all_keys[base + 2];
+                    let k2 = all_keys[base + 3];
+                    let k3 = all_keys[base + 4];
+                    let mut entries = Vec::new();
+                    if chunk_index == 0 && level == 2 {
+                        entries.push(super::TableEntry::new(k0, super::TableValue::Tombstone));
+                    } else {
+                        entries.push(super::TableEntry::new(
+                            k0,
+                            super::TableValue::Coin(make_coin(
+                                level_i64 * 100 + 1,
+                                vec![0x61],
+                                level_u32,
+                                false,
+                                level_u64,
+                            )),
+                        ));
+                    }
+                    if chunk_index == 1 && level == 3 {
+                        entries.push(super::TableEntry::new(k1, super::TableValue::Tombstone));
+                    } else if level >= 3 {
+                        entries.push(super::TableEntry::new(
+                            k1,
+                            super::TableValue::Coin(make_coin(
+                                level_i64 * 100 + 2,
+                                vec![0x62],
+                                level_u32,
+                                false,
+                                level_u64,
+                            )),
+                        ));
+                    }
+                    if chunk_index == 2 && level == 5 {
+                        entries.push(super::TableEntry::new(k2, super::TableValue::Tombstone));
+                    } else if level >= 5 {
+                        entries.push(super::TableEntry::new(
+                            k2,
+                            super::TableValue::Coin(make_coin(
+                                level_i64 * 100 + 3,
+                                vec![0x63],
+                                level_u32,
+                                false,
+                                level_u64,
+                            )),
+                        ));
+                    }
+                    if level == 6 {
+                        entries.push(super::TableEntry::new(
+                            k3,
+                            super::TableValue::Coin(make_coin(
+                                604 + i64::try_from(chunk_index).unwrap(),
+                                vec![0x64],
+                                6,
+                                false,
+                                6,
+                            )),
+                        ));
+                    }
+                    level_tables.push(write_entries(entries));
+                }
+            }
+        }
+
+        forest.manifest = std::sync::Arc::new(super::LevelManifest {
+            next_table_id,
+            levels: levels.map(std::sync::Arc::new),
+        });
+        assert!(forest.manifest.levels.iter().all(|level| !level.is_empty()));
+
+        let mut sorted_query = all_keys.clone();
+        sorted_query.push(make_outpoint(10, 5));
+        sorted_query.push(make_outpoint(10, 999));
+        sorted_query.sort_unstable();
+        sorted_query.dedup();
+
+        let mut unsorted_query = sorted_query.clone();
+        unsorted_query.reverse();
+
+        let mut duplicated_query = unsorted_query.clone();
+        duplicated_query.extend_from_slice(&sorted_query[..5]);
+
+        let reader = forest.grid.as_reader(&storage);
+        for in_flight_max in [1usize, 4usize] {
+            let sorted_prefetched = forest
+                .prefetch_nursery_misses(
+                    super::PrefetchSource::Storage(&storage),
+                    &sorted_query,
+                    in_flight_max,
+                )
+                .unwrap();
+            let unsorted_prefetched = forest
+                .prefetch_nursery_misses(
+                    super::PrefetchSource::Storage(&storage),
+                    &unsorted_query,
+                    in_flight_max,
+                )
+                .unwrap();
+            let from_source_prefetched = forest
+                .prefetch_from_source(
+                    super::PrefetchSource::Storage(&storage),
+                    &duplicated_query,
+                    in_flight_max,
+                )
+                .unwrap();
+
+            assert_eq!(sorted_prefetched, unsorted_prefetched);
+            assert_eq!(sorted_prefetched, from_source_prefetched);
+            assert_eq!(sorted_prefetched.len(), sorted_query.len());
+
+            for &outpoint in &sorted_query {
+                let expected =
+                    super::lookup_manifest_on_grid(&reader, &forest.manifest, outpoint).unwrap();
+                assert_eq!(sorted_prefetched.get(outpoint), Some(expected.as_ref()));
+                let single_prefetched = forest
+                    .prefetch_nursery_misses(
+                        super::PrefetchSource::Storage(&storage),
+                        &[outpoint],
+                        in_flight_max,
+                    )
+                    .unwrap();
+                assert_eq!(single_prefetched.get(outpoint), Some(expected.as_ref()));
+            }
+        }
     }
 }
