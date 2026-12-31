@@ -112,7 +112,6 @@ impl MempoolFollower {
         {
             Ok(()) => None,
             Err(fault) => {
-                mempool.count_sync_error();
                 let evicted = mempool.clear_on_fault();
                 Some(Wipe {
                     evicted,
@@ -133,7 +132,6 @@ impl MempoolFollower {
             Ok(()) => None,
             Err(fault) => {
                 self.reorg = None;
-                mempool.count_sync_error();
                 let evicted = mempool.clear_on_fault();
                 Some(Wipe {
                     evicted,
@@ -169,13 +167,12 @@ impl MempoolFollower {
             .as_ref()
             .is_some_and(|reorg| self.height >= reorg.height_before.min(tip_height));
         if is_settled && let Some(reorg) = self.reorg.take() {
-            let disconnected = reorg.disconnected.iter();
-            for transaction in disconnected.flat_map(|block| &*block.transactions) {
-                if reorg.unconfirmed.contains(&transaction.txid()) {
-                    mempool.restore(chain, transaction, now)?;
-                }
-            }
-            mempool.drop_invalid_in_next_block(chain, reorg.coins_check, now)?;
+            let transactions = reorg
+                .disconnected
+                .iter()
+                .flat_map(|block| &*block.transactions)
+                .filter(|transaction| reorg.unconfirmed.contains(&transaction.txid()));
+            mempool.restore_reorg(chain, transactions, reorg.coins_check, now)?;
         }
         Ok(())
     }
@@ -657,10 +654,14 @@ mod tests {
         assert_eq!(returned.txid(), parent.txid());
         assert_ne!(returned.wtxid(), parent.wtxid());
         let returned = crate::mempool::UnconfirmedTransaction::new(returned).unwrap();
-        let restored = node
-            .mempool
-            .restore(&mut node.chain, returned.checked(), clock());
+        let restored = node.mempool.restore_reorg(
+            &mut node.chain,
+            [returned.checked()],
+            crate::mempool_accept::CoinsCheck::Changed,
+            clock(),
+        );
         assert_eq!(restored, Ok(()));
+        node.mempool.assert_consistent();
         assert!(node.has(&parent));
         assert!(node.has(&child));
     }
@@ -758,6 +759,7 @@ mod tests {
             ))
         );
         let size_evictions_before = node.evictions().size;
+        let mut deltas = node.mempool.deltas_sender().subscribe();
         node.replace_tip([Vec::new(), Vec::new()]);
         assert!(node.has(&parent));
         assert!(node.has(&child));
@@ -765,5 +767,58 @@ mod tests {
         assert!(!node.has(&filler_b));
         assert_eq!(node.evictions().size, size_evictions_before + 2);
         assert_eq!(node.evictions().reorg, 0);
+        assert!(matches!(
+            deltas.try_recv(),
+            Ok(crate::mempool::ScriptDelta::Affected(_))
+        ));
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    fn a_reorg_into_a_full_mempool_evicts_low_fee_restored_txs_and_publishes_once() {
+        let mut node = Node::new();
+        let parent = pay(&[node.coin(0)], &[VALUE - 1_000]);
+        let child = pay(&[output(&parent, u32::MAX)], &[VALUE - 51_000]);
+        let double_spent = pay(&[node.coin(1)], &[VALUE - 1_000]);
+        let low_restored = pay(&[node.coin(2)], &[VALUE - 1_000]);
+        node.mine(vec![
+            parent.clone(),
+            child.clone(),
+            double_spent.clone(),
+            low_restored.clone(),
+        ]);
+        let filler_a = pay(&[node.coin(3)], &[VALUE - 5_000]);
+        let filler_b = pay(&[node.coin(4)], &[VALUE - 5_000]);
+        node.accept(&filler_a);
+        node.accept(&filler_b);
+        let two_tx_bytes = node.mempool.watch_stats().borrow().bytes;
+        let bytes_max = std::num::NonZeroUsize::new(two_tx_bytes + two_tx_bytes / 4).unwrap();
+        node.mempool = crate::mempool::Mempool::new(bytes_max, 7);
+        node.accept(&filler_a);
+        node.accept(&filler_b);
+        let winner = pay(&[node.coin(1)], &[VALUE]);
+        let size_evictions_before = node.evictions().size;
+        let mut deltas = node.mempool.deltas_sender().subscribe();
+        node.replace_tip([vec![winner], Vec::new()]);
+        assert!(node.has(&parent));
+        assert!(node.has(&child));
+        assert!(!node.has(&double_spent));
+        assert!(!node.has(&low_restored));
+        assert!(!node.has(&filler_a));
+        assert!(!node.has(&filler_b));
+        assert_eq!(node.evictions().size, size_evictions_before + 3);
+        assert_eq!(node.evictions().reorg, 0);
+        assert!(node.mempool.watch_stats().borrow().bytes <= bytes_max.get());
+        assert!(matches!(
+            deltas.try_recv(),
+            Ok(crate::mempool::ScriptDelta::Affected(_))
+        ));
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
     }
 }
