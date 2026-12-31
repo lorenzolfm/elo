@@ -476,6 +476,7 @@ pub struct Section {
     pub whitebind: Option<Spanned<Vec<crate::net_permissions::WhitebindEntry>>>,
     pub port: Option<Spanned<std::num::NonZeroU16>>,
     pub maxconnections: Option<Spanned<NonZeroUsize>>,
+    pub maxuploadtarget: Option<Spanned<crate::peer_control::UploadTarget>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
     pub proxy: Option<Spanned<ProxySetting>>,
@@ -678,6 +679,7 @@ pub enum SettingError {
         min: usize,
     },
     InvalidPrune(String),
+    InvalidMaxUploadTarget(String),
     InvalidUtreexoProofsFrom(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
@@ -896,6 +898,12 @@ impl SettingError {
                 f,
                 "invalid value '{value}' for '{prefix}prune' (expected 0, 1, or >= {})",
                 crate::storage::PRUNE_TARGET_MIN_MIB
+            ),
+            SettingError::InvalidMaxUploadTarget(value) => write!(
+                f,
+                "invalid value '{value}' for '{prefix}maxuploadtarget' (expected 0 or {}..={})",
+                crate::peer_control::UPLOAD_TARGET_MIN_MIB,
+                crate::peer_control::UPLOAD_TARGET_MAX_MIB
             ),
             SettingError::InvalidUtreexoProofsFrom(value) => write!(
                 f,
@@ -1884,6 +1892,7 @@ impl Config {
             whitebind,
             port,
             maxconnections,
+            maxuploadtarget: specific.maxuploadtarget.or(self.global.maxuploadtarget),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
             proxy: specific.proxy.or(self.global.proxy),
@@ -3157,6 +3166,22 @@ fn apply_key(
                 ))?;
             set_once(&mut section.maxconnections, "maxconnections", count, line)
         }
+        "maxuploadtarget" => {
+            let digits = expect_integer("maxuploadtarget", value)?;
+            let target = digits
+                .parse::<u64>()
+                .ok()
+                .and_then(crate::peer_control::UploadTarget::from_mib)
+                .ok_or(ConfigErrorKind::Setting(
+                    SettingError::InvalidMaxUploadTarget(digits),
+                ))?;
+            set_once(
+                &mut section.maxuploadtarget,
+                "maxuploadtarget",
+                target,
+                line,
+            )
+        }
         "script-threads" => {
             let digits = expect_integer("script-threads", value)?;
             let threads = digits
@@ -3302,6 +3327,7 @@ pub(crate) mod fuzz {
             whitebind,
             port,
             maxconnections,
+            maxuploadtarget,
             script_threads,
             asmap,
             proxy,
@@ -3344,6 +3370,10 @@ pub(crate) mod fuzz {
         if let Some(maxconnections) = maxconnections {
             assert!(maxconnections.line.get() <= line_count);
             assert!(maxconnections.value.get() <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        }
+        if let Some(maxuploadtarget) = maxuploadtarget {
+            assert!(maxuploadtarget.line.get() <= line_count);
+            assert!(maxuploadtarget.value.mib() <= crate::peer_control::UPLOAD_TARGET_MAX_MIB);
         }
         if let Some(datadir) = datadir {
             assert!(datadir.line.get() <= line_count);
@@ -3596,6 +3626,7 @@ pub(crate) mod fuzz {
             whitebind,
             port,
             maxconnections,
+            maxuploadtarget,
             script_threads,
             asmap,
             proxy,
@@ -3659,6 +3690,7 @@ pub(crate) mod fuzz {
         assert_eq!(value(whitebind), value(&right.whitebind));
         assert_eq!(value(port), value(&right.port));
         assert_eq!(value(maxconnections), value(&right.maxconnections));
+        assert_eq!(value(maxuploadtarget), value(&right.maxuploadtarget));
         assert_eq!(value(script_threads), value(&right.script_threads));
         assert_eq!(value(asmap), value(&right.asmap));
         assert_eq!(value(proxy), value(&right.proxy));
@@ -3865,6 +3897,7 @@ pub(crate) mod fuzz {
             whitebind,
             port,
             maxconnections,
+            maxuploadtarget,
             script_threads,
             asmap,
             proxy,
@@ -3947,6 +3980,12 @@ pub(crate) mod fuzz {
         }
         if let Some(maxconnections) = maxconnections {
             out.push_str(&format!("maxconnections = {}\n", maxconnections.value));
+        }
+        if let Some(maxuploadtarget) = maxuploadtarget {
+            out.push_str(&format!(
+                "maxuploadtarget = {}\n",
+                maxuploadtarget.value.mib()
+            ));
         }
         if let Some(datadir) = datadir {
             out.push_str("datadir = ");
@@ -4631,6 +4670,10 @@ pub(crate) mod fuzz {
                         } else {
                             specific.maxconnections.or(config.global.maxconnections)
                         }
+                    );
+                    assert_eq!(
+                        resolved.maxuploadtarget,
+                        specific.maxuploadtarget.or(config.global.maxuploadtarget)
                     );
                     assert_eq!(
                         resolved.script_threads,
@@ -7751,5 +7794,50 @@ electrum-wss = '0.0.0.0:60604'
             bad_pass.kind,
             ConfigErrorKind::Setting(SettingError::InvalidTorPassword)
         );
+    }
+
+    #[test]
+    fn maxuploadtarget_parses_inherits_overrides_and_rejects_invalid_values() {
+        let parsed = parse(
+            "maxuploadtarget = 5000\n\n[testnet4]\nmaxuploadtarget = 0\n\n[signet]\nmaxuploadtarget = 144\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed
+                .for_network(crate::chainparams::Network::Mainnet)
+                .maxuploadtarget
+                .map(|entry| entry.value),
+            crate::peer_control::UploadTarget::from_mib(5000)
+        );
+        assert_eq!(
+            parsed
+                .for_network(crate::chainparams::Network::Testnet4)
+                .maxuploadtarget
+                .map(|entry| entry.value),
+            Some(crate::peer_control::UploadTarget::UNLIMITED)
+        );
+        assert_eq!(
+            parsed
+                .for_network(crate::chainparams::Network::Signet)
+                .maxuploadtarget
+                .map(|entry| entry.value),
+            crate::peer_control::UploadTarget::from_mib(144)
+        );
+        assert_eq!(
+            parsed
+                .for_network(crate::chainparams::Network::Regtest)
+                .maxuploadtarget
+                .map(|entry| entry.value),
+            crate::peer_control::UploadTarget::from_mib(5000)
+        );
+
+        for invalid in ["1", "143", "17592186044416"] {
+            let err = parse(&format!("maxuploadtarget = {invalid}\n")).unwrap_err();
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::Setting(SettingError::InvalidMaxUploadTarget(invalid.to_owned()))
+            );
+        }
+        assert!(parse("maxuploadtarget = -1\n").is_err());
     }
 }

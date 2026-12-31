@@ -3057,6 +3057,10 @@ pub(crate) enum ConnToOwner {
         peer_id: crate::peer_manager::PeerId,
         error: RunError,
     },
+    DisconnectPolicy {
+        peer_id: crate::peer_manager::PeerId,
+        reason: crate::peer_manager::DisconnectReason,
+    },
     SeedLookup {
         seed: SeedNode,
         result: Result<Vec<PeerAddress>, LookupError>,

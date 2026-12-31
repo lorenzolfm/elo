@@ -8,9 +8,6 @@ const RPC_CLIENT_NODE_NOT_ADDED: i64 = -24;
 const RPC_CLIENT_NODE_NOT_CONNECTED: i64 = -29;
 const RPC_CLIENT_INVALID_IP_OR_SUBNET: i64 = -30;
 const RPC_CLIENT_NODE_CAPACITY_REACHED: i64 = -34;
-const UPLOAD_TARGET_TIMEFRAME_SECS: u64 = 86_400;
-
-const _: () = assert!(UPLOAD_TARGET_TIMEFRAME_SECS == 86_400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeAddressFilter {
@@ -715,13 +712,28 @@ impl super::Server {
         let upload_target = super::object([
             (
                 "timeframe",
-                crate::json::Value::unsigned(UPLOAD_TARGET_TIMEFRAME_SECS),
+                crate::json::Value::unsigned(totals.upload_target.timeframe),
             ),
-            ("target", crate::json::Value::unsigned(0)),
-            ("target_reached", crate::json::Value::Bool(false)),
-            ("serve_historical_blocks", crate::json::Value::Bool(true)),
-            ("bytes_left_in_cycle", crate::json::Value::unsigned(0)),
-            ("time_left_in_cycle", crate::json::Value::unsigned(0)),
+            (
+                "target",
+                crate::json::Value::unsigned(totals.upload_target.target),
+            ),
+            (
+                "target_reached",
+                crate::json::Value::Bool(totals.upload_target.target_reached),
+            ),
+            (
+                "serve_historical_blocks",
+                crate::json::Value::Bool(totals.upload_target.serve_historical_blocks),
+            ),
+            (
+                "bytes_left_in_cycle",
+                crate::json::Value::unsigned(totals.upload_target.bytes_left_in_cycle),
+            ),
+            (
+                "time_left_in_cycle",
+                crate::json::Value::unsigned(totals.upload_target.time_left_in_cycle),
+            ),
         ]);
         Ok(super::object([
             (
@@ -1226,11 +1238,35 @@ mod tests {
                 total_bytes_recv: 1234,
                 total_bytes_sent: 5678,
                 time_millis: 1_700_000_000_123,
+                upload_target: crate::peer_control::UploadTargetStats::unlimited(),
             });
         });
         assert_eq!(
             totals,
             r#"{"totalbytesrecv":1234,"totalbytessent":5678,"timemillis":1700000000123,"uploadtarget":{"timeframe":86400,"target":0,"target_reached":false,"serve_historical_blocks":true,"bytes_left_in_cycle":0,"time_left_in_cycle":0}}"#
+        );
+
+        let capped_totals = rpc.result("getnettotals", "[]", &|command| {
+            let Command::NetTotals { reply } = command else {
+                panic!("{command:?}");
+            };
+            reply.send(NetTotals {
+                total_bytes_recv: 4321,
+                total_bytes_sent: 8765,
+                time_millis: 1_700_000_001_000,
+                upload_target: crate::peer_control::UploadTargetStats {
+                    timeframe: crate::peer_control::UPLOAD_TARGET_TIMEFRAME_SECS,
+                    target: 5_242_880_000,
+                    target_reached: true,
+                    serve_historical_blocks: false,
+                    bytes_left_in_cycle: 0,
+                    time_left_in_cycle: 12_345,
+                },
+            });
+        });
+        assert_eq!(
+            capped_totals,
+            r#"{"totalbytesrecv":4321,"totalbytessent":8765,"timemillis":1700000001000,"uploadtarget":{"timeframe":86400,"target":5242880000,"target_reached":true,"serve_historical_blocks":false,"bytes_left_in_cycle":0,"time_left_in_cycle":12345}}"#
         );
 
         let onion = crate::net::NetAddr::TorV3([7_u8; 32]);
