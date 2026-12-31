@@ -12,9 +12,26 @@ pub const CONNECTIONS_MAX: usize = 64;
 const CONNECTIONS_MAX_NON_ZERO: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(CONNECTIONS_MAX).unwrap();
 
+pub const CONNECTIONS_PER_IP_MAX_DEFAULT: usize = 12;
+
+const CONNECTIONS_PER_IP_MAX_DEFAULT_NON_ZERO: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(CONNECTIONS_PER_IP_MAX_DEFAULT).unwrap();
+
 const LISTEN_BACKLOG: u32 = 64;
 
 pub const SUBSCRIPTIONS_PER_CONNECTION_MAX: usize = 4_096;
+
+pub const SUBSCRIPTIONS_PER_IP_MAX_DEFAULT: usize = 16_384;
+
+const SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(SUBSCRIPTIONS_PER_IP_MAX_DEFAULT).unwrap();
+
+pub const SUBSCRIPTIONS_PER_IP_MAX_LIMIT: usize =
+    CONNECTIONS_MAX * SUBSCRIPTIONS_PER_CONNECTION_MAX;
+
+pub const LIMIT_EXCLUDE_MAX: usize = 64;
+
+pub const LIMIT_EXCLUDE_FORMAT: &str = "<ip>[/<prefix|netmask>]";
 
 pub const REQUEST_LINE_BYTES_MAX: usize = 1_048_576;
 
@@ -243,7 +260,12 @@ const STATIC_ERROR_ENVELOPE_BYTES_MAX: usize =
 
 const _: () = assert!(LISTEN_BACKLOG as usize == CONNECTIONS_MAX);
 const _: () = assert!(CONNECTIONS_MAX >= 1);
+const _: () = assert!(CONNECTIONS_PER_IP_MAX_DEFAULT >= 1);
+const _: () = assert!(CONNECTIONS_PER_IP_MAX_DEFAULT <= CONNECTIONS_MAX);
 const _: () = assert!(SUBSCRIPTIONS_PER_CONNECTION_MAX >= 1);
+const _: () = assert!(SUBSCRIPTIONS_PER_IP_MAX_DEFAULT >= 1);
+const _: () = assert!(SUBSCRIPTIONS_PER_IP_MAX_DEFAULT <= SUBSCRIPTIONS_PER_IP_MAX_LIMIT);
+const _: () = assert!(LIMIT_EXCLUDE_MAX >= 2);
 const _: () = assert!(REQUEST_LINE_BYTES_MAX >= 2 * crate::policy::STANDARD_TX_WEIGHT_MAX);
 const _: () = assert!(crate::mempool_accept::PACKAGE_COUNT_MAX >= 1);
 const _: () = assert!(REQUEST_LINE_BYTES_MAX >= 2 * crate::mempool_accept::PACKAGE_WEIGHT_MAX);
@@ -794,12 +816,272 @@ impl CheckpointBranchCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElectrumLimitExclude(crate::ban::Subnet);
+
+impl ElectrumLimitExclude {
+    pub fn parse(text: &str) -> Option<Self> {
+        crate::ban::Subnet::parse_ip_or_cidr(text).map(Self)
+    }
+
+    pub fn contains(self, ip: std::net::IpAddr) -> bool {
+        self.0.contains_ip(ip)
+    }
+}
+
+impl std::fmt::Display for ElectrumLimitExclude {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerIpLimits {
+    max_connections_per_ip: std::num::NonZeroUsize,
+    max_subscriptions_per_ip: std::num::NonZeroUsize,
+    exclude: Vec<ElectrumLimitExclude>,
+}
+
+impl PerIpLimits {
+    pub fn loopback_exclusions() -> Vec<ElectrumLimitExclude> {
+        vec![
+            ElectrumLimitExclude(crate::ban::Subnet::loopback_v4()),
+            ElectrumLimitExclude(crate::ban::Subnet::loopback_v6()),
+        ]
+    }
+
+    pub fn new(
+        max_connections_per_ip: std::num::NonZeroUsize,
+        max_subscriptions_per_ip: std::num::NonZeroUsize,
+        exclude: Vec<ElectrumLimitExclude>,
+    ) -> Self {
+        assert!(max_connections_per_ip.get() <= CONNECTIONS_MAX);
+        assert!(max_subscriptions_per_ip.get() <= SUBSCRIPTIONS_PER_IP_MAX_LIMIT);
+        assert!(exclude.len() <= LIMIT_EXCLUDE_MAX);
+        Self {
+            max_connections_per_ip,
+            max_subscriptions_per_ip,
+            exclude,
+        }
+    }
+
+    pub fn max_connections_per_ip(&self) -> std::num::NonZeroUsize {
+        self.max_connections_per_ip
+    }
+
+    pub fn max_subscriptions_per_ip(&self) -> std::num::NonZeroUsize {
+        self.max_subscriptions_per_ip
+    }
+
+    pub fn exclude(&self) -> &[ElectrumLimitExclude] {
+        &self.exclude
+    }
+
+    pub fn is_excluded(&self, ip: std::net::IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        self.exclude.iter().any(|subnet| subnet.contains(canonical))
+    }
+}
+
+impl Default for PerIpLimits {
+    fn default() -> Self {
+        Self::new(
+            CONNECTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+            SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+            Self::loopback_exclusions(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PeerIpCounts {
+    connections: usize,
+    subscriptions: usize,
+}
+
+#[derive(Debug)]
+struct PeerIpTracker {
+    limits: PerIpLimits,
+    counts: std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, PeerIpCounts>>,
+}
+
+impl PeerIpTracker {
+    fn new(limits: PerIpLimits) -> Self {
+        Self {
+            limits,
+            counts: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn try_acquire_connection(
+        self: &std::sync::Arc<Self>,
+        peer_ip: std::net::IpAddr,
+    ) -> Option<PeerConnectionGuard> {
+        let canonical = peer_ip.to_canonical();
+        if self.limits.is_excluded(canonical) {
+            return Some(PeerConnectionGuard::excluded());
+        }
+        let mut counts = self
+            .counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned");
+        assert!(counts.len() <= CONNECTIONS_MAX);
+        let max_connections = self.limits.max_connections_per_ip.get();
+        let entry = counts.entry(canonical).or_default();
+        if entry.connections >= max_connections {
+            assert!(entry.connections == max_connections);
+            return None;
+        }
+        entry.connections += 1;
+        assert!(entry.connections <= max_connections);
+        assert!(counts.len() <= CONNECTIONS_MAX);
+        Some(PeerConnectionGuard {
+            tracked: Some(TrackedPeerGuard {
+                tracker: std::sync::Arc::clone(self),
+                ip: canonical,
+                subscriptions: 0,
+            }),
+        })
+    }
+
+    fn is_subscription_limit_reached(&self, ip: std::net::IpAddr) -> bool {
+        let counts = self
+            .counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned");
+        let entry = counts.get(&ip).expect("tracked peer IP entry exists");
+        assert!(entry.connections >= 1);
+        entry.subscriptions >= self.limits.max_subscriptions_per_ip.get()
+    }
+
+    fn try_acquire_subscription(&self, ip: std::net::IpAddr) -> bool {
+        let mut counts = self
+            .counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned");
+        let entry = counts.get_mut(&ip).expect("tracked peer IP entry exists");
+        assert!(entry.connections >= 1);
+        let max_subscriptions = self.limits.max_subscriptions_per_ip.get();
+        if entry.subscriptions >= max_subscriptions {
+            return false;
+        }
+        entry.subscriptions += 1;
+        assert!(entry.subscriptions <= max_subscriptions);
+        true
+    }
+
+    fn release_subscription(&self, ip: std::net::IpAddr) {
+        let mut counts = self
+            .counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned");
+        let entry = counts.get_mut(&ip).expect("tracked peer IP entry exists");
+        assert!(entry.connections >= 1);
+        assert!(entry.subscriptions >= 1);
+        entry.subscriptions -= 1;
+    }
+
+    fn release_connection(&self, ip: std::net::IpAddr, subscriptions: usize) {
+        let mut counts = self
+            .counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned");
+        let entry = counts.get_mut(&ip).expect("tracked peer IP entry exists");
+        assert!(entry.connections >= 1);
+        assert!(entry.subscriptions >= subscriptions);
+        entry.subscriptions -= subscriptions;
+        entry.connections -= 1;
+        if entry.connections == 0 {
+            assert_eq!(entry.subscriptions, 0);
+            let removed = counts.remove(&ip);
+            assert!(removed.is_some());
+        }
+        assert!(counts.len() <= CONNECTIONS_MAX);
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self, ip: std::net::IpAddr) -> Option<PeerIpCounts> {
+        let canonical = ip.to_canonical();
+        self.counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned")
+            .get(&canonical)
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn tracked_ip_count(&self) -> usize {
+        self.counts
+            .lock()
+            .expect("electrum peer IP tracker mutex poisoned")
+            .len()
+    }
+}
+
+#[derive(Debug)]
+struct TrackedPeerGuard {
+    tracker: std::sync::Arc<PeerIpTracker>,
+    ip: std::net::IpAddr,
+    subscriptions: usize,
+}
+
+#[derive(Debug, Default)]
+struct PeerConnectionGuard {
+    tracked: Option<TrackedPeerGuard>,
+}
+
+impl PeerConnectionGuard {
+    fn excluded() -> Self {
+        Self { tracked: None }
+    }
+
+    fn is_subscription_limit_reached(&self) -> bool {
+        match &self.tracked {
+            Some(tracked) => tracked.tracker.is_subscription_limit_reached(tracked.ip),
+            None => false,
+        }
+    }
+
+    fn try_acquire_subscription(&mut self) -> bool {
+        match &mut self.tracked {
+            Some(tracked) => {
+                if tracked.tracker.try_acquire_subscription(tracked.ip) {
+                    tracked.subscriptions += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+
+    fn release_subscription(&mut self) {
+        if let Some(tracked) = &mut self.tracked {
+            assert!(tracked.subscriptions >= 1);
+            tracked.tracker.release_subscription(tracked.ip);
+            tracked.subscriptions -= 1;
+        }
+    }
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(tracked) = self.tracked.take() {
+            tracked
+                .tracker
+                .release_connection(tracked.ip, tracked.subscriptions);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     chain: crate::chain::ChainHandle,
     clock: fn() -> u64,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     checkpoint_cache: std::sync::Arc<std::sync::Mutex<CheckpointBranchCache>>,
+    peer_tracker: std::sync::Arc<PeerIpTracker>,
     candidates_max: usize,
     subscriptions_max: usize,
     response_bytes_max: usize,
@@ -817,6 +1099,7 @@ impl Server {
             checkpoint_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 CheckpointBranchCache::new(),
             )),
+            peer_tracker: std::sync::Arc::new(PeerIpTracker::new(PerIpLimits::default())),
             candidates_max: SCRIPT_HASH_CANDIDATES_MAX,
             subscriptions_max: SUBSCRIPTIONS_PER_CONNECTION_MAX,
             response_bytes_max: RESPONSE_BYTES_MAX,
@@ -824,9 +1107,18 @@ impl Server {
         }
     }
 
+    pub fn with_per_ip_limits(mut self, limits: PerIpLimits) -> Self {
+        self.peer_tracker = std::sync::Arc::new(PeerIpTracker::new(limits));
+        self
+    }
+
     pub fn with_advertised_host(mut self, advertised: AdvertisedHost) -> Self {
         self.advertised_host = Some(advertised);
         self
+    }
+
+    fn try_acquire_peer(&self, peer_ip: std::net::IpAddr) -> Option<PeerConnectionGuard> {
+        self.peer_tracker.try_acquire_connection(peer_ip)
     }
 
     #[cfg(test)]
@@ -905,6 +1197,7 @@ enum AcceptPoll {
     Error,
     Accepted {
         stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
         framing: Framing,
         tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     },
@@ -951,8 +1244,9 @@ impl AcceptSource {
                 self.backoff = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
                 AcceptPoll::Error
             }
-            std::task::Poll::Ready(Ok((stream, _peer))) => AcceptPoll::Accepted {
+            std::task::Poll::Ready(Ok((stream, peer))) => AcceptPoll::Accepted {
                 stream,
+                peer,
                 framing: self.framing,
                 tls_acceptor: self.tls_acceptor.clone(),
             },
@@ -984,6 +1278,7 @@ impl ActiveRunner {
     fn spawn_or_reject<E>(
         &mut self,
         stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
         framing: Framing,
         tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
         metrics: &crate::metrics::Metrics,
@@ -992,6 +1287,11 @@ impl ActiveRunner {
         self.reap_completed(metrics);
         if self.active.len() < CONNECTIONS_MAX {
             assert!(!self.is_saturated);
+            let Some(peer_guard) = self.server.try_acquire_peer(peer.ip()) else {
+                drop(stream);
+                metrics.electrum_failed(Failure::Busy);
+                return Ok(());
+            };
             let server = self.server.clone();
             let conn_shutdown = self.shutdown_rx.clone();
             match tls_acceptor {
@@ -1002,11 +1302,17 @@ impl ActiveRunner {
                         acceptor,
                         framing,
                         conn_shutdown,
+                        peer_guard,
                     ));
                 }
                 None => {
-                    self.active
-                        .spawn(serve_connection(server, stream, framing, conn_shutdown));
+                    self.active.spawn(serve_connection(
+                        server,
+                        stream,
+                        framing,
+                        conn_shutdown,
+                        peer_guard,
+                    ));
                 }
             }
             assert!(self.active.len() <= CONNECTIONS_MAX);
@@ -1044,9 +1350,10 @@ impl ActiveRunner {
             )?,
             AcceptPoll::Accepted {
                 stream,
+                peer,
                 framing,
                 tls_acceptor,
-            } => self.spawn_or_reject(stream, framing, tls_acceptor, metrics, on_log)?,
+            } => self.spawn_or_reject(stream, peer, framing, tls_acceptor, metrics, on_log)?,
         }
         Ok(true)
     }
@@ -1275,9 +1582,17 @@ struct ConnectionState {
         Option<bitcoin_hashes::sha256::Hash>,
     >,
     dirty_scripts: std::collections::BTreeSet<crate::mempool::ScriptHash>,
+    peer_guard: PeerConnectionGuard,
 }
 
 impl ConnectionState {
+    fn with_peer_guard(peer_guard: PeerConnectionGuard) -> Self {
+        Self {
+            peer_guard,
+            ..Self::default()
+        }
+    }
+
     fn has_subscriptions(&self) -> bool {
         self.header_subscription.is_some() || !self.script_subscriptions.is_empty()
     }
@@ -1751,11 +2066,12 @@ async fn serve_connection(
     mut stream: tokio::net::TcpStream,
     framing: Framing,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    peer_guard: PeerConnectionGuard,
 ) -> ConnectionClose {
     if stream.set_nodelay(true).is_err() {
         return ConnectionClose::Failed(ConnectionFailure::Io);
     }
-    serve_stream(&server, &mut stream, framing, &mut shutdown).await
+    serve_stream(&server, &mut stream, framing, &mut shutdown, peer_guard).await
 }
 
 async fn serve_tls_connection(
@@ -1764,6 +2080,7 @@ async fn serve_tls_connection(
     acceptor: tokio_rustls::TlsAcceptor,
     framing: Framing,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    peer_guard: PeerConnectionGuard,
 ) -> ConnectionClose {
     if stream.set_nodelay(true).is_err() {
         return ConnectionClose::Failed(ConnectionFailure::Io);
@@ -1775,7 +2092,7 @@ async fn serve_tls_connection(
         Some(Ok(Err(_))) => return ConnectionClose::Failed(ConnectionFailure::Io),
         Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
     };
-    let close = serve_stream(&server, &mut tls_stream, framing, &mut shutdown).await;
+    let close = serve_stream(&server, &mut tls_stream, framing, &mut shutdown, peer_guard).await;
     let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
     close
 }
@@ -1785,6 +2102,7 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     framing: Framing,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    peer_guard: PeerConnectionGuard,
 ) -> ConnectionClose {
     let buffer = match framing {
         Framing::Newline => Vec::new(),
@@ -1800,7 +2118,12 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let mut stream = MessageStream::new(stream, framing);
-    match race_shutdown(shutdown, run_connection(server, &mut stream, buffer)).await {
+    match race_shutdown(
+        shutdown,
+        run_connection(server, &mut stream, buffer, peer_guard),
+    )
+    .await
+    {
         Some(close) => close,
         None => {
             stream.send_going_away().await;
@@ -1813,10 +2136,11 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
     server: &Server,
     stream: &mut MessageStream<'_, S>,
     mut buffer: Vec<u8>,
+    peer_guard: PeerConnectionGuard,
 ) -> ConnectionClose {
     let mut snapshot_rx = server.chain.watch_receiver();
     let mut deltas_rx: Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>> = None;
-    let mut state = ConnectionState::default();
+    let mut state = ConnectionState::with_peer_guard(peer_guard);
     let mut ws_fragment: Option<Vec<u8>> = None;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
 
@@ -3458,6 +3782,9 @@ fn handle_scripthash_unsubscribe(
         .map_err(|_| ExecuteError::ResponseOversized)?;
     let was_removed = state.script_subscriptions.remove(&script_hash).is_some();
     assert_eq!(was_removed, removed);
+    if was_removed {
+        state.peer_guard.release_subscription();
+    }
     state.dirty_scripts.remove(&script_hash);
     if state.script_subscriptions.is_empty() {
         *deltas_rx = None;
@@ -4139,12 +4466,14 @@ async fn handle_scripthash_subscribe(
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    if !state.script_subscriptions.contains_key(&script_hash)
-        && state.script_subscriptions.len() >= server.subscriptions_max
-    {
+    let is_new = !state.script_subscriptions.contains_key(&script_hash);
+    if is_new && state.script_subscriptions.len() >= server.subscriptions_max {
         return Err(
             RpcError::new(ERR_ELECTRUM, "subscription limit reached for connection").into(),
         );
+    }
+    if is_new && state.peer_guard.is_subscription_limit_reached() {
+        return Err(RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into());
     }
     let pending_deltas_rx = if deltas_rx.is_none() {
         Some(server.chain.watch_mempool_deltas())
@@ -4156,6 +4485,9 @@ async fn handle_scripthash_subscribe(
     let status = script_hash_status(&combined);
     let encoded = encode_result_envelope(id, &status_to_json(status), item_budget)
         .map_err(|_| ExecuteError::ResponseOversized)?;
+    if is_new && !state.peer_guard.try_acquire_subscription() {
+        return Err(RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into());
+    }
     if let Some(rx) = pending_deltas_rx {
         *deltas_rx = Some(rx);
     }
@@ -9686,7 +10018,14 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let server = server.clone();
         let task = tokio::task::spawn_local(async move {
-            serve_stream(&server, &mut served, Framing::WebSocket, &mut shutdown_rx).await
+            serve_stream(
+                &server,
+                &mut served,
+                Framing::WebSocket,
+                &mut shutdown_rx,
+                PeerConnectionGuard::excluded(),
+            )
+            .await
         });
         (client, shutdown_tx, task)
     }
@@ -9904,5 +10243,365 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             owner.shutdown_without_flush().await.unwrap();
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn per_ip_tracker_canonicalizes_ipv4_mapped_ipv6_and_enforces_cidr_exclusions() {
+        let defaults = PerIpLimits::default();
+        assert_eq!(
+            defaults.max_connections_per_ip().get(),
+            CONNECTIONS_PER_IP_MAX_DEFAULT
+        );
+        assert_eq!(
+            defaults.max_subscriptions_per_ip().get(),
+            SUBSCRIPTIONS_PER_IP_MAX_DEFAULT
+        );
+        assert!(defaults.is_excluded("127.0.0.1".parse().unwrap()));
+        assert!(defaults.is_excluded("127.0.0.42".parse().unwrap()));
+        assert!(defaults.is_excluded("::1".parse().unwrap()));
+        assert!(defaults.is_excluded("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!defaults.is_excluded("192.0.2.1".parse().unwrap()));
+        assert!(!defaults.is_excluded("2001:db8::1".parse().unwrap()));
+
+        let limits = PerIpLimits::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::num::NonZeroUsize::new(4).unwrap(),
+            vec![
+                ElectrumLimitExclude::parse("10.0.0.0/24").unwrap(),
+                ElectrumLimitExclude::parse("2001:db8::/32").unwrap(),
+            ],
+        );
+        let tracker = std::sync::Arc::new(PeerIpTracker::new(limits));
+
+        let excluded_v4 = tracker
+            .try_acquire_connection("10.0.0.9".parse().unwrap())
+            .unwrap();
+        let excluded_v4_mapped = tracker
+            .try_acquire_connection("::ffff:10.0.0.9".parse().unwrap())
+            .unwrap();
+        let excluded_v6 = tracker
+            .try_acquire_connection("2001:db8::5".parse().unwrap())
+            .unwrap();
+        assert_eq!(tracker.tracked_ip_count(), 0);
+        drop((excluded_v4, excluded_v4_mapped, excluded_v6));
+
+        let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let v4_mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        let mut guard_a = tracker.try_acquire_connection(v4).unwrap();
+        let mut guard_b = tracker.try_acquire_connection(v4_mapped).unwrap();
+        assert!(tracker.try_acquire_connection(v4).is_none());
+        assert!(tracker.try_acquire_connection(v4_mapped).is_none());
+        assert_eq!(tracker.tracked_ip_count(), 1);
+        assert_eq!(
+            tracker.snapshot(v4),
+            Some(PeerIpCounts {
+                connections: 2,
+                subscriptions: 0,
+            })
+        );
+
+        assert!(guard_a.try_acquire_subscription());
+        assert!(guard_a.try_acquire_subscription());
+        assert!(guard_b.try_acquire_subscription());
+        assert!(guard_b.try_acquire_subscription());
+        assert!(!guard_b.try_acquire_subscription());
+        assert!(guard_a.is_subscription_limit_reached());
+
+        guard_a.release_subscription();
+        assert!(!guard_b.is_subscription_limit_reached());
+        assert!(guard_b.try_acquire_subscription());
+
+        drop(guard_a);
+        assert_eq!(
+            tracker.snapshot(v4_mapped),
+            Some(PeerIpCounts {
+                connections: 1,
+                subscriptions: 3,
+            })
+        );
+        drop(guard_b);
+        assert_eq!(tracker.snapshot(v4), None);
+        assert_eq!(tracker.tracked_ip_count(), 0);
+    }
+
+    #[test]
+    fn per_ip_connection_limit_rejects_excess_without_global_saturation_and_cleans_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let (listener, bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+            let metrics_task = std::rc::Rc::clone(&metrics);
+            let saturated_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let saturated_task = std::rc::Rc::clone(&saturated_count);
+            let server =
+                Server::new(handle.clone(), test_clock).with_per_ip_limits(PerIpLimits::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    std::num::NonZeroUsize::new(16).unwrap(),
+                    Vec::new(),
+                ));
+            let tracker = std::sync::Arc::clone(&server.peer_tracker);
+            let runner =
+                server.into_runner(Endpoints::new(Some(listener), None, None, None).unwrap());
+            let serve_task = tokio::task::spawn_local(async move {
+                run_and_drain(runner, shutdown_rx, &metrics_task, |event| {
+                    if matches!(event, crate::logging::Event::ElectrumSaturated { .. }) {
+                        saturated_task.set(saturated_task.get() + 1);
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap();
+            });
+
+            let mut client_a = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let mut client_b = tokio::net::TcpStream::connect(bound).await.unwrap();
+            for client in [&mut client_a, &mut client_b] {
+                client
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\"}\n")
+                    .await
+                    .unwrap();
+                client.flush().await.unwrap();
+                let mut buf = [0u8; 64];
+                assert!(client.read(&mut buf).await.unwrap() > 0);
+            }
+            assert_eq!(
+                tracker.snapshot("127.0.0.1".parse().unwrap()),
+                Some(PeerIpCounts {
+                    connections: 2,
+                    subscriptions: 0,
+                })
+            );
+
+            let mut excess = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let mut byte = [0u8; 1];
+            let read_excess =
+                tokio::time::timeout(std::time::Duration::from_secs(2), excess.read(&mut byte))
+                    .await
+                    .expect("excess client read timed out");
+            assert!(matches!(read_excess, Ok(0) | Err(_)));
+            for _ in 0..50 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"busy\"} 1\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"busy\"} 1\n"),
+                "{text}"
+            );
+            assert!(text.contains("elo_electrum_connections 2\n"), "{text}");
+            assert_eq!(saturated_count.get(), 0);
+
+            drop(client_a);
+            for _ in 0..100 {
+                if tracker.snapshot("127.0.0.1".parse().unwrap())
+                    == Some(PeerIpCounts {
+                        connections: 1,
+                        subscriptions: 0,
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                tracker.snapshot("127.0.0.1".parse().unwrap()),
+                Some(PeerIpCounts {
+                    connections: 1,
+                    subscriptions: 0,
+                })
+            );
+
+            let mut client_c = tokio::net::TcpStream::connect(bound).await.unwrap();
+            client_c
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server.ping\"}\n")
+                .await
+                .unwrap();
+            client_c.flush().await.unwrap();
+            let mut buf = [0u8; 64];
+            assert!(client_c.read(&mut buf).await.unwrap() > 0);
+            assert_eq!(
+                tracker.snapshot("127.0.0.1".parse().unwrap()),
+                Some(PeerIpCounts {
+                    connections: 2,
+                    subscriptions: 0,
+                })
+            );
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("drain timed out")
+                .unwrap();
+            assert_eq!(tracker.tracked_ip_count(), 0);
+            assert!(metrics.text().contains("elo_electrum_connections 0\n"));
+            drop((client_b, client_c));
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn per_ip_subscription_limit_enforced_across_connections_and_released() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let server =
+                Server::new(handle.clone(), test_clock).with_per_ip_limits(PerIpLimits::new(
+                    std::num::NonZeroUsize::new(4).unwrap(),
+                    std::num::NonZeroUsize::new(3).unwrap(),
+                    Vec::new(),
+                ));
+            let tracker = std::sync::Arc::clone(&server.peer_tracker);
+            let ip_v4: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+            let ip_mapped: std::net::IpAddr = "::ffff:198.51.100.10".parse().unwrap();
+
+            let mut state_a =
+                ConnectionState::with_peer_guard(server.try_acquire_peer(ip_v4).unwrap());
+            let mut deltas_a = None;
+            let mut state_b =
+                ConnectionState::with_peer_guard(server.try_acquire_peer(ip_mapped).unwrap());
+            let mut deltas_b = None;
+
+            let sh1 = crate::txindex::script_hash(b"script-1");
+            let sh2 = crate::txindex::script_hash(b"script-2");
+            let sh3 = crate::txindex::script_hash(b"script-3");
+            let sh4 = crate::txindex::script_hash(b"script-4");
+
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut state_a,
+                    &mut deltas_a,
+                    sh1,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut state_a,
+                    &mut deltas_a,
+                    sh1,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut state_a,
+                    &mut deltas_a,
+                    sh2,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut state_b,
+                    &mut deltas_b,
+                    sh3,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                tracker.snapshot(ip_v4),
+                Some(PeerIpCounts {
+                    connections: 2,
+                    subscriptions: 3,
+                })
+            );
+
+            let Err(ExecuteError::Rpc(error)) = handle_scripthash_subscribe(
+                &server,
+                &mut state_b,
+                &mut deltas_b,
+                sh4,
+                RequestId::Null,
+                server.response_bytes_max,
+            )
+            .await
+            else {
+                panic!("expected per-IP subscription limit error");
+            };
+            assert_eq!(error.code, ERR_ELECTRUM);
+            assert_eq!(error.message, "subscription limit reached for IP");
+            assert!(!state_b.script_subscriptions.contains_key(&sh4));
+
+            assert!(
+                handle_scripthash_unsubscribe(
+                    &mut state_a,
+                    &mut deltas_a,
+                    sh1,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                tracker.snapshot(ip_v4),
+                Some(PeerIpCounts {
+                    connections: 2,
+                    subscriptions: 2,
+                })
+            );
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut state_b,
+                    &mut deltas_b,
+                    sh4,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                tracker.snapshot(ip_v4),
+                Some(PeerIpCounts {
+                    connections: 2,
+                    subscriptions: 3,
+                })
+            );
+
+            drop(state_a);
+            assert_eq!(
+                tracker.snapshot(ip_v4),
+                Some(PeerIpCounts {
+                    connections: 1,
+                    subscriptions: 2,
+                })
+            );
+            drop(state_b);
+            assert_eq!(tracker.tracked_ip_count(), 0);
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 }

@@ -719,6 +719,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-rpc-allowip",
     "--no-rpc-whitelist",
     "--no-rpc-whitelist-default",
+    "--no-electrum-limit-exclude",
     "--no-v1",
     "--no-blocksonly",
     "--no-listen",

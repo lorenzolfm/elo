@@ -198,6 +198,22 @@ Options:
   --no-electrum-public-host
       Clear the configured Electrum public host (overrides config).
       Mutually exclusive with --electrum-public-host.
+  --electrum-max-connections-per-ip <count>
+      Maximum concurrent Electrum connections per remote IP (1..=64).
+      Requires --electrum, --electrum-tls, --electrum-ws, or --electrum-wss.
+      Default: 12.
+  --electrum-max-subscriptions-per-ip <count>
+      Maximum active Electrum script hash subscriptions per remote IP
+      (1..=262144). Requires --electrum, --electrum-tls, --electrum-ws, or
+      --electrum-wss. Default: 16384.
+  --electrum-limit-exclude <ip|cidr>
+      Exclude an IPv4/IPv6 address, CIDR prefix, or IP/netmask from Electrum
+      per-IP limits. Repeatable (up to 64); replaces the loopback-only default.
+      Requires --electrum, --electrum-tls, --electrum-ws, or --electrum-wss.
+      Mutually exclusive with --no-electrum-limit-exclude.
+  --no-electrum-limit-exclude
+      Clear electrum-limit-exclude set in configuration and restore the
+      loopback-only default. Mutually exclusive with --electrum-limit-exclude.
   --zmqpubrawblock <endpoint>
       Publish connected raw blocks over ZMQ (ZMTP 3.1 PUB). Accepts
       [[tcp://]<ip>:]<port>, tcp://localhost:<port>, ipc://<path>, or
@@ -422,12 +438,14 @@ no-metrics, rpc, no-rpc, rpc-cookie, no-rpc-cookie, rpc-auth, no-rpc-auth,
 rpc-allowip, rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum,
 electrum-tls, no-electrum-tls, electrum-tls-cert, electrum-tls-key,
 electrum-ws, no-electrum-ws, electrum-wss, no-electrum-wss, electrum-wss-cert,
-electrum-wss-key, electrum-public-host, no-electrum-public-host, zmqpubrawblock,
-no-zmqpubrawblock, zmqpubrawblockhwm, zmqpubhashblock, no-zmqpubhashblock,
-zmqpubhashblockhwm, zmqpubrawtx, no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx,
-no-zmqpubhashtx, zmqpubhashtxhwm, zmqpubsequence, no-zmqpubsequence,
-zmqpubsequencehwm, v1, blocksonly, listen, listenonion, torcontrol, torpassword,
-externalip, bind, port, maxconnections, maxuploadtarget, whitelist, whitebind,
+electrum-wss-key, electrum-public-host, no-electrum-public-host,
+electrum-max-connections-per-ip, electrum-max-subscriptions-per-ip,
+electrum-limit-exclude, zmqpubrawblock, no-zmqpubrawblock, zmqpubrawblockhwm,
+zmqpubhashblock, no-zmqpubhashblock, zmqpubhashblockhwm, zmqpubrawtx,
+no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx, no-zmqpubhashtx, zmqpubhashtxhwm,
+zmqpubsequence, no-zmqpubsequence, zmqpubsequencehwm, v1, blocksonly, listen,
+listenonion, torcontrol, torpassword, externalip, bind, port, maxconnections,
+maxuploadtarget, whitelist, whitebind,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
@@ -442,18 +460,18 @@ electrum TLS address, electrum WS address, electrum WSS address, electrum
 public host, or ZMQ endpoint (false is an error). Use a single-line or
 multi-line string array for onlynet (distinct ipv4, ipv6, or onion values; an
 empty array clears inherited restrictions), for rpc-auth (1 to 16 entries), for
-rpc-allowip, rpc-whitelist, or whitelist (up to 64 entries; an empty array
-clears inherited entries), for whitebind (up to 16 entries; an empty array
-clears inherited entries), and for peer or connect (up to 8 targets per
-section). An empty peer or connect array clears inherited targets;
-on regtest, elo then runs standalone and requires rpc, listen, bind, or whitebind.
+rpc-allowip, rpc-whitelist, electrum-limit-exclude, or whitelist (up to 64
+entries; an empty array clears inherited entries), for whitebind (up to 16
+entries; an empty array clears inherited entries), and for peer or connect (up
+to 8 targets per section). An empty peer or connect array clears inherited
+targets; on regtest, elo then runs standalone and requires rpc, listen, bind, or whitebind.
 signetchallenge and signetseednode (a string array) go under [signet], or at top
 level when the network is signet. An empty signetseednode array clears inherited
 seed nodes, and changing signetchallenge in [signet] or on the CLI clears
-inherited seed nodes. CLI flags override the active network section, then global
-settings, then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist,
-whitelist, whitebind, onlynet, peer, connect, or signetseednode setting replaces
-the inherited list.
+inherited seed nodes. CLI flags override the active network section, then
+global settings, then built-in defaults. Each rpc-auth,
+rpc-allowip, rpc-whitelist, electrum-limit-exclude, whitelist, whitebind,
+onlynet, peer, connect, or signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -832,6 +850,7 @@ struct Options {
     electrum_ws: Option<std::net::SocketAddr>,
     electrum_wss: Option<ElectrumTlsOptions>,
     electrum_public_host: Option<elo::config::ElectrumPublicHost>,
+    electrum_per_ip_limits: elo::electrum::PerIpLimits,
     zmqpubrawblock: Vec<elo::zmq::EndpointAddress>,
     zmqpubhashblock: Vec<elo::zmq::EndpointAddress>,
     zmqpubrawtx: Vec<elo::zmq::EndpointAddress>,
@@ -1553,7 +1572,8 @@ async fn run_opened(
             let bound_port = |address: std::net::SocketAddr| {
                 std::num::NonZeroU16::new(address.port()).expect("bound port is non-zero")
             };
-            let mut server = elo::electrum::Server::new(chain.clone(), clock);
+            let mut server = elo::electrum::Server::new(chain.clone(), clock)
+                .with_per_ip_limits(options.electrum_per_ip_limits.clone());
             if let Some(host) = &options.electrum_public_host {
                 server = server.with_advertised_host(elo::electrum::AdvertisedHost {
                     host: host.clone(),
@@ -3059,6 +3079,46 @@ fn parse_max_connections(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsi
         .ok_or_else(invalid)
 }
 
+fn parse_electrum_max_connections_per_ip(
+    value: &std::ffi::OsStr,
+) -> Result<std::num::NonZeroUsize, ParseError> {
+    let invalid = || {
+        ParseError::Setting(
+            elo::config::SettingError::InvalidElectrumMaxConnectionsPerIp(
+                value.to_string_lossy().into_owned(),
+            ),
+        )
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse::<std::num::NonZeroUsize>()
+        .ok()
+        .filter(|count| count.get() <= elo::electrum::CONNECTIONS_MAX)
+        .ok_or_else(invalid)
+}
+
+fn parse_electrum_max_subscriptions_per_ip(
+    value: &std::ffi::OsStr,
+) -> Result<std::num::NonZeroUsize, ParseError> {
+    let invalid = || {
+        ParseError::Setting(
+            elo::config::SettingError::InvalidElectrumMaxSubscriptionsPerIp(
+                value.to_string_lossy().into_owned(),
+            ),
+        )
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse::<std::num::NonZeroUsize>()
+        .ok()
+        .filter(|count| count.get() <= elo::electrum::SUBSCRIPTIONS_PER_IP_MAX_LIMIT)
+        .ok_or_else(invalid)
+}
+
 fn parse_utreexo_proofs_from(value: &std::ffi::OsStr) -> Result<u32, ParseError> {
     let invalid = || {
         ParseError::Setting(elo::config::SettingError::InvalidUtreexoProofsFrom(
@@ -3365,6 +3425,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrum_wss_cert = None;
     let mut electrum_wss_key = None;
     let mut electrum_public_host = None;
+    let mut electrum_max_connections_per_ip = None;
+    let mut electrum_max_subscriptions_per_ip = None;
+    let mut electrum_limit_exclude: Option<ListOption<elo::electrum::ElectrumLimitExclude>> = None;
     let mut zmqpubrawblock: Option<ListOption<elo::zmq::EndpointAddress>> = None;
     let mut zmqpubhashblock: Option<ListOption<elo::zmq::EndpointAddress>> = None;
     let mut zmqpubrawtx: Option<ListOption<elo::zmq::EndpointAddress>> = None;
@@ -3831,6 +3894,63 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             electrum_public_host,
                             args,
                             &mut index,
+                        )?);
+                    }
+                    b"--electrum-max-connections-per-ip" => {
+                        if electrum_max_connections_per_ip.is_some() {
+                            return Err(ParseError::DuplicateFlag(
+                                "--electrum-max-connections-per-ip",
+                            ));
+                        }
+                        let value = take_value(
+                            "--electrum-max-connections-per-ip",
+                            inline,
+                            args,
+                            &mut index,
+                        )?;
+                        electrum_max_connections_per_ip =
+                            Some(parse_electrum_max_connections_per_ip(value)?);
+                    }
+                    b"--electrum-max-subscriptions-per-ip" => {
+                        if electrum_max_subscriptions_per_ip.is_some() {
+                            return Err(ParseError::DuplicateFlag(
+                                "--electrum-max-subscriptions-per-ip",
+                            ));
+                        }
+                        let value = take_value(
+                            "--electrum-max-subscriptions-per-ip",
+                            inline,
+                            args,
+                            &mut index,
+                        )?;
+                        electrum_max_subscriptions_per_ip =
+                            Some(parse_electrum_max_subscriptions_per_ip(value)?);
+                    }
+                    b"--electrum-limit-exclude" | b"--no-electrum-limit-exclude" => {
+                        electrum_limit_exclude = Some(parse_list_option(
+                            name,
+                            inline,
+                            electrum_limit_exclude.take(),
+                            ListOptionSpec {
+                                positive: "--electrum-limit-exclude",
+                                negative: "--no-electrum-limit-exclude",
+                                values_max: elo::electrum::LIMIT_EXCLUDE_MAX,
+                                too_many: elo::config::SettingError::TooManyElectrumLimitExclude,
+                            },
+                            args,
+                            &mut index,
+                            |value, _| {
+                                value
+                                    .to_str()
+                                    .and_then(elo::electrum::ElectrumLimitExclude::parse)
+                                    .ok_or_else(|| {
+                                        ParseError::Setting(
+                                            elo::config::SettingError::InvalidElectrumLimitExclude(
+                                                value.to_string_lossy().into_owned(),
+                                            ),
+                                        )
+                                    })
+                            },
                         )?);
                     }
                     b"--zmqpubrawblock" | b"--no-zmqpubrawblock" => {
@@ -4400,6 +4520,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrum_wss_cert = electrum_wss_cert.map(|path| (path, OptionSource::Cli));
     let mut electrum_wss_key = electrum_wss_key.map(|path| (path, OptionSource::Cli));
     let mut electrum_public_host = electrum_public_host.map(|setting| (setting, OptionSource::Cli));
+    let mut electrum_max_connections_per_ip =
+        electrum_max_connections_per_ip.map(|count| (count, OptionSource::Cli));
+    let mut electrum_max_subscriptions_per_ip =
+        electrum_max_subscriptions_per_ip.map(|count| (count, OptionSource::Cli));
+    let mut electrum_limit_exclude =
+        electrum_limit_exclude.map(|subnets| (subnets, OptionSource::Cli));
     let zmq_setting_from_cli = |option: ListOption<elo::zmq::EndpointAddress>| match option {
         ListOption::Values(addresses) => ZmqEndpointSetting::Addresses(addresses.into_vec()),
         ListOption::Cleared => ZmqEndpointSetting::Disabled,
@@ -4578,6 +4704,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             section
                 .electrum_public_host
                 .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrum_max_connections_per_ip = electrum_max_connections_per_ip.or_else(|| {
+            section
+                .electrum_max_connections_per_ip
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrum_max_subscriptions_per_ip = electrum_max_subscriptions_per_ip.or_else(|| {
+            section
+                .electrum_max_subscriptions_per_ip
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrum_limit_exclude = electrum_limit_exclude.or_else(|| {
+            section
+                .electrum_limit_exclude
+                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
         });
         zmqpubrawblock = zmqpubrawblock.or_else(|| section.zmqpubrawblock.map(|entry| entry.value));
         zmqpubhashblock =
@@ -5054,6 +5195,65 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         Some((elo::config::ElectrumPublicHostSetting::Disabled, _)) | None => None,
     };
+    let electrum_per_ip_limits = if electrum.is_some()
+        || electrum_tls.is_some()
+        || electrum_ws.is_some()
+        || electrum_wss.is_some()
+    {
+        let defaults = elo::electrum::PerIpLimits::default();
+        let max_connections_per_ip = electrum_max_connections_per_ip
+            .map_or_else(|| defaults.max_connections_per_ip(), |(count, _)| count);
+        let max_subscriptions_per_ip = electrum_max_subscriptions_per_ip
+            .map_or_else(|| defaults.max_subscriptions_per_ip(), |(count, _)| count);
+        let exclude = match electrum_limit_exclude {
+            Some((ListOption::Values(subnets), _)) => {
+                let subnets = subnets.into_vec();
+                assert!(!subnets.is_empty());
+                assert!(subnets.len() <= elo::electrum::LIMIT_EXCLUDE_MAX);
+                subnets
+            }
+            Some((ListOption::Cleared, _)) | None => {
+                elo::electrum::PerIpLimits::loopback_exclusions()
+            }
+        };
+        elo::electrum::PerIpLimits::new(max_connections_per_ip, max_subscriptions_per_ip, exclude)
+    } else {
+        let suppressed = |source: OptionSource<'_>| {
+            (electrum_cli_disabled
+                || electrum_tls_cli_disabled
+                || electrum_ws_cli_disabled
+                || electrum_wss_cli_disabled)
+                && matches!(source, OptionSource::Config(..))
+        };
+        if let Some((_, source)) = electrum_max_connections_per_ip
+            && !suppressed(source)
+        {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresElectrum(
+                    "electrum-max-connections-per-ip",
+                )),
+            );
+        }
+        if let Some((_, source)) = electrum_max_subscriptions_per_ip
+            && !suppressed(source)
+        {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresElectrum(
+                    "electrum-max-subscriptions-per-ip",
+                )),
+            );
+        }
+        if let Some((ListOption::Values(_), source)) = electrum_limit_exclude
+            && !suppressed(source)
+        {
+            return Err(
+                source.setting_error(elo::config::SettingError::RequiresElectrum(
+                    "electrum-limit-exclude",
+                )),
+            );
+        }
+        elo::electrum::PerIpLimits::default()
+    };
     let (peers, peers_source) = match peer_flag {
         Some(PeerFlagOption::Peer(raw)) => {
             let manual_peers = parse_peer_targets("peer", raw.as_slice(), network)?;
@@ -5310,6 +5510,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         electrum_ws,
         electrum_wss,
         electrum_public_host,
+        electrum_per_ip_limits,
         zmqpubrawblock: zmqpubrawblock
             .map(ZmqEndpointSetting::addresses)
             .unwrap_or_default(),
@@ -12579,6 +12780,196 @@ no-rpc-auth = true
             options.electrum_public_host,
             elo::config::ElectrumPublicHost::new("example.org")
         );
+    }
+
+    #[test]
+    fn electrum_per_ip_limit_flags_and_config_precedence() {
+        assert_eq!(
+            parse_result(&["--electrum-max-connections-per-ip", "8", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrum("electrum-max-connections-per-ip")
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--electrum-max-subscriptions-per-ip", "1000", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrum("electrum-max-subscriptions-per-ip")
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--electrum-limit-exclude", "10.0.0.0/24", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrum("electrum-limit-exclude")
+            ))
+        );
+        assert!(parse_options(&["--no-electrum-limit-exclude", "mainnet"]).is_ok());
+        assert_eq!(
+            parse_result(&[
+                "--electrum-limit-exclude",
+                "10.0.0.0/24",
+                "--no-electrum-limit-exclude",
+                "mainnet",
+            ]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum-limit-exclude",
+                "--no-electrum-limit-exclude",
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--electrum-max-connections-per-ip=0", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidElectrumMaxConnectionsPerIp("0".to_owned())
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--electrum-max-connections-per-ip=65", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidElectrumMaxConnectionsPerIp("65".to_owned())
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--electrum-max-subscriptions-per-ip=0", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::InvalidElectrumMaxSubscriptionsPerIp("0".to_owned())
+            ))
+        );
+
+        let options = parse_options(&[
+            "--datadir",
+            "/tmp/elo-per-ip-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum",
+            "127.0.0.1:50001",
+            "--electrum-max-connections-per-ip",
+            "6",
+            "--electrum-max-subscriptions-per-ip",
+            "8192",
+            "--electrum-limit-exclude",
+            "10.0.0.0/24",
+            "--electrum-limit-exclude=127.0.0.1",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            options
+                .electrum_per_ip_limits
+                .max_connections_per_ip()
+                .get(),
+            6
+        );
+        assert_eq!(
+            options
+                .electrum_per_ip_limits
+                .max_subscriptions_per_ip()
+                .get(),
+            8_192
+        );
+        assert!(
+            options
+                .electrum_per_ip_limits
+                .is_excluded("10.0.0.42".parse().unwrap())
+        );
+        assert!(
+            options
+                .electrum_per_ip_limits
+                .is_excluded("127.0.0.1".parse().unwrap())
+        );
+        assert!(
+            !options
+                .electrum_per_ip_limits
+                .is_excluded("::1".parse().unwrap())
+        );
+
+        let ws_limits = parse_options(&[
+            "--datadir",
+            "/tmp/elo-per-ip-ws-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-ws",
+            "50003",
+            "--electrum-max-connections-per-ip",
+            "7",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            ws_limits
+                .electrum_per_ip_limits
+                .max_connections_per_ip()
+                .get(),
+            7
+        );
+
+        let dir = temp_dir("electrum-per-ip-precedence");
+        let conf = dir.join("elo.toml");
+        std::fs::write(
+            &conf,
+            "\
+datadir = '/tmp/elo-per-ip-conf'
+txindex = true
+electrumindex = true
+electrum = 50001
+electrum-max-connections-per-ip = 5
+electrum-max-subscriptions-per-ip = 5000
+electrum-limit-exclude = ['10.0.0.0/24']
+",
+        )
+        .unwrap();
+        let conf_str = conf.to_str().unwrap();
+
+        let from_conf = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(
+            from_conf
+                .electrum_per_ip_limits
+                .max_connections_per_ip()
+                .get(),
+            5
+        );
+        assert_eq!(
+            from_conf
+                .electrum_per_ip_limits
+                .max_subscriptions_per_ip()
+                .get(),
+            5_000
+        );
+        assert!(
+            from_conf
+                .electrum_per_ip_limits
+                .is_excluded("10.0.0.1".parse().unwrap())
+        );
+        assert!(
+            !from_conf
+                .electrum_per_ip_limits
+                .is_excluded("127.0.0.1".parse().unwrap())
+        );
+
+        let cleared =
+            parse_options(&["--conf", conf_str, "--no-electrum-limit-exclude", "mainnet"]).unwrap();
+        assert!(
+            cleared
+                .electrum_per_ip_limits
+                .is_excluded("127.0.0.1".parse().unwrap())
+        );
+        assert!(
+            cleared
+                .electrum_per_ip_limits
+                .is_excluded("::1".parse().unwrap())
+        );
+        assert!(
+            !cleared
+                .electrum_per_ip_limits
+                .is_excluded("10.0.0.1".parse().unwrap())
+        );
+
+        let disabled = parse_options(&["--conf", conf_str, "--no-electrum", "mainnet"]).unwrap();
+        assert_eq!(disabled.electrum, None);
+        assert_eq!(
+            disabled.electrum_per_ip_limits,
+            elo::electrum::PerIpLimits::default()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

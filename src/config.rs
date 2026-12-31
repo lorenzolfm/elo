@@ -455,6 +455,9 @@ pub struct Section {
     pub electrum_wss_cert: Option<Spanned<String>>,
     pub electrum_wss_key: Option<Spanned<String>>,
     pub electrum_public_host: Option<Spanned<ElectrumPublicHostSetting>>,
+    pub electrum_max_connections_per_ip: Option<Spanned<NonZeroUsize>>,
+    pub electrum_max_subscriptions_per_ip: Option<Spanned<NonZeroUsize>>,
+    pub electrum_limit_exclude: Option<Spanned<Vec<crate::electrum::ElectrumLimitExclude>>>,
     pub zmqpubrawblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubhashblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubrawtx: Option<Spanned<ZmqEndpointSetting>>,
@@ -693,6 +696,11 @@ pub enum SettingError {
     RequiresElectrumWss(&'static str),
     InvalidElectrumPublicHost(String),
     ElectrumPublicHostRequiresElectrum,
+    InvalidElectrumMaxConnectionsPerIp(String),
+    InvalidElectrumMaxSubscriptionsPerIp(String),
+    InvalidElectrumLimitExclude(String),
+    TooManyElectrumLimitExclude,
+    RequiresElectrum(&'static str),
     RequiresUtreexobridge(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
@@ -961,6 +969,36 @@ impl SettingError {
                 f,
                 "'{prefix}electrum-public-host' requires '{prefix}electrum', '{prefix}electrum-tls', '{prefix}electrum-ws', or '{prefix}electrum-wss'"
             ),
+            SettingError::InvalidElectrumMaxConnectionsPerIp(value) => write!(
+                f,
+                "invalid value '{}' for '{prefix}electrum-max-connections-per-ip' (expected 1..={})",
+                style.escape(value),
+                crate::electrum::CONNECTIONS_MAX
+            ),
+            SettingError::InvalidElectrumMaxSubscriptionsPerIp(value) => write!(
+                f,
+                "invalid value '{}' for '{prefix}electrum-max-subscriptions-per-ip' (expected 1..={})",
+                style.escape(value),
+                crate::electrum::SUBSCRIPTIONS_PER_IP_MAX_LIMIT
+            ),
+            SettingError::InvalidElectrumLimitExclude(value) => write!(
+                f,
+                "invalid {} '{}' for '{prefix}electrum-limit-exclude' (expected {})",
+                style.item_noun(),
+                style.escape(value),
+                crate::electrum::LIMIT_EXCLUDE_FORMAT
+            ),
+            SettingError::TooManyElectrumLimitExclude => style.fmt_limit(
+                "electrum-limit-exclude",
+                crate::electrum::LIMIT_EXCLUDE_MAX,
+                "entries",
+                f,
+            ),
+            SettingError::RequiresElectrum(setting) => write!(
+                f,
+                "'{}' requires '{prefix}electrum', '{prefix}electrum-tls', '{prefix}electrum-ws', or '{prefix}electrum-wss'",
+                style.setting(setting)
+            ),
             SettingError::RequiresUtreexobridge(setting) => write!(
                 f,
                 "'{}' requires '{prefix}utreexobridge'",
@@ -1224,6 +1262,7 @@ enum TomlValue {
     RpcAuth(Vec<crate::rpc::RpcAuth>),
     RpcAllowIp(Vec<crate::rpc::RpcAllowIp>),
     RpcWhitelist(Vec<crate::rpc::RpcWhitelistEntry>),
+    ElectrumLimitExclude(Vec<crate::electrum::ElectrumLimitExclude>),
     Whitelist(Vec<crate::net_permissions::WhitelistEntry>),
     Whitebind(Vec<crate::net_permissions::WhitebindEntry>),
     ZmqEndpoints(Vec<crate::zmq::EndpointAddress>),
@@ -1358,6 +1397,24 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::RpcAllowIp(subnets)
+                } else if key == "electrum-limit-exclude" {
+                    let mut subnets = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if subnets.len() == crate::electrum::LIMIT_EXCLUDE_MAX {
+                            return Err(ConfigErrorKind::Setting(
+                                SettingError::TooManyElectrumLimitExclude,
+                            ));
+                        }
+                        let subnet = crate::electrum::ElectrumLimitExclude::parse(&item).ok_or(
+                            ConfigErrorKind::Setting(SettingError::InvalidElectrumLimitExclude(
+                                item,
+                            )),
+                        )?;
+                        subnets.push(subnet);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::ElectrumLimitExclude(subnets)
                 } else if key == "rpc-whitelist" {
                     let mut entries = Vec::new();
                     parse_string_array(after_open, line_number, &mut lines, |item, _| {
@@ -1818,6 +1875,28 @@ impl Config {
                 .clone()
                 .or_else(|| self.global.electrum_public_host.clone())
         };
+        let electrum_max_connections_per_ip = if section_disables_all_electrum {
+            specific.electrum_max_connections_per_ip
+        } else {
+            specific
+                .electrum_max_connections_per_ip
+                .or(self.global.electrum_max_connections_per_ip)
+        };
+        let electrum_max_subscriptions_per_ip = if section_disables_all_electrum {
+            specific.electrum_max_subscriptions_per_ip
+        } else {
+            specific
+                .electrum_max_subscriptions_per_ip
+                .or(self.global.electrum_max_subscriptions_per_ip)
+        };
+        let electrum_limit_exclude = if section_disables_all_electrum {
+            specific.electrum_limit_exclude.clone()
+        } else {
+            specific
+                .electrum_limit_exclude
+                .clone()
+                .or_else(|| self.global.electrum_limit_exclude.clone())
+        };
         Section {
             datadir: specific
                 .datadir
@@ -1849,6 +1928,9 @@ impl Config {
             electrum_wss_cert,
             electrum_wss_key,
             electrum_public_host,
+            electrum_max_connections_per_ip,
+            electrum_max_subscriptions_per_ip,
+            electrum_limit_exclude,
             zmqpubrawblock: specific
                 .zmqpubrawblock
                 .clone()
@@ -2129,6 +2211,7 @@ fn expect_string_or_integer(
         | TomlValue::RpcAuth(_)
         | TomlValue::RpcAllowIp(_)
         | TomlValue::RpcWhitelist(_)
+        | TomlValue::ElectrumLimitExclude(_)
         | TomlValue::Whitelist(_)
         | TomlValue::Whitebind(_)
         | TomlValue::ZmqEndpoints(_)
@@ -2394,6 +2477,21 @@ fn expect_rpc_allowip(value: TomlValue) -> Result<Vec<crate::rpc::RpcAllowIp>, C
         }
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-allowip",
+            expected: "array of strings",
+        }),
+    }
+}
+
+fn expect_electrum_limit_exclude(
+    value: TomlValue,
+) -> Result<Vec<crate::electrum::ElectrumLimitExclude>, ConfigErrorKind> {
+    match value {
+        TomlValue::ElectrumLimitExclude(subnets) => {
+            assert!(subnets.len() <= crate::electrum::LIMIT_EXCLUDE_MAX);
+            Ok(subnets)
+        }
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "electrum-limit-exclude",
             expected: "array of strings",
         }),
     }
@@ -2992,6 +3090,49 @@ fn apply_key(
                 line,
             )
         }
+        "electrum-max-connections-per-ip" => {
+            let digits = expect_integer("electrum-max-connections-per-ip", value)?;
+            let count: NonZeroUsize = digits
+                .parse()
+                .ok()
+                .filter(|count: &NonZeroUsize| count.get() <= crate::electrum::CONNECTIONS_MAX)
+                .ok_or(ConfigErrorKind::Setting(
+                    SettingError::InvalidElectrumMaxConnectionsPerIp(digits),
+                ))?;
+            set_once(
+                &mut section.electrum_max_connections_per_ip,
+                "electrum-max-connections-per-ip",
+                count,
+                line,
+            )
+        }
+        "electrum-max-subscriptions-per-ip" => {
+            let digits = expect_integer("electrum-max-subscriptions-per-ip", value)?;
+            let count: NonZeroUsize = digits
+                .parse()
+                .ok()
+                .filter(|count: &NonZeroUsize| {
+                    count.get() <= crate::electrum::SUBSCRIPTIONS_PER_IP_MAX_LIMIT
+                })
+                .ok_or(ConfigErrorKind::Setting(
+                    SettingError::InvalidElectrumMaxSubscriptionsPerIp(digits),
+                ))?;
+            set_once(
+                &mut section.electrum_max_subscriptions_per_ip,
+                "electrum-max-subscriptions-per-ip",
+                count,
+                line,
+            )
+        }
+        "electrum-limit-exclude" => {
+            let subnets = expect_electrum_limit_exclude(value)?;
+            set_once(
+                &mut section.electrum_limit_exclude,
+                "electrum-limit-exclude",
+                subnets,
+                line,
+            )
+        }
         "zmqpubrawblock" => apply_zmq_key(
             section,
             key,
@@ -3312,6 +3453,9 @@ pub(crate) mod fuzz {
             electrum_wss_cert,
             electrum_wss_key,
             electrum_public_host,
+            electrum_max_connections_per_ip,
+            electrum_max_subscriptions_per_ip,
+            electrum_limit_exclude,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -3461,6 +3605,23 @@ pub(crate) mod fuzz {
                     Some(host)
                 );
             }
+        }
+        if let Some(electrum_max_connections_per_ip) = electrum_max_connections_per_ip {
+            assert!(electrum_max_connections_per_ip.line.get() <= line_count);
+            assert!(
+                electrum_max_connections_per_ip.value.get() <= crate::electrum::CONNECTIONS_MAX
+            );
+        }
+        if let Some(electrum_max_subscriptions_per_ip) = electrum_max_subscriptions_per_ip {
+            assert!(electrum_max_subscriptions_per_ip.line.get() <= line_count);
+            assert!(
+                electrum_max_subscriptions_per_ip.value.get()
+                    <= crate::electrum::SUBSCRIPTIONS_PER_IP_MAX_LIMIT
+            );
+        }
+        if let Some(electrum_limit_exclude) = electrum_limit_exclude {
+            assert!(electrum_limit_exclude.line.get() <= line_count);
+            assert!(electrum_limit_exclude.value.len() <= crate::electrum::LIMIT_EXCLUDE_MAX);
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
             assert!(zmqpubrawblock.line.get() <= line_count);
@@ -3615,6 +3776,9 @@ pub(crate) mod fuzz {
             electrum_wss_cert,
             electrum_wss_key,
             electrum_public_host,
+            electrum_max_connections_per_ip,
+            electrum_max_subscriptions_per_ip,
+            electrum_limit_exclude,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -3679,6 +3843,18 @@ pub(crate) mod fuzz {
         assert_eq!(
             value(electrum_public_host),
             value(&right.electrum_public_host)
+        );
+        assert_eq!(
+            value(electrum_max_connections_per_ip),
+            value(&right.electrum_max_connections_per_ip)
+        );
+        assert_eq!(
+            value(electrum_max_subscriptions_per_ip),
+            value(&right.electrum_max_subscriptions_per_ip)
+        );
+        assert_eq!(
+            value(electrum_limit_exclude),
+            value(&right.electrum_limit_exclude)
         );
         assert_eq!(value(zmqpubrawblock), value(&right.zmqpubrawblock));
         assert_eq!(value(zmqpubhashblock), value(&right.zmqpubhashblock));
@@ -3888,6 +4064,9 @@ pub(crate) mod fuzz {
             electrum_wss_cert,
             electrum_wss_key,
             electrum_public_host,
+            electrum_max_connections_per_ip,
+            electrum_max_subscriptions_per_ip,
+            electrum_limit_exclude,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -4148,6 +4327,28 @@ pub(crate) mod fuzz {
                     out.push_str("no-electrum-public-host = true\n");
                 }
             }
+        }
+        if let Some(electrum_max_connections_per_ip) = electrum_max_connections_per_ip {
+            out.push_str(&format!(
+                "electrum-max-connections-per-ip = {}\n",
+                electrum_max_connections_per_ip.value
+            ));
+        }
+        if let Some(electrum_max_subscriptions_per_ip) = electrum_max_subscriptions_per_ip {
+            out.push_str(&format!(
+                "electrum-max-subscriptions-per-ip = {}\n",
+                electrum_max_subscriptions_per_ip.value
+            ));
+        }
+        if let Some(electrum_limit_exclude) = electrum_limit_exclude {
+            out.push_str("electrum-limit-exclude = [");
+            for (index, subnet) in electrum_limit_exclude.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &subnet.to_string());
+            }
+            out.push_str("]\n");
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
             push_zmq_setting(out, "zmqpubrawblock", &zmqpubrawblock.value);
@@ -4570,6 +4771,37 @@ pub(crate) mod fuzz {
                                 .electrum_public_host
                                 .clone()
                                 .or_else(|| config.global.electrum_public_host.clone())
+                        }
+                    );
+                    assert_eq!(
+                        resolved.electrum_max_connections_per_ip,
+                        if section_disables_all_electrum {
+                            specific.electrum_max_connections_per_ip
+                        } else {
+                            specific
+                                .electrum_max_connections_per_ip
+                                .or(config.global.electrum_max_connections_per_ip)
+                        }
+                    );
+                    assert_eq!(
+                        resolved.electrum_max_subscriptions_per_ip,
+                        if section_disables_all_electrum {
+                            specific.electrum_max_subscriptions_per_ip
+                        } else {
+                            specific
+                                .electrum_max_subscriptions_per_ip
+                                .or(config.global.electrum_max_subscriptions_per_ip)
+                        }
+                    );
+                    assert_eq!(
+                        resolved.electrum_limit_exclude,
+                        if section_disables_all_electrum {
+                            specific.electrum_limit_exclude.clone()
+                        } else {
+                            specific
+                                .electrum_limit_exclude
+                                .clone()
+                                .or_else(|| config.global.electrum_limit_exclude.clone())
                         }
                     );
                     assert_eq!(
@@ -7663,6 +7895,128 @@ electrum-public-host = 'signet.example.org'
         ] {
             assert_eq!(super::ElectrumPublicHost::new(host).unwrap().as_str(), host);
         }
+    }
+
+    #[test]
+    fn electrum_per_ip_limit_keys_parse_override_and_reject_invalid_values() {
+        let text = "\
+electrum = 50001
+electrum-max-connections-per-ip = 8
+electrum-max-subscriptions-per-ip = 10000
+electrum-limit-exclude = ['10.0.0.0/24', '::1']
+
+[regtest]
+no-electrum = true
+
+[signet]
+electrum-max-connections-per-ip = 4
+electrum-max-subscriptions-per-ip = 2048
+electrum-limit-exclude = []
+";
+        let config = parse(text).unwrap();
+
+        let main = config.for_network(Network::Mainnet);
+        assert_eq!(
+            main.electrum_max_connections_per_ip
+                .map(|entry| entry.value.get()),
+            Some(8)
+        );
+        assert_eq!(
+            main.electrum_max_subscriptions_per_ip
+                .map(|entry| entry.value.get()),
+            Some(10_000)
+        );
+        assert_eq!(
+            main.electrum_limit_exclude
+                .as_ref()
+                .map(|entry| entry.value.as_slice()),
+            Some(
+                &[
+                    crate::electrum::ElectrumLimitExclude::parse("10.0.0.0/24").unwrap(),
+                    crate::electrum::ElectrumLimitExclude::parse("::1").unwrap(),
+                ][..]
+            )
+        );
+
+        let regtest = config.for_network(Network::Regtest);
+        assert_eq!(regtest.electrum_max_connections_per_ip, None);
+        assert_eq!(regtest.electrum_max_subscriptions_per_ip, None);
+        assert_eq!(regtest.electrum_limit_exclude, None);
+
+        let signet = config.for_network(Network::Signet);
+        assert_eq!(
+            signet
+                .electrum_max_connections_per_ip
+                .map(|entry| entry.value.get()),
+            Some(4)
+        );
+        assert_eq!(
+            signet
+                .electrum_max_subscriptions_per_ip
+                .map(|entry| entry.value.get()),
+            Some(2_048)
+        );
+        assert_eq!(
+            signet
+                .electrum_limit_exclude
+                .as_ref()
+                .map(|entry| entry.value.len()),
+            Some(0)
+        );
+
+        assert_eq!(
+            parse("electrum-max-connections-per-ip = 0\n")
+                .unwrap_err()
+                .kind,
+            ConfigErrorKind::Setting(SettingError::InvalidElectrumMaxConnectionsPerIp(
+                "0".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse("electrum-max-connections-per-ip = 65\n")
+                .unwrap_err()
+                .kind,
+            ConfigErrorKind::Setting(SettingError::InvalidElectrumMaxConnectionsPerIp(
+                "65".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse("electrum-max-subscriptions-per-ip = 0\n")
+                .unwrap_err()
+                .kind,
+            ConfigErrorKind::Setting(SettingError::InvalidElectrumMaxSubscriptionsPerIp(
+                "0".to_owned()
+            ))
+        );
+        let too_many_subs = crate::electrum::SUBSCRIPTIONS_PER_IP_MAX_LIMIT + 1;
+        assert_eq!(
+            parse(&format!(
+                "electrum-max-subscriptions-per-ip = {too_many_subs}\n"
+            ))
+            .unwrap_err()
+            .kind,
+            ConfigErrorKind::Setting(SettingError::InvalidElectrumMaxSubscriptionsPerIp(
+                too_many_subs.to_string()
+            ))
+        );
+        assert_eq!(
+            parse("electrum-limit-exclude = ['not-an-ip']\n")
+                .unwrap_err()
+                .kind,
+            ConfigErrorKind::Setting(SettingError::InvalidElectrumLimitExclude(
+                "not-an-ip".to_owned()
+            ))
+        );
+        let too_many_excludes = (0..=crate::electrum::LIMIT_EXCLUDE_MAX)
+            .map(|i| format!("'10.0.0.{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            parse(&format!("electrum-limit-exclude = [{too_many_excludes}]\n"))
+                .unwrap_err()
+                .kind,
+            ConfigErrorKind::Setting(SettingError::TooManyElectrumLimitExclude)
+        );
     }
 
     #[test]
