@@ -139,9 +139,15 @@ impl std::fmt::Display for HintsfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HintsfileError::UnexpectedEnd => write!(f, "hintsfile ended unexpectedly"),
-            HintsfileError::InvalidMagic(magic) => write!(f, "hintsfile invalid magic {magic:?}"),
+            HintsfileError::InvalidMagic(magic) => write!(
+                f,
+                "hintsfile invalid magic {magic:02x?}, expected UTXO ({HINTSFILE_MAGIC:02x?})"
+            ),
             HintsfileError::UnsupportedVersion(version) => {
-                write!(f, "hintsfile unsupported version {version}")
+                write!(
+                    f,
+                    "hintsfile unsupported version {version}, expected {HINTSFILE_VERSION} or {HINTSFILE_VERSION_NETWORK}"
+                )
             }
             HintsfileError::HeightTooLarge(height) => {
                 write!(
@@ -190,12 +196,18 @@ impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SnapshotError::UnexpectedEnd => write!(f, "snapshot ended unexpectedly"),
-            SnapshotError::InvalidMagic(magic) => write!(f, "snapshot invalid magic {magic:?}"),
+            SnapshotError::InvalidMagic(magic) => write!(
+                f,
+                "snapshot invalid magic {magic:02x?}, expected utxo\\xff ({SNAPSHOT_MAGIC:02x?})"
+            ),
             SnapshotError::UnsupportedVersion(version) => {
-                write!(f, "snapshot unsupported version {version}")
+                write!(
+                    f,
+                    "snapshot unsupported version {version}, expected {SNAPSHOT_VERSION}"
+                )
             }
             SnapshotError::UnknownNetworkMagic(magic) => {
-                write!(f, "snapshot unknown network magic {magic:?}")
+                write!(f, "snapshot unknown network magic {magic:02x?}")
             }
             SnapshotError::CoinsCountTooLarge(count) => {
                 write!(
@@ -6087,6 +6099,18 @@ mod tests {
             hf_errors.iter().map(|error| error.to_string()).collect();
         assert_eq!(hf_strings.len(), hf_errors.len());
         assert!(hf_strings.iter().all(|s| !s.is_empty()));
+        assert_eq!(
+            super::HintsfileError::InvalidMagic(*b"NOPE").to_string(),
+            "hintsfile invalid magic [4e, 4f, 50, 45], expected UTXO ([55, 54, 58, 4f])"
+        );
+        assert_eq!(
+            super::HintsfileError::InvalidMagic([0x00, 0x0a, 0x7f, 0xff]).to_string(),
+            "hintsfile invalid magic [00, 0a, 7f, ff], expected UTXO ([55, 54, 58, 4f])"
+        );
+        assert_eq!(
+            super::HintsfileError::UnsupportedVersion(9).to_string(),
+            "hintsfile unsupported version 9, expected 0 or 1"
+        );
 
         let snap_errors = [
             super::SnapshotError::UnexpectedEnd,
@@ -6117,6 +6141,22 @@ mod tests {
             snap_errors.iter().map(|error| error.to_string()).collect();
         assert_eq!(snap_strings.len(), snap_errors.len());
         assert!(snap_strings.iter().all(|s| !s.is_empty()));
+        assert_eq!(
+            super::SnapshotError::InvalidMagic(*b"bad!!").to_string(),
+            "snapshot invalid magic [62, 61, 64, 21, 21], expected utxo\\xff ([75, 74, 78, 6f, ff])"
+        );
+        assert_eq!(
+            super::SnapshotError::InvalidMagic([0x00, 0x1b, 0x7f, 0x80, 0xfe]).to_string(),
+            "snapshot invalid magic [00, 1b, 7f, 80, fe], expected utxo\\xff ([75, 74, 78, 6f, ff])"
+        );
+        assert_eq!(
+            super::SnapshotError::UnsupportedVersion(3).to_string(),
+            "snapshot unsupported version 3, expected 2"
+        );
+        assert_eq!(
+            super::SnapshotError::UnknownNetworkMagic([0x01, 0x02, 0xab, 0xff]).to_string(),
+            "snapshot unknown network magic [01, 02, ab, ff]"
+        );
     }
 
     #[test]

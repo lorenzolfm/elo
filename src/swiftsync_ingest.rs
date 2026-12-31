@@ -93,12 +93,47 @@ pub struct SwiftSyncIngestInfo {
     pub recovery_mode: SwiftSyncRecoveryMode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalFileKind {
+    Blocks,
+    Spent,
+}
+
+impl LocalFileKind {
+    fn role(self) -> &'static str {
+        match self {
+            LocalFileKind::Blocks => "blocks",
+            LocalFileKind::Spent => "spent",
+        }
+    }
+
+    fn expected_magic_str(self) -> &'static str {
+        match self {
+            LocalFileKind::Blocks => "ELSB",
+            LocalFileKind::Spent => "ELSS",
+        }
+    }
+
+    fn expected_magic(self) -> [u8; 4] {
+        match self {
+            LocalFileKind::Blocks => LOCAL_BLOCKS_MAGIC,
+            LocalFileKind::Spent => LOCAL_SPENT_MAGIC,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SwiftSyncInputError {
     Io(std::io::Error),
     Hintsfile(crate::swiftsync::HintsfileIoError),
-    InvalidMagic([u8; 4]),
-    UnsupportedVersion(u8),
+    InvalidMagic {
+        file: LocalFileKind,
+        magic: [u8; 4],
+    },
+    UnsupportedVersion {
+        file: LocalFileKind,
+        version: u8,
+    },
     BlockCountMismatch {
         blocks: u32,
         spent: u32,
@@ -126,11 +161,21 @@ impl std::fmt::Display for SwiftSyncInputError {
             SwiftSyncInputError::Hintsfile(error) => {
                 write!(f, "swiftsync hintsfile error: {error}")
             }
-            SwiftSyncInputError::InvalidMagic(magic) => {
-                write!(f, "swiftsync input invalid magic {magic:?}")
+            SwiftSyncInputError::InvalidMagic { file, magic } => {
+                let role = file.role();
+                let expected_str = file.expected_magic_str();
+                let expected_bytes = file.expected_magic();
+                write!(
+                    f,
+                    "swiftsync {role} file invalid magic {magic:02x?}, expected {expected_str} ({expected_bytes:02x?})"
+                )
             }
-            SwiftSyncInputError::UnsupportedVersion(version) => {
-                write!(f, "swiftsync input unsupported version {version}")
+            SwiftSyncInputError::UnsupportedVersion { file, version } => {
+                let role = file.role();
+                write!(
+                    f,
+                    "swiftsync {role} file unsupported version {version}, expected {LOCAL_FILE_VERSION}"
+                )
             }
             SwiftSyncInputError::BlockCountMismatch {
                 blocks,
@@ -151,7 +196,9 @@ impl std::fmt::Display for SwiftSyncInputError {
                 actual,
             } => write!(
                 f,
-                "swiftsync spent coins block hash mismatch at height {height}: expected {expected:?}, got {actual:?}"
+                "swiftsync spent coins block hash mismatch at height {height}: expected {}, got {}",
+                crate::chain::hash_display(*expected),
+                crate::chain::hash_display(*actual),
             ),
             SwiftSyncInputError::SpentCountTooLarge(count) => {
                 write!(f, "swiftsync spent coin count {count} exceeds block limit")
@@ -461,12 +508,16 @@ impl std::fmt::Display for SwiftSyncIngestErrorKind {
                 height,
                 coin_height,
                 outpoint,
-            } => write!(
-                f,
-                "swiftsync spent coin {:?} at block {height} does not exist in claimed creating block {}",
-                outpoint.outpoint(),
-                coin_height.get()
-            ),
+            } => {
+                let outpoint = outpoint.outpoint();
+                write!(
+                    f,
+                    "swiftsync spent coin {}:{} at block {height} does not exist in claimed creating block {}",
+                    crate::chain::hash_display(outpoint.txid),
+                    outpoint.vout,
+                    coin_height.get()
+                )
+            }
             SwiftSyncIngestErrorKind::NonZeroAccumulator => {
                 write!(
                     f,
@@ -654,17 +705,17 @@ struct LocalFileReader<R: std::io::BufRead> {
 }
 
 impl<R: std::io::BufRead> LocalFileReader<R> {
-    fn open(mut reader: R, expected_magic: [u8; 4]) -> Result<Self, SwiftSyncInputError> {
+    fn open(mut reader: R, file: LocalFileKind) -> Result<Self, SwiftSyncInputError> {
         let mut header = [0u8; LOCAL_FILE_HEADER_SIZE];
         read_exact_input(&mut reader, &mut header)?;
         let mut slice = header.as_slice();
         let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
-        if magic != expected_magic {
-            return Err(SwiftSyncInputError::InvalidMagic(magic));
+        if magic != file.expected_magic() {
+            return Err(SwiftSyncInputError::InvalidMagic { file, magic });
         }
         let version = u8::decode(&mut slice).expect("fixed header has version");
         if version != LOCAL_FILE_VERSION {
-            return Err(SwiftSyncInputError::UnsupportedVersion(version));
+            return Err(SwiftSyncInputError::UnsupportedVersion { file, version });
         }
         let block_count = u32::decode(&mut slice).expect("fixed header has block_count");
         assert!(slice.is_empty());
@@ -716,7 +767,7 @@ pub(crate) struct SwiftSyncBlocksFileReader<R: std::io::BufRead> {
 impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
     pub(crate) fn open(reader: R) -> Result<Self, SwiftSyncInputError> {
         Ok(SwiftSyncBlocksFileReader {
-            inner: LocalFileReader::open(reader, LOCAL_BLOCKS_MAGIC)?,
+            inner: LocalFileReader::open(reader, LocalFileKind::Blocks)?,
         })
     }
 
@@ -824,7 +875,7 @@ pub(crate) struct SwiftSyncSpentFileReader<R: std::io::BufRead> {
 impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
     pub(crate) fn open(reader: R) -> Result<Self, SwiftSyncInputError> {
         Ok(SwiftSyncSpentFileReader {
-            inner: LocalFileReader::open(reader, LOCAL_SPENT_MAGIC)?,
+            inner: LocalFileReader::open(reader, LocalFileKind::Spent)?,
             scratch: Vec::new(),
         })
     }
@@ -3988,23 +4039,35 @@ mod tests {
 
         assert!(matches!(
             SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bad_header.clone())),
-            Err(SwiftSyncInputError::InvalidMagic(m)) if m == bad_magic
+            Err(SwiftSyncInputError::InvalidMagic {
+                file: LocalFileKind::Blocks,
+                magic,
+            }) if magic == bad_magic
         ));
         assert!(matches!(
             SwiftSyncSpentFileReader::open(std::io::Cursor::new(bad_header)),
-            Err(SwiftSyncInputError::InvalidMagic(m)) if m == bad_magic
+            Err(SwiftSyncInputError::InvalidMagic {
+                file: LocalFileKind::Spent,
+                magic,
+            }) if magic == bad_magic
         ));
 
         let swapped_blocks = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 0);
         assert!(matches!(
             SwiftSyncBlocksFileReader::open(std::io::Cursor::new(swapped_blocks)),
-            Err(SwiftSyncInputError::InvalidMagic(m)) if m == LOCAL_SPENT_MAGIC
+            Err(SwiftSyncInputError::InvalidMagic {
+                file: LocalFileKind::Blocks,
+                magic,
+            }) if magic == LOCAL_SPENT_MAGIC
         ));
 
         let swapped_spent = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 0);
         assert!(matches!(
             SwiftSyncSpentFileReader::open(std::io::Cursor::new(swapped_spent)),
-            Err(SwiftSyncInputError::InvalidMagic(m)) if m == LOCAL_BLOCKS_MAGIC
+            Err(SwiftSyncInputError::InvalidMagic {
+                file: LocalFileKind::Spent,
+                magic,
+            }) if magic == LOCAL_BLOCKS_MAGIC
         ));
     }
 
@@ -4015,13 +4078,19 @@ mod tests {
         let blocks_header = make_local_file_header(LOCAL_BLOCKS_MAGIC, bad_version, 0);
         assert!(matches!(
             SwiftSyncBlocksFileReader::open(std::io::Cursor::new(blocks_header)),
-            Err(SwiftSyncInputError::UnsupportedVersion(v)) if v == bad_version
+            Err(SwiftSyncInputError::UnsupportedVersion {
+                file: LocalFileKind::Blocks,
+                version,
+            }) if version == bad_version
         ));
 
         let spent_header = make_local_file_header(LOCAL_SPENT_MAGIC, bad_version, 0);
         assert!(matches!(
             SwiftSyncSpentFileReader::open(std::io::Cursor::new(spent_header)),
-            Err(SwiftSyncInputError::UnsupportedVersion(v)) if v == bad_version
+            Err(SwiftSyncInputError::UnsupportedVersion {
+                file: LocalFileKind::Spent,
+                version,
+            }) if version == bad_version
         ));
     }
 
@@ -4096,5 +4165,117 @@ mod tests {
             Err(SwiftSyncInputError::UnexpectedEnd)
         ));
         let _ = reader.next_block_spent();
+    }
+
+    #[test]
+    fn swiftsync_input_and_ingest_error_display_formatting() {
+        let mut blocks_bytes = Vec::new();
+        let blocks_writer = SwiftSyncBlocksFileWriter::new(&mut blocks_bytes, 0).unwrap();
+        blocks_writer.finish().unwrap();
+
+        let mut spent_bytes = Vec::new();
+        let spent_writer = SwiftSyncSpentFileWriter::new(&mut spent_bytes, 0).unwrap();
+        spent_writer.finish().unwrap();
+
+        let swapped_into_blocks =
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(spent_bytes.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            swapped_into_blocks.to_string(),
+            "swiftsync blocks file invalid magic [45, 4c, 53, 53], expected ELSB ([45, 4c, 53, 42])"
+        );
+
+        let swapped_into_spent =
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(blocks_bytes.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            swapped_into_spent.to_string(),
+            "swiftsync spent file invalid magic [45, 4c, 53, 42], expected ELSS ([45, 4c, 53, 53])"
+        );
+
+        let binary_header = [0x00u8, 0x0a, 0x7f, 0xff, 1, 0, 0, 0, 0];
+        let binary_blocks_err =
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(binary_header.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            binary_blocks_err.to_string(),
+            "swiftsync blocks file invalid magic [00, 0a, 7f, ff], expected ELSB ([45, 4c, 53, 42])"
+        );
+        let binary_spent_err =
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(binary_header.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            binary_spent_err.to_string(),
+            "swiftsync spent file invalid magic [00, 0a, 7f, ff], expected ELSS ([45, 4c, 53, 53])"
+        );
+
+        let mut bad_blocks_version = blocks_bytes.clone();
+        bad_blocks_version[4] = 2;
+        let blocks_ver_err =
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bad_blocks_version.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            blocks_ver_err.to_string(),
+            "swiftsync blocks file unsupported version 2, expected 1"
+        );
+
+        let mut bad_spent_version = spent_bytes.clone();
+        bad_spent_version[4] = 9;
+        let spent_ver_err =
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(bad_spent_version.as_slice()))
+                .err()
+                .unwrap();
+        assert_eq!(
+            spent_ver_err.to_string(),
+            "swiftsync spent file unsupported version 9, expected 1"
+        );
+
+        let mut expected_bytes = [0x11u8; 32];
+        expected_bytes[31] = 0xab;
+        let expected_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(expected_bytes);
+        let mut actual_bytes = [0x22u8; 32];
+        actual_bytes[31] = 0xcd;
+        let actual_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(actual_bytes);
+        let mismatch = SwiftSyncInputError::BlockHashMismatch {
+            height: 42,
+            expected: expected_hash,
+            actual: actual_hash,
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "swiftsync spent coins block hash mismatch at height 42: expected {}, got {}",
+                crate::chain::hash_display(expected_hash),
+                crate::chain::hash_display(actual_hash),
+            )
+        );
+        assert!(mismatch.to_string().contains("ab1111"));
+        assert!(mismatch.to_string().contains("cd2222"));
+        assert!(!mismatch.to_string().contains("Sha256d"));
+
+        let mut txid_bytes = [0x33u8; 32];
+        txid_bytes[31] = 0xef;
+        let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+        let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, 7);
+        let missing_coin =
+            SwiftSyncIngestError::from(SwiftSyncIngestErrorKind::SpentCoinNotInBlock {
+                height: 100,
+                coin_height: std::num::NonZeroU32::new(50).unwrap(),
+                outpoint,
+            });
+        assert_eq!(
+            missing_coin.to_string(),
+            format!(
+                "swiftsync spent coin {}:7 at block 100 does not exist in claimed creating block 50",
+                crate::chain::hash_display(txid),
+            )
+        );
+        assert!(missing_coin.to_string().contains("ef3333"));
+        assert!(!missing_coin.to_string().contains("OutPoint"));
     }
 }
