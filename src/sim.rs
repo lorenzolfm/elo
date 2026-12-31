@@ -12913,6 +12913,152 @@ mod tests {
         assert!(leaving.max_waiting_bytes <= 4_096);
     }
 
+    #[test]
+    fn inbound_peer_is_discouraged_on_misbehavior_and_oversized_addr() {
+        let now_secs = 1_700_000_000_u64;
+        let network = crate::chainparams::Network::Mainnet;
+        let pm_config = crate::peer_manager::PeerManagerConfig::default_automatic()
+            .with_inbound_slots(4)
+            .unwrap();
+        let addrman = crate::addrman::AddrMan::new(
+            [42_u8; 32],
+            network,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let mut peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+        let mut rng = super::SimRng::new(900_001);
+        let mut actions = Vec::new();
+
+        let peer_a_sock: std::net::SocketAddr = "45.10.0.1:41001".parse().unwrap();
+        let peer_a_addr = crate::net::NetSocketAddr::from(peer_a_sock);
+        let peer_a_ip = peer_a_addr.addr();
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(1),
+                addr: peer_a_addr,
+                addr_format: crate::addr_relay::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::Misbehavior {
+                peer: super::PeerId::new(1),
+                violation: crate::misbehavior::Violation::InvalidHeader,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![crate::peer_manager::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+                reason: crate::peer_manager::DisconnectReason::Misbehavior(
+                    crate::misbehavior::Violation::InvalidHeader,
+                ),
+            }]
+        );
+        assert!(peer_manager.is_banned_or_discouraged(peer_a_ip, now_secs));
+
+        actions.clear();
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(2),
+                addr: peer_a_addr,
+                addr_format: crate::addr_relay::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now_secs + 1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![crate::peer_manager::PeerAction::Disconnect {
+                peer: super::PeerId::new(2),
+                reason: crate::peer_manager::DisconnectReason::Discouraged,
+            }]
+        );
+
+        let peer_b_sock: std::net::SocketAddr = "45.10.0.2:41002".parse().unwrap();
+        let peer_b_addr = crate::net::NetSocketAddr::from(peer_b_sock);
+        let peer_b_ip = peer_b_addr.addr();
+        actions.clear();
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(3),
+                addr: peer_b_addr,
+                addr_format: crate::addr_relay::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now_secs + 2,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let mut oversized_payload = Vec::new();
+        crate::serialize::write_compact_size(&mut oversized_payload, 1_001);
+        for i in 0_u16..1_001 {
+            let ip = std::net::Ipv4Addr::new(
+                45,
+                20,
+                u8::try_from(i / 256).unwrap(),
+                u8::try_from(i % 256).unwrap(),
+            )
+            .to_ipv6_mapped();
+            oversized_payload.extend_from_slice(&1_700_000_000_u32.to_le_bytes());
+            oversized_payload.extend_from_slice(&1_u64.to_le_bytes());
+            oversized_payload.extend_from_slice(&ip.octets());
+            oversized_payload.extend_from_slice(&8333_u16.to_be_bytes());
+        }
+
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::AddrMessage {
+                peer: super::PeerId::new(3),
+                format: crate::addr_relay::AddrFormat::V1,
+                payload: &oversized_payload,
+                now_secs: now_secs + 3,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![crate::peer_manager::PeerAction::Disconnect {
+                peer: super::PeerId::new(3),
+                reason: crate::peer_manager::DisconnectReason::InvalidAddr(
+                    crate::addr_relay::AddrError::TooMany(1_001),
+                ),
+            }]
+        );
+        assert!(peer_manager.is_banned_or_discouraged(peer_b_ip, now_secs + 3));
+
+        actions.clear();
+        peer_manager.handle(
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(4),
+                addr: peer_b_addr,
+                addr_format: crate::addr_relay::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now_secs + 4,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![crate::peer_manager::PeerAction::Disconnect {
+                peer: super::PeerId::new(4),
+                reason: crate::peer_manager::DisconnectReason::Discouraged,
+            }]
+        );
+    }
+
     struct SimTempDir(std::path::PathBuf);
 
     impl SimTempDir {
