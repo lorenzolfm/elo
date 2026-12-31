@@ -96,7 +96,14 @@ discouragement. The [`setban` and `clearbanned` RPCs](#peer-control) can end it.
 From the handshake on, elo pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
-1 ms for each 10 min from the tip of elo to the local clock. After the header
+1 ms for each 10 min from the tip of elo to the local clock, or gives fewer than
+1000 headers in 3 min. A late `getheaders` answer or header sync also discourages
+the IP of the peer, unless the answer came in time and waits for elo to finish
+other work on the chain. Below the minimum work, one peer syncs the headers and
+the others wait. When elo drops that peer, a waiting peer goes on from the
+headers on the chain. When no peer waits, or when the chain of the dropped peer
+ended below the minimum work or did not connect, elo first drops the headers that
+have no block. After the header
 sync, a peer shows elo a tip when a `headers` of the peer ends on that tip. When
 the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
 `getheaders` from the parent of its tip. It drops the peer if the peer then
