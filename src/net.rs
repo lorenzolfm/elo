@@ -3028,7 +3028,10 @@ pub(crate) fn spawn_seed_lookup(
     })
 }
 
-const OFFLOAD_PAYLOAD_BYTES_MIN: usize = 65_536;
+const OFFLOAD_PAYLOAD_BYTES_MIN: usize = 4_096;
+
+const _: () = assert!(OFFLOAD_PAYLOAD_BYTES_MIN > 0);
+const _: () = assert!(OFFLOAD_PAYLOAD_BYTES_MIN <= crate::transport::V2_CONTENTS_LEN_MAX);
 
 enum PayloadJob {
     V1 {
@@ -8021,6 +8024,129 @@ mod tests {
             assert!(msg.payload().is_empty());
             assert_eq!(permit.bytes(), verack.len());
             drop(permit);
+            assert_eq!(budget.peer_receive_bytes(peer), 0);
+            assert_eq!(budget.global_receive_bytes(), 0);
+            peer_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn v2_post_handshake_decoy_flood_disconnects_and_releases_permits() {
+        block_on(async {
+            use crate::bip324::{Bip324Cipher, PacketKind, Role};
+            use tokio::io::AsyncWriteExt;
+            let network = crate::chainparams::Network::Regtest;
+            let secret = [0x88u8; crate::bip324::KEY_LEN];
+            let init_cipher = Bip324Cipher::from_shared_secret(&secret, network, Role::Initiator);
+            let mut resp_cipher =
+                Bip324Cipher::from_shared_secret(&secret, network, Role::Responder);
+
+            let mut wire = Vec::new();
+            for index in 0..crate::transport::V2_CONSECUTIVE_DECOYS_MAX {
+                let payload_len = if index == 0 {
+                    super::OFFLOAD_PAYLOAD_BYTES_MIN
+                } else {
+                    16
+                };
+                let contents = vec![0xdd; payload_len];
+                let mut packet = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
+                resp_cipher
+                    .encrypt(&contents, &[], PacketKind::Decoy, &mut packet)
+                    .unwrap();
+                wire.extend_from_slice(&packet);
+            }
+            let mut verack_contents = Vec::with_capacity(1 + crate::protocol::MESSAGE_TYPE_SIZE);
+            verack_contents.push(0);
+            verack_contents.extend_from_slice(crate::protocol::VERACK.as_bytes());
+            let mut verack = vec![0u8; verack_contents.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&verack_contents, &[], PacketKind::Genuine, &mut verack)
+                .unwrap();
+            wire.extend_from_slice(&verack);
+
+            let mut post_reset_decoy = vec![0u8; 16 + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(&[0xde; 16], &[], PacketKind::Decoy, &mut post_reset_decoy)
+                .unwrap();
+            wire.extend_from_slice(&post_reset_decoy);
+
+            let mut second_verack =
+                vec![0u8; verack_contents.len() + crate::bip324::PACKET_EXPANSION];
+            resp_cipher
+                .encrypt(
+                    &verack_contents,
+                    &[],
+                    PacketKind::Genuine,
+                    &mut second_verack,
+                )
+                .unwrap();
+            wire.extend_from_slice(&second_verack);
+
+            let mut flood = Vec::new();
+            let mut resp_cipher_for_flood = Bip324Cipher::from_shared_secret(
+                &[0x77u8; crate::bip324::KEY_LEN],
+                network,
+                Role::Responder,
+            );
+            let init_cipher_for_flood = Bip324Cipher::from_shared_secret(
+                &[0x77u8; crate::bip324::KEY_LEN],
+                network,
+                Role::Initiator,
+            );
+            for index in 0..=crate::transport::V2_CONSECUTIVE_DECOYS_MAX {
+                let payload_len =
+                    if index == 0 || index == crate::transport::V2_CONSECUTIVE_DECOYS_MAX {
+                        super::OFFLOAD_PAYLOAD_BYTES_MIN
+                    } else {
+                        16
+                    };
+                let contents = vec![0xcc; payload_len];
+                let mut packet = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
+                resp_cipher_for_flood
+                    .encrypt(&contents, &[], PacketKind::Decoy, &mut packet)
+                    .unwrap();
+                flood.extend_from_slice(&packet);
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(&wire).await.unwrap();
+                let (mut flood_stream, _) = listener.accept().await.unwrap();
+                let _ = flood_stream.write_all(&flood).await;
+            });
+
+            let budget = super::ReceiveBudget::new();
+            let peer = crate::peer_manager::PeerId::new(5);
+            let peer_budget = budget.register_peer(peer).await;
+
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut socket = super::PeerSocket::v2(
+                stream,
+                Box::new(crate::transport::V2Transport::new(init_cipher)),
+            );
+            let (msg, permit) = socket.receive_bounded(&peer_budget).await.unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::VERACK);
+            drop(permit);
+            let (msg, permit) = socket.receive_bounded(&peer_budget).await.unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::VERACK);
+            drop(permit);
+            assert_eq!(budget.peer_receive_bytes(peer), 0);
+
+            let flood_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut flood_socket = super::PeerSocket::v2(
+                flood_stream,
+                Box::new(crate::transport::V2Transport::new(init_cipher_for_flood)),
+            );
+            let err = flood_socket
+                .receive_bounded(&peer_budget)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                super::ReceiveError::Transport(crate::transport::Error::TooManyDecoys)
+            ));
             assert_eq!(budget.peer_receive_bytes(peer), 0);
             assert_eq!(budget.global_receive_bytes(), 0);
             peer_task.await.unwrap();
