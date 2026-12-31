@@ -105,8 +105,8 @@ pub(crate) const HEADERS_SYNC_TIMEOUT_BASE: SimDuration =
     SimDuration::from_std(crate::net_processing::HEADERS_SYNC_TIMEOUT_BASE);
 pub(crate) const HEADERS_SYNC_PROGRESS_WINDOW: SimDuration =
     SimDuration::from_std(crate::net_processing::HEADERS_SYNC_PROGRESS_WINDOW);
-pub(crate) const HEADERS_SYNC_MIN_HEADERS_PER_WINDOW: u64 =
-    crate::net_processing::HEADERS_SYNC_MIN_HEADERS_PER_WINDOW;
+pub(crate) const HEADERS_SYNC_HEADERS_PER_WINDOW_MIN: usize =
+    crate::net_processing::HEADERS_SYNC_HEADERS_PER_WINDOW_MIN;
 const TRICKLE_HEADERS_DELAY: SimDuration =
     SimDuration::from_millis(HEADERS_TIMEOUT.as_millis() - MILLIS_PER_SECOND);
 pub(crate) const BLOCK_TIMEOUT: SimDuration =
@@ -122,7 +122,6 @@ const _: () = assert!(TRICKLE_HEADERS_DELAY.as_millis() < HEADERS_TIMEOUT.as_mil
 const _: () = assert!(HEADERS_SYNC_PROGRESS_WINDOW.as_millis() > HEADERS_TIMEOUT.as_millis());
 const _: () =
     assert!(HEADERS_SYNC_PROGRESS_WINDOW.as_millis() < HEADERS_SYNC_TIMEOUT_BASE.as_millis());
-const _: () = assert!(HEADERS_SYNC_MIN_HEADERS_PER_WINDOW > 0);
 const _: () = assert!(BLOCK_TIMEOUT.as_millis() == 600_000);
 const _: () = assert!(BLOCK_STALLING_TIMEOUT_DEFAULT.as_millis() == 2_000);
 const _: () = assert!(BLOCK_STALLING_TIMEOUT_MAX.as_millis() == 64_000);
@@ -2285,11 +2284,45 @@ struct SimPeerSync {
     next_poll: PollKind,
     best_height: Option<u64>,
     headers_requested_at: Option<SimTime>,
-    waiting: bool,
-    sync_deadline: Option<SimTime>,
-    sync_window_deadline: Option<SimTime>,
-    sync_headers_total: u64,
-    sync_window_start_headers: u64,
+    headers_sync: SimHeadersSync,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimHeadersSync {
+    Waiting,
+    Initial(SimHeadersSyncTimer),
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimHeadersSyncTimer {
+    deadline: SimTime,
+    window_deadline: SimTime,
+    window_headers: usize,
+}
+
+impl SimHeadersSyncTimer {
+    fn start(now: SimTime) -> Self {
+        Self {
+            deadline: now.saturating_add(HEADERS_SYNC_TIMEOUT_BASE),
+            window_deadline: now.saturating_add(HEADERS_SYNC_PROGRESS_WINDOW),
+            window_headers: 0,
+        }
+    }
+
+    fn tick(self, now: SimTime) -> Option<Self> {
+        if now >= self.deadline {
+            None
+        } else if self.window_headers >= HEADERS_SYNC_HEADERS_PER_WINDOW_MIN {
+            Some(Self {
+                window_deadline: now.saturating_add(HEADERS_SYNC_PROGRESS_WINDOW),
+                window_headers: 0,
+                ..self
+            })
+        } else {
+            (now < self.window_deadline).then_some(self)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2928,7 +2961,6 @@ pub(crate) struct SimPeerManager {
     headers_timeout: SimDuration,
     poll_interval: SimDuration,
     work_min_height: u64,
-    initial_sync_peer: Option<PeerId>,
     headers_tip_height: u64,
     connected_height: u64,
     downloader: SimBlockDownloader,
@@ -2976,7 +3008,6 @@ impl SimPeerManager {
             headers_timeout: HEADERS_TIMEOUT,
             poll_interval: DEFAULT_POLL_INTERVAL,
             work_min_height: 0,
-            initial_sync_peer: None,
             headers_tip_height: 0,
             connected_height: 0,
             downloader: SimBlockDownloader::new(),
@@ -3126,6 +3157,62 @@ impl SimPeerManager {
         self.assign_blocks(None, now, actions);
     }
 
+    fn initial_sync_timer(&self) -> Option<(PeerId, SimHeadersSyncTimer)> {
+        self.sync
+            .iter()
+            .find_map(|(&peer, sync)| match sync.headers_sync {
+                SimHeadersSync::Initial(timer) => Some((peer, timer)),
+                SimHeadersSync::Waiting | SimHeadersSync::Open => None,
+            })
+    }
+
+    fn request_headers(
+        &mut self,
+        peer: PeerId,
+        headers_sync: SimHeadersSync,
+        now: SimTime,
+        actions: &mut Vec<PeerAction>,
+    ) {
+        assert_ne!(headers_sync, SimHeadersSync::Waiting);
+        let sync = self
+            .sync
+            .get_mut(&peer)
+            .expect("peer that syncs headers is tracked");
+        sync.headers_sync = headers_sync;
+        sync.headers_requested_at = Some(now);
+        actions.push(PeerAction::Send {
+            peer,
+            message: SimMessage::GetHeaders {
+                from_height: self.headers_tip_height,
+            },
+        });
+    }
+
+    fn start_waiting_headers_sync(&mut self, now: SimTime, actions: &mut Vec<PeerAction>) {
+        if self.headers_tip_height >= self.work_min_height {
+            let waiting: Vec<PeerId> = self
+                .sync
+                .iter()
+                .filter_map(|(&peer, sync)| {
+                    (sync.headers_sync == SimHeadersSync::Waiting).then_some(peer)
+                })
+                .collect();
+            for peer in waiting {
+                self.request_headers(peer, SimHeadersSync::Open, now, actions);
+            }
+        } else if self.initial_sync_timer().is_none() {
+            let next = self.sync.iter().find_map(|(&peer, sync)| {
+                let role = self.inner.peer(peer)?.role();
+                (sync.headers_sync == SimHeadersSync::Waiting && role != PeerRole::Inbound)
+                    .then_some(peer)
+            });
+            if let Some(peer) = next {
+                let timer = SimHeadersSyncTimer::start(now);
+                self.request_headers(peer, SimHeadersSync::Initial(timer), now, actions);
+            }
+        }
+    }
+
     fn disconnect_peer(
         &mut self,
         peer: PeerId,
@@ -3136,9 +3223,6 @@ impl SimPeerManager {
     ) {
         let removed = self.sync.remove(&peer);
         assert!(removed.is_some());
-        if self.initial_sync_peer == Some(peer) {
-            self.initial_sync_peer = None;
-        }
         self.downloader.remove_peer(peer, self.connected_height);
         self.inner.handle(
             crate::peer_manager::PeerEvent::Disconnected {
@@ -3174,9 +3258,6 @@ impl SimPeerManager {
                 }
                 crate::peer_manager::PeerAction::Disconnect { peer, .. } => {
                     self.sync.remove(&peer);
-                    if self.initial_sync_peer == Some(peer) {
-                        self.initial_sync_peer = None;
-                    }
                     self.downloader.remove_peer(peer, self.connected_height);
                     actions.push(PeerAction::Disconnect { peer });
                 }
@@ -3202,7 +3283,6 @@ impl PeerManager for SimPeerManager {
             .with_recovered_anchors(ADDR_NETWORK, &anchors);
         self.inner = crate::peer_manager::PeerManager::new(config, addrman);
         self.sync.clear();
-        self.initial_sync_peer = None;
         self.headers_tip_height = self.connected_height;
         self.downloader = SimBlockDownloader::new();
         self.next_ping_nonce = 1;
@@ -3230,21 +3310,6 @@ impl PeerManager for SimPeerManager {
                     &mut pm_actions,
                 );
                 if self.inner.peer(peer).is_some() {
-                    let below_work_min = self.headers_tip_height < self.work_min_height;
-                    let (waiting, sync_deadline, sync_window_deadline) = if below_work_min {
-                        if self.initial_sync_peer.is_none() && role != PeerRole::Inbound {
-                            self.initial_sync_peer = Some(peer);
-                            (
-                                false,
-                                Some(now.saturating_add(HEADERS_SYNC_TIMEOUT_BASE)),
-                                Some(now.saturating_add(HEADERS_SYNC_PROGRESS_WINDOW)),
-                            )
-                        } else {
-                            (true, None, None)
-                        }
-                    } else {
-                        (false, None, None)
-                    };
                     let previous = self.sync.insert(
                         peer,
                         SimPeerSync {
@@ -3252,23 +3317,12 @@ impl PeerManager for SimPeerManager {
                             last_poll: now,
                             next_poll: PollKind::Ping,
                             best_height: None,
-                            headers_requested_at: (!waiting).then_some(now),
-                            waiting,
-                            sync_deadline,
-                            sync_window_deadline,
-                            sync_headers_total: 0,
-                            sync_window_start_headers: 0,
+                            headers_requested_at: None,
+                            headers_sync: SimHeadersSync::Waiting,
                         },
                     );
                     assert!(previous.is_none());
-                    if !waiting {
-                        actions.push(PeerAction::Send {
-                            peer,
-                            message: SimMessage::GetHeaders {
-                                from_height: self.headers_tip_height,
-                            },
-                        });
-                    }
+                    self.start_waiting_headers_sync(now, actions);
                 }
                 self.translate_actions(&pm_actions, actions);
                 self.assign_blocks(None, now, actions);
@@ -3317,68 +3371,32 @@ impl PeerManager for SimPeerManager {
                                 rng,
                                 actions,
                             );
-                        } else {
+                        } else if sync.headers_sync != SimHeadersSync::Waiting {
                             sync.headers_requested_at = None;
-                            if sync.sync_deadline.is_some() {
-                                let next_total =
-                                    sync.sync_headers_total.saturating_add(u64::from(count));
-                                assert!(next_total >= sync.sync_headers_total);
-                                sync.sync_headers_total = next_total;
-                            }
-                            let mut promote_all_waiting = false;
                             let preferred = if count > 0 {
                                 sync.best_height = Some(
                                     sync.best_height
                                         .map_or(tip_height, |prev| prev.max(tip_height)),
                                 );
                                 self.headers_tip_height = self.headers_tip_height.max(tip_height);
-                                if self.headers_tip_height >= self.work_min_height
-                                    && self.initial_sync_peer == Some(peer)
-                                {
-                                    self.initial_sync_peer = None;
-                                    sync.sync_deadline = None;
-                                    sync.sync_window_deadline = None;
-                                    promote_all_waiting = true;
+                                let is_below_work_min =
+                                    self.headers_tip_height < self.work_min_height;
+                                if let SimHeadersSync::Initial(timer) = &mut sync.headers_sync {
+                                    if is_below_work_min {
+                                        timer.window_headers += usize::from(count);
+                                    } else {
+                                        sync.headers_sync = SimHeadersSync::Open;
+                                    }
                                 }
-                                if count == HEADERS_PER_MESSAGE_MAX
-                                    || (self.headers_tip_height < self.work_min_height
-                                        && self.initial_sync_peer == Some(peer))
-                                {
-                                    sync.headers_requested_at = Some(now);
-                                    actions.push(PeerAction::Send {
-                                        peer,
-                                        message: SimMessage::GetHeaders {
-                                            from_height: self.headers_tip_height,
-                                        },
-                                    });
+                                let headers_sync = sync.headers_sync;
+                                if count == HEADERS_PER_MESSAGE_MAX || is_below_work_min {
+                                    self.request_headers(peer, headers_sync, now, actions);
                                 }
                                 Some(peer)
                             } else {
                                 None
                             };
-                            if promote_all_waiting {
-                                let waiting_peers: Vec<PeerId> = self
-                                    .sync
-                                    .iter_mut()
-                                    .filter_map(|(&id, entry)| {
-                                        if entry.waiting {
-                                            entry.waiting = false;
-                                            entry.headers_requested_at = Some(now);
-                                            Some(id)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect();
-                                for waiting_peer in waiting_peers {
-                                    actions.push(PeerAction::Send {
-                                        peer: waiting_peer,
-                                        message: SimMessage::GetHeaders {
-                                            from_height: self.headers_tip_height,
-                                        },
-                                    });
-                                }
-                            }
+                            self.start_waiting_headers_sync(now, actions);
                             self.assign_blocks(preferred, now, actions);
                         }
                     }
@@ -3472,35 +3490,23 @@ impl PeerManager for SimPeerManager {
                         self.stall_stats.headers_timeouts =
                             self.stall_stats.headers_timeouts.saturating_add(1);
                     }
-                    self.disconnect_peer(peer, now, rng, &mut pm_actions, actions);
+                    self.report_misbehavior(
+                        peer,
+                        crate::misbehavior::Violation::HeadersTimeout,
+                        now,
+                        rng,
+                        actions,
+                    );
                 }
 
-                if let Some(sync_peer) = self.initial_sync_peer
-                    && let Some(sync) = self.sync.get_mut(&sync_peer)
-                {
-                    assert!(sync.sync_headers_total >= sync.sync_window_start_headers);
-                    let window_progress = sync.sync_headers_total - sync.sync_window_start_headers;
-                    if sync.sync_deadline.is_some_and(|deadline| now >= deadline) {
-                        #[cfg(test)]
-                        {
-                            self.stall_stats.headers_sync_timeouts =
-                                self.stall_stats.headers_sync_timeouts.saturating_add(1);
-                        }
-                        self.report_misbehavior(
-                            sync_peer,
-                            crate::misbehavior::Violation::HeadersSyncTimeout,
-                            now,
-                            rng,
-                            actions,
-                        );
-                    } else if window_progress >= HEADERS_SYNC_MIN_HEADERS_PER_WINDOW {
-                        sync.sync_window_start_headers = sync.sync_headers_total;
-                        sync.sync_window_deadline =
-                            Some(now.saturating_add(HEADERS_SYNC_PROGRESS_WINDOW));
-                    } else if sync
-                        .sync_window_deadline
-                        .is_some_and(|window_deadline| now >= window_deadline)
-                    {
+                if let Some((sync_peer, timer)) = self.initial_sync_timer() {
+                    if let Some(next) = timer.tick(now) {
+                        let sync = self
+                            .sync
+                            .get_mut(&sync_peer)
+                            .expect("initial sync peer is tracked");
+                        sync.headers_sync = SimHeadersSync::Initial(next);
+                    } else {
                         #[cfg(test)]
                         {
                             self.stall_stats.headers_sync_timeouts =
@@ -3547,36 +3553,7 @@ impl PeerManager for SimPeerManager {
                     self.disconnect_peer(peer, now, rng, &mut pm_actions, actions);
                 }
 
-                if self.headers_tip_height < self.work_min_height
-                    && self.initial_sync_peer.is_none()
-                {
-                    let next_waiting = self.sync.iter().find_map(|(&id, sync)| {
-                        (sync.waiting
-                            && self
-                                .inner
-                                .peer(id)
-                                .is_some_and(|info| info.role() != PeerRole::Inbound))
-                        .then_some(id)
-                    });
-                    if let Some(next_id) = next_waiting
-                        && let Some(sync) = self.sync.get_mut(&next_id)
-                    {
-                        sync.waiting = false;
-                        sync.headers_requested_at = Some(now);
-                        sync.sync_deadline = Some(now.saturating_add(HEADERS_SYNC_TIMEOUT_BASE));
-                        sync.sync_window_deadline =
-                            Some(now.saturating_add(HEADERS_SYNC_PROGRESS_WINDOW));
-                        sync.sync_headers_total = 0;
-                        sync.sync_window_start_headers = 0;
-                        self.initial_sync_peer = Some(next_id);
-                        actions.push(PeerAction::Send {
-                            peer: next_id,
-                            message: SimMessage::GetHeaders {
-                                from_height: self.headers_tip_height,
-                            },
-                        });
-                    }
-                }
+                self.start_waiting_headers_sync(now, actions);
 
                 let poll_peers: Vec<(PeerId, PollKind)> = self
                     .sync
@@ -3584,7 +3561,7 @@ impl PeerManager for SimPeerManager {
                     .filter_map(|(&peer, sync)| {
                         if now.saturating_sub(sync.last_poll) >= self.poll_interval {
                             sync.last_poll = now;
-                            let kind = if sync.waiting {
+                            let kind = if sync.headers_sync == SimHeadersSync::Waiting {
                                 PollKind::Ping
                             } else {
                                 let kind = sync.next_poll;
@@ -10763,6 +10740,105 @@ mod tests {
         assert!(stats.headers_sync_timeouts >= 1);
         assert!(trickler_discouraged);
         assert!(honest_discouraged.into_iter().all(|flag| !flag));
+    }
+
+    #[test]
+    fn initial_headers_sync_moves_to_a_waiting_peer_when_its_peer_disconnects() {
+        let nodes = [
+            honest_node(1, 46_001, 20),
+            honest_node(2, 46_002, 20),
+            honest_node(3, 46_003, 20),
+        ];
+        let mut rng = super::SimRng::new(182_008);
+        let (mgr, _) = super::SimPeerManager::new(
+            crate::peer_manager::PeerManagerConfig::default_automatic(),
+            &nodes,
+            &[],
+            [0x43; 32],
+            &mut rng,
+        );
+        let mut mgr = mgr.with_work_min_height(20);
+        let mut actions = Vec::new();
+        let start = super::SimTime::from_millis(1_000);
+        let peers = [1, 2, 3].map(super::PeerId::new);
+        for (peer, node) in peers.into_iter().zip(nodes) {
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer,
+                    addr: node.addr,
+                    group: node.group,
+                    role: super::PeerRole::OutboundFull,
+                    now: start,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        let get_headers = |actions: &[super::PeerAction]| -> Vec<(super::PeerId, u64)> {
+            actions
+                .iter()
+                .filter_map(|action| match action {
+                    super::PeerAction::Send {
+                        peer,
+                        message: super::SimMessage::GetHeaders { from_height },
+                    } => Some((*peer, *from_height)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(get_headers(&actions), [(peers[0], 0)]);
+
+        actions.clear();
+        for (peer, tip_height) in [(peers[2], 20), (peers[0], 7)] {
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer,
+                    message: super::SimMessage::Headers {
+                        tip_height,
+                        count: 7,
+                    },
+                    now: start,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(mgr.headers_tip_height(), 7);
+        assert_eq!(get_headers(&actions), [(peers[0], 7)]);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer: peers[0],
+                now: start,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: start.saturating_add(super::SimDuration::from_secs(1)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(get_headers(&actions), [(peers[1], 7)]);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: peers[1],
+                message: super::SimMessage::Headers {
+                    tip_height: 20,
+                    count: 13,
+                },
+                now: start.saturating_add(super::SimDuration::from_secs(2)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.headers_tip_height(), 20);
+        assert_eq!(get_headers(&actions), [(peers[2], 20)]);
     }
 
     #[test]

@@ -30,17 +30,15 @@ const HEADERS_SYNC_TIMEOUT_PER_HEADER: std::time::Duration = std::time::Duration
 pub(crate) const HEADERS_SYNC_PROGRESS_WINDOW: std::time::Duration =
     std::time::Duration::from_mins(3);
 
-pub(crate) const HEADERS_SYNC_MIN_HEADERS_PER_WINDOW: u64 = 1_000;
+pub(crate) const HEADERS_SYNC_HEADERS_PER_WINDOW_MIN: usize = 1_000;
 
 const _: () = assert!(HEADERS_SYNC_TIMEOUT_BASE.as_secs() == 900);
 const _: () = assert!(HEADERS_SYNC_TIMEOUT_PER_HEADER.as_millis() == 1);
 const _: () = assert!(HEADERS_TIMEOUT.as_secs() < HEADERS_SYNC_TIMEOUT_BASE.as_secs());
-const _: () = assert!(!HEADERS_SYNC_PROGRESS_WINDOW.is_zero());
 const _: () = assert!(HEADERS_TIMEOUT.as_secs() < HEADERS_SYNC_PROGRESS_WINDOW.as_secs());
 const _: () = assert!(HEADERS_SYNC_PROGRESS_WINDOW.as_secs() < HEADERS_SYNC_TIMEOUT_BASE.as_secs());
-const _: () = assert!(HEADERS_SYNC_MIN_HEADERS_PER_WINDOW > 0);
-const _: () =
-    assert!(HEADERS_SYNC_MIN_HEADERS_PER_WINDOW <= crate::protocol::HEADERS_COUNT_MAX as u64);
+const _: () = assert!(HEADERS_SYNC_HEADERS_PER_WINDOW_MIN > 0);
+const _: () = assert!(HEADERS_SYNC_HEADERS_PER_WINDOW_MIN <= crate::protocol::HEADERS_COUNT_MAX);
 
 pub(crate) const BLOCKS_WINDOW_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 
@@ -1334,8 +1332,7 @@ enum HeadersSyncTimer {
     Running {
         deadline: std::time::Instant,
         window_deadline: std::time::Instant,
-        headers_total: u64,
-        window_start_headers: u64,
+        window_headers: usize,
     },
 }
 
@@ -2227,7 +2224,7 @@ impl SyncingState {
 
         let mut input = message.payload();
         let headers = crate::protocol::Headers::decode(&mut input).map_err(PeerError::Headers)?;
-        let headers_count = u64::try_from(headers.as_slice().len()).unwrap_or(u64::MAX);
+        let headers_count = headers.as_slice().len();
         let last = headers.last().map(crate::block::BlockHeader::hash);
         let SyncingState {
             mut activity,
@@ -2238,7 +2235,6 @@ impl SyncingState {
             mut branch_tip,
             best,
         } = self;
-        let mut accepted_headers = true;
         let next = match sync {
             InitialSync::Outstanding {
                 download,
@@ -2268,10 +2264,10 @@ impl SyncingState {
                                 clock,
                             )? {
                                 PostSyncAnswer::Ready(Answer::Next(next)) => {
+                                    sync_timer.record_headers(headers_count);
                                     next.map(InitialDownload::PostSync)
                                 }
                                 PostSyncAnswer::Ready(Answer::Skipped(_)) => {
-                                    accepted_headers = false;
                                     Some(InitialDownload::PostSync(PostSyncDownload::on_tip(
                                         store.chain(),
                                         work_min,
@@ -2313,7 +2309,10 @@ impl SyncingState {
                         headers,
                         clock,
                     )? {
-                        InitialAnswer::Ready(Answer::Next(next)) => next,
+                        InitialAnswer::Ready(Answer::Next(next)) => {
+                            sync_timer.record_headers(headers_count);
+                            next
+                        }
                         InitialAnswer::Ready(Answer::Skipped(download)) => {
                             let best = best_after(best, last, chain);
                             let state = SyncingState {
@@ -2354,9 +2353,6 @@ impl SyncingState {
             }
             InitialSync::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
-        if accepted_headers {
-            sync_timer.record_headers(headers_count);
-        }
         let best = best_after(best, last, chain);
         Ok(SyncingStateStep::Done(finish_syncing_state_headers(
             activity, sync_timer, chain, work_min, salt, branch_tip, best, next,
@@ -3675,17 +3671,16 @@ fn headers_sync_timeout(timestamp: i64, tip_time: u32) -> std::time::Duration {
 }
 
 impl HeadersSyncTimer {
-    fn record_headers(&mut self, count: u64) {
-        if let HeadersSyncTimer::Running {
-            headers_total,
-            window_start_headers,
-            ..
-        } = self
-        {
-            let next_total = headers_total.saturating_add(count);
-            assert!(next_total >= *headers_total);
-            *headers_total = next_total;
-            assert!(*headers_total >= *window_start_headers);
+    fn record_headers(&mut self, count: usize) {
+        assert!(count <= crate::protocol::HEADERS_COUNT_MAX);
+        match self {
+            HeadersSyncTimer::Unstarted(_) => {
+                unreachable!("the first getheaders starts the timer");
+            }
+            HeadersSyncTimer::Running { window_headers, .. } => {
+                assert!(*window_headers < HEADERS_SYNC_HEADERS_PER_WINDOW_MIN);
+                *window_headers += count;
+            }
         }
     }
 
@@ -3693,53 +3688,37 @@ impl HeadersSyncTimer {
         self,
         now: std::time::Instant,
     ) -> Result<(HeadersSyncTimer, std::time::Instant), PeerError> {
-        match self {
+        let (deadline, window_deadline, window_headers) = match self {
             HeadersSyncTimer::Unstarted(timeout) => {
                 assert!(timeout >= HEADERS_SYNC_TIMEOUT_BASE);
-                assert!(!HEADERS_SYNC_PROGRESS_WINDOW.is_zero());
-                let deadline = now + timeout;
-                let window_deadline = now + HEADERS_SYNC_PROGRESS_WINDOW;
-                let wake = deadline.min(window_deadline);
-                assert!(wake > now);
-                Ok((
-                    HeadersSyncTimer::Running {
-                        deadline,
-                        window_deadline,
-                        headers_total: 0,
-                        window_start_headers: 0,
-                    },
-                    wake,
-                ))
+                (now + timeout, now + HEADERS_SYNC_PROGRESS_WINDOW, 0)
             }
             HeadersSyncTimer::Running {
                 deadline,
-                mut window_deadline,
-                headers_total,
-                mut window_start_headers,
+                window_deadline,
+                window_headers,
             } => {
-                assert!(headers_total >= window_start_headers);
                 if now >= deadline {
                     return Err(PeerError::HeadersSyncTimeout);
                 }
-                if headers_total - window_start_headers >= HEADERS_SYNC_MIN_HEADERS_PER_WINDOW {
-                    window_start_headers = headers_total;
-                    window_deadline = now + HEADERS_SYNC_PROGRESS_WINDOW;
-                } else if now >= window_deadline {
+                if window_headers >= HEADERS_SYNC_HEADERS_PER_WINDOW_MIN {
+                    (deadline, now + HEADERS_SYNC_PROGRESS_WINDOW, 0)
+                } else if now < window_deadline {
+                    (deadline, window_deadline, window_headers)
+                } else {
                     return Err(PeerError::HeadersSyncTimeout);
                 }
-                let wake = deadline.min(window_deadline);
-                assert!(wake > now);
-                Ok((
-                    HeadersSyncTimer::Running {
-                        deadline,
-                        window_deadline,
-                        headers_total,
-                        window_start_headers,
-                    },
-                    wake,
-                ))
             }
-        }
+        };
+        assert!(window_headers < HEADERS_SYNC_HEADERS_PER_WINDOW_MIN);
+        let wake = deadline.min(window_deadline);
+        assert!(wake > now);
+        let timer = HeadersSyncTimer::Running {
+            deadline,
+            window_deadline,
+            window_headers,
+        };
+        Ok((timer, wake))
     }
 }
 
@@ -5650,10 +5629,7 @@ pub(crate) mod fuzz {
         ping_nonce: u64,
         ping_outstanding: bool,
         ping_warned: bool,
-        sync_deadline: Option<std::time::Instant>,
-        sync_window_deadline: Option<std::time::Instant>,
-        sync_headers_total: u64,
-        sync_window_start_headers: u64,
+        sync_timer: Option<SyncTimerModel>,
         get_headers: GetHeadersModel,
         send_headers: SendHeadersModel,
         chain: Vec<bitcoin_hashes::sha256d::Hash>,
@@ -5670,6 +5646,12 @@ pub(crate) mod fuzz {
         block_warned: bool,
         best: Option<u128>,
         chain_sync: ChainSyncModel,
+    }
+
+    struct SyncTimerModel {
+        deadline: std::time::Instant,
+        window_deadline: std::time::Instant,
+        window_headers: usize,
     }
 
     #[derive(Clone, Copy)]
@@ -5776,10 +5758,11 @@ pub(crate) mod fuzz {
                 ping_nonce: 0,
                 ping_outstanding: false,
                 ping_warned: false,
-                sync_deadline: Some(now + sync_timeout),
-                sync_window_deadline: Some(now + super::HEADERS_SYNC_PROGRESS_WINDOW),
-                sync_headers_total: 0,
-                sync_window_start_headers: 0,
+                sync_timer: Some(SyncTimerModel {
+                    deadline: now + sync_timeout,
+                    window_deadline: now + super::HEADERS_SYNC_PROGRESS_WINDOW,
+                    window_headers: 0,
+                }),
                 get_headers: GetHeadersModel::Due,
                 send_headers: SendHeadersModel::Unsent,
                 chain: vec![network.genesis().hash()],
@@ -5907,19 +5890,14 @@ pub(crate) mod fuzz {
             {
                 return Err(super::PeerError::HeadersTimeout);
             }
-            if let Some(deadline) = self.sync_deadline
-                && now >= deadline
-            {
-                return Err(super::PeerError::HeadersSyncTimeout);
-            }
-            if let Some(window_deadline) = self.sync_window_deadline {
-                assert!(self.sync_headers_total >= self.sync_window_start_headers);
-                if self.sync_headers_total - self.sync_window_start_headers
-                    >= super::HEADERS_SYNC_MIN_HEADERS_PER_WINDOW
-                {
-                    self.sync_window_start_headers = self.sync_headers_total;
-                    self.sync_window_deadline = Some(now + super::HEADERS_SYNC_PROGRESS_WINDOW);
-                } else if now >= window_deadline {
+            if let Some(timer) = &mut self.sync_timer {
+                if now >= timer.deadline {
+                    return Err(super::PeerError::HeadersSyncTimeout);
+                }
+                if timer.window_headers >= super::HEADERS_SYNC_HEADERS_PER_WINDOW_MIN {
+                    timer.window_headers = 0;
+                    timer.window_deadline = now + super::HEADERS_SYNC_PROGRESS_WINDOW;
+                } else if now >= timer.window_deadline {
                     return Err(super::PeerError::HeadersSyncTimeout);
                 }
             }
@@ -6013,12 +5991,9 @@ pub(crate) mod fuzz {
                 }
             });
             let wake = block_wake.map_or(wake, |deadline| deadline.min(wake));
-            let wake = self
-                .sync_deadline
-                .map_or(wake, |deadline| deadline.min(wake));
-            let wake = self
-                .sync_window_deadline
-                .map_or(wake, |deadline| deadline.min(wake));
+            let wake = self.sync_timer.as_ref().map_or(wake, |timer| {
+                timer.deadline.min(timer.window_deadline).min(wake)
+            });
             let wake = match self.chain_sync {
                 ChainSyncModel::Behind {
                     since,
@@ -6366,12 +6341,10 @@ pub(crate) mod fuzz {
                     buffer,
                 } => self.receive_redownload(start, presync, buffer, &headers)?,
             };
-            let headers_count = u64::try_from(headers.len()).unwrap_or(u64::MAX);
             match next {
                 Some(download) => {
-                    if self.sync_deadline.is_some() {
-                        self.sync_headers_total =
-                            self.sync_headers_total.saturating_add(headers_count);
+                    if let Some(timer) = &mut self.sync_timer {
+                        timer.window_headers += headers.len();
                     }
                     self.download = download;
                     self.get_headers = GetHeadersModel::Due;
@@ -6380,8 +6353,7 @@ pub(crate) mod fuzz {
                 None if self.work() < self.work_min => Err(super::PeerError::ChainWorkTooLow),
                 None => {
                     self.get_headers = GetHeadersModel::Ended;
-                    self.sync_deadline = None;
-                    self.sync_window_deadline = None;
+                    self.sync_timer = None;
                     Ok(ReceivedExpected::Synced)
                 }
             }
@@ -9294,7 +9266,7 @@ mod tests {
         let (mut timer, wake) = timer.tick(start).unwrap();
         assert_eq!(wake, start + super::HEADERS_SYNC_PROGRESS_WINDOW);
 
-        timer.record_headers(super::HEADERS_SYNC_MIN_HEADERS_PER_WINDOW - 1);
+        timer.record_headers(super::HEADERS_SYNC_HEADERS_PER_WINDOW_MIN - 1);
         let before_window = start + super::HEADERS_SYNC_PROGRESS_WINDOW - NANOSECOND;
         let (timer, wake) = timer.tick(before_window).unwrap();
         assert_eq!(wake, start + super::HEADERS_SYNC_PROGRESS_WINDOW);
@@ -9308,13 +9280,13 @@ mod tests {
         let (mut timer, _) = super::HeadersSyncTimer::Unstarted(timeout)
             .tick(start)
             .unwrap();
-        timer.record_headers(super::HEADERS_SYNC_MIN_HEADERS_PER_WINDOW);
-        let at_half = start + std::time::Duration::from_secs(60);
-        let (timer, wake) = timer.tick(at_half).unwrap();
-        assert_eq!(wake, at_half + super::HEADERS_SYNC_PROGRESS_WINDOW);
+        timer.record_headers(super::HEADERS_SYNC_HEADERS_PER_WINDOW_MIN);
+        let progressed = start + std::time::Duration::from_secs(60);
+        let (timer, wake) = timer.tick(progressed).unwrap();
+        assert_eq!(wake, progressed + super::HEADERS_SYNC_PROGRESS_WINDOW);
         assert_eq!(
             timer
-                .tick(at_half + super::HEADERS_SYNC_PROGRESS_WINDOW)
+                .tick(progressed + super::HEADERS_SYNC_PROGRESS_WINDOW)
                 .err(),
             Some(super::PeerError::HeadersSyncTimeout)
         );
