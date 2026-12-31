@@ -1572,7 +1572,7 @@ impl crate::mempool::Mempool {
         now: u64,
     ) -> Result<(), Error> {
         let txid = transaction.txid();
-        let result = self.check_and_add(chain, transaction, now, now, Origin::Single);
+        let result = self.check_and_add(chain, transaction, now, now);
         match result {
             Ok(()) => {
                 if chain.is_current(now) {
@@ -1592,15 +1592,22 @@ impl crate::mempool::Mempool {
         transaction: crate::transaction::Transaction,
         entry_time: u64,
         now: u64,
-        origin: Origin,
     ) -> Result<(), Error> {
         let txid = transaction.txid();
         let mut changes = self.change_set()?;
-        check_and_stage(&mut changes, chain, transaction, entry_time, now, origin)?;
+        check_and_stage(
+            &mut changes,
+            chain,
+            transaction,
+            entry_time,
+            now,
+            Origin::Single,
+        )?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
         }
+        assert!(self.get(txid).is_some());
         Ok(())
     }
 
@@ -1628,7 +1635,7 @@ impl crate::mempool::Mempool {
             };
             assert!(entry_time >= cutoff);
             let txid = saved.transaction.txid();
-            match self.check_and_add(chain, saved.transaction, entry_time, now, Origin::Single) {
+            match self.check_and_add(chain, saved.transaction, entry_time, now) {
                 Ok(()) => {
                     if options.apply_unbroadcast_set && saved.unbroadcast {
                         self.mark_unbroadcast(txid);
@@ -1686,8 +1693,7 @@ impl crate::mempool::Mempool {
                 continue;
             }
             let txid = saved.transaction.txid();
-            let added =
-                self.check_and_add(chain, saved.transaction, saved.time, now, Origin::Single);
+            let added = self.check_and_add(chain, saved.transaction, saved.time, now);
             self.reset_sequence();
             match added {
                 Ok(()) => {
@@ -2267,20 +2273,52 @@ impl crate::mempool::Mempool {
         }
     }
 
-    pub(crate) fn restore(
+    pub(crate) fn restore_reorg<'a>(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transactions: impl IntoIterator<Item = &'a crate::transaction::CheckedRegularTransaction>,
+        coins_check: CoinsCheck,
+        now: u64,
+    ) -> Result<(), Fault> {
+        for transaction in transactions {
+            self.restore_one(chain, transaction, now)?;
+        }
+        self.drop_invalid_in_next_block(chain, coins_check, now)
+    }
+
+    fn stage_and_commit_reorg(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transaction: &crate::transaction::CheckedRegularTransaction,
+        now: u64,
+    ) -> Result<(), Error> {
+        let txid = transaction.txid();
+        let mut changes = self.change_set()?;
+        check_and_stage(
+            &mut changes,
+            chain,
+            transaction.to_transaction(),
+            now,
+            now,
+            Origin::Reorg,
+        )?;
+        changes.commit_without_limit()?;
+        assert!(self.get(txid).is_some());
+        Ok(())
+    }
+
+    fn restore_one(
         &mut self,
         chain: &mut crate::chain::ChainInner,
         transaction: &crate::transaction::CheckedRegularTransaction,
         now: u64,
     ) -> Result<(), Fault> {
-        let restored =
-            self.check_and_add(chain, transaction.to_transaction(), now, now, Origin::Reorg);
-        match restored {
+        match self.stage_and_commit_reorg(chain, transaction, now) {
             Ok(())
             | Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => Ok(()),
             Err(Error::Reject(_)) => {
                 let spenders = self.spenders(transaction.txid());
-                Ok(self.evict_unspendable(&spenders)?)
+                Ok(self.evict_unspendable_without_publish(&spenders)?)
             }
             Err(Error::Fault(fault)) => Err(fault),
         }
@@ -2327,7 +2365,7 @@ impl crate::mempool::Mempool {
         for (txid, lock_points) in moved {
             self.set_lock_points(txid, lock_points);
         }
-        self.evict_unspendable(&invalid)?;
+        self.evict_unspendable_without_publish(&invalid)?;
         self.limit(now)?;
         Ok(())
     }
@@ -4785,7 +4823,8 @@ mod tests {
             .unwrap();
         assert!(parent_pos < child_pos);
         assert!(!pool.has_pending_sequence_events());
-        pool.evict_unspendable(&[valid_after_txid]).unwrap();
+        pool.evict_unspendable_without_publish(&[valid_after_txid])
+            .unwrap();
         assert_eq!(
             pool.take_sequence_events(),
             vec![crate::mempool::SequenceEvent {

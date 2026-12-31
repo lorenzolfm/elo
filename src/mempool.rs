@@ -1146,7 +1146,10 @@ impl Mempool {
         Ok(())
     }
 
-    pub(crate) fn evict_unspendable(&mut self, txids: &[Hash]) -> Result<(), Error> {
+    pub(crate) fn evict_unspendable_without_publish(
+        &mut self,
+        txids: &[Hash],
+    ) -> Result<(), Error> {
         let ids: Vec<TxId> = txids
             .iter()
             .filter_map(|&txid| self.entries.id(txid))
@@ -1156,7 +1159,6 @@ impl Mempool {
             self.updates = self.updates.saturating_add(1);
         }
         self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
-        self.publish();
         Ok(())
     }
 
@@ -1191,7 +1193,10 @@ impl Mempool {
             self.updates = self.updates.saturating_add(1);
         }
         self.evictions.fault = self.evictions.fault.saturating_add(evicted);
+        self.errors.sync = self.errors.sync.saturating_add(1);
         self.pending_deltas.reset();
+        assert!(self.entries.by_id.is_empty());
+        assert_eq!(self.bytes(), 0);
         self.publish();
         evicted
     }
@@ -1798,11 +1803,6 @@ impl Mempool {
         self.publish();
     }
 
-    pub(crate) fn count_sync_error(&mut self) {
-        self.errors.sync = self.errors.sync.saturating_add(1);
-        self.publish();
-    }
-
     pub(crate) fn count_accept_error(&mut self) {
         self.errors.accept = self.errors.accept.saturating_add(1);
         self.publish();
@@ -1996,30 +1996,50 @@ impl ChangeSet<'_> {
     }
 
     pub(crate) fn commit(mut self, now: u64) -> Result<(), Error> {
+        self.apply()?;
+        self.pool.limit(now)
+    }
+
+    pub(crate) fn commit_without_limit(mut self) -> Result<(), Error> {
+        self.apply()
+    }
+
+    fn apply(&mut self) -> Result<(), Error> {
         if self.is_oversized() {
             return Err(Error::Oversized);
         }
+        let count_before = self.pool.entries.by_id.len();
+        let removed_count = self.removed.len();
+        let added_count = self.added.by_id.len();
+        assert!(removed_count <= count_before);
+        assert_eq!(
+            self.pool.graph.tx_count(crate::txgraph::Level::Main),
+            count_before
+        );
         self.pool.graph.commit_staging()?;
-        let mut replaced = 0;
-        for &id in &self.removed {
+        for id in std::mem::take(&mut self.removed) {
             self.pool.forget(id, RemovalKind::NonBlock);
-            replaced += 1;
         }
-        let mut added_count = 0usize;
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
             let txid = entry.transaction.txid();
             self.pool.pending_deltas.record(entry_script_hashes(&entry));
             self.pool.entries.insert(id, entry);
             self.pool
                 .record_sequence_event(SequenceEventKind::Added, txid);
-            added_count += 1;
         }
+        let count_after = self.pool.entries.by_id.len();
+        assert_eq!(count_after, count_before - removed_count + added_count);
+        assert_eq!(
+            self.pool.graph.tx_count(crate::txgraph::Level::Main),
+            count_after
+        );
+        let replaced = u64::try_from(removed_count).expect("removed count fits in u64");
         if added_count > 0 || replaced > 0 {
             self.pool.updates = self.pool.updates.saturating_add(1);
         }
         let evictions = &mut self.pool.evictions;
         evictions.replaced = evictions.replaced.saturating_add(replaced);
-        self.pool.limit(now)
+        Ok(())
     }
 }
 
@@ -3275,6 +3295,7 @@ mod tests {
             ..super::Evictions::default()
         };
         assert_eq!(stats.evictions, expected);
+        assert_eq!(stats.errors.sync, 1);
     }
 
     #[test]
@@ -3510,7 +3531,9 @@ mod tests {
             ]
         );
 
-        mempool.evict_unspendable(&[d_txid]).unwrap();
+        mempool
+            .evict_unspendable_without_publish(&[d_txid])
+            .unwrap();
         assert_eq!(
             mempool.take_sequence_events(),
             vec![super::SequenceEvent {
