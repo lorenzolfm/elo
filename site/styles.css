@@ -183,16 +183,16 @@ footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
 
 .live .pin { height: 340vh; }
 .live .pin.long { height: 460vh; }
-.live .hero { height: 170vh; }
+.live .hero { --wordmark: min(100%, 200svh - 480px); height: 170vh; }
 .live .stage { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: auto; display: flex; flex-direction: column; padding-bottom: clamp(20px, max(3.4vh, 1.75vw), 40px); }
 .live .stage:focus-visible { outline-offset: -4px; }
 
 .hero h1 { line-height: 0; }
 .wordmark { width: 100%; height: auto; }
-.live .hero .wordmark { width: min(100%, 200svh - 480px); }
+.live .hero .wordmark { width: var(--wordmark); }
 .live .hero .stage { padding-top: clamp(74px, 9vh, 110px); }
 .lede { max-width: 33em; display: grid; gap: 14px; }
-.live .lede { margin-top: auto; width: calc(0.46 * min(100%, 200svh - 480px)); }
+.live .lede { margin-top: auto; width: min(46%, 0.64 * var(--wordmark)); }
 
 .live .stage { transition: opacity 0.24s; }
 .live .off .stage { opacity: 0; }
@@ -303,8 +303,17 @@ dd { margin: 0.9em 0 0; }
   .still .lede { margin-top: auto; max-width: 64%; }
 }
 
+@media (max-height: 799px) {
+  .live .lede .lead { font-size: clamp(1.3125rem, 0.95rem + 1vw, 1.75rem); }
+}
+
 @media (max-height: 719px) {
   .live .stage { padding-top: 76px; }
+}
+
+@media (max-height: 599px) {
+  .live .lede { font-size: 1.0625rem; }
+  .live .lede .lead { font-size: 1.3125rem; }
 }
 
 @media (max-height: 719px) and (max-width: 759px) {

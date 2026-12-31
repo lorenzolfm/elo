@@ -2627,7 +2627,9 @@ const LIVE_PORTRAIT_MEDIA: &str = STILL_HERO_MEDIA;
 const LIVE_COLUMN_MAX_WIDTH: &str = "min(50vw, 1080px)";
 const LIVE_RIGHT_COLUMN_WIDTH: &str = "min(46vw, 960px)";
 const LIVE_HERO_WORDMARK_WIDTH: &str = "min(100%, 200svh - 480px)";
-const LIVE_HERO_LEDE_WIDTH: &str = "calc(0.46 * min(100%, 200svh - 480px))";
+const LIVE_HERO_LEDE_WIDTH: &str = "min(46%, 0.64 * var(--wordmark))";
+const LIVE_HERO_SHORT_MEDIA: &str = "@media (max-height: 799px)";
+const LIVE_HERO_SHORTEST_MEDIA: &str = "@media (max-height: 599px)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveCssScope {
@@ -2816,11 +2818,29 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     const { assert!(!LIVE_PORTRAIT_MEDIA.is_empty()) };
 
     check_live_html_zones(html)?;
+    check_css_media_declarations(
+        css,
+        LIVE_HERO_SHORT_MEDIA,
+        &[(
+            ".live .lede .lead",
+            "font-size",
+            "clamp(1.3125rem, 0.95rem + 1vw, 1.75rem)",
+        )],
+    )?;
+    check_css_media_declarations(
+        css,
+        LIVE_HERO_SHORTEST_MEDIA,
+        &[
+            (".live .lede", "font-size", "1.0625rem"),
+            (".live .lede .lead", "font-size", "1.3125rem"),
+        ],
+    )?;
 
     let required_base = [
         (".live .home", "background", "var(--over)"),
         (".live .top nav", "background", "var(--over)"),
-        (".live .hero .wordmark", "width", LIVE_HERO_WORDMARK_WIDTH),
+        (".live .hero", "--wordmark", LIVE_HERO_WORDMARK_WIDTH),
+        (".live .hero .wordmark", "width", "var(--wordmark)"),
         (".live .lede", "width", LIVE_HERO_LEDE_WIDTH),
         (".live .right .steps > *", "width", LIVE_RIGHT_COLUMN_WIDTH),
         (".live #status .stage", "justify-content", "space-between"),
@@ -2872,6 +2892,7 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     let forbidden_outside_base = [
         (".live .home", "background"),
         (".live .top nav", "background"),
+        (".live .hero", "--wordmark"),
         (".live #status .stage", "justify-content"),
         (".live #status .stage", "gap"),
     ];
@@ -2886,7 +2907,7 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         ("#status .stage > div", "max-width"),
     ];
 
-    let mut base_actual: [Option<&str>; 10] = [None; 10];
+    let mut base_actual: [Option<&str>; 11] = [None; 11];
     let mut portrait_actual: [Option<&str>; 8] = [None; 8];
     assert_eq!(base_actual.len(), required_base.len());
     assert_eq!(portrait_actual.len(), required_portrait.len());
@@ -4033,18 +4054,28 @@ fn site_live_contrast_layout_detects_drift() {
 
     for (from, to) in [
         (
-            ".live .hero .wordmark { width: min(100%, 200svh - 480px); }",
+            ".live .hero { --wordmark: min(100%, 200svh - 480px); height: 170vh; }",
+            ".live .hero { --wordmark: 100%; height: 170vh; }",
+        ),
+        (
+            ".live .hero .wordmark { width: var(--wordmark); }",
             ".live .hero .wordmark { width: 100%; }",
         ),
         (
-            ".live .lede { margin-top: auto; width: calc(0.46 * min(100%, 200svh - 480px)); }",
+            ".live .lede { margin-top: auto; width: min(46%, 0.64 * var(--wordmark)); }",
             ".live .lede { margin-top: auto; width: 46%; }",
         ),
         (
-            ".live .lede { margin-top: auto; width: calc(0.46 * min(100%, 200svh - 480px)); }",
+            ".live .lede { margin-top: auto; width: min(46%, 0.64 * var(--wordmark)); }",
             ".live .lede { margin-top: auto; }",
         ),
         (".live .hero .wordmark { width: 100%; }", ""),
+        (
+            ".live .lede .lead { font-size: clamp(1.3125rem, 0.95rem + 1vw, 1.75rem); }",
+            "",
+        ),
+        (".live .lede { font-size: 1.0625rem; }", ""),
+        (".live .lede .lead { font-size: 1.3125rem; }", ""),
         (
             ".live .lede { width: 100%; max-width: 27em; }",
             ".live .lede { max-width: 27em; }",
@@ -4107,6 +4138,11 @@ fn site_live_contrast_layout_detects_drift() {
         ".live .lede { inline-size: 46%; }",
         ".live .lede { max-inline-size: 46%; }",
         "@media (max-height: 719px) { .live .lede { width: 46%; } }",
+        "@media (max-height: 719px) { .live .hero { --wordmark: 100%; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .hero { --wordmark: 100%; } }",
+        "@media (max-height: 799px) { .live .lede .lead { font-size: 2.25rem; } }",
+        "@media (max-height: 599px) { .live .lede .lead { font-size: 2.25rem; } }",
+        "@media (max-height: 599px) { .live .lede { font-size: 1.625rem; } }",
         "@media (max-width: 1024px) { .live .hero .wordmark { width: 100%; } }",
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .lede { width: 46%; } }",
         ".live .right .steps { background: var(--blue); }",
