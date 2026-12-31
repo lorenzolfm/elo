@@ -121,6 +121,18 @@ struct QueueState {
     producer_waiting_for_space: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompletedBatch {
+    count: std::num::NonZeroUsize,
+    failure: Option<(JobKey, crate::script::ScriptError)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerBatchCompletion {
+    Completed { freed_space: bool, drained: bool },
+    Panicked,
+}
+
 struct SharedPool {
     state: std::sync::Mutex<QueueState>,
     worker_cv: std::sync::Condvar,
@@ -176,6 +188,7 @@ impl WorkerPool {
             workers: Vec::with_capacity(worker_count),
             pending: Vec::with_capacity(PRODUCER_CHUNK_SIZE_MAX),
         };
+        assert!(pool.pending.capacity() >= PRODUCER_CHUNK_SIZE_MAX);
         for index in 0..worker_count {
             let shared = std::sync::Arc::clone(&pool.shared);
             let handle = std::thread::Builder::new()
@@ -194,6 +207,7 @@ impl Drop for WorkerPool {
             let mut state = lock_for_cleanup(&self.shared.state);
             match state.phase {
                 PoolState::Idle => {
+                    assert!(self.pending.is_empty());
                     assert!(state.jobs.is_empty());
                     state.phase = PoolState::Stopped;
                 }
@@ -435,6 +449,7 @@ impl SessionBlockBatch<'_, '_> {
                     if key.to_u64() >= shared.stop_at.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
+                    assert!(pending.len() < PRODUCER_CHUNK_SIZE_MAX);
                     pending.push(ScriptJob {
                         tx_data: std::sync::Arc::clone(&shared_tx),
                         flags: self.flags,
@@ -535,6 +550,7 @@ fn flush_pending(shared: &SharedPool, pending: &mut Vec<ScriptJob>) {
         }
     };
     assert!(wake_count < SCRIPT_THREADS_MAX);
+    assert!(pending.is_empty());
     for _ in 0..wake_count {
         shared.worker_cv.notify_one();
     }
@@ -681,20 +697,23 @@ fn record_failure(
 
 fn complete_worker_batch(
     state: &mut QueueState,
-    completed_len: usize,
-    local_failure: Option<(JobKey, crate::script::ScriptError)>,
+    completed: CompletedBatch,
     stop_at: &std::sync::atomic::AtomicU64,
-) -> Option<(bool, bool)> {
-    assert!(completed_len >= 1);
+) -> WorkerBatchCompletion {
+    let completed_count = completed.count.get();
+    assert!(completed_count <= WORKER_BATCH_SIZE_MAX);
     let producer_waiting = state.producer_waiting_for_space;
     match &mut state.phase {
         PoolState::Active(batch) => {
-            let pruned = record_failure(&mut state.jobs, batch, local_failure, stop_at);
-            assert!(batch.in_flight >= completed_len);
-            batch.in_flight -= completed_len;
-            Some((producer_waiting && pruned, batch.in_flight == 0))
+            let pruned = record_failure(&mut state.jobs, batch, completed.failure, stop_at);
+            assert!(batch.in_flight >= completed_count);
+            batch.in_flight -= completed_count;
+            WorkerBatchCompletion::Completed {
+                freed_space: producer_waiting && pruned,
+                drained: batch.in_flight == 0,
+            }
         }
-        PoolState::Panicked => None,
+        PoolState::Panicked => WorkerBatchCompletion::Panicked,
         PoolState::Idle | PoolState::Stopped => {
             unreachable!("active worker cannot observe idle or stopped pool");
         }
@@ -725,12 +744,9 @@ fn take_batch(state: &mut QueueState, local_batch: &mut Vec<ScriptJob>) -> bool 
     producer_waiting
 }
 
-fn run_batch(
-    batch: &[ScriptJob],
-    stop_at: &std::sync::atomic::AtomicU64,
-) -> Option<(JobKey, crate::script::ScriptError)> {
-    assert!(!batch.is_empty());
-    assert!(batch.len() <= WORKER_BATCH_SIZE_MAX);
+fn run_batch(batch: &[ScriptJob], stop_at: &std::sync::atomic::AtomicU64) -> CompletedBatch {
+    let count = std::num::NonZeroUsize::new(batch.len()).expect("worker batch must be non-empty");
+    assert!(count.get() <= WORKER_BATCH_SIZE_MAX);
     for job in batch {
         if job.key.to_u64() >= stop_at.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -739,10 +755,16 @@ fn run_batch(
         let spending = precomputed.spending_input_at(job.input_index);
         if let Err(error) = crate::script::verify_script(spending, job.flags) {
             stop_at.fetch_min(job.key.to_u64(), std::sync::atomic::Ordering::Relaxed);
-            return Some((job.key, error));
+            return CompletedBatch {
+                count,
+                failure: Some((job.key, error)),
+            };
         }
     }
-    None
+    CompletedBatch {
+        count,
+        failure: None,
+    }
 }
 
 fn worker_loop(shared: std::sync::Arc<SharedPool>) {
@@ -751,25 +773,26 @@ fn worker_loop(shared: std::sync::Arc<SharedPool>) {
         armed: true,
     };
     let mut local_batch: Vec<ScriptJob> = Vec::with_capacity(WORKER_BATCH_SIZE_MAX);
-    let mut completed_len: usize = 0;
-    let mut local_failure: Option<(JobKey, crate::script::ScriptError)> = None;
+    let mut completed: Option<CompletedBatch> = None;
     loop {
         let notify_space = {
             let mut state = lock_state(&shared.state);
             let mut notify_space = false;
             let mut notify_drained = false;
-            if completed_len > 0 {
-                let Some((freed_space, drained)) = complete_worker_batch(
-                    &mut state,
-                    completed_len,
-                    local_failure.take(),
-                    &shared.stop_at,
-                ) else {
-                    panic_guard.armed = false;
-                    return;
-                };
-                notify_space = freed_space;
-                notify_drained = drained;
+            if let Some(done) = completed.take() {
+                match complete_worker_batch(&mut state, done, &shared.stop_at) {
+                    WorkerBatchCompletion::Completed {
+                        freed_space,
+                        drained,
+                    } => {
+                        notify_space = freed_space;
+                        notify_drained = drained;
+                    }
+                    WorkerBatchCompletion::Panicked => {
+                        panic_guard.armed = false;
+                        return;
+                    }
+                }
             }
             loop {
                 let queue = &mut *state;
@@ -779,7 +802,7 @@ fn worker_loop(shared: std::sync::Arc<SharedPool>) {
                         return;
                     }
                     PoolState::Active(batch) => {
-                        let _ = prune_unneeded_jobs(&mut queue.jobs, &batch.run);
+                        assert!(!prune_unneeded_jobs(&mut queue.jobs, &batch.run));
                         if matches!(batch.run, BatchRun::Running { .. }) && !queue.jobs.is_empty() {
                             break;
                         }
@@ -805,9 +828,9 @@ fn worker_loop(shared: std::sync::Arc<SharedPool>) {
         if notify_space {
             shared.caller_cv.notify_one();
         }
-        completed_len = local_batch.len();
-        local_failure = run_batch(&local_batch, &shared.stop_at);
+        completed = Some(run_batch(&local_batch, &shared.stop_at));
         local_batch.clear();
+        assert!(local_batch.is_empty());
     }
 }
 
@@ -821,31 +844,31 @@ fn finish_parallel(shared: &SharedPool, stop_block_index: usize) -> Result<(), S
         .stop_at
         .fetch_min(stop_key.to_u64(), std::sync::atomic::Ordering::Relaxed);
     let mut local_batch: Vec<ScriptJob> = Vec::with_capacity(WORKER_BATCH_SIZE_MAX);
-    let mut completed_len: usize = 0;
-    let mut local_failure: Option<(JobKey, crate::script::ScriptError)> = None;
+    let mut completed: Option<CompletedBatch> = None;
     for iteration in 0..=QUEUED_JOBS_MAX {
         {
             let mut state = lock_state(&shared.state);
             let queue = &mut *state;
-            if iteration == 0 {
-                assert!(!queue.producer_waiting_for_space);
-                let batch = active_batch_mut(&mut queue.phase);
-                if matches!(batch.run, BatchRun::Running { .. }) {
-                    let _ = prune_jobs_from(&mut queue.jobs, stop_key);
-                }
-            }
-            if completed_len > 0 {
-                let failure = local_failure.take();
-                let batch = active_batch_mut(&mut queue.phase);
-                let _ = record_failure(&mut queue.jobs, batch, failure, &shared.stop_at);
-                assert!(batch.in_flight >= completed_len);
-                batch.in_flight -= completed_len;
-            }
+            assert!(!queue.producer_waiting_for_space);
             let batch = active_batch_mut(&mut queue.phase);
-            let _ = prune_unneeded_jobs(&mut queue.jobs, &batch.run);
             if matches!(batch.run, BatchRun::Cancelled) {
                 unreachable!("finish_parallel cannot run on cancelled batch");
             }
+            match completed.take() {
+                None => {
+                    assert_eq!(iteration, 0);
+                    let _ = prune_jobs_from(&mut queue.jobs, stop_key);
+                }
+                Some(done) => {
+                    assert!(iteration >= 1);
+                    let done_count = done.count.get();
+                    assert!(done_count <= WORKER_BATCH_SIZE_MAX);
+                    let _ = record_failure(&mut queue.jobs, batch, done.failure, &shared.stop_at);
+                    assert!(batch.in_flight >= done_count);
+                    batch.in_flight -= done_count;
+                }
+            }
+            let _ = prune_unneeded_jobs(&mut queue.jobs, &batch.run);
             if queue.jobs.is_empty() {
                 while active_in_flight(&state.phase) > 0 {
                     state = wait_condvar(&shared.caller_cv, state);
@@ -872,9 +895,9 @@ fn finish_parallel(shared: &SharedPool, stop_block_index: usize) -> Result<(), S
             }
             let _ = take_batch(&mut state, &mut local_batch);
         }
-        completed_len = local_batch.len();
-        local_failure = run_batch(&local_batch, &shared.stop_at);
+        completed = Some(run_batch(&local_batch, &shared.stop_at));
         local_batch.clear();
+        assert!(local_batch.is_empty());
     }
     unreachable!("finish_parallel cannot exceed QUEUED_JOBS_MAX batches")
 }
@@ -1244,7 +1267,13 @@ mod tests {
             make_job(&transactions, 2, return_out(), 0, 2),
         ];
         let stop_at = std::sync::atomic::AtomicU64::new(super::JobKey::new(0, 1).to_u64());
-        assert_eq!(super::run_batch(&batch, &stop_at), None);
+        assert_eq!(
+            super::run_batch(&batch, &stop_at),
+            super::CompletedBatch {
+                count: std::num::NonZeroUsize::new(3).unwrap(),
+                failure: None,
+            }
+        );
         assert_eq!(
             stop_at.load(std::sync::atomic::Ordering::Relaxed),
             super::JobKey::new(0, 1).to_u64()
@@ -1253,10 +1282,13 @@ mod tests {
         let stop_at = std::sync::atomic::AtomicU64::new(super::JobKey::new(0, 2).to_u64());
         assert_eq!(
             super::run_batch(&batch, &stop_at),
-            Some((
-                super::JobKey::new(0, 1),
-                crate::script::ScriptError::EvalFalse
-            ))
+            super::CompletedBatch {
+                count: std::num::NonZeroUsize::new(3).unwrap(),
+                failure: Some((
+                    super::JobKey::new(0, 1),
+                    crate::script::ScriptError::EvalFalse,
+                )),
+            }
         );
         assert_eq!(
             stop_at.load(std::sync::atomic::Ordering::Relaxed),
@@ -1270,10 +1302,13 @@ mod tests {
         let stop_at = std::sync::atomic::AtomicU64::new(super::JobKey::new(0, 1).to_u64());
         assert_eq!(
             super::run_batch(&bad_first, &stop_at),
-            Some((
-                super::JobKey::new(0, 0),
-                crate::script::ScriptError::EvalFalse
-            ))
+            super::CompletedBatch {
+                count: std::num::NonZeroUsize::new(2).unwrap(),
+                failure: Some((
+                    super::JobKey::new(0, 0),
+                    crate::script::ScriptError::EvalFalse,
+                )),
+            }
         );
         assert_eq!(
             stop_at.load(std::sync::atomic::Ordering::Relaxed),
@@ -2284,37 +2319,55 @@ mod tests {
             producer_waiting_for_space: true,
         };
 
+        let completed = |count: usize, failure| super::CompletedBatch {
+            count: std::num::NonZeroUsize::new(count).unwrap(),
+            failure,
+        };
+
         assert_eq!(
-            super::complete_worker_batch(&mut state, 4, None, &stop_at),
-            Some((false, false))
+            super::complete_worker_batch(&mut state, completed(4, None), &stop_at),
+            super::WorkerBatchCompletion::Completed {
+                freed_space: false,
+                drained: false,
+            }
         );
         assert_eq!(state.jobs.len(), 3);
 
         assert_eq!(
             super::complete_worker_batch(
                 &mut state,
-                2,
-                Some((
-                    super::JobKey::new(0, 9),
-                    crate::script::ScriptError::EvalFalse,
-                )),
+                completed(
+                    2,
+                    Some((
+                        super::JobKey::new(0, 9),
+                        crate::script::ScriptError::EvalFalse,
+                    )),
+                ),
                 &stop_at,
             ),
-            Some((false, false))
+            super::WorkerBatchCompletion::Completed {
+                freed_space: false,
+                drained: false,
+            }
         );
         assert_eq!(state.jobs.len(), 3);
 
         assert_eq!(
             super::complete_worker_batch(
                 &mut state,
-                2,
-                Some((
-                    super::JobKey::new(0, 5),
-                    crate::script::ScriptError::EvalFalse,
-                )),
+                completed(
+                    2,
+                    Some((
+                        super::JobKey::new(0, 5),
+                        crate::script::ScriptError::EvalFalse,
+                    )),
+                ),
                 &stop_at,
             ),
-            Some((true, false))
+            super::WorkerBatchCompletion::Completed {
+                freed_space: true,
+                drained: false,
+            }
         );
         assert_eq!(state.jobs.len(), 1);
         assert_eq!(state.jobs.back().unwrap().key, super::JobKey::new(0, 2));
@@ -2323,26 +2376,34 @@ mod tests {
         assert_eq!(
             super::complete_worker_batch(
                 &mut state,
-                1,
-                Some((
-                    super::JobKey::new(0, 2),
-                    crate::script::ScriptError::OpReturn,
-                )),
+                completed(
+                    1,
+                    Some((
+                        super::JobKey::new(0, 2),
+                        crate::script::ScriptError::OpReturn,
+                    )),
+                ),
                 &stop_at,
             ),
-            Some((false, false))
+            super::WorkerBatchCompletion::Completed {
+                freed_space: false,
+                drained: false,
+            }
         );
         assert!(state.jobs.is_empty());
 
         assert_eq!(
-            super::complete_worker_batch(&mut state, 1, None, &stop_at),
-            Some((false, true))
+            super::complete_worker_batch(&mut state, completed(1, None), &stop_at),
+            super::WorkerBatchCompletion::Completed {
+                freed_space: false,
+                drained: true,
+            }
         );
 
         state.phase = super::PoolState::Panicked;
         assert_eq!(
-            super::complete_worker_batch(&mut state, 1, None, &stop_at),
-            None
+            super::complete_worker_batch(&mut state, completed(1, None), &stop_at),
+            super::WorkerBatchCompletion::Panicked
         );
     }
 
