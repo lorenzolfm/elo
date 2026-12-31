@@ -13542,7 +13542,7 @@ mod tests {
                 peer: super::PeerId::new(1),
                 addr: peer_a_addr,
                 addr_format: crate::addr_relay::AddrFormat::V2,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs,
             },
             &mut rng,
@@ -13567,7 +13567,15 @@ mod tests {
                 ),
             }]
         );
-        assert!(peer_manager.is_banned_or_discouraged(peer_a_ip, now_secs));
+        assert!(
+            peer_manager
+                .inbound_refusal(
+                    peer_a_ip,
+                    crate::net_permissions::NetPermissions::NONE.into(),
+                    now_secs
+                )
+                .is_some()
+        );
 
         actions.clear();
         peer_manager.handle(
@@ -13575,7 +13583,7 @@ mod tests {
                 peer: super::PeerId::new(2),
                 addr: peer_a_addr,
                 addr_format: crate::addr_relay::AddrFormat::V2,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 1,
             },
             &mut rng,
@@ -13598,7 +13606,7 @@ mod tests {
                 peer: super::PeerId::new(3),
                 addr: peer_b_addr,
                 addr_format: crate::addr_relay::AddrFormat::V1,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 2,
             },
             &mut rng,
@@ -13641,7 +13649,15 @@ mod tests {
                 ),
             }]
         );
-        assert!(peer_manager.is_banned_or_discouraged(peer_b_ip, now_secs + 3));
+        assert!(
+            peer_manager
+                .inbound_refusal(
+                    peer_b_ip,
+                    crate::net_permissions::NetPermissions::NONE.into(),
+                    now_secs + 3
+                )
+                .is_some()
+        );
 
         actions.clear();
         peer_manager.handle(
@@ -13649,7 +13665,7 @@ mod tests {
                 peer: super::PeerId::new(4),
                 addr: peer_b_addr,
                 addr_format: crate::addr_relay::AddrFormat::V1,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs: now_secs + 4,
             },
             &mut rng,

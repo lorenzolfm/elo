@@ -834,6 +834,9 @@ impl std::fmt::Display for NetSocketAddr {
 pub const LOCAL_ADDRESSES_MAX: usize = 64;
 
 const _: () = assert!(LOCAL_ADDRESSES_MAX == 64);
+const _: () = assert!(
+    LOCAL_ADDRESSES_MAX > crate::config::EXTERNALIP_MAX + crate::net_permissions::P2P_LISTENERS_MAX
+);
 
 impl NetAddr {
     pub fn is_routable(self) -> bool {
@@ -890,10 +893,14 @@ impl LocalAddresses {
         true
     }
 
-    pub fn remove(&mut self, addr: NetSocketAddr) -> bool {
-        let addr = addr.canonical();
+    pub fn remove(&mut self, addr: NetSocketAddr, score: LocalScore) -> bool {
+        let removed = LocalAddress {
+            addr: addr.canonical(),
+            score,
+        };
         let before = self.entries.len();
-        self.entries.retain(|entry| entry.addr != addr);
+        self.entries.retain(|entry| *entry != removed);
+        assert!(before - self.entries.len() <= 1);
         self.entries.len() < before
     }
 
@@ -916,14 +923,6 @@ impl SharedLocalAddresses {
         Self::default()
     }
 
-    pub fn from_socket_addrs(addrs: Vec<std::net::SocketAddr>) -> Self {
-        let shared = Self::new();
-        for addr in addrs {
-            shared.insert(NetSocketAddr::from_socket_addr(addr), LocalScore::Bind);
-        }
-        shared
-    }
-
     pub fn insert(&self, addr: NetSocketAddr, score: LocalScore) -> bool {
         let mut guard = match self.inner.write() {
             Ok(guard) => guard,
@@ -932,12 +931,12 @@ impl SharedLocalAddresses {
         guard.insert(addr, score)
     }
 
-    pub fn remove(&self, addr: NetSocketAddr) -> bool {
+    pub fn remove(&self, addr: NetSocketAddr, score: LocalScore) -> bool {
         let mut guard = match self.inner.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.remove(addr)
+        guard.remove(addr, score)
     }
 
     pub fn snapshot(&self) -> Vec<LocalAddress> {
@@ -5258,6 +5257,26 @@ mod tests {
             matches!(result, Err(super::LookupError::Empty)),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn the_end_of_a_tor_session_keeps_the_same_address_set_by_hand() {
+        let onion = super::NetSocketAddr::tor_v3([0x42; super::TORV3_PUBKEY_LEN], 8333);
+        let mut addresses = super::LocalAddresses::new();
+        assert!(addresses.insert(onion, super::LocalScore::Manual));
+        assert!(addresses.insert(onion, super::LocalScore::Onion));
+        assert_eq!(
+            addresses.entries(),
+            [super::LocalAddress {
+                addr: onion,
+                score: super::LocalScore::Manual,
+            }]
+        );
+
+        assert!(!addresses.remove(onion, super::LocalScore::Onion));
+        assert_eq!(addresses.entries().len(), 1);
+        assert!(addresses.remove(onion, super::LocalScore::Manual));
+        assert!(addresses.is_empty());
     }
 
     #[test]

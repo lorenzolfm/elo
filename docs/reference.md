@@ -293,15 +293,32 @@ restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--listen` enables inbound P2P connections (off by default unless `--listen`, `--bind`, or `--whitebind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
 and suppresses inherited `bind`, `port`, `maxconnections`, `whitebind`, `listenonion`, `torcontrol`, and `torpassword` from configuration.
-`--listenonion` automatically provisions an ephemeral or persisted Tor v3 onion service via Tor ControlPort when listening is active (enabled by default when listening on non-regtest networks), while `--no-listenonion` disables automatic onion service provisioning (mutually exclusive with `--listenonion`).
-`--torcontrol <ip:port|unix:path>` sets the Tor ControlPort TCP address or Unix domain socket path (default `127.0.0.1:9051`, accepts `localhost:<port>` without DNS lookup).
-`--torpassword <pass>` sets the Tor ControlPort password for `HASHEDPASSWORD` authentication (never logged); when omitted, elo negotiates `SAFECOOKIE`, `COOKIE`, or `NULL` authentication via `PROTOCOLINFO`.
-With `--datadir`, the onion service Ed25519 v3 private key is persisted to `<datadir>/<network>/onion_v3_private_key` with `0600` permissions and reused across restarts; on clean shutdown elo sends `DEL_ONION` to remove the service.
-`--externalip <addr[:port]>` adds a routable IPv4, IPv6, or Tor v3 `.onion` address to advertise to peers and report in `getnetworkinfo` `localaddresses` (repeatable up to 16 times, defaulting to the listening port when omitted), while `--no-externalip` clears inherited `externalip` entries from configuration (mutually exclusive with `--externalip`).
+`--listenonion` makes elo ask Tor, over its ControlPort, for a v3 onion service that forwards to the onion
+listener (on by default when listening, except on `regtest`), while `--no-listenonion` disables it (mutually
+exclusive with `--listenonion`). elo tries again after 1 s, and then waits up to 60 s between attempts, while Tor
+is not available. `--torcontrol <ip:port|unix:path>` sets the ControlPort TCP address or Unix domain socket path
+(default `127.0.0.1:9051`, accepts `localhost:<port>` without DNS lookup). `--torpassword <pass>` sets the
+ControlPort password (never logged), which elo sends only when Tor offers `HASHEDPASSWORD`. In the other cases
+elo uses `NULL` or `SAFECOOKIE` authentication, and needs permission to read the cookie file of Tor for the
+second one. elo does not use plain `COOKIE` authentication, because it gives the content of a file to a server
+that did not prove that it is Tor. `--listenonion`, `--torcontrol` and `--torpassword` require `--listen`,
+`--bind`, or `--whitebind`. With `--datadir`, elo keeps the private key of the onion service in
+`<datadir>/<network>/onion_v3_private_key` with `0600` permissions, so the address stays the same after a
+restart. Without it, each Tor connection gets a new address. When elo stops, it sends `DEL_ONION` to remove the
+service.
+`--externalip <addr[:port]>` adds a routable IPv4, IPv6, or Tor v3 `.onion` address to advertise to peers and
+report in `getnetworkinfo` `localaddresses` (repeatable up to 16 times; the port defaults to the port of `--bind`,
+or else to `--port`), while `--no-externalip` clears inherited `externalip` entries from configuration (mutually
+exclusive with `--externalip`). elo advertises its addresses only while it listens and after the initial block
+download, and at most one address to each peer in about 24 h. It gives an `.onion` address only to peers that it
+reaches over Tor or that come in through the onion listener, and gives those peers no IPv4 or IPv6 address, so
+that a peer cannot connect the two. To reach onion peers, set `--proxy` or `--onion`.
 `--bind <ip>[:<port>][=onion]` sets
 the bind address for inbound P2P connections (implies `--listen` unless `--no-listen` is set; default
-`0.0.0.0:<port>`). Appending `=onion` binds a dedicated loopback listener for inbound Tor onion traffic
-(defaults to `127.0.0.1:<port+1>` with ephemeral fallback when `--listenonion` is active without an explicit `=onion` bind). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
+`0.0.0.0:<port>`). Appending `=onion` binds a dedicated listener for inbound Tor traffic (without one, `--listenonion` uses
+`127.0.0.1:<port+1>`, or a port that the system chooses when that one is in use). Each peer of the onion listener
+has the address of Tor, not its own, so it gets no `--whitelist` permissions and elo does not discourage that
+address. Two listeners cannot have the same address. `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
 defaults to the network port: `8333` on `mainnet`, `48333` on `testnet4`, `38333` on `signet`, and
 `18444` on `regtest`) and `--maxconnections <count>` sets the maximum total P2P connections including
 inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or `--whitebind`. Inbound slots equal
@@ -514,13 +531,13 @@ restrictions to allow all networks (the TOML equivalent of `--no-onlynet`). The
 active network section's `onlynet` replaces the global list, and CLI `--onlynet`
 or `--no-onlynet` replaces or clears the configured set.
 
-`listen` takes a boolean, `listenonion` takes a boolean (default `true` when listening), `torcontrol` takes a quoted `<ip>:<port>`, `localhost:<port>`, or `unix:<path>` string, `torpassword` takes a quoted string, `externalip` takes an array of up to 16 routable `<ip>[:<port>]` or `<v3>.onion[:<port>]` strings (`externalip = []` clears inherited entries, the TOML equivalent of `--no-externalip`), `bind` takes a quoted `<ip>[:<port>][=onion]` or `localhost[:<port>][=onion]`
+`listen` takes a boolean, `listenonion` takes a boolean (default `true` when listening, except on `regtest`), `torcontrol` takes a quoted `<ip>:<port>`, `localhost:<port>`, or `unix:<path>` string, `torpassword` takes a quoted string, `externalip` takes an array of up to 16 routable `<ip>[:<port>]` or `<v3>.onion[:<port>]` strings (`externalip = []` clears inherited entries, the TOML equivalent of `--no-externalip`), `bind` takes a quoted `<ip>[:<port>][=onion]` or `localhost[:<port>][=onion]`
 string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
 (`1..=135`). `whitelist` takes an array of up to 64 `[permissions@]<ip|cidr>` strings
 (`whitelist = []` clears inherited rules, the TOML equivalent of `--no-whitelist`), and
 `whitebind` takes an array of up to 16 `[permissions@]<ip>[:<port>]` strings
 (`whitebind = []` clears inherited listeners, the TOML equivalent of `--no-whitebind`).
-`port` and `maxconnections` require `listen = true`, `bind`, or non-empty `whitebind` (or CLI
+`port`, `maxconnections`, `listenonion = true`, `torcontrol`, and `torpassword` require `listen = true`, `bind`, or non-empty `whitebind` (or CLI
 `--listen`/`--bind`/`--whitebind`), and `maxconnections` must be at least `20` in automatic mode or
 `9` with `connect` or standalone regtest. Setting `listen = false` in a network section
 (or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
@@ -648,6 +665,8 @@ level=info event=stop signal=SIGTERM
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
+| `tor_onion` | `info` | `address` `target`: Tor forwards the onion service `address` to the onion listener at `target`. When Tor has a SOCKS listener, also `socks` |
+| `tor_failure` | `warn` | `reason` `wait_ms`: the Tor ControlPort session failed or could not start, and elo tries again after `wait_ms`, one line each time that the reason changes |
 | `p2p_failure` | `warn` | `kind`: a P2P listener `accept` error occurred, at most one line each 5 s |
 | `p2p_saturated` | `warn` | `connections` `limit`: pending inbound P2P handshakes reached the cap, once per saturation episode |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
@@ -1095,9 +1114,10 @@ Bitcoin Core does not do).
 
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
-`localaddresses` reflects live routable local IPv4, IPv6, and Tor v3 `.onion` addresses from
-`--externalip`, Tor ControlPort onion service provisioning, and routable bound listeners with their
-associated scores (`4` manual, `3` onion, `1` bind).
+`localaddresses` has the addresses from `--externalip` (score `4`), the address of the onion service while Tor
+serves it (score `3`), and the address of each P2P listener (score `1`) but the onion listener. elo advertises only
+those that are routable. In `getpeerinfo`, `network` is `onion` for each peer that comes in through the onion
+listener.
 
 ### Waiting for blocks
 

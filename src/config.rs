@@ -321,49 +321,33 @@ const _: () = assert!(EXTERNALIP_MAX == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalIpAddr {
-    pub addr: crate::net::NetAddr,
-    pub port: Option<std::num::NonZeroU16>,
+    addr: crate::net::NetAddr,
+    port: Option<std::num::NonZeroU16>,
 }
 
 impl ExternalIpAddr {
     pub fn parse(text: &str) -> Option<Self> {
+        let (addr, port) = Self::parse_parts(text)?;
+        addr.is_routable().then_some(Self { addr, port })
+    }
+
+    fn parse_parts(text: &str) -> Option<(crate::net::NetAddr, Option<std::num::NonZeroU16>)> {
         if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
             let port = std::num::NonZeroU16::new(socket.port())?;
-            let addr = crate::net::NetAddr::from_ip(socket.ip());
-            if addr.is_unspecified() {
-                return None;
-            }
-            return Some(Self {
-                addr,
-                port: Some(port),
-            });
+            return Some((crate::net::NetAddr::from_ip(socket.ip()), Some(port)));
         }
         if let Some(ip) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let addr = crate::net::NetAddr::from(ip.parse::<std::net::Ipv6Addr>().ok()?);
-            if addr.is_unspecified() {
-                return None;
-            }
-            return Some(Self { addr, port: None });
+            return Some((ip.parse::<std::net::Ipv6Addr>().ok()?.into(), None));
         }
         if let Ok(ip) = text.parse::<std::net::IpAddr>() {
-            let addr = crate::net::NetAddr::from_ip(ip);
-            if addr.is_unspecified() {
-                return None;
-            }
-            return Some(Self { addr, port: None });
+            return Some((crate::net::NetAddr::from_ip(ip), None));
         }
         let (host, port) = match text.split_once(':') {
-            Some((host, port_text)) => {
-                (host, Some(port_text.parse::<std::num::NonZeroU16>().ok()?))
-            }
+            Some((host, port_text)) => (host, Some(port_text.parse().ok()?)),
             None => (text, None),
         };
         let pubkey = crate::net::decode_tor_v3_host(host)?;
-        let addr = crate::net::NetAddr::TorV3(pubkey);
-        if addr.is_unspecified() {
-            return None;
-        }
-        Some(Self { addr, port })
+        Some((crate::net::NetAddr::TorV3(pubkey), port))
     }
 
     pub fn resolve(self, default_port: std::num::NonZeroU16) -> crate::net::NetSocketAddr {
@@ -669,6 +653,7 @@ pub enum SettingError {
         value: String,
     },
     InvalidBind(String),
+    DuplicateBind(std::net::SocketAddr),
     InvalidTorControl(String),
     InvalidTorPassword,
     InvalidExternalIp(String),
@@ -831,6 +816,9 @@ impl SettingError {
                 "invalid bind address '{}' for '{prefix}bind' (expected <ip>[:<port>][=onion] or localhost[:<port>][=onion])",
                 style.escape(value)
             ),
+            SettingError::DuplicateBind(addr) => {
+                write!(f, "duplicate bind address '{addr}' for '{prefix}bind'")
+            }
             SettingError::InvalidTorControl(value) => write!(
                 f,
                 "invalid address '{}' for '{prefix}torcontrol' (expected <ip>:<port> or unix:<path>)",
@@ -842,7 +830,7 @@ impl SettingError {
             ),
             SettingError::InvalidExternalIp(value) => write!(
                 f,
-                "invalid {} '{}' for '{prefix}externalip' (expected <ip|onion>[:<port>])",
+                "invalid {} '{}' for '{prefix}externalip' (expected a routable <ip|onion>[:<port>])",
                 style.item_noun(),
                 style.escape(value)
             ),
@@ -1715,6 +1703,9 @@ impl Config {
             specific.maxconnections.or(self.global.maxconnections)
         };
         if section_disables_listen {
+            assert_eq!(listenonion, specific.listenonion);
+            assert_eq!(torcontrol, specific.torcontrol);
+            assert_eq!(torpassword, specific.torpassword);
             assert_eq!(bind, specific.bind);
             assert_eq!(whitebind, specific.whitebind);
             assert_eq!(port, specific.port);
@@ -2467,7 +2458,7 @@ pub fn onlynet_entry<'a>(
     }
 }
 
-fn localhost_address(text: &str) -> Option<std::net::SocketAddr> {
+pub(crate) fn localhost_address(text: &str) -> Option<std::net::SocketAddr> {
     let (host, port) = text.split_once(':')?;
     if !host.eq_ignore_ascii_case("localhost") {
         return None;
@@ -7702,7 +7693,7 @@ electrum-wss = '0.0.0.0:60604'
     fn parses_tor_control_externalip_and_onion_bind() {
         let onion_host = crate::net::encode_tor_v3_host(&[0x33u8; crate::net::TORV3_PUBKEY_LEN]);
         let input = format!(
-            "listen = true\nlistenonion = false\ntorcontrol = \"unix:/run/tor/control\"\ntorpassword = \"secret-pass\"\nbind = \"127.0.0.1:8334=onion\"\nexternalip = [\"203.0.113.5\", \"[2001:db8::1]:8333\", \"{onion_host}\", \"{onion_host}:9333\"]\n"
+            "listen = true\nlistenonion = false\ntorcontrol = \"unix:/run/tor/control\"\ntorpassword = \"secret-pass\"\nbind = \"127.0.0.1:8334=onion\"\nexternalip = [\"8.8.8.8\", \"[2606:4700::1]:8333\", \"{onion_host}\", \"{onion_host}:9333\"]\n"
         );
         let cfg = parse(&input).unwrap();
         assert_eq!(cfg.global.listenonion.map(|s| s.value), Some(false));
@@ -7724,11 +7715,11 @@ electrum-wss = '0.0.0.0:60604'
         assert_eq!(ext.len(), 4);
         assert_eq!(
             ext[0].resolve(std::num::NonZeroU16::new(8333).unwrap()),
-            crate::net::NetSocketAddr::from_socket_addr("203.0.113.5:8333".parse().unwrap())
+            crate::net::NetSocketAddr::from_socket_addr("8.8.8.8:8333".parse().unwrap())
         );
         assert_eq!(
             ext[1].resolve(std::num::NonZeroU16::new(8333).unwrap()),
-            crate::net::NetSocketAddr::from_socket_addr("[2001:db8::1]:8333".parse().unwrap())
+            crate::net::NetSocketAddr::from_socket_addr("[2606:4700::1]:8333".parse().unwrap())
         );
         assert_eq!(
             ext[2].resolve(std::num::NonZeroU16::new(8333).unwrap()),
@@ -7740,9 +7731,16 @@ electrum-wss = '0.0.0.0:60604'
         );
 
         assert!(super::P2pBindAddr::parse("127.0.0.1:8334=invalid").is_none());
-        assert!(super::ExternalIpAddr::parse("0.0.0.0").is_none());
-        assert!(super::ExternalIpAddr::parse("203.0.113.5:0").is_none());
-        assert!(super::ExternalIpAddr::parse("not-an-address").is_none());
+        for invalid in [
+            "0.0.0.0",
+            "192.168.0.1",
+            "203.0.113.5",
+            "[::1]:8333",
+            "8.8.8.8:0",
+            "not-an-address",
+        ] {
+            assert_eq!(super::ExternalIpAddr::parse(invalid), None, "{invalid}");
+        }
         let bad_ctrl = parse("torcontrol = \"unix:\"\n").unwrap_err();
         assert_eq!(
             bad_ctrl.kind,

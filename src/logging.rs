@@ -264,6 +264,15 @@ pub enum Event<'a> {
         inbound_slots: std::num::NonZeroUsize,
         max_connections: std::num::NonZeroUsize,
     },
+    TorOnion {
+        address: crate::net::NetSocketAddr,
+        target: std::net::SocketAddr,
+        socks: Option<std::net::SocketAddr>,
+    },
+    TorFailure {
+        reason: &'a dyn std::fmt::Display,
+        wait: std::time::Duration,
+    },
     P2pFailure {
         kind: crate::node::P2pInboundFailure,
     },
@@ -419,6 +428,8 @@ impl Event<'_> {
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
             Event::P2pListen { .. } => "p2p_listen",
+            Event::TorOnion { .. } => "tor_onion",
+            Event::TorFailure { .. } => "tor_failure",
             Event::P2pFailure { .. } => "p2p_failure",
             Event::P2pSaturated { .. } => "p2p_saturated",
             Event::Index { .. } => "index",
@@ -465,6 +476,7 @@ impl Event<'_> {
             | Event::ElectrumWs { .. }
             | Event::ElectrumWss { .. }
             | Event::P2pListen { .. }
+            | Event::TorOnion { .. }
             | Event::Index { .. }
             | Event::UtreexoBridge { .. }
             | Event::UtreexoCheckpoint { .. }
@@ -489,6 +501,7 @@ impl Event<'_> {
             | Event::ElectrumExposed { .. }
             | Event::ElectrumFailure { .. }
             | Event::ElectrumSaturated { .. }
+            | Event::TorFailure { .. }
             | Event::P2pFailure { .. }
             | Event::P2pSaturated { .. }
             | Event::MempoolWipe { .. }
@@ -796,6 +809,23 @@ impl Event<'_> {
                 line.field("address", address);
                 line.field("inbound_slots", inbound_slots);
                 line.field("max_connections", max_connections);
+            }
+            Event::TorOnion {
+                address,
+                target,
+                socks,
+            } => {
+                assert!(address.ip().is_none());
+                assert_ne!(address.port(), 0);
+                line.field("address", address);
+                line.field("target", target);
+                if let Some(socks) = socks {
+                    line.field("socks", socks);
+                }
+            }
+            Event::TorFailure { reason, wait } => {
+                line.field("reason", reason);
+                line.field("wait_ms", wait.as_millis());
             }
             Event::P2pFailure { kind } => line.field("kind", kind.name()),
             Event::P2pSaturated { limit } => {
@@ -2499,6 +2529,30 @@ mod tests {
             "level=info event=p2p_listen address=127.0.0.1:18444 inbound_slots=127 max_connections=135\n"
         );
         assert!(rendered.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn tor_onion_event_names_the_socks_listener_when_tor_has_one() {
+        let address = crate::net::NetSocketAddr::tor_v3([0x42; crate::net::TORV3_PUBKEY_LEN], 8333);
+        for (socks, field) in [
+            (None, ""),
+            (
+                Some("127.0.0.1:9050".parse().unwrap()),
+                " socks=127.0.0.1:9050",
+            ),
+        ] {
+            let rendered = line(super::Event::TorOnion {
+                address,
+                target: "127.0.0.1:8334".parse().unwrap(),
+                socks,
+            });
+            assert_eq!(
+                rendered,
+                format!(
+                    "level=info event=tor_onion address={address} target=127.0.0.1:8334{field}\n"
+                )
+            );
+        }
     }
 
     #[test]

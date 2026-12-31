@@ -15,9 +15,10 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+const ONION_PUBKEY: [u8; 32] = [0x42; 32];
+
 fn valid_v3_service_id() -> String {
-    let pubkey = [0x42u8; 32];
-    let onion = elo::net::NetAddr::TorV3(pubkey).to_string();
+    let onion = elo::net::NetAddr::TorV3(ONION_PUBKEY).to_string();
     onion.strip_suffix(".onion").unwrap().to_owned()
 }
 
@@ -43,6 +44,23 @@ fn decode_hex(hex: &str) -> Vec<u8> {
         out.push(u8::from_str_radix(s, 16).unwrap());
     }
     out
+}
+
+async fn wait_for_local_address(
+    local_addresses: &elo::net::SharedLocalAddresses,
+    expected: &elo::net::NetSocketAddr,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !local_addresses
+            .snapshot()
+            .iter()
+            .any(|entry| entry.addr == *expected)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("onion address registered");
 }
 
 #[test]
@@ -75,6 +93,7 @@ fn tor_controlport_end_to_end_persists_key_updates_localaddresses_and_sends_del_
                 let (reader, mut writer) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(reader);
                 let mut line = String::new();
+                let mut expected_proof = None;
                 loop {
                     line.clear();
                     let read = reader.read_line(&mut line).await.unwrap();
@@ -99,12 +118,17 @@ fn tor_controlport_end_to_end_persists_key_updates_localaddresses_and_sends_del_
                             b"Tor safe cookie authentication server-to-controller hash",
                             &data,
                         );
+                        expected_proof = Some(hmac_sha256_hex(
+                            b"Tor safe cookie authentication controller-to-server hash",
+                            &data,
+                        ));
                         let server_nonce_hex = "55".repeat(32);
                         let reply = format!(
                             "250 AUTHCHALLENGE SERVERHASH={server_hash} SERVERNONCE={server_nonce_hex}\r\n"
                         );
                         writer.write_all(reply.as_bytes()).await.unwrap();
-                    } else if cmd.starts_with("AUTHENTICATE ") {
+                    } else if let Some(proof) = cmd.strip_prefix("AUTHENTICATE ") {
+                        assert_eq!(Some(proof.to_ascii_uppercase()), expected_proof);
                         writer.write_all(b"250 OK\r\n").await.unwrap();
                     } else if cmd == "GETINFO net/listeners/socks" {
                         writer
@@ -149,30 +173,17 @@ fn tor_controlport_end_to_end_persists_key_updates_localaddresses_and_sends_del_
             endpoint: elo::torcontrol::TorControlEndpoint::Tcp(control_addr),
             password: None,
             target,
-            virtual_port: 18444,
-            key_path: Some(key_path.clone()),
+            virtual_port: std::num::NonZeroU16::new(18444).unwrap(),
+            key_dir: Some(dir.clone()),
             local_addresses: local_addresses.clone(),
         };
 
         let (shut_tx_1, shut_rx_1) = tokio::sync::watch::channel(false);
         let controller_1 = elo::torcontrol::TorController::new(config.clone());
-        let handle_1 = tokio::spawn(async move { controller_1.run(shut_rx_1).await });
+        let handle_1 = tokio::spawn(async move { controller_1.run(shut_rx_1, |_| {}).await });
 
-        let expected_onion = format!("{service_id}.onion");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let entries = local_addresses.snapshot();
-                if entries
-                    .iter()
-                    .any(|entry| entry.addr.addr().to_string() == expected_onion)
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("onion address registered in SharedLocalAddresses");
+        let expected_onion = elo::net::NetSocketAddr::tor_v3(ONION_PUBKEY, 18444);
+        wait_for_local_address(&local_addresses, &expected_onion).await;
 
         let meta = std::fs::metadata(&key_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -188,22 +199,9 @@ fn tor_controlport_end_to_end_persists_key_updates_localaddresses_and_sends_del_
 
         let (shut_tx_2, shut_rx_2) = tokio::sync::watch::channel(false);
         let controller_2 = elo::torcontrol::TorController::new(config);
-        let handle_2 = tokio::spawn(async move { controller_2.run(shut_rx_2).await });
+        let handle_2 = tokio::spawn(async move { controller_2.run(shut_rx_2, |_| {}).await });
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let entries = local_addresses.snapshot();
-                if entries
-                    .iter()
-                    .any(|entry| entry.addr.addr().to_string() == expected_onion)
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("onion address re-registered on restart");
+        wait_for_local_address(&local_addresses, &expected_onion).await;
 
         let _ = shut_tx_2.send(true);
         tokio::time::timeout(std::time::Duration::from_secs(5), handle_2)
@@ -284,30 +282,17 @@ fn tor_controlport_unix_socket_with_hashedpassword_and_clean_shutdown() {
             endpoint: elo::torcontrol::TorControlEndpoint::Unix(sock_path.clone()),
             password: elo::torcontrol::TorPassword::new("s3cr3t".to_owned()),
             target: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8334)),
-            virtual_port: 8333,
-            key_path: None,
+            virtual_port: std::num::NonZeroU16::new(8333).unwrap(),
+            key_dir: None,
             local_addresses: local_addresses.clone(),
         };
 
         let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
         let controller = elo::torcontrol::TorController::new(config);
-        let handle = tokio::spawn(async move { controller.run(shut_rx).await });
+        let handle = tokio::spawn(async move { controller.run(shut_rx, |_| {}).await });
 
-        let expected_onion = format!("{service_id}.onion");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if local_addresses
-                    .snapshot()
-                    .iter()
-                    .any(|entry| entry.addr.addr().to_string() == expected_onion)
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("onion address registered via unix socket");
+        let expected_onion = elo::net::NetSocketAddr::tor_v3(ONION_PUBKEY, 8333);
+        wait_for_local_address(&local_addresses, &expected_onion).await;
 
         let _ = shut_tx.send(true);
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)

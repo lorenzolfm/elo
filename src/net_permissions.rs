@@ -140,6 +140,34 @@ const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::BLOO
 const _: () = assert!(!NetPermissions::IMPLICIT_DEFAULT.has(NetPermissions::FORCE_RELAY));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundOrigin {
+    Direct(NetPermissions),
+    Onion,
+}
+
+impl InboundOrigin {
+    pub const fn permissions(self) -> NetPermissions {
+        match self {
+            Self::Direct(permissions) => permissions,
+            Self::Onion => NetPermissions::NONE,
+        }
+    }
+
+    pub const fn is_discourageable(self) -> bool {
+        match self {
+            Self::Direct(permissions) => !permissions.has(NetPermissions::NO_BAN),
+            Self::Onion => false,
+        }
+    }
+}
+
+impl From<NetPermissions> for InboundOrigin {
+    fn from(permissions: NetPermissions) -> Self {
+        Self::Direct(permissions)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RulePermissions {
     Implicit,
     Explicit(NetPermissions),

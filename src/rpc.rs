@@ -1563,6 +1563,7 @@ pub enum ConnectionType {
     OutboundFullRelay,
     Manual,
     Inbound,
+    InboundOnion,
 }
 
 impl From<crate::peer_manager::ConnectedPeer> for ConnectionType {
@@ -1573,13 +1574,14 @@ impl From<crate::peer_manager::ConnectedPeer> for ConnectionType {
             ActiveRole::Automatic(AutomaticRole::BlockRelayOnly) => Self::BlockRelayOnly,
             ActiveRole::Manual | ActiveRole::NamedManual => Self::Manual,
             ActiveRole::Inbound => Self::Inbound,
+            ActiveRole::InboundOnion => Self::InboundOnion,
         }
     }
 }
 
 impl ConnectionType {
     const fn is_inbound(self) -> bool {
-        matches!(self, ConnectionType::Inbound)
+        matches!(self, ConnectionType::Inbound | ConnectionType::InboundOnion)
     }
 
     pub(crate) const fn peer_role(self) -> crate::peer_manager::PeerRole {
@@ -1587,7 +1589,9 @@ impl ConnectionType {
             ConnectionType::BlockRelayOnly => crate::peer_manager::PeerRole::BlockRelayOnly,
             ConnectionType::OutboundFullRelay => crate::peer_manager::PeerRole::OutboundFull,
             ConnectionType::Manual => crate::peer_manager::PeerRole::Manual,
-            ConnectionType::Inbound => crate::peer_manager::PeerRole::Inbound,
+            ConnectionType::Inbound | ConnectionType::InboundOnion => {
+                crate::peer_manager::PeerRole::Inbound
+            }
         }
     }
 
@@ -1603,7 +1607,17 @@ impl ConnectionType {
             ConnectionType::BlockRelayOnly => "block-relay-only",
             ConnectionType::OutboundFullRelay => "outbound-full-relay",
             ConnectionType::Manual => "manual",
-            ConnectionType::Inbound => "inbound",
+            ConnectionType::Inbound | ConnectionType::InboundOnion => "inbound",
+        }
+    }
+
+    fn network_name(self, address: &crate::net::RemoteAddr) -> &'static str {
+        match self {
+            ConnectionType::InboundOnion => "onion",
+            ConnectionType::BlockRelayOnly
+            | ConnectionType::OutboundFullRelay
+            | ConnectionType::Manual
+            | ConnectionType::Inbound => remote_addr_network_name(address),
         }
     }
 }
@@ -2379,13 +2393,7 @@ impl Server {
     }
 
     #[must_use]
-    pub fn with_local_addresses(mut self, local_addresses: Vec<std::net::SocketAddr>) -> Self {
-        self.local_addresses = crate::net::SharedLocalAddresses::from_socket_addrs(local_addresses);
-        self
-    }
-
-    #[must_use]
-    pub fn with_shared_local_addresses(
+    pub fn with_local_addresses(
         mut self,
         local_addresses: crate::net::SharedLocalAddresses,
     ) -> Self {
@@ -4602,9 +4610,9 @@ impl Server {
                     ),
                     (
                         String::from("network"),
-                        crate::json::Value::String(String::from(remote_addr_network_name(
-                            &peer.address,
-                        ))),
+                        crate::json::Value::String(String::from(
+                            peer.connection_type.network_name(&peer.address),
+                        )),
                     ),
                     (
                         String::from("services"),
@@ -15961,7 +15969,7 @@ mod tests {
             crate::net::ProxyConfig::default(),
         )
         .unwrap()
-        .with_shared_local_addresses(shared.clone());
+        .with_local_addresses(shared.clone());
 
         let info = server.get_network_info();
         let crate::json::Value::Array(addrs) = field(&info, "localaddresses") else {
@@ -15986,7 +15994,7 @@ mod tests {
         assert_eq!(field(&addrs[2], "port").as_i64(), Some(8333));
         assert_eq!(field(&addrs[2], "score").as_i64(), Some(3));
 
-        shared.remove(onion);
+        shared.remove(onion, crate::net::LocalScore::Onion);
         let info = server.get_network_info();
         let crate::json::Value::Array(addrs) = field(&info, "localaddresses") else {
             panic!("expected array");
@@ -16042,7 +16050,11 @@ mod tests {
         let peers = vec![inbound_peer, inbound_blocks_only, outbound_peer];
         let local_services = crate::protocol::ServiceFlags::NETWORK_WITNESS
             .with(crate::protocol::ServiceFlags::P2P_V2);
-        let listen_addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let local_addresses = crate::net::SharedLocalAddresses::new();
+        local_addresses.insert(
+            crate::net::NetSocketAddr::from_socket_addr("127.0.0.1:18444".parse().unwrap()),
+            crate::net::LocalScore::Bind,
+        );
         let server = super::Server::start_with_handle_and_proxy(
             chain.handle.clone(),
             super::AuthConfig::new(Some(temp_cookie("inbound_rpc")), Vec::new()).unwrap(),
@@ -16053,7 +16065,7 @@ mod tests {
         )
         .unwrap()
         .with_local_services(local_services)
-        .with_local_addresses(vec![listen_addr]);
+        .with_local_addresses(local_addresses);
 
         let net_info = server.get_network_info();
         assert_eq!(field(&net_info, "connections").as_i64(), Some(3));
@@ -16113,6 +16125,16 @@ mod tests {
         assert_eq!(
             field(&entries[2], "connection_type").as_str(),
             Some("outbound-full-relay")
+        );
+        assert_eq!(
+            field(&entries[0], "network").as_str(),
+            Some("not_publicly_routable")
+        );
+        assert_eq!(
+            super::ConnectionType::InboundOnion.network_name(&crate::net::RemoteAddr::Socket(
+                "127.0.0.1:41000".parse().unwrap()
+            )),
+            "onion"
         );
 
         let full_peers: Vec<_> = (0..crate::p2p_bounds::PEERS_COUNT_MAX)

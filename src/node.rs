@@ -715,12 +715,12 @@ struct PendingInboundTask {
     accepted_at: tokio::time::Instant,
     tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     handle: tokio::task::JoinHandle<()>,
-    permissions: crate::net_permissions::NetPermissions,
+    origin: crate::net_permissions::InboundOrigin,
 }
 
 struct P2pListener {
     listener: tokio::net::TcpListener,
-    permissions: crate::net_permissions::NetPermissions,
+    origin: crate::net_permissions::InboundOrigin,
 }
 
 #[must_use]
@@ -804,7 +804,8 @@ impl PendingInbounds {
             std::collections::BTreeMap::new();
         for task in self.tasks.values() {
             if !task
-                .permissions
+                .origin
+                .permissions()
                 .has(crate::net_permissions::NetPermissions::NO_BAN)
             {
                 *group_counts.entry(task.group).or_insert(0) += 1;
@@ -815,7 +816,8 @@ impl PendingInbounds {
         let mut best: Option<(tokio::time::Instant, crate::peer_manager::PeerId)> = None;
         for (&peer_id, task) in &self.tasks {
             if task
-                .permissions
+                .origin
+                .permissions()
                 .has(crate::net_permissions::NetPermissions::NO_BAN)
             {
                 continue;
@@ -832,7 +834,8 @@ impl PendingInbounds {
         if let Some(peer_id) = victim {
             assert!(
                 !self.tasks[&peer_id]
-                    .permissions
+                    .origin
+                    .permissions()
                     .has(crate::net_permissions::NetPermissions::NO_BAN)
             );
         }
@@ -845,7 +848,8 @@ impl PendingInbounds {
         let victim = self.tasks.remove(&victim_id)?;
         assert!(
             !victim
-                .permissions
+                .origin
+                .permissions()
                 .has(crate::net_permissions::NetPermissions::NO_BAN)
         );
         victim.handle.abort();
@@ -2709,21 +2713,18 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 
     pub fn with_p2p_listener(self, listener: tokio::net::TcpListener) -> Self {
-        self.with_p2p_listener_with_permissions(
-            listener,
-            crate::net_permissions::NetPermissions::NONE,
-        )
+        self.with_p2p_listener_from(listener, crate::net_permissions::NetPermissions::NONE)
     }
 
-    pub fn with_p2p_listener_with_permissions(
+    pub fn with_p2p_listener_from(
         mut self,
         listener: tokio::net::TcpListener,
-        permissions: crate::net_permissions::NetPermissions,
+        origin: impl Into<crate::net_permissions::InboundOrigin>,
     ) -> Self {
         assert!(self.p2p_listeners.len() < crate::net_permissions::P2P_LISTENERS_MAX);
         self.p2p_listeners.push(P2pListener {
             listener,
-            permissions,
+            origin: origin.into(),
         });
         assert!(self.p2p_listeners.len() <= crate::net_permissions::P2P_LISTENERS_MAX);
         self
@@ -2964,7 +2965,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 peer: peer_id,
                 addr: addr.into(),
                 addr_format: crate::addr_relay::AddrFormat::V2,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs,
             }
         } else {
@@ -3443,13 +3444,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         return stop;
                     }
                 }
-                OwnerLoopEvent::InboundAccepted {
-                    result,
-                    permissions,
-                } => match result {
+                OwnerLoopEvent::InboundAccepted { result, origin } => match result {
                     Ok((stream, addr)) => {
                         if let Err(error) =
-                            self.handle_inbound_accepted(stream, addr, permissions, &mut on_log)
+                            self.handle_inbound_accepted(stream, addr, origin, &mut on_log)
                         {
                             return RunStop::Stdout(error);
                         }
@@ -4011,19 +4009,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         now_secs: u64,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let listen = !self.p2p_listeners.is_empty();
-        if !listen {
-            return Ok(());
-        }
-        let snapshot = self.local_addresses.snapshot();
-        if snapshot.is_empty() {
-            return Ok(());
-        }
+        let accepts_inbound = !self.p2p_listeners.is_empty()
+            && !self
+                .chain
+                .snapshot()
+                .is_initial_download(crate::net::clock());
         let adverts = self.peer_manager.collect_self_advertisements(
             now_secs,
-            listen,
+            accepts_inbound,
             self.local_services.bits(),
-            &snapshot,
+            &self.local_addresses.snapshot(),
             &mut self.rng,
         );
         for (peer_id, reply) in adverts {
@@ -4074,7 +4069,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         stream: tokio::net::TcpStream,
         addr: std::net::SocketAddr,
-        permissions: crate::net_permissions::NetPermissions,
+        origin: impl Into<crate::net_permissions::InboundOrigin>,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), std::io::Error> {
         assert!(self.network_active);
@@ -4082,13 +4077,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let now = tokio::time::Instant::now();
         let now_secs = self.now_secs(now);
         let net_addr = crate::net::NetAddr::from(addr.ip()).to_canonical();
-        let effective = self
+        let origin = self.peer_manager.effective_origin(net_addr, origin.into());
+        if self
             .peer_manager
-            .effective_permissions(net_addr, permissions);
-        if !effective.has(crate::net_permissions::NetPermissions::NO_BAN)
-            && self
-                .peer_manager
-                .is_banned_or_discouraged(net_addr, now_secs)
+            .inbound_refusal(net_addr, origin, now_secs)
+            .is_some()
         {
             self.metrics.p2p_inbound_failed(P2pInboundFailure::Banned);
             return Ok(());
@@ -4123,7 +4116,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 accepted_at: now,
                 tx,
                 handle,
-                permissions: effective,
+                origin,
             },
         ) {
             PendingInboundInsert::BelowCap => {}
@@ -5664,20 +5657,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 if let Some(violation) = crate::misbehavior::Violation::of_handshake(&error) {
                     self.peer_manager.record_inbound_handshake_misbehavior(
                         pending.addr,
-                        pending.permissions,
+                        pending.origin,
                         violation,
                     );
                 } else if matches!(error, crate::net::HandshakeError::HandshakeTimeout) {
                     let canonical = pending.addr.addr();
-                    let effective = self
+                    let origin = self
                         .peer_manager
-                        .effective_permissions(canonical, pending.permissions);
-                    if !effective.has(crate::net_permissions::NetPermissions::NO_BAN)
+                        .effective_origin(canonical, pending.origin);
+                    if origin.is_discourageable()
                         && self.inbound_timeouts.record_timeout(canonical, now)
                             == InboundTimeoutOutcome::Discourage
                     {
-                        self.peer_manager
-                            .discourage_inbound(canonical, pending.permissions);
+                        self.peer_manager.discourage_inbound(canonical, origin);
                     }
                 }
                 self.metrics
@@ -5705,7 +5697,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     pending_manual_index,
                     pending_tx,
                     pending_handle,
-                    inbound_permissions,
+                    inbound_origin,
                 ) = if role == crate::peer_manager::PeerRole::Inbound {
                     let Some(pending) = self.pending_inbounds.remove(peer_id) else {
                         return Ok(());
@@ -5724,7 +5716,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         None,
                         pending.tx,
                         pending.handle,
-                        pending.permissions,
+                        pending.origin,
                     )
                 } else {
                     let Some(pending) = self.pending_dials.remove(&peer_id) else {
@@ -5735,7 +5727,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         pending.manual_index,
                         pending.tx,
                         pending.handle,
-                        crate::net_permissions::NetPermissions::NONE,
+                        crate::net_permissions::NetPermissions::NONE.into(),
                     )
                 };
                 let now_secs = self.now_secs(tokio::time::Instant::now());
@@ -5749,7 +5741,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             .net_socket_addr()
                             .expect("inbound peer has concrete socket address"),
                         addr_format,
-                        permissions: inbound_permissions,
+                        origin: inbound_origin,
                         now_secs,
                     }
                 } else if is_named_manual {
@@ -10188,7 +10180,7 @@ enum OwnerLoopEvent {
     SwiftSyncJobDone(Box<SwiftSyncJobDone>),
     InboundAccepted {
         result: std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
-        permissions: crate::net_permissions::NetPermissions,
+        origin: crate::net_permissions::InboundOrigin,
     },
     BridgeChanged,
     AddrmanSaved(Result<crate::addrman::SavedGeneration, std::io::Error>),
@@ -10444,7 +10436,7 @@ async fn next_owner_event_with_swiftsync(
                     *next_listener_index = (index + 1) % listener_count;
                     return std::task::Poll::Ready(OwnerLoopEvent::InboundAccepted {
                         result: accepted,
-                        permissions: entry.permissions,
+                        origin: entry.origin,
                     });
                 }
             }
@@ -12141,7 +12133,7 @@ mod tests {
                 peer: peer_id,
                 addr: addr.into(),
                 addr_format: crate::peer_manager::AddrFormat::V2,
-                permissions: crate::net_permissions::NetPermissions::NONE,
+                origin: crate::net_permissions::NetPermissions::NONE.into(),
                 now_secs,
             }
         } else {
@@ -18626,7 +18618,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 ),
                 super::PendingInboundInsert::BelowCap
@@ -22080,7 +22072,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending()),
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 ),
                 super::PendingInboundInsert::BelowCap
@@ -23347,7 +23339,7 @@ mod tests {
                             accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
-                            permissions: crate::net_permissions::NetPermissions::NONE,
+                            origin: crate::net_permissions::NetPermissions::NONE.into(),
                         },
                     ),
                     super::PendingInboundInsert::BelowCap
@@ -23827,7 +23819,7 @@ mod tests {
                             accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
-                            permissions: crate::net_permissions::NetPermissions::NONE,
+                            origin: crate::net_permissions::NetPermissions::NONE.into(),
                         },
                     ),
                     super::PendingInboundInsert::BelowCap
@@ -25424,7 +25416,7 @@ mod tests {
             )
             .unwrap()
             .with_p2p_listener(normal_listener)
-            .with_p2p_listener_with_permissions(whitebind_listener, whitebind_perms);
+            .with_p2p_listener_from(whitebind_listener, whitebind_perms);
 
             let _flood1 = tokio::net::TcpStream::connect(normal_addr).await.unwrap();
             let _flood2 = tokio::net::TcpStream::connect(normal_addr).await.unwrap();
@@ -25452,8 +25444,8 @@ mod tests {
                 first,
                 super::OwnerLoopEvent::InboundAccepted {
                     result: Ok(_),
-                    permissions,
-                } if permissions == crate::net_permissions::NetPermissions::NONE
+                    origin,
+                } if origin == crate::net_permissions::NetPermissions::NONE.into()
             ));
             let second = super::next_owner_event_with_swiftsync(
                 &mut node.inbox_rx,
@@ -25475,8 +25467,8 @@ mod tests {
                 second,
                 super::OwnerLoopEvent::InboundAccepted {
                     result: Ok(_),
-                    permissions,
-                } if permissions == whitebind_perms
+                    origin,
+                } if origin == whitebind_perms.into()
             ));
 
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
@@ -25503,7 +25495,7 @@ mod tests {
                                 accepted_at: tokio::time::Instant::now(),
                                 tx,
                                 handle,
-                                permissions,
+                                origin: permissions.into(),
                             },
                         ),
                         super::PendingInboundInsert::BelowCap
@@ -27169,7 +27161,7 @@ mod tests {
                             accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
-                            permissions: crate::net_permissions::NetPermissions::NONE,
+                            origin: crate::net_permissions::NetPermissions::NONE.into(),
                         },
                     ),
                     super::PendingInboundInsert::BelowCap
@@ -27408,7 +27400,7 @@ mod tests {
                             accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
-                            permissions: crate::net_permissions::NetPermissions::NONE,
+                            origin: crate::net_permissions::NetPermissions::NONE.into(),
                         },
                     ),
                     super::PendingInboundInsert::BelowCap
@@ -30040,7 +30032,7 @@ mod tests {
             )
             .unwrap()
             .with_p2p_listener(normal_listener)
-            .with_p2p_listener_with_permissions(whitebind_listener, whitebind_perms);
+            .with_p2p_listener_from(whitebind_listener, whitebind_perms);
 
             let block_hashes: Vec<bitcoin_hashes::sha256d::Hash> =
                 blocks.iter().map(|b| b.header.hash()).collect();
@@ -30176,12 +30168,9 @@ mod tests {
                     super::OwnerLoopEvent::Inbox(msg) => {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
-                    super::OwnerLoopEvent::InboundAccepted {
-                        result,
-                        permissions,
-                    } => {
+                    super::OwnerLoopEvent::InboundAccepted { result, origin } => {
                         let (stream, addr) = result.unwrap();
-                        node.handle_inbound_accepted(stream, addr, permissions, &mut on_log)
+                        node.handle_inbound_accepted(stream, addr, origin, &mut on_log)
                             .unwrap();
                     }
                     super::OwnerLoopEvent::Relay(event) => {
@@ -30305,7 +30294,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx: inbound_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 ),
                 super::PendingInboundInsert::BelowCap
@@ -30571,7 +30560,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 );
                 newest_in_largest = Some(peer_id);
@@ -30601,7 +30590,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 );
             }
@@ -30686,7 +30675,7 @@ mod tests {
                             accepted_at: tokio::time::Instant::now(),
                             tx,
                             handle,
-                            permissions: crate::net_permissions::NetPermissions::NONE,
+                            origin: crate::net_permissions::NetPermissions::NONE.into(),
                         },
                     ),
                     super::PendingInboundInsert::BelowCap
@@ -30800,7 +30789,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NO_BAN,
+                        origin: crate::net_permissions::NetPermissions::NO_BAN.into(),
                     },
                 );
             }
@@ -30843,7 +30832,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 );
                 newest_evictable = Some(peer_id);
@@ -30874,7 +30863,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NONE,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
                     },
                 );
             }
@@ -30926,7 +30915,7 @@ mod tests {
                         accepted_at: tokio::time::Instant::now(),
                         tx,
                         handle,
-                        permissions: crate::net_permissions::NetPermissions::NO_BAN,
+                        origin: crate::net_permissions::NetPermissions::NO_BAN.into(),
                     },
                 );
             }

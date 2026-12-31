@@ -1,33 +1,34 @@
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
-pub const DEFAULT_TOR_CONTROL_PORT: u16 = 9051;
-pub const MAX_REPLY_LINE_BYTES: usize = 4096;
-pub const MAX_REPLY_LINES: usize = 64;
-pub const TOR_COOKIE_BYTES: usize = 32;
-pub const MAX_PRIVATE_KEY_FILE_BYTES: usize = 256;
-pub const RECONNECT_INITIAL_SECS: u64 = 1;
-pub const RECONNECT_MAX_SECS: u64 = 60;
-pub const IO_TIMEOUT_SECS: u64 = 15;
-pub const SHUTDOWN_TIMEOUT_SECS: u64 = 3;
+const DEFAULT_TOR_CONTROL_PORT: u16 = 9051;
+const REPLY_LINE_BYTES_MAX: usize = 4096;
+const REPLY_LINES_MAX: usize = 64;
+const COOKIE_BYTES: usize = 32;
+const COOKIE_FILE_READ_BYTES_MAX: usize = 64;
+const NONCE_BYTES: usize = 32;
+const HASH_BYTES: usize = 32;
+const KEY_FILE_BYTES_MAX: usize = 256;
+const RECONNECT_INITIAL_SECS: u64 = 1;
+const RECONNECT_MAX_SECS: u64 = 60;
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+const KEY_FILENAME: &str = "onion_v3_private_key";
+const KEY_FILENAME_TMP: &str = "onion_v3_private_key.tmp";
+const KEY_PREFIX: &str = "ED25519-V3:";
+const ONION_SUFFIX: &str = ".onion";
+const REPLY_CODE_OK: u16 = 250;
 const SAFECOOKIE_SERVER_KEY: &[u8] = b"Tor safe cookie authentication server-to-controller hash";
 const SAFECOOKIE_CLIENT_KEY: &[u8] = b"Tor safe cookie authentication controller-to-server hash";
-const ED25519_V3_PREFIX: &str = "ED25519-V3:";
-const NONCE_BYTES: usize = 32;
-const KEY_FILE_MODE: u32 = 0o600;
 
-const _: () = assert!(DEFAULT_TOR_CONTROL_PORT == 9051);
-const _: () = assert!(MAX_REPLY_LINE_BYTES == 4096);
-const _: () = assert!(MAX_REPLY_LINES == 64);
-const _: () = assert!(TOR_COOKIE_BYTES == 32);
-const _: () = assert!(MAX_PRIVATE_KEY_FILE_BYTES == 256);
+const _: () = assert!(DEFAULT_TOR_CONTROL_PORT != 0);
+const _: () = assert!(REPLY_LINE_BYTES_MAX == 4096);
+const _: () = assert!(REPLY_LINES_MAX == 64);
+const _: () = assert!(COOKIE_FILE_READ_BYTES_MAX > COOKIE_BYTES);
+const _: () = assert!(KEY_FILE_BYTES_MAX > KEY_PREFIX.len());
 const _: () = assert!(RECONNECT_INITIAL_SECS >= 1);
 const _: () = assert!(RECONNECT_INITIAL_SECS <= RECONNECT_MAX_SECS);
-const _: () = assert!(RECONNECT_MAX_SECS == 60);
-const _: () = assert!(IO_TIMEOUT_SECS >= 1);
-const _: () = assert!(SHUTDOWN_TIMEOUT_SECS >= 1);
-const _: () = assert!(NONCE_BYTES == 32);
+const _: () = assert!(SHUTDOWN_TIMEOUT.as_secs() < COMMAND_TIMEOUT.as_secs());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TorControlEndpoint {
@@ -37,10 +38,10 @@ pub enum TorControlEndpoint {
 
 impl TorControlEndpoint {
     pub fn default_tcp() -> Self {
-        Self::Tcp(std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Self::Tcp(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
             DEFAULT_TOR_CONTROL_PORT,
-        ))
+        )))
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -50,44 +51,11 @@ impl TorControlEndpoint {
             }
             return Some(Self::Unix(std::path::PathBuf::from(path)));
         }
-        if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
-            if addr.port() == 0 {
-                return None;
-            }
-            return Some(Self::Tcp(addr));
-        }
-        if let Some(port_text) = text
-            .strip_prefix("localhost:")
-            .or_else(|| text.strip_prefix("LOCALHOST:"))
-        {
-            let port: u16 = port_text.parse().ok()?;
-            if port == 0 {
-                return None;
-            }
-            return Some(Self::Tcp(std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                port,
-            )));
-        }
-        if let Some((host, port_text)) = text.rsplit_once(':')
-            && host.eq_ignore_ascii_case("localhost")
-        {
-            let port: u16 = port_text.parse().ok()?;
-            if port == 0 {
-                return None;
-            }
-            return Some(Self::Tcp(std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                port,
-            )));
-        }
-        None
-    }
-}
-
-impl Default for TorControlEndpoint {
-    fn default() -> Self {
-        Self::default_tcp()
+        let addr = text
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .or_else(|| crate::config::localhost_address(text))?;
+        (addr.port() != 0).then_some(Self::Tcp(addr))
     }
 }
 
@@ -105,8 +73,7 @@ pub struct TorPassword(String);
 
 impl TorPassword {
     pub fn new(value: String) -> Option<Self> {
-        if value.is_empty() || value.contains('\r') || value.contains('\n') || value.contains('\0')
-        {
+        if value.is_empty() || value.contains(['\r', '\n', '\0']) {
             return None;
         }
         Some(Self(value))
@@ -123,45 +90,61 @@ impl std::fmt::Debug for TorPassword {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct OnionKey(String);
+
+impl OnionKey {
+    fn parse(text: &str) -> Option<Self> {
+        let blob = text.strip_prefix(KEY_PREFIX)?;
+        let is_base64 =
+            |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
+        if blob.is_empty() || !blob.bytes().all(is_base64) || text.len() >= KEY_FILE_BYTES_MAX {
+            return None;
+        }
+        Some(Self(text.to_owned()))
+    }
+
+    fn load(dir: &std::path::Path) -> Result<Option<Self>, TorError> {
+        let path = dir.join(KEY_FILENAME);
+        let bytes = match crate::peer_file::read_bounded_regular(&path, KEY_FILE_BYTES_MAX)
+            .map_err(TorError::KeyFile)?
+        {
+            crate::peer_file::BoundedRead::Missing => return Ok(None),
+            crate::peer_file::BoundedRead::TooLarge => return Err(TorError::MalformedKeyFile),
+            crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| TorError::MalformedKeyFile)?;
+        Self::parse(text.trim())
+            .map(Some)
+            .ok_or(TorError::MalformedKeyFile)
+    }
+
+    fn save(&self, dir: &std::path::Path) -> Result<(), TorError> {
+        let line = format!("{}\n", self.0);
+        assert!(line.len() <= KEY_FILE_BYTES_MAX);
+        crate::peer_file::write_private(dir, KEY_FILENAME, KEY_FILENAME_TMP, line.as_bytes())
+            .map_err(TorError::KeyFile)
+    }
+}
+
+impl std::fmt::Debug for OnionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnionKey(<redacted>)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TorControlConfig {
     pub endpoint: TorControlEndpoint,
     pub password: Option<TorPassword>,
     pub target: std::net::SocketAddr,
-    pub virtual_port: u16,
-    pub key_path: Option<std::path::PathBuf>,
+    pub virtual_port: std::num::NonZeroU16,
+    pub key_dir: Option<std::path::PathBuf>,
     pub local_addresses: crate::net::SharedLocalAddresses,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TorSessionInfo {
-    pub service_id: String,
-    pub onion_addr: crate::net::NetSocketAddr,
-    pub socks_listeners: Vec<std::net::SocketAddr>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AuthMethods {
-    pub null: bool,
-    pub cookie: bool,
-    pub safecookie: bool,
-    pub hashedpassword: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProtocolInfo {
-    pub methods: AuthMethods,
-    pub cookie_file: Option<std::path::PathBuf>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ControlReply {
-    pub code: u16,
-    pub lines: Vec<String>,
-}
-
 #[derive(Debug)]
-pub enum TorError {
+enum TorError {
     Io(std::io::Error),
     Timeout,
     LineTooLong,
@@ -169,700 +152,521 @@ pub enum TorError {
     MalformedReply,
     CommandRejected { code: u16 },
     NoAuthMethod,
-    InvalidCookieLength(usize),
+    CookieFile(std::io::Error),
+    MalformedCookieFile,
     ServerHashMismatch,
-    MalformedAuthChallenge,
-    InvalidServiceId,
-    InvalidPrivateKeyFile,
+    KeyFile(std::io::Error),
+    MalformedKeyFile,
     Closed,
 }
 
 impl std::fmt::Display for TorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "tor control i/o: {error}"),
-            Self::Timeout => f.write_str("tor control operation timed out"),
-            Self::LineTooLong => f.write_str("tor control reply line exceeded limit"),
-            Self::TooManyLines => f.write_str("tor control reply exceeded line limit"),
-            Self::MalformedReply => f.write_str("malformed tor control reply"),
-            Self::CommandRejected { code } => write!(f, "tor control command rejected ({code})"),
-            Self::NoAuthMethod => f.write_str("no supported tor control authentication method"),
-            Self::InvalidCookieLength(len) => {
-                write!(f, "invalid tor cookie file length ({len} bytes)")
+            Self::Io(error) => write!(f, "control connection: {error}"),
+            Self::Timeout => f.write_str("control command timed out"),
+            Self::LineTooLong => {
+                write!(f, "control reply line exceeds {REPLY_LINE_BYTES_MAX} bytes")
             }
-            Self::ServerHashMismatch => f.write_str("tor safecookie server hash mismatch"),
-            Self::MalformedAuthChallenge => f.write_str("malformed tor authchallenge reply"),
-            Self::InvalidServiceId => f.write_str("invalid onion service id returned by tor"),
-            Self::InvalidPrivateKeyFile => f.write_str("invalid onion_v3_private_key file"),
-            Self::Closed => f.write_str("tor control connection closed"),
+            Self::TooManyLines => write!(f, "control reply exceeds {REPLY_LINES_MAX} lines"),
+            Self::MalformedReply => f.write_str("malformed control reply"),
+            Self::CommandRejected { code } => write!(f, "control command rejected ({code})"),
+            Self::NoAuthMethod => f.write_str("no supported control authentication method"),
+            Self::CookieFile(error) => write!(f, "control cookie file: {error}"),
+            Self::MalformedCookieFile => {
+                write!(f, "control cookie file is not {COOKIE_BYTES} bytes")
+            }
+            Self::ServerHashMismatch => f.write_str("control server does not know the cookie"),
+            Self::KeyFile(error) => write!(f, "{KEY_FILENAME}: {error}"),
+            Self::MalformedKeyFile => write!(f, "{KEY_FILENAME}: malformed key"),
+            Self::Closed => f.write_str("control connection closed"),
         }
     }
 }
 
-impl std::error::Error for TorError {}
-
-impl From<std::io::Error> for TorError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TorBackoff {
-    current_secs: u64,
+struct TorBackoff {
+    delay_secs: u64,
 }
 
 impl TorBackoff {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            current_secs: RECONNECT_INITIAL_SECS,
+            delay_secs: RECONNECT_INITIAL_SECS,
         }
     }
 
-    pub fn next_delay(&mut self) -> std::time::Duration {
-        let delay = self.current_secs;
-        assert!((RECONNECT_INITIAL_SECS..=RECONNECT_MAX_SECS).contains(&delay));
-        self.current_secs = self.current_secs.saturating_mul(2).min(RECONNECT_MAX_SECS);
-        std::time::Duration::from_secs(delay)
+    fn next_delay(&mut self) -> std::time::Duration {
+        let delay_secs = self.delay_secs;
+        assert!(delay_secs >= RECONNECT_INITIAL_SECS);
+        assert!(delay_secs <= RECONNECT_MAX_SECS);
+        self.delay_secs = (delay_secs * 2).min(RECONNECT_MAX_SECS);
+        std::time::Duration::from_secs(delay_secs)
     }
 
-    pub fn reset(&mut self) {
-        self.current_secs = RECONNECT_INITIAL_SECS;
-    }
-}
-
-impl Default for TorBackoff {
-    fn default() -> Self {
-        Self::new()
+    fn reset(&mut self) {
+        self.delay_secs = RECONNECT_INITIAL_SECS;
     }
 }
 
-enum ControlStream {
-    Tcp(tokio::io::BufReader<tokio::net::TcpStream>),
-    Unix(tokio::io::BufReader<tokio::net::UnixStream>),
+#[derive(Debug, PartialEq, Eq)]
+struct ControlReply {
+    code: u16,
+    lines: Vec<String>,
 }
+
+enum ReplyLineKind {
+    Middle,
+    Data,
+    End,
+}
+
+fn parse_reply_line(line: &str) -> Result<(u16, ReplyLineKind, &str), TorError> {
+    let (head, body) = line.split_at_checked(4).ok_or(TorError::MalformedReply)?;
+    let &[
+        hundreds @ b'0'..=b'9',
+        tens @ b'0'..=b'9',
+        ones @ b'0'..=b'9',
+        separator,
+    ] = head.as_bytes()
+    else {
+        return Err(TorError::MalformedReply);
+    };
+    let kind = match separator {
+        b'-' => ReplyLineKind::Middle,
+        b'+' => ReplyLineKind::Data,
+        b' ' => ReplyLineKind::End,
+        _ => return Err(TorError::MalformedReply),
+    };
+    let code =
+        u16::from(hundreds - b'0') * 100 + u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
+    assert!(code <= 999);
+    Ok((code, kind, body))
+}
+
+trait ControlIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> ControlIo for T {}
+
+struct ControlStream(tokio::io::BufReader<Box<dyn ControlIo>>);
 
 impl ControlStream {
+    fn new(io: impl ControlIo + 'static) -> Self {
+        Self(tokio::io::BufReader::new(Box::new(io)))
+    }
+
     async fn connect(endpoint: &TorControlEndpoint) -> Result<Self, TorError> {
-        let timeout = std::time::Duration::from_secs(IO_TIMEOUT_SECS);
-        match endpoint {
-            TorControlEndpoint::Tcp(addr) => {
-                let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| TorError::Timeout)??;
-                Ok(Self::Tcp(tokio::io::BufReader::new(stream)))
-            }
-            TorControlEndpoint::Unix(path) => {
-                let stream = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path))
-                    .await
-                    .map_err(|_| TorError::Timeout)??;
-                Ok(Self::Unix(tokio::io::BufReader::new(stream)))
-            }
-        }
-    }
-
-    async fn write_all(&mut self, data: &[u8]) -> Result<(), TorError> {
-        let timeout = std::time::Duration::from_secs(IO_TIMEOUT_SECS);
-        match self {
-            Self::Tcp(reader) => {
-                tokio::time::timeout(timeout, async {
-                    reader.get_mut().write_all(data).await?;
-                    reader.get_mut().flush().await
-                })
-                .await
-                .map_err(|_| TorError::Timeout)??;
-            }
-            Self::Unix(reader) => {
-                tokio::time::timeout(timeout, async {
-                    reader.get_mut().write_all(data).await?;
-                    reader.get_mut().flush().await
-                })
-                .await
-                .map_err(|_| TorError::Timeout)??;
-            }
-        }
-        Ok(())
-    }
-
-    async fn read_line_bounded(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Result<String, TorError> {
-        let mut buf = Vec::new();
-        let read_fut = async {
-            loop {
-                let available = match self {
-                    Self::Tcp(reader) => reader.fill_buf().await?,
-                    Self::Unix(reader) => reader.fill_buf().await?,
-                };
-                if available.is_empty() {
-                    if buf.is_empty() {
-                        return Err(TorError::Closed);
-                    }
-                    return Err(TorError::MalformedReply);
+        let connect = async {
+            Ok(match endpoint {
+                TorControlEndpoint::Tcp(addr) => {
+                    Self::new(tokio::net::TcpStream::connect(addr).await?)
                 }
-                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                    let take = pos + 1;
-                    if buf.len() + take > MAX_REPLY_LINE_BYTES {
-                        return Err(TorError::LineTooLong);
-                    }
-                    buf.extend_from_slice(&available[..take]);
-                    match self {
-                        Self::Tcp(reader) => reader.consume(take),
-                        Self::Unix(reader) => reader.consume(take),
-                    }
-                    break;
+                TorControlEndpoint::Unix(path) => {
+                    Self::new(tokio::net::UnixStream::connect(path).await?)
                 }
-                let len = available.len();
-                if buf.len() + len > MAX_REPLY_LINE_BYTES {
-                    return Err(TorError::LineTooLong);
-                }
-                buf.extend_from_slice(available);
-                match self {
-                    Self::Tcp(reader) => reader.consume(len),
-                    Self::Unix(reader) => reader.consume(len),
-                }
-            }
-            if buf.ends_with(b"\n") {
-                buf.pop();
-            }
-            if buf.ends_with(b"\r") {
-                buf.pop();
-            }
-            String::from_utf8(buf).map_err(|_| TorError::MalformedReply)
+            })
         };
-        tokio::time::timeout(timeout, read_fut)
+        tokio::time::timeout(COMMAND_TIMEOUT, connect)
             .await
             .map_err(|_| TorError::Timeout)?
+            .map_err(TorError::Io)
     }
 
-    async fn read_reply_with_timeout(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Result<ControlReply, TorError> {
+    async fn read_line(&mut self) -> Result<String, TorError> {
+        let line_bytes_max = u64::try_from(REPLY_LINE_BYTES_MAX).expect("line limit fits in u64");
+        let mut line = Vec::new();
+        (&mut self.0)
+            .take(line_bytes_max)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(TorError::Io)?;
+        assert!(line.len() <= REPLY_LINE_BYTES_MAX);
+        if line.is_empty() {
+            return Err(TorError::Closed);
+        }
+        let Some(body) = line.strip_suffix(b"\n") else {
+            return Err(if line.len() == REPLY_LINE_BYTES_MAX {
+                TorError::LineTooLong
+            } else {
+                TorError::Closed
+            });
+        };
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        String::from_utf8(body.to_vec()).map_err(|_| TorError::MalformedReply)
+    }
+
+    async fn read_reply(&mut self) -> Result<ControlReply, TorError> {
         let mut lines = Vec::new();
-        let mut expected_code: Option<u16> = None;
-        loop {
-            if lines.len() >= MAX_REPLY_LINES {
-                return Err(TorError::TooManyLines);
+        let mut reply_code = None;
+        let mut data: Option<String> = None;
+        for _ in 0..REPLY_LINES_MAX {
+            let line = self.read_line().await?;
+            if let Some(mut block) = data.take() {
+                if line == "." {
+                    lines.push(block);
+                } else {
+                    block.push('\n');
+                    block.push_str(line.strip_prefix('.').unwrap_or(&line));
+                    data = Some(block);
+                }
+                continue;
             }
-            let line = self.read_line_bounded(timeout).await?;
-            let bytes = line.as_bytes();
-            if bytes.len() < 4
-                || !bytes[0].is_ascii_digit()
-                || !bytes[1].is_ascii_digit()
-                || !bytes[2].is_ascii_digit()
-            {
+            let (code, kind, body) = parse_reply_line(&line)?;
+            if *reply_code.get_or_insert(code) != code {
                 return Err(TorError::MalformedReply);
             }
-            let code = u16::from(bytes[0] - b'0') * 100
-                + u16::from(bytes[1] - b'0') * 10
-                + u16::from(bytes[2] - b'0');
-            if let Some(prev) = expected_code {
-                if prev != code {
-                    return Err(TorError::MalformedReply);
-                }
-            } else {
-                expected_code = Some(code);
-            }
-            let sep = bytes[3];
-            let body = line[4..].to_owned();
-            match sep {
-                b' ' => {
-                    lines.push(body);
-                    assert!(lines.len() <= MAX_REPLY_LINES);
+            match kind {
+                ReplyLineKind::Middle => lines.push(body.to_owned()),
+                ReplyLineKind::Data => data = Some(body.to_owned()),
+                ReplyLineKind::End => {
+                    lines.push(body.to_owned());
                     return Ok(ControlReply { code, lines });
                 }
-                b'-' => {
-                    lines.push(body);
-                }
-                b'+' => {
-                    let mut data = body;
-                    loop {
-                        if lines.len() >= MAX_REPLY_LINES {
-                            return Err(TorError::TooManyLines);
-                        }
-                        let data_line = self.read_line_bounded(timeout).await?;
-                        if data_line == "." {
-                            break;
-                        }
-                        let unescaped = data_line.strip_prefix('.').unwrap_or(&data_line);
-                        if !data.is_empty() {
-                            data.push('\n');
-                        }
-                        data.push_str(unescaped);
-                    }
-                    lines.push(data);
-                }
-                _ => return Err(TorError::MalformedReply),
             }
         }
+        Err(TorError::TooManyLines)
     }
 
-    async fn command(&mut self, cmd: &str) -> Result<ControlReply, TorError> {
-        let mut wire = String::with_capacity(cmd.len() + 2);
-        wire.push_str(cmd);
-        wire.push_str("\r\n");
-        self.write_all(wire.as_bytes()).await?;
-        let timeout = std::time::Duration::from_secs(IO_TIMEOUT_SECS);
-        let reply = self.read_reply_with_timeout(timeout).await?;
-        if reply.code != 250 {
+    async fn command(&mut self, command: &str) -> Result<ControlReply, TorError> {
+        assert!(!command.contains(['\r', '\n']));
+        let exchange = async {
+            let io = self.0.get_mut();
+            io.write_all(format!("{command}\r\n").as_bytes())
+                .await
+                .map_err(TorError::Io)?;
+            io.flush().await.map_err(TorError::Io)?;
+            self.read_reply().await
+        };
+        let reply = tokio::time::timeout(COMMAND_TIMEOUT, exchange)
+            .await
+            .map_err(|_| TorError::Timeout)??;
+        if reply.code != REPLY_CODE_OK {
             return Err(TorError::CommandRejected { code: reply.code });
         }
         Ok(reply)
     }
 
-    async fn wait_for_disconnect(&mut self) {
-        let mut byte = [0u8; 1];
+    async fn wait_for_close(&mut self) -> TorError {
+        let mut ignored = [0_u8; 256];
         loop {
-            let result = match self {
-                Self::Tcp(reader) => reader.read(&mut byte).await,
-                Self::Unix(reader) => reader.read(&mut byte).await,
-            };
-            match result {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
+            match self.0.read(&mut ignored).await {
+                Ok(0) => return TorError::Closed,
+                Ok(count) => assert!(count <= ignored.len()),
+                Err(error) => return TorError::Io(error),
             }
         }
     }
 }
 
-pub fn parse_protocol_info(reply: &ControlReply) -> Result<ProtocolInfo, TorError> {
-    let mut methods = AuthMethods::default();
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AuthMethods {
+    null: bool,
+    hashed_password: bool,
+    safe_cookie_file: Option<std::path::PathBuf>,
+}
+
+fn parse_auth_methods(reply: &ControlReply) -> Result<AuthMethods, TorError> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut rest = reply
+        .lines
+        .iter()
+        .find_map(|line| line.strip_prefix("AUTH "))
+        .ok_or(TorError::MalformedReply)?;
+    let mut methods = "";
     let mut cookie_file = None;
-    let mut found_auth = false;
-    for line in &reply.lines {
-        let Some(rest) = line.strip_prefix("AUTH ") else {
-            continue;
-        };
-        found_auth = true;
-        let mut cursor = rest;
-        while !cursor.is_empty() {
-            cursor = cursor.trim_start_matches(' ');
-            if cursor.is_empty() {
-                break;
-            }
-            if let Some(after_methods) = cursor.strip_prefix("METHODS=") {
-                let end = after_methods.find(' ').unwrap_or(after_methods.len());
-                let list = &after_methods[..end];
-                for method in list.split(',') {
-                    match method {
-                        "NULL" => methods.null = true,
-                        "COOKIE" => methods.cookie = true,
-                        "SAFECOOKIE" => methods.safecookie = true,
-                        "HASHEDPASSWORD" => methods.hashedpassword = true,
-                        _ => {}
-                    }
-                }
-                cursor = &after_methods[end..];
-            } else if let Some(after_cookie) = cursor.strip_prefix("COOKIEFILE=") {
-                let (parsed, remaining) = parse_quoted_or_token(after_cookie)?;
-                if !parsed.is_empty() {
-                    cookie_file = Some(std::path::PathBuf::from(parsed));
-                }
-                cursor = remaining;
-            } else {
-                let end = cursor.find(' ').unwrap_or(cursor.len());
-                cursor = &cursor[end..];
-            }
+    while !rest.is_empty() {
+        let length_before = rest.len();
+        if let Some(value) = rest.strip_prefix("COOKIEFILE=") {
+            let (path, after) = parse_value(value)?;
+            cookie_file = Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(path)));
+            rest = after.trim_start_matches(' ');
+        } else {
+            let (token, after) = rest.split_once(' ').unwrap_or((rest, ""));
+            methods = token.strip_prefix("METHODS=").unwrap_or(methods);
+            rest = after;
         }
+        assert!(rest.len() < length_before);
     }
-    if !found_auth {
-        return Err(TorError::MalformedReply);
-    }
-    Ok(ProtocolInfo {
-        methods,
-        cookie_file,
+    let offers = |name: &str| methods.split(',').any(|method| method == name);
+    Ok(AuthMethods {
+        null: offers("NULL"),
+        hashed_password: offers("HASHEDPASSWORD"),
+        safe_cookie_file: cookie_file.filter(|_| offers("SAFECOOKIE")),
     })
 }
 
-fn parse_quoted_or_token(input: &str) -> Result<(String, &str), TorError> {
-    if let Some(mut rest) = input.strip_prefix('"') {
-        let mut out = String::new();
-        let mut escaped = false;
-        let mut consumed = 0usize;
-        for (idx, ch) in rest.char_indices() {
-            if escaped {
-                match ch {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                consumed = idx + 1;
-                rest = &rest[consumed..];
-                return Ok((out, rest));
-            } else {
-                out.push(ch);
+fn parse_value(input: &str) -> Result<(Vec<u8>, &str), TorError> {
+    let Some(quoted) = input.strip_prefix('"') else {
+        let (token, _) = input.split_once(' ').unwrap_or((input, ""));
+        return Ok((token.as_bytes().to_vec(), &input[token.len()..]));
+    };
+    let bytes = quoted.as_bytes();
+    let mut value = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return Ok((value, &quoted[index + 1..])),
+            b'\\' => {
+                let (byte, escape_length) = parse_escape(&bytes[index + 1..])?;
+                value.push(byte);
+                index += 1 + escape_length;
+            }
+            byte => {
+                value.push(byte);
+                index += 1;
             }
         }
-        let _ = consumed;
-        Err(TorError::MalformedReply)
-    } else {
-        let end = input.find(' ').unwrap_or(input.len());
-        Ok((input[..end].to_owned(), &input[end..]))
+    }
+    Err(TorError::MalformedReply)
+}
+
+fn parse_escape(escape: &[u8]) -> Result<(u8, usize), TorError> {
+    match *escape {
+        [
+            high @ b'0'..=b'3',
+            middle @ b'0'..=b'7',
+            low @ b'0'..=b'7',
+            ..,
+        ] => Ok((
+            ((high - b'0') << 6) | ((middle - b'0') << 3) | (low - b'0'),
+            3,
+        )),
+        [b'n', ..] => Ok((b'\n', 1)),
+        [b'r', ..] => Ok((b'\r', 1)),
+        [b't', ..] => Ok((b'\t', 1)),
+        [byte, ..] => Ok((byte, 1)),
+        [] => Err(TorError::MalformedReply),
     }
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+fn safecookie_hash(
+    key: &[u8],
+    cookie: &[u8; COOKIE_BYTES],
+    client_nonce: &[u8; NONCE_BYTES],
+    server_nonce: &[u8; NONCE_BYTES],
+) -> [u8; HASH_BYTES] {
     use bitcoin_hashes::{Hash, HashEngine};
+
     let mut engine =
         bitcoin_hashes::hmac::HmacEngine::<bitcoin_hashes::sha256::HashEngine>::new(key);
-    for part in parts {
-        engine.input(part);
-    }
+    engine.input(cookie);
+    engine.input(client_nonce);
+    engine.input(server_nonce);
     engine.finalize().to_byte_array()
 }
 
-pub fn safecookie_server_hash(
-    cookie: &[u8; TOR_COOKIE_BYTES],
-    client_nonce: &[u8; NONCE_BYTES],
-    server_nonce: &[u8; NONCE_BYTES],
-) -> [u8; 32] {
-    hmac_sha256(SAFECOOKIE_SERVER_KEY, &[cookie, client_nonce, server_nonce])
-}
-
-pub fn safecookie_client_hash(
-    cookie: &[u8; TOR_COOKIE_BYTES],
-    client_nonce: &[u8; NONCE_BYTES],
-    server_nonce: &[u8; NONCE_BYTES],
-) -> [u8; 32] {
-    hmac_sha256(SAFECOOKIE_CLIENT_KEY, &[cookie, client_nonce, server_nonce])
-}
-
-fn ct_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= left[i] ^ right[i];
+fn constant_time_eq(left: &[u8; HASH_BYTES], right: &[u8; HASH_BYTES]) -> bool {
+    let mut difference = 0_u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
     }
-    diff == 0
+    difference == 0
 }
 
-fn encode_hex_upper(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
+fn parse_auth_challenge(
+    reply: &ControlReply,
+) -> Result<([u8; HASH_BYTES], [u8; NONCE_BYTES]), TorError> {
+    fn field<const N: usize>(fields: &str, name: &str) -> Result<[u8; N], TorError> {
+        fields
+            .split(' ')
+            .find_map(|field| field.strip_prefix(name))
+            .and_then(crate::descriptor::decode_hex_bytes)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(TorError::MalformedReply)
     }
-    out
+
+    let fields = reply
+        .lines
+        .iter()
+        .find_map(|line| line.strip_prefix("AUTHCHALLENGE "))
+        .ok_or(TorError::MalformedReply)?;
+    Ok((
+        field(fields, "SERVERHASH=")?,
+        field(fields, "SERVERNONCE=")?,
+    ))
 }
 
-fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
+fn parse_socks_listener(reply: &ControlReply) -> Option<std::net::SocketAddr> {
+    let mut rest = reply
+        .lines
+        .iter()
+        .find_map(|line| line.strip_prefix("net/listeners/socks="))?;
+    while !rest.is_empty() {
+        let length_before = rest.len();
+        let (listener, after) = parse_value(rest).ok()?;
+        if let Some(addr) = std::str::from_utf8(&listener)
+            .ok()
+            .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
+            && addr.port() != 0
+        {
+            return Some(addr);
+        }
+        rest = after.strip_prefix(' ').unwrap_or(after);
+        assert!(rest.len() < length_before);
     }
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
+    None
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+type OnionPubkey = [u8; crate::net::TORV3_PUBKEY_LEN];
+
+fn parse_add_onion(reply: &ControlReply) -> Result<(OnionPubkey, Option<OnionKey>), TorError> {
+    let value = |name: &str| reply.lines.iter().find_map(|line| line.strip_prefix(name));
+    let pubkey = value("ServiceID=")
+        .and_then(|id| crate::net::decode_tor_v3_host(&format!("{id}{ONION_SUFFIX}")))
+        .ok_or(TorError::MalformedReply)?;
+    let key = value("PrivateKey=")
+        .map(|text| OnionKey::parse(text).ok_or(TorError::MalformedReply))
+        .transpose()?;
+    Ok((pubkey, key))
 }
 
-pub fn parse_authchallenge(reply: &ControlReply) -> Result<([u8; 32], [u8; 32]), TorError> {
-    let Some(line) = reply.lines.first() else {
-        return Err(TorError::MalformedAuthChallenge);
-    };
-    let rest = line
-        .strip_prefix("AUTHCHALLENGE ")
-        .ok_or(TorError::MalformedAuthChallenge)?;
-    let mut server_hash = None;
-    let mut server_nonce = None;
-    for token in rest.split_whitespace() {
-        if let Some(hex) = token.strip_prefix("SERVERHASH=") {
-            server_hash = decode_hex_32(hex);
-        } else if let Some(hex) = token.strip_prefix("SERVERNONCE=") {
-            server_nonce = decode_hex_32(hex);
+fn read_cookie_file(path: &std::path::Path) -> Result<[u8; COOKIE_BYTES], TorError> {
+    let path = path.canonicalize().map_err(TorError::CookieFile)?;
+    match crate::peer_file::read_bounded_regular(&path, COOKIE_FILE_READ_BYTES_MAX)
+        .map_err(TorError::CookieFile)?
+    {
+        crate::peer_file::BoundedRead::Loaded(bytes) => {
+            bytes.try_into().map_err(|_| TorError::MalformedCookieFile)
+        }
+        crate::peer_file::BoundedRead::Missing | crate::peer_file::BoundedRead::TooLarge => {
+            Err(TorError::MalformedCookieFile)
         }
     }
-    match (server_hash, server_nonce) {
-        (Some(hash), Some(nonce)) => Ok((hash, nonce)),
-        _ => Err(TorError::MalformedAuthChallenge),
-    }
 }
 
-pub fn parse_socks_listeners(reply: &ControlReply) -> Vec<std::net::SocketAddr> {
-    let mut listeners = Vec::new();
-    for line in &reply.lines {
-        let Some(mut rest) = line.strip_prefix("net/listeners/socks=") else {
-            continue;
-        };
-        while !rest.is_empty() {
-            rest = rest.trim_start_matches(' ');
-            if rest.is_empty() {
-                break;
-            }
-            let Ok((token, remaining)) = parse_quoted_or_token(rest) else {
-                break;
-            };
-            rest = remaining;
-            if let Ok(addr) = token.parse::<std::net::SocketAddr>()
-                && addr.port() != 0
-                && !listeners.contains(&addr)
-            {
-                listeners.push(addr);
-            }
-        }
-    }
-    listeners
-}
-
-pub fn parse_add_onion(reply: &ControlReply) -> Result<(String, Option<String>), TorError> {
-    let mut service_id = None;
-    let mut private_key = None;
-    for line in &reply.lines {
-        if let Some(id) = line.strip_prefix("ServiceID=") {
-            service_id = Some(id.trim().to_owned());
-        } else if let Some(key) = line.strip_prefix("PrivateKey=") {
-            let trimmed = key.trim();
-            let blob = trimmed.strip_prefix(ED25519_V3_PREFIX).unwrap_or(trimmed);
-            if !blob.is_empty() {
-                private_key = Some(blob.to_owned());
-            }
-        }
-    }
-    let Some(id) = service_id else {
-        return Err(TorError::InvalidServiceId);
-    };
-    let host = format!("{id}.onion");
-    if crate::net::decode_tor_v3_host(&host).is_none() {
-        return Err(TorError::InvalidServiceId);
-    }
-    Ok((id, private_key))
-}
-
-fn read_cookie_file(path: &std::path::Path) -> Result<[u8; TOR_COOKIE_BYTES], TorError> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let mut buf = Vec::with_capacity(TOR_COOKIE_BYTES + 1);
-    file.take((TOR_COOKIE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() != TOR_COOKIE_BYTES {
-        return Err(TorError::InvalidCookieLength(buf.len()));
-    }
-    let mut out = [0u8; TOR_COOKIE_BYTES];
-    out.copy_from_slice(&buf);
-    Ok(out)
-}
-
-pub fn read_private_key_file(path: &std::path::Path) -> Result<Option<String>, TorError> {
-    use std::io::Read;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(TorError::Io(error)),
-    };
-    let mut buf = Vec::with_capacity(MAX_PRIVATE_KEY_FILE_BYTES + 1);
-    file.take((MAX_PRIVATE_KEY_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_PRIVATE_KEY_FILE_BYTES {
-        return Err(TorError::InvalidPrivateKeyFile);
-    }
-    let text = String::from_utf8(buf).map_err(|_| TorError::InvalidPrivateKeyFile)?;
-    let trimmed = text.trim();
-    let blob = trimmed.strip_prefix(ED25519_V3_PREFIX).unwrap_or(trimmed);
-    if blob.is_empty()
-        || !blob
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
-    {
-        return Err(TorError::InvalidPrivateKeyFile);
-    }
-    Ok(Some(blob.to_owned()))
-}
-
-pub fn write_private_key_file(path: &std::path::Path, key_blob: &str) -> Result<(), TorError> {
-    use std::io::Write;
-    if key_blob.is_empty()
-        || key_blob.len() + ED25519_V3_PREFIX.len() + 1 > MAX_PRIVATE_KEY_FILE_BYTES
-    {
-        return Err(TorError::InvalidPrivateKeyFile);
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp_name = path
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("onion_v3_private_key"))
-        .to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(KEY_FILE_MODE)
-        .open(&tmp_path)?;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(KEY_FILE_MODE))?;
-    let mut content = String::with_capacity(ED25519_V3_PREFIX.len() + key_blob.len() + 1);
-    content.push_str(ED25519_V3_PREFIX);
-    content.push_str(key_blob);
-    content.push('\n');
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(KEY_FILE_MODE))?;
-    Ok(())
-}
-
-fn random_nonce_32() -> Result<[u8; NONCE_BYTES], TorError> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom")?;
-    let mut buf = [0u8; NONCE_BYTES];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-fn format_hashed_password_command(password: &TorPassword) -> String {
-    format!(
-        "AUTHENTICATE {}",
-        encode_hex_upper(password.as_str().as_bytes())
-    )
+fn random_nonce() -> Result<[u8; NONCE_BYTES], TorError> {
+    let mut nonce = [0_u8; NONCE_BYTES];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut nonce))
+        .map_err(TorError::Io)?;
+    Ok(nonce)
 }
 
 async fn authenticate(
     stream: &mut ControlStream,
-    info: &ProtocolInfo,
+    methods: &AuthMethods,
     password: Option<&TorPassword>,
 ) -> Result<(), TorError> {
-    if let Some(pass) = password
-        && info.methods.hashedpassword
+    let command = if let Some(password) = password
+        && methods.hashed_password
     {
-        let cmd = format_hashed_password_command(pass);
-        stream.command(&cmd).await?;
-        return Ok(());
-    }
-    if info.methods.safecookie
-        && let Some(cookie_path) = &info.cookie_file
-    {
-        let cookie = read_cookie_file(cookie_path)?;
-        let client_nonce = random_nonce_32()?;
-        let challenge_cmd = format!(
-            "AUTHCHALLENGE SAFECOOKIE {}",
-            encode_hex_upper(&client_nonce)
-        );
-        let challenge_reply = stream.command(&challenge_cmd).await?;
-        let (server_hash, server_nonce) = parse_authchallenge(&challenge_reply)?;
-        let expected_server_hash = safecookie_server_hash(&cookie, &client_nonce, &server_nonce);
-        if !ct_eq_32(&server_hash, &expected_server_hash) {
-            return Err(TorError::ServerHashMismatch);
-        }
-        let client_hash = safecookie_client_hash(&cookie, &client_nonce, &server_nonce);
-        let auth_cmd = format!("AUTHENTICATE {}", encode_hex_upper(&client_hash));
-        stream.command(&auth_cmd).await?;
-        return Ok(());
-    }
-    if info.methods.cookie
-        && let Some(cookie_path) = &info.cookie_file
-    {
-        let cookie = read_cookie_file(cookie_path)?;
-        let auth_cmd = format!("AUTHENTICATE {}", encode_hex_upper(&cookie));
-        stream.command(&auth_cmd).await?;
-        return Ok(());
-    }
-    if info.methods.null {
-        stream.command("AUTHENTICATE").await?;
-        return Ok(());
-    }
-    if let Some(pass) = password {
-        let cmd = format_hashed_password_command(pass);
-        stream.command(&cmd).await?;
-        return Ok(());
-    }
-    Err(TorError::NoAuthMethod)
+        format!(
+            "AUTHENTICATE {}",
+            crate::json::hex_lower(password.as_str().as_bytes())
+        )
+    } else if methods.null {
+        String::from("AUTHENTICATE")
+    } else if let Some(path) = &methods.safe_cookie_file {
+        let proof = prove_cookie(stream, path).await?;
+        format!("AUTHENTICATE {}", crate::json::hex_lower(&proof))
+    } else {
+        return Err(TorError::NoAuthMethod);
+    };
+    stream.command(&command).await?;
+    Ok(())
 }
 
-async fn establish_session(
-    config: &TorControlConfig,
-) -> Result<(ControlStream, TorSessionInfo), TorError> {
-    let mut stream = ControlStream::connect(&config.endpoint).await?;
-    let proto_reply = stream.command("PROTOCOLINFO 1").await?;
-    let info = parse_protocol_info(&proto_reply)?;
-    authenticate(&mut stream, &info, config.password.as_ref()).await?;
-    let socks_listeners = match stream.command("GETINFO net/listeners/socks").await {
-        Ok(reply) => parse_socks_listeners(&reply),
-        Err(_) => Vec::new(),
-    };
-    let existing_key = match &config.key_path {
-        Some(path) => read_private_key_file(path)?,
-        None => None,
-    };
-    let add_cmd = match &existing_key {
-        Some(key_blob) => format!(
-            "ADD_ONION {ED25519_V3_PREFIX}{key_blob} Port={},{}",
-            config.virtual_port, config.target
-        ),
-        None => format!(
-            "ADD_ONION NEW:ED25519-V3 Port={},{}",
-            config.virtual_port, config.target
-        ),
-    };
-    let add_reply = stream.command(&add_cmd).await?;
-    let (service_id, returned_key) = parse_add_onion(&add_reply)?;
-    if existing_key.is_none()
-        && let (Some(path), Some(key_blob)) = (&config.key_path, &returned_key)
-    {
-        write_private_key_file(path, key_blob)?;
+async fn prove_cookie(
+    stream: &mut ControlStream,
+    cookie_file: &std::path::Path,
+) -> Result<[u8; HASH_BYTES], TorError> {
+    let cookie = read_cookie_file(cookie_file)?;
+    let client_nonce = random_nonce()?;
+    let reply = stream
+        .command(&format!(
+            "AUTHCHALLENGE SAFECOOKIE {}",
+            crate::json::hex_lower(&client_nonce)
+        ))
+        .await?;
+    let (server_hash, server_nonce) = parse_auth_challenge(&reply)?;
+    let expected_hash =
+        safecookie_hash(SAFECOOKIE_SERVER_KEY, &cookie, &client_nonce, &server_nonce);
+    if !constant_time_eq(&server_hash, &expected_hash) {
+        return Err(TorError::ServerHashMismatch);
     }
-    let host = format!("{service_id}.onion");
-    let pubkey = crate::net::decode_tor_v3_host(&host).ok_or(TorError::InvalidServiceId)?;
-    let onion_addr = crate::net::NetSocketAddr::tor_v3(pubkey, config.virtual_port);
-    Ok((
-        stream,
-        TorSessionInfo {
-            service_id,
-            onion_addr,
-            socks_listeners,
-        },
+    Ok(safecookie_hash(
+        SAFECOOKIE_CLIENT_KEY,
+        &cookie,
+        &client_nonce,
+        &server_nonce,
     ))
 }
 
-async fn send_del_onion(stream: &mut ControlStream, service_id: &str) {
-    let cmd = format!("DEL_ONION {service_id}\r\n");
-    let timeout = std::time::Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
-    if stream.write_all(cmd.as_bytes()).await.is_ok() {
-        let _ = stream.read_reply_with_timeout(timeout).await;
+fn reachable_target(target: std::net::SocketAddr) -> std::net::SocketAddr {
+    assert_ne!(target.port(), 0);
+    let ip = match target.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    assert!(!ip.is_unspecified());
+    std::net::SocketAddr::new(ip, target.port())
+}
+
+struct TorSession {
+    stream: ControlStream,
+    pubkey: OnionPubkey,
+    socks_listener: Option<std::net::SocketAddr>,
+}
+
+impl TorSession {
+    async fn establish(config: &TorControlConfig) -> Result<Self, TorError> {
+        let mut stream = ControlStream::connect(&config.endpoint).await?;
+        let methods = parse_auth_methods(&stream.command("PROTOCOLINFO 1").await?)?;
+        authenticate(&mut stream, &methods, config.password.as_ref()).await?;
+        let socks_listener = match stream.command("GETINFO net/listeners/socks").await {
+            Ok(reply) => parse_socks_listener(&reply),
+            Err(TorError::CommandRejected { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let saved_key = match &config.key_dir {
+            Some(dir) => OnionKey::load(dir)?,
+            None => None,
+        };
+        let key = saved_key
+            .as_ref()
+            .map_or("NEW:ED25519-V3", |key| key.0.as_str());
+        let reply = stream
+            .command(&format!(
+                "ADD_ONION {key} Port={},{}",
+                config.virtual_port,
+                reachable_target(config.target)
+            ))
+            .await?;
+        let (pubkey, new_key) = parse_add_onion(&reply)?;
+        if saved_key.is_none()
+            && let Some(dir) = &config.key_dir
+        {
+            new_key.ok_or(TorError::MalformedReply)?.save(dir)?;
+        }
+        Ok(Self {
+            stream,
+            pubkey,
+            socks_listener,
+        })
+    }
+
+    async fn remove_service(mut self) {
+        let host = crate::net::encode_tor_v3_host(&self.pubkey);
+        let service_id = host
+            .strip_suffix(ONION_SUFFIX)
+            .expect("onion host ends with its suffix");
+        let command = format!("DEL_ONION {service_id}");
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.stream.command(&command)).await;
     }
 }
 
-async fn wait_or_shutdown<F>(future: F, shutdown: &mut tokio::sync::watch::Receiver<bool>) -> bool
-where
-    F: std::future::Future<Output = ()>,
-{
-    if *shutdown.borrow() {
-        return true;
-    }
-    let mut main_fut = std::pin::pin!(future);
-    let mut shut_fut = std::pin::pin!(shutdown.changed());
-    std::future::poll_fn(|cx| {
-        if shut_fut.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(true);
+async fn unless_shutdown<T>(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut stop = std::pin::pin!(shutdown.wait_for(|stop| *stop));
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|context| {
+        if stop.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(None);
         }
-        if main_fut.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(false);
-        }
-        std::task::Poll::Pending
+        work.as_mut().poll(context).map(Some)
     })
     .await
 }
@@ -876,44 +680,59 @@ impl TorController {
         Self { config }
     }
 
-    pub async fn run(self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    pub async fn run(
+        self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        on_log: impl Fn(&crate::logging::Event<'_>),
+    ) {
+        let config = &self.config;
         let mut backoff = TorBackoff::new();
+        let mut reported = None;
         loop {
-            if *shutdown.borrow() {
-                return;
-            }
-            let session_result = {
-                let mut establish = std::pin::pin!(establish_session(&self.config));
-                let mut shut = std::pin::pin!(shutdown.changed());
-                std::future::poll_fn(|cx| {
-                    if shut.as_mut().poll(cx).is_ready() {
-                        return std::task::Poll::Ready(None);
-                    }
-                    match establish.as_mut().poll(cx) {
-                        std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
-                        std::task::Poll::Pending => std::task::Poll::Pending,
-                    }
-                })
-                .await
-            };
-            let Some(session_result) = session_result else {
-                return;
-            };
-            if let Ok((mut stream, session)) = session_result {
-                backoff.reset();
-                self.config
-                    .local_addresses
-                    .insert(session.onion_addr, crate::net::LocalScore::Onion);
-                let stopped = wait_or_shutdown(stream.wait_for_disconnect(), &mut shutdown).await;
-                if stopped {
-                    send_del_onion(&mut stream, &session.service_id).await;
-                    self.config.local_addresses.remove(session.onion_addr);
-                    return;
+            let established = unless_shutdown(&mut shutdown, TorSession::establish(config)).await;
+            let error = match established {
+                None => return,
+                Some(Err(error)) => error,
+                Some(Ok(mut session)) => {
+                    backoff.reset();
+                    reported = None;
+                    let address = crate::net::NetSocketAddr::tor_v3(
+                        session.pubkey,
+                        config.virtual_port.get(),
+                    );
+                    config
+                        .local_addresses
+                        .insert(address, crate::net::LocalScore::Onion);
+                    on_log(&crate::logging::Event::TorOnion {
+                        address,
+                        target: config.target,
+                        socks: session.socks_listener,
+                    });
+                    let closed =
+                        unless_shutdown(&mut shutdown, session.stream.wait_for_close()).await;
+                    config
+                        .local_addresses
+                        .remove(address, crate::net::LocalScore::Onion);
+                    let Some(error) = closed else {
+                        session.remove_service().await;
+                        return;
+                    };
+                    error
                 }
-                self.config.local_addresses.remove(session.onion_addr);
+            };
+            let wait = backoff.next_delay();
+            let reason = error.to_string();
+            if reported.as_ref() != Some(&reason) {
+                on_log(&crate::logging::Event::TorFailure {
+                    reason: &reason,
+                    wait,
+                });
+                reported = Some(reason);
             }
-            let delay = backoff.next_delay();
-            if wait_or_shutdown(tokio::time::sleep(delay), &mut shutdown).await {
+            if unless_shutdown(&mut shutdown, tokio::time::sleep(wait))
+                .await
+                .is_none()
+            {
                 return;
             }
         }
@@ -922,358 +741,399 @@ impl TorController {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    fn sample_onion_id() -> String {
-        let pubkey = [0x42u8; crate::net::TORV3_PUBKEY_LEN];
-        let host = crate::net::encode_tor_v3_host(&pubkey);
-        host.strip_suffix(".onion").unwrap().to_owned()
+    const PUBKEY: super::OnionPubkey = [0x42; crate::net::TORV3_PUBKEY_LEN];
+
+    fn service_id() -> String {
+        crate::net::encode_tor_v3_host(&PUBKEY)
+            .strip_suffix(super::ONION_SUFFIX)
+            .unwrap()
+            .to_owned()
     }
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        let pid = std::process::id();
+    fn temp_dir(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("elo-torcontrol-{name}-{pid}-{nanos}"))
-    }
-
-    #[test]
-    fn parse_protocol_info_extracts_methods_and_quoted_cookie_path() {
-        let reply = ControlReply {
-            code: 250,
-            lines: vec![
-                String::from("PROTOCOLINFO 1"),
-                String::from(
-                    r#"AUTH METHODS=COOKIE,SAFECOOKIE,HASHEDPASSWORD COOKIEFILE="/run/tor/control auth \"cookie\"""#,
-                ),
-                String::from(r#"VERSION Tor="0.4.8.10""#),
-                String::from("OK"),
-            ],
-        };
-        let info = parse_protocol_info(&reply).unwrap();
-        assert!(!info.methods.null);
-        assert!(info.methods.cookie);
-        assert!(info.methods.safecookie);
-        assert!(info.methods.hashedpassword);
-        assert_eq!(
-            info.cookie_file,
-            Some(std::path::PathBuf::from(
-                r#"/run/tor/control auth "cookie""#
-            ))
-        );
-    }
-
-    #[test]
-    fn parse_protocol_info_supports_null_auth() {
-        let reply = ControlReply {
-            code: 250,
-            lines: vec![
-                String::from("PROTOCOLINFO 1"),
-                String::from("AUTH METHODS=NULL"),
-                String::from("OK"),
-            ],
-        };
-        let info = parse_protocol_info(&reply).unwrap();
-        assert!(info.methods.null);
-        assert!(!info.methods.cookie);
-        assert!(!info.methods.safecookie);
-        assert!(!info.methods.hashedpassword);
-        assert_eq!(info.cookie_file, None);
-    }
-
-    #[test]
-    fn safecookie_hashes_are_deterministic_and_distinct() {
-        let cookie = [0x11u8; TOR_COOKIE_BYTES];
-        let client_nonce = [0x22u8; NONCE_BYTES];
-        let server_nonce = [0x33u8; NONCE_BYTES];
-        let server_hash = safecookie_server_hash(&cookie, &client_nonce, &server_nonce);
-        let client_hash = safecookie_client_hash(&cookie, &client_nonce, &server_nonce);
-        assert_ne!(server_hash, client_hash);
-        assert!(ct_eq_32(
-            &server_hash,
-            &safecookie_server_hash(&cookie, &client_nonce, &server_nonce)
+        let dir = std::env::temp_dir().join(format!(
+            "elo-torcontrol-{name}-{}-{nanos}",
+            std::process::id()
         ));
-        let mut wrong = server_hash;
-        wrong[0] ^= 1;
-        assert!(!ct_eq_32(&server_hash, &wrong));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn reply(lines: &[&str]) -> super::ControlReply {
+        super::ControlReply {
+            code: super::REPLY_CODE_OK,
+            lines: lines.iter().map(|&line| line.to_owned()).collect(),
+        }
+    }
+
+    fn block_on<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    async fn read_served(bytes: &[u8]) -> Result<super::ControlReply, super::TorError> {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        server.write_all(bytes).await.unwrap();
+        drop(server);
+        super::ControlStream::new(client).read_reply().await
     }
 
     #[test]
-    fn parse_socks_listeners_parses_quoted_and_unquoted_entries() {
-        let reply = ControlReply {
-            code: 250,
-            lines: vec![
-                String::from(r#"net/listeners/socks="127.0.0.1:9050" "[::1]:9150""#),
-                String::from("OK"),
-            ],
-        };
-        let addrs = parse_socks_listeners(&reply);
+    fn endpoint_parses_tcp_localhost_and_unix_and_rejects_the_rest() {
+        let tcp = |text: &str| super::TorControlEndpoint::Tcp(text.parse().unwrap());
+        for (text, expected) in [
+            ("127.0.0.1:9051", Some(tcp("127.0.0.1:9051"))),
+            ("[::1]:9051", Some(tcp("[::1]:9051"))),
+            ("LocalHost:9151", Some(tcp("127.0.0.1:9151"))),
+            (
+                "unix:/run/tor/control",
+                Some(super::TorControlEndpoint::Unix("/run/tor/control".into())),
+            ),
+            ("localhost:0", None),
+            ("127.0.0.1:0", None),
+            ("127.0.0.1", None),
+            ("unix:", None),
+            ("tor.example:9051", None),
+        ] {
+            assert_eq!(super::TorControlEndpoint::parse(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn replies_keep_lines_and_data_blocks_and_reject_malformed_input() {
+        block_on(async {
+            let ok = read_served(b"250-a=1\r\n250+b=\r\nx\r\n..y\r\n.\r\n250 OK\r\n")
+                .await
+                .unwrap();
+            assert_eq!(ok, reply(&["a=1", "b=\nx\n.y", "OK"]));
+
+            for malformed in [
+                "250\r\n",
+                "2x0 OK\r\n",
+                "250*OK\r\n",
+                "250\u{e9}OK\r\n",
+                "250-a\r\n251 b\r\n",
+            ] {
+                assert!(
+                    matches!(
+                        read_served(malformed.as_bytes()).await,
+                        Err(super::TorError::MalformedReply)
+                    ),
+                    "{malformed:?}"
+                );
+            }
+            for cut in ["", "250 O", "250-a\r\n"] {
+                assert!(
+                    matches!(
+                        read_served(cut.as_bytes()).await,
+                        Err(super::TorError::Closed)
+                    ),
+                    "{cut:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reply_line_and_data_block_sizes_are_bounded() {
+        block_on(async {
+            let longest = super::REPLY_LINE_BYTES_MAX - "250 \r\n".len();
+            let exact = format!("250 {}\r\n", "a".repeat(longest));
+            assert_eq!(
+                read_served(exact.as_bytes()).await.unwrap().lines[0].len(),
+                longest
+            );
+            let over = format!("250 {}\r\n", "a".repeat(longest + 1));
+            assert!(matches!(
+                read_served(over.as_bytes()).await,
+                Err(super::TorError::LineTooLong)
+            ));
+
+            let block =
+                |lines: usize| format!("250+x=\r\n{}.\r\n250 OK\r\n", "y\r\n".repeat(lines));
+            assert!(
+                read_served(block(super::REPLY_LINES_MAX - 3).as_bytes())
+                    .await
+                    .is_ok()
+            );
+            assert!(matches!(
+                read_served(block(super::REPLY_LINES_MAX - 2).as_bytes()).await,
+                Err(super::TorError::TooManyLines)
+            ));
+        });
+    }
+
+    #[test]
+    fn auth_methods_unescape_the_cookie_path_and_need_safecookie_for_it() {
+        let methods = super::parse_auth_methods(&reply(&[
+            "PROTOCOLINFO 1",
+            r#"AUTH METHODS=COOKIE,SAFECOOKIE,HASHEDPASSWORD COOKIEFILE="/run/jos\303\251 \"tor\"/METHODS=NULL""#,
+            r#"VERSION Tor="0.4.8.10""#,
+            "OK",
+        ]))
+        .unwrap();
         assert_eq!(
-            addrs,
-            vec![
-                "127.0.0.1:9050".parse::<std::net::SocketAddr>().unwrap(),
-                "[::1]:9150".parse::<std::net::SocketAddr>().unwrap(),
-            ]
+            methods,
+            super::AuthMethods {
+                null: false,
+                hashed_password: true,
+                safe_cookie_file: Some("/run/jos\u{e9} \"tor\"/METHODS=NULL".into()),
+            }
         );
+
+        let plain_cookie =
+            super::parse_auth_methods(&reply(&[r#"AUTH METHODS=COOKIE COOKIEFILE="/etc/key""#]))
+                .unwrap();
+        assert_eq!(plain_cookie, super::AuthMethods::default());
+
+        for malformed in ["VERSION", r#"AUTH METHODS=SAFECOOKIE COOKIEFILE="/a"#] {
+            assert!(super::parse_auth_methods(&reply(&[malformed])).is_err());
+        }
     }
 
     #[test]
-    fn backoff_doubles_and_caps_at_max() {
-        let mut backoff = TorBackoff::new();
-        let seq: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
-        assert_eq!(seq, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+    fn authenticate_never_sends_a_password_or_cookie_that_was_not_asked_for() {
+        block_on(async {
+            let password = super::TorPassword::new(String::from("s3cr3t")).unwrap();
+            let (client, mut server) = tokio::io::duplex(1024);
+            let mut stream = super::ControlStream::new(client);
+            let refused =
+                super::authenticate(&mut stream, &super::AuthMethods::default(), Some(&password))
+                    .await;
+            assert!(matches!(refused, Err(super::TorError::NoAuthMethod)));
+            drop(stream);
+            let mut sent = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut server, &mut sent)
+                .await
+                .unwrap();
+            assert!(sent.is_empty());
+        });
+    }
+
+    #[test]
+    fn cookie_file_must_be_a_regular_file_of_32_bytes() {
+        let dir = temp_dir("cookie");
+        let path = dir.join("cookie");
+        std::fs::write(&path, [7; super::COOKIE_BYTES]).unwrap();
+        assert_eq!(
+            super::read_cookie_file(&path).unwrap(),
+            [7; super::COOKIE_BYTES]
+        );
+        for length in [0, super::COOKIE_BYTES - 1, super::COOKIE_BYTES + 1, 4096] {
+            std::fs::write(&path, vec![7; length]).unwrap();
+            assert!(matches!(
+                super::read_cookie_file(&path),
+                Err(super::TorError::MalformedCookieFile)
+            ));
+        }
+        for not_a_file in [dir.clone(), dir.join("missing")] {
+            assert!(matches!(
+                super::read_cookie_file(&not_a_file),
+                Err(super::TorError::CookieFile(_))
+            ));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn onion_key_round_trips_with_0600_and_rejects_malformed_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("key");
+        let path = dir.join(super::KEY_FILENAME);
+        assert_eq!(super::OnionKey::load(&dir).unwrap(), None);
+        let key = super::OnionKey::parse("ED25519-V3:AAAA+/==").unwrap();
+        assert!(!format!("{key:?}").contains("AAAA"));
+        key.save(&dir).unwrap();
+        assert_eq!(super::OnionKey::load(&dir).unwrap(), Some(key));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let too_long = format!("ED25519-V3:{}", "A".repeat(super::KEY_FILE_BYTES_MAX));
+        for malformed in [
+            "",
+            "ED25519-V3:",
+            "RSA1024:AAAA",
+            "ED25519-V3:AAAA Port=22,127.0.0.1:22",
+            "ED25519-V3:AAAA\r\nDEL_ONION x",
+            &too_long,
+        ] {
+            std::fs::write(&path, malformed).unwrap();
+            assert!(
+                matches!(
+                    super::OnionKey::load(&dir),
+                    Err(super::TorError::MalformedKeyFile)
+                ),
+                "{malformed:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn socks_listener_is_the_first_tcp_address() {
+        for (line, expected) in [
+            (
+                r#"net/listeners/socks="unix:/run/tor/socks" "127.0.0.1:9050" "[::1]:9150""#,
+                Some("127.0.0.1:9050"),
+            ),
+            ("net/listeners/socks=[::1]:9150", Some("[::1]:9150")),
+            ("net/listeners/socks=", None),
+            (r#"net/listeners/socks="127.0.0.1:0""#, None),
+            (r#"net/listeners/socks="127.0.0.1:9050"#, None),
+        ] {
+            assert_eq!(
+                super::parse_socks_listener(&reply(&[line, "OK"])),
+                expected.map(|addr| addr.parse().unwrap()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_onion_reply_needs_a_valid_service_id_and_key() {
+        let id = format!("ServiceID={}", service_id());
+        let (pubkey, key) = super::parse_add_onion(&reply(&[&id, "OK"])).unwrap();
+        assert_eq!(pubkey, PUBKEY);
+        assert_eq!(key, None);
+        let (_, key) =
+            super::parse_add_onion(&reply(&[&id, "PrivateKey=ED25519-V3:AAAA", "OK"])).unwrap();
+        assert_eq!(key, super::OnionKey::parse("ED25519-V3:AAAA"));
+        assert!(super::parse_add_onion(&reply(&["ServiceID=short", "OK"])).is_err());
+        assert!(super::parse_add_onion(&reply(&[&id, "PrivateKey=RSA1024:AAAA"])).is_err());
+        assert!(super::parse_add_onion(&reply(&["OK"])).is_err());
+    }
+
+    #[test]
+    fn tor_reaches_a_listener_on_any_address_over_loopback() {
+        for (target, expected) in [
+            ("0.0.0.0:8334", "127.0.0.1:8334"),
+            ("[::]:8334", "[::1]:8334"),
+            ("127.0.0.2:8334", "127.0.0.2:8334"),
+            ("10.0.0.5:8334", "10.0.0.5:8334"),
+        ] {
+            assert_eq!(
+                super::reachable_target(target.parse().unwrap()),
+                expected.parse::<std::net::SocketAddr>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_the_limit() {
+        let mut backoff = super::TorBackoff::new();
+        let delays: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 32, 60, 60]);
         backoff.reset();
         assert_eq!(backoff.next_delay().as_secs(), 1);
     }
 
     #[test]
-    fn tor_password_debug_is_redacted() {
-        let pass = TorPassword::new(String::from("super-secret-value")).unwrap();
-        let rendered = format!("{pass:?}");
-        assert!(!rendered.contains("super-secret-value"));
-        assert!(rendered.contains("redacted"));
+    fn password_debug_is_redacted() {
+        let password = super::TorPassword::new(String::from("super-secret-value")).unwrap();
+        assert!(!format!("{password:?}").contains("super-secret-value"));
+        for invalid in ["", "a\rb", "a\nb", "a\0b"] {
+            assert_eq!(super::TorPassword::new(invalid.to_owned()), None);
+        }
     }
 
     #[test]
-    fn private_key_persistence_sets_0600_and_roundtrips() {
-        let dir = temp_path("key-perms");
-        let path = dir.join("onion_v3_private_key");
-        let blob = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-        write_private_key_file(&path, blob).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let loaded = read_private_key_file(&path).unwrap();
-        assert_eq!(loaded.as_deref(), Some(blob));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mock_controlport_safecookie_persists_key_and_sends_del_onion() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-        let dir = temp_path("safecookie-e2e");
-        std::fs::create_dir_all(&dir).unwrap();
-        let cookie_path = dir.join("control.authcookie");
-        let cookie = [0xABu8; TOR_COOKIE_BYTES];
-        std::fs::write(&cookie_path, cookie).unwrap();
-        let key_path = dir.join("onion_v3_private_key");
-        let service_id = sample_onion_id();
-        let fake_key = "ZmFrZS1lZDI1NTE5LXYzLXByaXZhdGUta2V5LWJsb2I=";
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_addr = listener.local_addr().unwrap();
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let server_service_id = service_id.clone();
-        let server_cookie_path = cookie_path.clone();
-
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut reader = tokio::io::BufReader::new(&mut socket);
-            let mut line = String::new();
-            let mut client_nonce = [0u8; NONCE_BYTES];
-            let server_nonce = [0x55u8; NONCE_BYTES];
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                let _ = events_tx.send(trimmed.to_owned());
-                if trimmed == "PROTOCOLINFO 1" {
-                    let resp = format!(
-                        "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=\"{}\"\r\n250 OK\r\n",
-                        server_cookie_path.display()
-                    );
-                    reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
-                } else if let Some(hex_nonce) = trimmed.strip_prefix("AUTHCHALLENGE SAFECOOKIE ") {
-                    client_nonce = decode_hex_32(hex_nonce).unwrap();
-                    let shash = safecookie_server_hash(&cookie, &client_nonce, &server_nonce);
-                    let resp = format!(
-                        "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}\r\n",
-                        encode_hex_upper(&shash),
-                        encode_hex_upper(&server_nonce)
-                    );
-                    reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
-                } else if let Some(hex_client_hash) = trimmed.strip_prefix("AUTHENTICATE ") {
-                    let expected = safecookie_client_hash(&cookie, &client_nonce, &server_nonce);
-                    let got = decode_hex_32(hex_client_hash).unwrap();
-                    assert_eq!(got, expected);
-                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                } else if trimmed == "GETINFO net/listeners/socks" {
-                    reader
-                        .get_mut()
-                        .write_all(b"250-net/listeners/socks=\"127.0.0.1:9050\"\r\n250 OK\r\n")
-                        .await
-                        .unwrap();
-                } else if trimmed.starts_with("ADD_ONION NEW:ED25519-V3 ") {
-                    let resp = format!(
-                        "250-ServiceID={server_service_id}\r\n250-PrivateKey=ED25519-V3:{fake_key}\r\n250 OK\r\n"
-                    );
-                    reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
-                } else if trimmed == format!("DEL_ONION {server_service_id}") {
-                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                    break;
-                } else {
-                    reader
-                        .get_mut()
-                        .write_all(b"510 Unrecognized command\r\n")
-                        .await
-                        .unwrap();
-                }
-            }
-        });
-
+    fn controller_reconnects_with_the_saved_key_and_logs_each_new_failure_once() {
+        let dir = temp_dir("reconnect");
+        let onion = crate::net::NetSocketAddr::tor_v3(PUBKEY, 18444);
         let local_addresses = crate::net::SharedLocalAddresses::new();
-        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-        let controller = TorController::new(TorControlConfig {
-            endpoint: TorControlEndpoint::Tcp(control_addr),
-            password: None,
-            target: "127.0.0.1:18445".parse().unwrap(),
-            virtual_port: 18444,
-            key_path: Some(key_path.clone()),
-            local_addresses: local_addresses.clone(),
-        });
-
-        let handle = tokio::spawn(controller.run(shut_rx));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while local_addresses.is_empty() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let entries = local_addresses.snapshot();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].addr.addr().to_string(), format!("{service_id}.onion"));
-        assert_eq!(entries[0].addr.port(), 18444);
-        assert_eq!(entries[0].score, crate::net::LocalScore::Onion);
-
-        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert_eq!(read_private_key_file(&key_path).unwrap().as_deref(), Some(fake_key));
-
-        let _ = shut_tx.send(true);
-        handle.await.unwrap();
-        server.await.unwrap();
-        assert!(local_addresses.is_empty());
-
-        let mut saw_del = false;
-        while let Ok(cmd) = events_rx.try_recv() {
-            if cmd == format!("DEL_ONION {service_id}") {
-                saw_del = true;
-            }
-        }
-        assert!(saw_del);
-        let _ = std::fs::remove_dir_all(&dir);
-        });
-    }
-
-    #[test]
-    fn mock_controlport_reconnects_and_reuses_persisted_key() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-        let dir = temp_path("reconnect");
-        std::fs::create_dir_all(&dir).unwrap();
-        let key_path = dir.join("onion_v3_private_key");
-        let service_id = sample_onion_id();
-        let fake_key = "cmVjb25uZWN0LWtleS1ibG9i";
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_addr = listener.local_addr().unwrap();
-        let (reused_tx, mut reused_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let server_service_id = service_id.clone();
-
-        let server = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut reader = tokio::io::BufReader::new(&mut socket);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let n = reader.read_line(&mut line).await.unwrap();
-                    if n == 0 {
-                        break;
+        let log = std::cell::RefCell::new(Vec::new());
+        block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let controller = super::TorController::new(super::TorControlConfig {
+                endpoint: super::TorControlEndpoint::Tcp(listener.local_addr().unwrap()),
+                password: None,
+                target: "127.0.0.1:18445".parse().unwrap(),
+                virtual_port: std::num::NonZeroU16::new(18444).unwrap(),
+                key_dir: Some(dir.clone()),
+                local_addresses: local_addresses.clone(),
+            });
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let served_addresses = local_addresses.clone();
+            let server = tokio::spawn(async move {
+                let mut added = Vec::new();
+                for session in 0..4 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    assert!(served_addresses.is_empty());
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    if session < 2 {
+                        socket.write_all(b"HTTP/1.1 400\r\n").await.unwrap();
+                        continue;
                     }
-                    let trimmed = line.trim();
-                    if trimmed == "PROTOCOLINFO 1" {
-                        reader
-                            .get_mut()
-                            .write_all(b"250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250 OK\r\n")
-                            .await
-                            .unwrap();
-                    } else if trimmed == "AUTHENTICATE" {
-                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                    } else if trimmed == "GETINFO net/listeners/socks" {
-                        reader
-                            .get_mut()
-                            .write_all(b"250-net/listeners/socks=\r\n250 OK\r\n")
-                            .await
-                            .unwrap();
-                    } else if trimmed.starts_with("ADD_ONION ") {
-                        let _ = reused_tx.send(trimmed.to_owned());
-                        let resp = if attempt == 0 {
-                            format!(
-                                "250-ServiceID={server_service_id}\r\n250-PrivateKey=ED25519-V3:{fake_key}\r\n250 OK\r\n"
-                            )
-                        } else {
-                            format!("250-ServiceID={server_service_id}\r\n250 OK\r\n")
+                    let mut line = String::new();
+                    while added.len() < session - 1 {
+                        line.clear();
+                        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                        let command = line.trim_end().to_owned();
+                        let answer = match command.split(' ').next().unwrap() {
+                            "PROTOCOLINFO" => String::from("250-AUTH METHODS=NULL\r\n250 OK\r\n"),
+                            "GETINFO" => String::from("552 Unrecognized key\r\n"),
+                            "ADD_ONION" => {
+                                added.push(command);
+                                format!(
+                                    "250-ServiceID={}\r\n250-PrivateKey=ED25519-V3:AAAA\r\n250 OK\r\n",
+                                    service_id()
+                                )
+                            }
+                            _ => String::from("250 OK\r\n"),
                         };
-                        reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
-                        if attempt == 0 {
-                            break;
-                        }
-                    } else if trimmed.starts_with("DEL_ONION ") {
-                        reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
-                        break;
+                        socket.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                    while served_addresses.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(served_addresses.snapshot()[0].addr, onion);
+                    if session == 3 {
+                        stop.send(true).unwrap();
+                        line.clear();
+                        socket.read_line(&mut line).await.unwrap();
+                        assert_eq!(line.trim_end(), format!("DEL_ONION {}", service_id()));
                     }
                 }
-            }
+                added
+            });
+            controller
+                .run(stopped, |event| {
+                    let mut line = Vec::new();
+                    event.write(&mut line).unwrap();
+                    log.borrow_mut().push(String::from_utf8(line).unwrap());
+                })
+                .await;
+            let added = server.await.unwrap();
+            assert_eq!(
+                added,
+                [
+                    "ADD_ONION NEW:ED25519-V3 Port=18444,127.0.0.1:18445",
+                    "ADD_ONION ED25519-V3:AAAA Port=18444,127.0.0.1:18445",
+                ]
+            );
         });
-
-        let local_addresses = crate::net::SharedLocalAddresses::new();
-        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-        let controller = TorController::new(TorControlConfig {
-            endpoint: TorControlEndpoint::Tcp(control_addr),
-            password: None,
-            target: "127.0.0.1:18445".parse().unwrap(),
-            virtual_port: 18444,
-            key_path: Some(key_path),
-            local_addresses: local_addresses.clone(),
-        });
-
-        let handle = tokio::spawn(controller.run(shut_rx));
-        let first_cmd = tokio::time::timeout(std::time::Duration::from_secs(5), reused_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(first_cmd.starts_with("ADD_ONION NEW:ED25519-V3 "));
-
-        let second_cmd = tokio::time::timeout(std::time::Duration::from_secs(5), reused_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(second_cmd.starts_with(&format!("ADD_ONION ED25519-V3:{fake_key} ")));
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while local_addresses.is_empty() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        let _ = shut_tx.send(true);
-        handle.await.unwrap();
-        server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        });
+        assert!(local_addresses.is_empty());
+        let ready = format!("level=info event=tor_onion address={onion} target=127.0.0.1:18445\n");
+        assert_eq!(
+            log.into_inner(),
+            [
+                "level=warn event=tor_failure reason=\"malformed control reply\" wait_ms=1000\n",
+                &ready,
+                "level=warn event=tor_failure reason=\"control connection closed\" wait_ms=1000\n",
+                &ready,
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
