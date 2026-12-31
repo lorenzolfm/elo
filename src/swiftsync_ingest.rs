@@ -646,20 +646,20 @@ impl<W: std::io::Write> SwiftSyncBlocksFileWriter<W> {
     }
 }
 
-pub(crate) struct SwiftSyncBlocksFileReader<R: std::io::BufRead> {
+struct LocalFileReader<R: std::io::BufRead> {
     reader: R,
     block_count: u32,
     blocks_read: u32,
     failed: bool,
 }
 
-impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
-    pub(crate) fn open(mut reader: R) -> Result<Self, SwiftSyncInputError> {
+impl<R: std::io::BufRead> LocalFileReader<R> {
+    fn open(mut reader: R, expected_magic: [u8; 4]) -> Result<Self, SwiftSyncInputError> {
         let mut header = [0u8; LOCAL_FILE_HEADER_SIZE];
         read_exact_input(&mut reader, &mut header)?;
         let mut slice = header.as_slice();
         let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
-        if magic != LOCAL_BLOCKS_MAGIC {
+        if magic != expected_magic {
             return Err(SwiftSyncInputError::InvalidMagic(magic));
         }
         let version = u8::decode(&mut slice).expect("fixed header has version");
@@ -668,7 +668,7 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
         }
         let block_count = u32::decode(&mut slice).expect("fixed header has block_count");
         assert!(slice.is_empty());
-        Ok(SwiftSyncBlocksFileReader {
+        Ok(LocalFileReader {
             reader,
             block_count,
             blocks_read: 0,
@@ -676,28 +676,61 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
         })
     }
 
-    pub(crate) fn block_count(&self) -> u32 {
+    fn block_count(&self) -> u32 {
         self.block_count
     }
 
-    pub(crate) fn next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
+    fn next_record<T>(
+        &mut self,
+        decode: impl FnOnce(&mut R) -> Result<T, SwiftSyncInputError>,
+    ) -> Result<Option<T>, SwiftSyncInputError> {
         assert!(!self.failed);
-        let result = self.read_next_block();
+        let result = self.read_next_record(decode);
         if result.is_err() {
             self.failed = true;
         }
         result
     }
 
-    fn read_next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
+    fn read_next_record<T>(
+        &mut self,
+        decode: impl FnOnce(&mut R) -> Result<T, SwiftSyncInputError>,
+    ) -> Result<Option<T>, SwiftSyncInputError> {
         if self.blocks_read == self.block_count {
             if !self.reader.fill_buf()?.is_empty() {
                 return Err(SwiftSyncInputError::TrailingData);
             }
             return Ok(None);
         }
+        let record = decode(&mut self.reader)?;
+        self.blocks_read += 1;
+        assert!(self.blocks_read <= self.block_count);
+        Ok(Some(record))
+    }
+}
+
+pub(crate) struct SwiftSyncBlocksFileReader<R: std::io::BufRead> {
+    inner: LocalFileReader<R>,
+}
+
+impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
+    pub(crate) fn open(reader: R) -> Result<Self, SwiftSyncInputError> {
+        Ok(SwiftSyncBlocksFileReader {
+            inner: LocalFileReader::open(reader, LOCAL_BLOCKS_MAGIC)?,
+        })
+    }
+
+    pub(crate) fn block_count(&self) -> u32 {
+        self.inner.block_count()
+    }
+
+    pub(crate) fn next_block(&mut self) -> Result<Option<Vec<u8>>, SwiftSyncInputError> {
+        self.inner.next_record(Self::read_next_block)
+    }
+
+    fn read_next_block(reader: &mut R) -> Result<Vec<u8>, SwiftSyncInputError> {
         let mut len_bytes = [0u8; 4];
-        read_exact_input(&mut self.reader, &mut len_bytes)?;
+        read_exact_input(reader, &mut len_bytes)?;
         let raw_len = u32::from_le_bytes(len_bytes);
         let raw_len_usize = usize::try_from(raw_len).expect("u32 fits in usize");
         if raw_len < crate::storage::BLOCK_RAW_SIZE_MIN
@@ -706,10 +739,8 @@ impl<R: std::io::BufRead> SwiftSyncBlocksFileReader<R> {
             return Err(SwiftSyncInputError::BlockLengthOutOfRange(raw_len));
         }
         let mut raw = vec![0u8; raw_len_usize];
-        read_exact_input(&mut self.reader, &mut raw)?;
-        self.blocks_read += 1;
-        assert!(self.blocks_read <= self.block_count);
-        Ok(Some(raw))
+        read_exact_input(reader, &mut raw)?;
+        Ok(raw)
     }
 }
 
@@ -786,39 +817,20 @@ impl<W: std::io::Write> SwiftSyncSpentFileWriter<W> {
 }
 
 pub(crate) struct SwiftSyncSpentFileReader<R: std::io::BufRead> {
-    reader: R,
-    block_count: u32,
-    blocks_read: u32,
-    failed: bool,
+    inner: LocalFileReader<R>,
     scratch: Vec<u8>,
 }
 
 impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
-    pub(crate) fn open(mut reader: R) -> Result<Self, SwiftSyncInputError> {
-        let mut header = [0u8; LOCAL_FILE_HEADER_SIZE];
-        read_exact_input(&mut reader, &mut header)?;
-        let mut slice = header.as_slice();
-        let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
-        if magic != LOCAL_SPENT_MAGIC {
-            return Err(SwiftSyncInputError::InvalidMagic(magic));
-        }
-        let version = u8::decode(&mut slice).expect("fixed header has version");
-        if version != LOCAL_FILE_VERSION {
-            return Err(SwiftSyncInputError::UnsupportedVersion(version));
-        }
-        let block_count = u32::decode(&mut slice).expect("fixed header has block_count");
-        assert!(slice.is_empty());
+    pub(crate) fn open(reader: R) -> Result<Self, SwiftSyncInputError> {
         Ok(SwiftSyncSpentFileReader {
-            reader,
-            block_count,
-            blocks_read: 0,
-            failed: false,
+            inner: LocalFileReader::open(reader, LOCAL_SPENT_MAGIC)?,
             scratch: Vec::new(),
         })
     }
 
     pub(crate) fn block_count(&self) -> u32 {
-        self.block_count
+        self.inner.block_count()
     }
 
     pub(crate) fn next_block_spent(
@@ -830,33 +842,24 @@ impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
         )>,
         SwiftSyncInputError,
     > {
-        assert!(!self.failed);
-        let result = self.read_next_block_spent();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.inner
+            .next_record(|reader| Self::read_next_block_spent(reader, &mut self.scratch))
     }
 
     fn read_next_block_spent(
-        &mut self,
+        reader: &mut R,
+        scratch: &mut Vec<u8>,
     ) -> Result<
-        Option<(
+        (
             bitcoin_hashes::sha256d::Hash,
             Vec<crate::swiftsync::SpentCoin>,
-        )>,
+        ),
         SwiftSyncInputError,
     > {
-        if self.blocks_read == self.block_count {
-            if !self.reader.fill_buf()?.is_empty() {
-                return Err(SwiftSyncInputError::TrailingData);
-            }
-            return Ok(None);
-        }
         let mut hash_bytes = [0u8; 32];
-        read_exact_input(&mut self.reader, &mut hash_bytes)?;
+        read_exact_input(reader, &mut hash_bytes)?;
         let block_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(hash_bytes);
-        let count_u64 = read_compact_u64_input(&mut self.reader)?;
+        let count_u64 = read_compact_u64_input(reader)?;
         let max_count =
             u64::try_from(crate::transaction::TX_INPUTS_COUNT_MAX).expect("usize fits in u64");
         if count_u64 > max_count {
@@ -865,25 +868,23 @@ impl<R: std::io::BufRead> SwiftSyncSpentFileReader<R> {
         let count = usize::try_from(count_u64).expect("bounded count fits in usize");
         let mut coins = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
-            self.scratch.clear();
-            let code_u64 = read_varint_input(&mut self.reader, &mut self.scratch)?;
+            scratch.clear();
+            let code_u64 = read_varint_input(reader, scratch)?;
             let code = u32::try_from(code_u64)
                 .map_err(|_| SwiftSyncInputError::CoinCodeOverflow(code_u64))?;
             let height = code >> 1;
             let is_coinbase = (code & 1) == 1;
-            self.scratch.clear();
-            let compressed_amount = read_varint_input(&mut self.reader, &mut self.scratch)?;
+            scratch.clear();
+            let compressed_amount = read_varint_input(reader, scratch)?;
             let amount_u64 = crate::coin_compression::decompress_amount(compressed_amount)?;
             let amount_i64 = i64::try_from(amount_u64).expect("decompressed amount fits in i64");
-            let script = read_compressed_script_input(&mut self.reader, &mut self.scratch)?;
+            let script = read_compressed_script_input(reader, scratch)?;
             let coin =
                 crate::swiftsync::SpentCoin::from_raw(amount_i64, script, height, is_coinbase)?;
             coins.push(coin);
         }
         assert_eq!(coins.len(), count);
-        self.blocks_read += 1;
-        assert!(self.blocks_read <= self.block_count);
-        Ok(Some((block_hash, coins)))
+        Ok((block_hash, coins))
     }
 }
 
@@ -3970,5 +3971,130 @@ mod tests {
             duplicate_outpoint.finish_disposition(),
             SwiftSyncFinishDisposition::FallbackToIbd
         );
+    }
+
+    fn make_local_file_header(magic: [u8; 4], version: u8, block_count: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(LOCAL_FILE_HEADER_SIZE);
+        magic.encode(&mut bytes);
+        version.encode(&mut bytes);
+        block_count.encode(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn local_file_readers_reject_invalid_magic_before_unsupported_version() {
+        let bad_magic = *b"XXXX";
+        let bad_header = make_local_file_header(bad_magic, LOCAL_FILE_VERSION + 1, 0);
+
+        assert!(matches!(
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bad_header.clone())),
+            Err(SwiftSyncInputError::InvalidMagic(m)) if m == bad_magic
+        ));
+        assert!(matches!(
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(bad_header)),
+            Err(SwiftSyncInputError::InvalidMagic(m)) if m == bad_magic
+        ));
+
+        let swapped_blocks = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 0);
+        assert!(matches!(
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(swapped_blocks)),
+            Err(SwiftSyncInputError::InvalidMagic(m)) if m == LOCAL_SPENT_MAGIC
+        ));
+
+        let swapped_spent = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 0);
+        assert!(matches!(
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(swapped_spent)),
+            Err(SwiftSyncInputError::InvalidMagic(m)) if m == LOCAL_BLOCKS_MAGIC
+        ));
+    }
+
+    #[test]
+    fn local_file_readers_reject_unsupported_version() {
+        let bad_version = LOCAL_FILE_VERSION + 1;
+
+        let blocks_header = make_local_file_header(LOCAL_BLOCKS_MAGIC, bad_version, 0);
+        assert!(matches!(
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(blocks_header)),
+            Err(SwiftSyncInputError::UnsupportedVersion(v)) if v == bad_version
+        ));
+
+        let spent_header = make_local_file_header(LOCAL_SPENT_MAGIC, bad_version, 0);
+        assert!(matches!(
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(spent_header)),
+            Err(SwiftSyncInputError::UnsupportedVersion(v)) if v == bad_version
+        ));
+    }
+
+    #[test]
+    fn local_file_readers_reject_trailing_data_at_eof() {
+        let mut blocks_bytes = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 0);
+        blocks_bytes.push(0xaa);
+        let mut blocks_reader =
+            SwiftSyncBlocksFileReader::open(std::io::Cursor::new(blocks_bytes)).unwrap();
+        assert_eq!(blocks_reader.block_count(), 0);
+        assert!(matches!(
+            blocks_reader.next_block(),
+            Err(SwiftSyncInputError::TrailingData)
+        ));
+
+        let mut spent_bytes = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 0);
+        spent_bytes.push(0xbb);
+        let mut spent_reader =
+            SwiftSyncSpentFileReader::open(std::io::Cursor::new(spent_bytes)).unwrap();
+        assert_eq!(spent_reader.block_count(), 0);
+        assert!(matches!(
+            spent_reader.next_block_spent(),
+            Err(SwiftSyncInputError::TrailingData)
+        ));
+    }
+
+    #[test]
+    #[should_panic]
+    fn blocks_reader_panics_on_call_after_eof_error_latch() {
+        let mut bytes = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 0);
+        bytes.push(0x01);
+        let mut reader = SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bytes)).unwrap();
+        assert!(matches!(
+            reader.next_block(),
+            Err(SwiftSyncInputError::TrailingData)
+        ));
+        let _ = reader.next_block();
+    }
+
+    #[test]
+    #[should_panic]
+    fn spent_reader_panics_on_call_after_eof_error_latch() {
+        let mut bytes = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 0);
+        bytes.push(0x01);
+        let mut reader = SwiftSyncSpentFileReader::open(std::io::Cursor::new(bytes)).unwrap();
+        assert!(matches!(
+            reader.next_block_spent(),
+            Err(SwiftSyncInputError::TrailingData)
+        ));
+        let _ = reader.next_block_spent();
+    }
+
+    #[test]
+    #[should_panic]
+    fn blocks_reader_panics_on_call_after_decode_error_latch() {
+        let bytes = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 1);
+        let mut reader = SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bytes)).unwrap();
+        assert!(matches!(
+            reader.next_block(),
+            Err(SwiftSyncInputError::UnexpectedEnd)
+        ));
+        let _ = reader.next_block();
+    }
+
+    #[test]
+    #[should_panic]
+    fn spent_reader_panics_on_call_after_decode_error_latch() {
+        let bytes = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 1);
+        let mut reader = SwiftSyncSpentFileReader::open(std::io::Cursor::new(bytes)).unwrap();
+        assert!(matches!(
+            reader.next_block_spent(),
+            Err(SwiftSyncInputError::UnexpectedEnd)
+        ));
+        let _ = reader.next_block_spent();
     }
 }
