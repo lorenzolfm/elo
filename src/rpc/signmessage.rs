@@ -244,6 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn a_compact_signature_keeps_the_recovery_id() {
+        let key = decode_wif(REGTEST_WIF_COMPRESSED, Network::Regtest).unwrap();
+        let pubkey = secp256k1::PublicKey::from_secret_key(&key.secret_key);
+        let pubkey_hash = bitcoin_hashes::hash160::Hash::hash(&pubkey.serialize()).to_byte_array();
+        let headers: std::collections::BTreeSet<u8> = (0..16)
+            .map(|index| {
+                let message = format!("message {index}");
+                let signature = sign_compact_message(key, &message);
+                assert!(verify_compact_signature(pubkey_hash, &signature, &message));
+                signature[0]
+            })
+            .collect();
+        assert!(headers.is_superset(&std::collections::BTreeSet::from([31, 32])));
+    }
+
+    #[test]
     fn sign_and_verify_compact_message_round_trips() {
         for (wif, expected_compressed) in [
             (REGTEST_WIF_COMPRESSED, true),
