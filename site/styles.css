@@ -192,7 +192,7 @@ footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
 .live .hero .wordmark { width: min(100%, 200svh - 480px); }
 .live .hero .stage { padding-top: clamp(74px, 9vh, 110px); }
 .lede { max-width: 33em; display: grid; gap: 14px; }
-.live .lede { margin-top: auto; width: 46%; }
+.live .lede { margin-top: auto; width: calc(0.46 * min(100%, 200svh - 480px)); }
 
 .live .stage { transition: opacity 0.24s; }
 .live .off .stage { opacity: 0; }
