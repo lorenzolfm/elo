@@ -1870,6 +1870,8 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
         datadir.0.to_str().unwrap(),
         "--rpc",
         "127.0.0.1:0",
+        "--bind",
+        "127.0.0.1:0",
         "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);

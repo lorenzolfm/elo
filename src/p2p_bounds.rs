@@ -77,6 +77,9 @@ pub(crate) const COMPACT_BLOCK_TXN_TIMEOUT: std::time::Duration =
 
 pub(crate) const HIGH_BANDWIDTH_COMPACT_PEERS_MAX: usize = 3;
 
+pub(crate) const HIGH_BANDWIDTH_DEMOTION_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
 pub(crate) const TIP_ANNOUNCE_HEADERS_MAX: usize = 8;
 
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
@@ -217,6 +220,10 @@ const _: () = assert!(
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX == 3);
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX >= 1);
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX <= PEERS_COUNT_MAX);
+const _: () = assert!(HIGH_BANDWIDTH_DEMOTION_GRACE.as_secs() == 30);
+const _: () = assert!(HIGH_BANDWIDTH_DEMOTION_GRACE.as_secs() >= 1);
+const _: () =
+    assert!(HIGH_BANDWIDTH_DEMOTION_GRACE.as_secs() <= UNSOLICITED_BLOCK_INTERVAL.as_secs());
 const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX == 8);
 const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX >= 1);
 const _: () = assert!(TIP_ANNOUNCE_HEADERS_MAX <= HEADERS_COUNT_MAX);

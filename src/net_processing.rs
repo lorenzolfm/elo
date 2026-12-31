@@ -656,9 +656,17 @@ impl SyncedOutbound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HighBandwidthReceiveMode {
+    Disabled,
+    DemotedGrace,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactBlockHeaderReceipt {
     Requested,
     UnsolicitedHighBandwidth,
+    DemotedHeaderOnly,
     Ignored,
 }
 
@@ -2518,14 +2526,23 @@ impl SyncedState {
     pub(crate) fn receive_compact_block_header(
         &mut self,
         header: crate::block::BlockHeader,
-        high_bandwidth: bool,
+        high_bandwidth: HighBandwidthReceiveMode,
         now: std::time::Instant,
     ) -> Result<CompactBlockHeaderReceipt, PeerError> {
         if self.send_headers.take_compact_reply(header.hash()) {
             return Ok(CompactBlockHeaderReceipt::Requested);
         }
-        if high_bandwidth && self.is_synced() && self.activity.supports_compact_block_v2() {
-            return Ok(CompactBlockHeaderReceipt::UnsolicitedHighBandwidth);
+        if self.is_synced() && self.activity.supports_compact_block_v2() {
+            match high_bandwidth {
+                HighBandwidthReceiveMode::Active => {
+                    return Ok(CompactBlockHeaderReceipt::UnsolicitedHighBandwidth);
+                }
+                HighBandwidthReceiveMode::DemotedGrace => {
+                    self.activity.unsolicited_block(now)?;
+                    return Ok(CompactBlockHeaderReceipt::DemotedHeaderOnly);
+                }
+                HighBandwidthReceiveMode::Disabled => {}
+            }
         }
         self.activity.unsolicited_block(now)?;
         Ok(CompactBlockHeaderReceipt::Ignored)
@@ -4693,7 +4710,11 @@ pub(crate) mod fuzz {
                         && let Ok(cmpct) =
                             crate::protocol::CmpctBlock::from_bytes(message.payload())
                     {
-                        let high_bandwidth = state.wants_compact_block_announce();
+                        let high_bandwidth = if state.wants_compact_block_announce() {
+                            super::HighBandwidthReceiveMode::Active
+                        } else {
+                            super::HighBandwidthReceiveMode::Disabled
+                        };
                         let _ = state.receive_compact_block_header(
                             cmpct.header(),
                             high_bandwidth,
@@ -12081,21 +12102,45 @@ mod tests {
 
         let header = crate::chainparams::Network::Regtest.genesis();
         assert_eq!(
-            synced.receive_compact_block_header(header, true, now),
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Active,
+                now,
+            ),
             Ok(super::CompactBlockHeaderReceipt::UnsolicitedHighBandwidth)
         );
         assert_eq!(
-            synced.receive_compact_block_header(header, false, now),
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::DemotedGrace,
+                now,
+            ),
+            Ok(super::CompactBlockHeaderReceipt::DemotedHeaderOnly)
+        );
+        assert_eq!(
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Disabled,
+                now,
+            ),
             Ok(super::CompactBlockHeaderReceipt::Ignored)
         );
-        for _ in 1..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+        for _ in 2..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
             assert_eq!(
-                synced.receive_compact_block_header(header, false, now),
+                synced.receive_compact_block_header(
+                    header,
+                    super::HighBandwidthReceiveMode::Disabled,
+                    now,
+                ),
                 Ok(super::CompactBlockHeaderReceipt::Ignored)
             );
         }
         assert_eq!(
-            synced.receive_compact_block_header(header, false, now),
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Disabled,
+                now,
+            ),
             Err(super::PeerError::UnsolicitedBlockFlood)
         );
     }
