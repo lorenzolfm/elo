@@ -827,7 +827,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
 | `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
-| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
+| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection refused at the connection limit. REST read errors and idle connections that elo closes do not count |
 | `elo_rpc_denials_total` | counter | The RPC and REST requests denied by access control. The `reason` label is `allowip` for a client IP rejected with `403`, `allowip_dropped` for a disallowed client IP dropped when all 8 refusal slots are busy, `whitelist` for a method rejected by `--rpc-whitelist`, `whitelist_default` for a user rejected by `--no-rpc-whitelist-default`, or `auth` for an authentication failure rejected with `401` |
 | `elo_zmq_connections` | gauge | The open ZMQ peer connections, including handshaking and unsubscribed peers |
 | `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
@@ -1381,8 +1381,8 @@ the last `nblocks` blocks (default 120, or `-1` since the last difficulty adjust
 ## REST
 
 With `--rest`, elo also answers `GET /rest/...` on the RPC address. The interface is read-only and
-off by default. Without the flag, these paths get `404`. The paths, the status codes, the bodies and
-the errors are those of `bitcoind -rest`.
+off by default. Without the flag, these paths get `404`. The interface follows `bitcoind -rest`
+with the exceptions below.
 
 REST needs no credentials: each client that [`--rpc-allowip`](#access-control) allows can read the
 chain, and by default these are the clients on loopback. Keep the address on loopback. A web page in
@@ -1415,8 +1415,13 @@ curl http://127.0.0.1:8332/rest/chaininfo.json
 binary hash has the byte order of the P2P protocol, the reverse of the order in hex. Errors are
 `text/plain`: `400` for a malformed hash, height, count, offset, size, outpoint, filter type,
 query parameter, mempool subpath or disabled block filter index, `404` for a missing block,
-transaction, filter or unknown format, and `500` for a failed read. Another method gets `405` with
+transaction, filter or unknown format, and `500` for an internal error. Another method gets `405` with
 `Allow: GET`. Blocks other than genesis require `--datadir`.
+
+Temporary failures get `503 Service Unavailable` with `Retry-After: 1`. Wait at least one second
+before retrying the request. This can happen when the chain service is unavailable, a storage
+commit blocks a read, or an index changes during both read attempts. Corruption and I/O errors
+get `500` without a retry hint.
 
 The JSON of `/rest/block/` and all formats of `/rest/spenttxouts/` read the scripts of the outputs
 that the block spends, and these scripts can be much larger than the block. If the undo data of a

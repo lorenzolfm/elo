@@ -172,24 +172,21 @@ pub(crate) enum ErrorStatus {
 }
 
 impl ErrorStatus {
-    fn text(self) -> &'static str {
-        match self {
-            ErrorStatus::BadRequest => "400 Bad Request",
-            ErrorStatus::NotFound => "404 Not Found",
-            ErrorStatus::InternalServerError => "500 Internal Server Error",
-            ErrorStatus::ServiceUnavailable => "503 Service Unavailable",
-        }
-    }
-
-    fn retry_after(self) -> String {
-        match self {
-            ErrorStatus::ServiceUnavailable => {
-                format!("Retry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n")
-            }
-            ErrorStatus::BadRequest | ErrorStatus::NotFound | ErrorStatus::InternalServerError => {
-                String::new()
-            }
-        }
+    fn response_parts(
+        self,
+        headers: impl std::fmt::Display,
+        body: &[u8],
+    ) -> (&'static str, String, &[u8]) {
+        let (status, headers) = match self {
+            ErrorStatus::BadRequest => ("400 Bad Request", headers.to_string()),
+            ErrorStatus::NotFound => ("404 Not Found", headers.to_string()),
+            ErrorStatus::InternalServerError => ("500 Internal Server Error", headers.to_string()),
+            ErrorStatus::ServiceUnavailable => (
+                "503 Service Unavailable",
+                format!("{headers}Retry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n"),
+            ),
+        };
+        (status, headers, body)
     }
 }
 
@@ -1534,26 +1531,17 @@ impl Response {
                 String::from("Content-Type: text/plain\r\n"),
                 NOT_IMPLEMENTED_BODY.as_bytes(),
             ),
-            Response::ServiceUnavailable => (
-                "503 Service Unavailable",
-                format!(
-                    "Content-Type: text/plain\r\nRetry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n"
-                ),
-                b"too many connections\n".as_slice(),
-            ),
-            Response::JsonError { status, body } => (
-                status.text(),
-                format!("Content-Type: application/json\r\n{}", status.retry_after()),
-                body.as_bytes(),
-            ),
+            Response::ServiceUnavailable => ErrorStatus::ServiceUnavailable
+                .response_parts("Content-Type: text/plain\r\n", b"too many connections\n"),
+            Response::JsonError { status, body } => {
+                status.response_parts("Content-Type: application/json\r\n", body.as_bytes())
+            }
             Response::TextError { status, body } => {
                 assert!(body.ends_with("\r\n"));
-                (
-                    status.text(),
-                    format!(
-                        "Content-Type: text/plain\r\n{}{}",
-                        CacheControl::NoStore.header(),
-                        status.retry_after(),
+                status.response_parts(
+                    format_args!(
+                        "Content-Type: text/plain\r\n{}",
+                        CacheControl::NoStore.header()
                     ),
                     body.as_bytes(),
                 )

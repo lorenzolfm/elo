@@ -65,8 +65,12 @@ impl From<Failure> for Response {
 }
 
 impl From<crate::chain_owner::ChainCallError> for Failure {
-    fn from(_: crate::chain_owner::ChainCallError) -> Failure {
-        Failure::service_unavailable("Chain service unavailable. Try again.")
+    fn from(error: crate::chain_owner::ChainCallError) -> Failure {
+        match error {
+            crate::chain_owner::ChainCallError::Closed => {
+                Failure::service_unavailable("Chain service unavailable. Try again.")
+            }
+        }
     }
 }
 
@@ -433,6 +437,8 @@ async fn block_read_slot(
 
 fn read_index_failure(error: crate::chain::ReadIndexError, name: &str) -> Failure {
     use crate::chain::ReadIndexError;
+    use crate::index::{IndexError, IndexErrorKind};
+    const CHANGED_DURING_READ: IndexError = IndexError::new(IndexErrorKind::ChangedDuringRead);
     match error {
         ReadIndexError::BlockNotFound
         | ReadIndexError::BlockNotConnected
@@ -443,6 +449,9 @@ fn read_index_failure(error: crate::chain::ReadIndexError, name: &str) -> Failur
         }
         ReadIndexError::ElectrumIndexSyncing => {
             Failure::service_unavailable("Electrum index is syncing. Try again.")
+        }
+        ReadIndexError::Index(CHANGED_DURING_READ) => {
+            Failure::service_unavailable(CHANGED_DURING_READ.to_string())
         }
         ReadIndexError::Index(error) => Failure::internal(error.to_string()),
     }
@@ -1050,24 +1059,12 @@ mod tests {
     }
 
     #[test]
-    fn chain_call_error_maps_to_service_unavailable() {
-        assert_eq!(
-            crate::http::Response::from(super::Failure::from(
-                crate::chain_owner::ChainCallError::Closed
-            )),
-            crate::http::Response::TextError {
-                status: crate::http::ErrorStatus::ServiceUnavailable,
-                body: String::from("Chain service unavailable. Try again.\r\n"),
-            }
-        );
-    }
-
-    #[test]
     fn a_failed_index_read_has_a_status_and_a_reason() {
         use crate::chain::ReadIndexError;
         use crate::http::ErrorStatus;
+        use crate::index::{IndexError, IndexErrorKind};
         let storage_error = crate::storage::StorageError::NeedsRecovery;
-        let index_error = crate::index::IndexError::from(storage_error);
+        let index_error = IndexError::from(storage_error);
         let index_body = format!("{index_error}\r\n");
         for (error, status, body) in [
             (
@@ -1099,6 +1096,21 @@ mod tests {
                 ReadIndexError::ElectrumIndexSyncing,
                 ErrorStatus::ServiceUnavailable,
                 String::from("Electrum index is syncing. Try again.\r\n"),
+            ),
+            (
+                ReadIndexError::Index(IndexError::new(IndexErrorKind::ChangedDuringRead)),
+                ErrorStatus::ServiceUnavailable,
+                String::from("index changed during the read, try again\r\n"),
+            ),
+            (
+                ReadIndexError::Index(IndexError::new(IndexErrorKind::CorruptTxid)),
+                ErrorStatus::InternalServerError,
+                String::from("stored txid index is corrupt\r\n"),
+            ),
+            (
+                ReadIndexError::Index(IndexError::new(IndexErrorKind::ReadTaskFailed)),
+                ErrorStatus::InternalServerError,
+                String::from("index read task failed\r\n"),
             ),
             (
                 ReadIndexError::Index(index_error),

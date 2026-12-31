@@ -7402,7 +7402,10 @@ pub(crate) mod fuzz {
             } => check_response_body(std::str::from_utf8(&body).expect("REST JSON is UTF-8")),
             crate::http::Response::Content { .. } => {}
             crate::http::Response::TextError { status, body } => {
-                assert_ne!(status, crate::http::ErrorStatus::InternalServerError);
+                assert!(matches!(
+                    status,
+                    crate::http::ErrorStatus::BadRequest | crate::http::ErrorStatus::NotFound
+                ));
                 assert!(body.ends_with("\r\n"));
             }
             other => panic!("unexpected HTTP response for GET {target}: {other:?}"),
@@ -11619,6 +11622,21 @@ mod tests {
         assert_eq!(
             field(field(&closed_reply, "error"), "message").as_str(),
             Some("Chain service unavailable")
+        );
+
+        let server = server.with_rest(true);
+        let request = crate::http::Request {
+            method: "GET",
+            target: &format!("/rest/block/{genesis_hex}.hex"),
+            authorization: None,
+            body: b"",
+        };
+        assert_eq!(
+            block_on_answer(&server, request),
+            crate::http::Response::TextError {
+                status: crate::http::ErrorStatus::ServiceUnavailable,
+                body: String::from("Chain service unavailable. Try again.\r\n"),
+            }
         );
     }
 
