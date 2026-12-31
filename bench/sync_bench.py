@@ -1314,6 +1314,7 @@ def detect_version(node: NodeKind, binary: Path, temp_home: Path) -> str:
 
 def format_with_log_tail(message: str, log_paths: Sequence[Path]) -> str:
     assert len(message) > 0
+    assert len(log_paths) > 0
     tail = read_log_tail(log_paths)
     if not tail:
         return message
@@ -1325,7 +1326,6 @@ def format_exit_reason(
     returncode: int,
     direct_cgroup: DirectCgroupHandle | None,
     memory_limit_bytes: int | None,
-    log_paths: Sequence[Path],
 ) -> str:
     assert isinstance(node, NodeKind)
     oom_note = ""
@@ -1333,10 +1333,7 @@ def format_exit_reason(
         oom_note = " (killed by cgroup OOM)"
     elif memory_limit_bytes is not None and returncode in (-signal.SIGKILL, 137):
         oom_note = " (SIGKILL; possibly cgroup OOM)"
-    return format_with_log_tail(
-        f"{node.value} exited with status {returncode}{oom_note}",
-        log_paths,
-    )
+    return f"{node.value} exited with status {returncode}{oom_note}"
 
 
 def try_reap_child(proc: subprocess.Popen[bytes]) -> tuple[int, Any] | None:
@@ -1508,7 +1505,6 @@ def wait_for_rpc_ready(
     ready_deadline: float,
     direct_cgroup: DirectCgroupHandle | None,
     memory_limit_bytes: int | None,
-    log_paths: Sequence[Path],
 ) -> None:
     assert isinstance(node, NodeKind)
     assert proc.pid > 0
@@ -1519,37 +1515,22 @@ def wait_for_rpc_ready(
             returncode, _ = reaped
             raise BenchError(
                 f"{node.value} exited before RPC became ready: "
-                + format_exit_reason(
-                    node, returncode, direct_cgroup, memory_limit_bytes, log_paths
-                )
+                + format_exit_reason(node, returncode, direct_cgroup, memory_limit_bytes)
             )
         if time.monotonic() >= ready_deadline:
             raise BenchError(
-                format_with_log_tail(
-                    f"{node.value} timed out waiting for RPC readiness",
-                    log_paths,
-                )
+                f"{node.value} timed out waiting for RPC readiness"
             )
         try:
             rpc.call("getblockcount", [], timeout_seconds=5.0)
             return
         except RpcError as error:
             if error.code != RPC_IN_WARMUP:
-                raise BenchError(
-                    format_with_log_tail(
-                        f"{node.value} RPC failed during startup: {error}",
-                        log_paths,
-                    )
-                ) from error
+                raise BenchError(f"{node.value} RPC failed during startup: {error}") from error
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(RPC_READY_POLL_SECONDS)
-    raise BenchError(
-        format_with_log_tail(
-            f"{node.value} timed out waiting for RPC readiness",
-            log_paths,
-        )
-    )
+    raise BenchError(f"{node.value} timed out waiting for RPC readiness")
 
 
 def wait_for_target_height(
@@ -1561,7 +1542,6 @@ def wait_for_target_height(
     deadline: float | None,
     metrics: ProcessMetrics,
     direct_cgroup: DirectCgroupHandle | None,
-    log_paths: Sequence[Path],
 ) -> float:
     assert isinstance(node, NodeKind)
     assert proc.pid > 0
@@ -1581,17 +1561,14 @@ def wait_for_target_height(
             raise BenchError(
                 f"{node.value} exited before reaching height {config.height}: "
                 + format_exit_reason(
-                    node, returncode, direct_cgroup, config.memory_limit_bytes, log_paths
+                    node, returncode, direct_cgroup, config.memory_limit_bytes
                 )
             )
 
         now = time.monotonic()
         if deadline is not None and now >= deadline:
             raise BenchError(
-                format_with_log_tail(
-                    f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})",
-                    log_paths,
-                )
+                f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})"
             )
 
         slice_ms = WAIT_SLICE_MS
@@ -1599,10 +1576,7 @@ def wait_for_target_height(
             remaining_ms = int((deadline - now) * 1000)
             if remaining_ms <= 0:
                 raise BenchError(
-                    format_with_log_tail(
-                        f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})",
-                        log_paths,
-                    )
+                    f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})"
                 )
             slice_ms = min(slice_ms, max(100, remaining_ms))
 
@@ -1623,15 +1597,9 @@ def wait_for_target_height(
                         returncode,
                         direct_cgroup,
                         config.memory_limit_bytes,
-                        log_paths,
                     )
                 ) from error
-            raise BenchError(
-                format_with_log_tail(
-                    f"{node.value} waitforblockheight RPC failed: {error}",
-                    log_paths,
-                )
-            ) from error
+            raise BenchError(f"{node.value} waitforblockheight RPC failed: {error}") from error
 
         metrics.sample(proc.pid)
         current_height = parse_wait_reply_height(node, wait_reply)
@@ -1650,10 +1618,7 @@ def wait_for_target_height(
             and now - last_progress_time >= config.stall_timeout_seconds
         ):
             raise BenchError(
-                format_with_log_tail(
-                    f"{node.value} stalled at height {current_height} for {config.stall_timeout_seconds}s (target {config.height})",
-                    log_paths,
-                )
+                f"{node.value} stalled at height {current_height} for {config.stall_timeout_seconds}s (target {config.height})"
             )
 
         if now - last_progress_time >= PEER_SHORT_CHAIN_GRACE_SECONDS:
@@ -1668,11 +1633,8 @@ def wait_for_target_height(
                 blocks = parse_optional_int(chain_info.get("blocks", current_height))
                 shown_blocks = current_height if blocks is None else blocks
                 raise BenchError(
-                    format_with_log_tail(
-                        f"{node.value} cannot reach height {config.height}: "
-                        f"peer tip is {peer_tip} and node stopped at height {shown_blocks}",
-                        log_paths,
-                    )
+                    f"{node.value} cannot reach height {config.height}: "
+                    f"peer tip is {peer_tip} and node stopped at height {shown_blocks}"
                 )
 
 
@@ -1683,7 +1645,6 @@ def shutdown_and_collect_rusage(
     metrics: ProcessMetrics,
     direct_cgroup: DirectCgroupHandle | None,
     memory_limit_bytes: int | None,
-    log_paths: Sequence[Path],
 ) -> Any:
     assert isinstance(node, NodeKind)
     assert proc.pid > 0
@@ -1708,17 +1669,12 @@ def shutdown_and_collect_rusage(
 
     if returncode is None:
         raise BenchError(
-            format_with_log_tail(
-                f"{node.value} did not shut down cleanly within {SHUTDOWN_TIMEOUT_SECONDS}s",
-                log_paths,
-            )
+            f"{node.value} did not shut down cleanly within {SHUTDOWN_TIMEOUT_SECONDS}s"
         )
     if returncode != 0:
         raise BenchError(
             f"{node.value} failed during shutdown: "
-            + format_exit_reason(
-                node, returncode, direct_cgroup, memory_limit_bytes, log_paths
-            )
+            + format_exit_reason(node, returncode, direct_cgroup, memory_limit_bytes)
         )
     return rusage
 
@@ -1752,6 +1708,12 @@ def run_single(
     except OSError as error:
         raise BenchError(f"failed to prepare run directory: {error}") from error
     assert run_root.is_absolute()
+    if config.keep_datadir:
+        print(
+            f"sync-bench: keeping datadir for {node.value} run {run_index}: {run_root}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     cookie_path = run_root / "rpc.cookie"
     stdout_log = run_root / "stdout.log"
@@ -1824,7 +1786,6 @@ def run_single(
             ready_deadline=ready_deadline,
             direct_cgroup=direct_cgroup,
             memory_limit_bytes=cgroup.limit_bytes,
-            log_paths=log_paths,
         )
 
         if isinstance(cgroup, SystemdRunCgroup):
@@ -1844,7 +1805,6 @@ def run_single(
             deadline=deadline,
             metrics=metrics,
             direct_cgroup=direct_cgroup,
-            log_paths=log_paths,
         )
 
         try:
@@ -1856,14 +1816,11 @@ def run_single(
                 raise BenchError(
                     f"{node.value} exited before getblockhash({config.height}): "
                     + format_exit_reason(
-                        node, returncode, direct_cgroup, cgroup.limit_bytes, log_paths
+                        node, returncode, direct_cgroup, cgroup.limit_bytes
                     )
                 ) from error
             raise BenchError(
-                format_with_log_tail(
-                    f"{node.value} getblockhash({config.height}) RPC failed: {error}",
-                    log_paths,
-                )
+                f"{node.value} getblockhash({config.height}) RPC failed: {error}"
             ) from error
 
         if not isinstance(raw_hash, str) or not HEX64_RE.match(raw_hash):
@@ -1882,7 +1839,6 @@ def run_single(
             metrics=metrics,
             direct_cgroup=direct_cgroup,
             memory_limit_bytes=cgroup.limit_bytes,
-            log_paths=log_paths,
         )
 
         rusage_rss_bytes = int(rusage.ru_maxrss) * 1024 if rusage is not None else 0
@@ -1925,17 +1881,14 @@ def run_single(
             script_threads=config.script_threads,
             assumevalid=assumevalid_out,
         )
+    except BenchError as error:
+        raise BenchError(format_with_log_tail(str(error), log_paths)) from error
     finally:
         if proc is not None:
             force_stop_child(proc)
         if direct_cgroup is not None:
             direct_cgroup.cleanup()
-        if config.keep_datadir:
-            print(
-                f"sync-bench: kept datadir for {node.value} run {run_index}: {run_root}",
-                file=sys.stderr,
-            )
-        else:
+        if not config.keep_datadir:
             shutil.rmtree(run_root, ignore_errors=True)
 
 
