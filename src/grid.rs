@@ -479,6 +479,17 @@ fn bit_position(address: BlockAddress, block_count_max: u64) -> (usize, u64) {
     (word_index, mask)
 }
 
+fn block_address_from_bit(word_index: usize, bit: u32, block_count_max: u64) -> BlockAddress {
+    assert!(bit < 64);
+    assert!(block_count_max >= 1);
+    assert!(block_count_max <= GRID_BLOCKS_MAX);
+    assert!(word_index < free_set_word_count(block_count_max));
+    let word_index_u64 = u64::try_from(word_index).expect("word index fits u64");
+    let index = word_index_u64 * 64 + u64::from(bit);
+    assert!(index < block_count_max);
+    BlockAddress::new(index + 1).expect("index within block_count_max")
+}
+
 fn encode_free_set_words(
     words: &[u64],
     block_count_max: u64,
@@ -486,6 +497,8 @@ fn encode_free_set_words(
 ) -> Vec<Vec<u8>> {
     assert_eq!(words.len(), free_set_word_count(block_count_max));
     assert!(allocated_count <= block_count_max);
+    let &last_word = words.last().expect("free set has at least one word");
+    assert_eq!(last_word & !last_word_mask(block_count_max), 0);
     let chunk_count = free_set_chunk_count(block_count_max);
     let chunk_count_u32 = u32::try_from(chunk_count).expect("chunk count fits u32");
     let mut chunks = Vec::with_capacity(chunk_count);
@@ -539,11 +552,142 @@ struct PreparedFreeSet {
     chunks: Vec<Vec<u8>>,
 }
 
+fn last_word_mask(block_count_max: u64) -> u64 {
+    assert!(block_count_max >= 1);
+    assert!(block_count_max <= GRID_BLOCKS_MAX);
+    let trailing_bits = block_count_max % 64;
+    let mask = if trailing_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << trailing_bits) - 1
+    };
+    assert_ne!(mask, 0);
+    mask
+}
+
+mod reserved_words {
+    use super::{GRID_BLOCKS_MAX, free_set_word_count, last_word_mask};
+
+    fn find_first_free_word(words: &[u64], last_word_mask: u64) -> Option<usize> {
+        assert!(!words.is_empty());
+        assert_ne!(last_word_mask, 0);
+        let (&last_word, prefix) = words.split_last().expect("free set has at least one word");
+        assert_eq!(last_word & !last_word_mask, 0);
+        if let Some(word_index) = prefix.iter().position(|&word| word != u64::MAX) {
+            assert_ne!(words[word_index], u64::MAX);
+            return Some(word_index);
+        }
+        if last_word != last_word_mask {
+            Some(prefix.len())
+        } else {
+            None
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct ReservedWords {
+        words: Vec<u64>,
+        last_word_mask: u64,
+        first_free_word: Option<usize>,
+    }
+
+    impl ReservedWords {
+        pub(super) fn new(block_count_max: u64) -> ReservedWords {
+            assert!(block_count_max >= 1);
+            assert!(block_count_max <= GRID_BLOCKS_MAX);
+            let word_count = free_set_word_count(block_count_max);
+            assert!(word_count >= 1);
+            ReservedWords {
+                words: vec![0; word_count],
+                last_word_mask: last_word_mask(block_count_max),
+                first_free_word: Some(0),
+            }
+        }
+
+        pub(super) fn from_words(block_count_max: u64, words: Vec<u64>) -> ReservedWords {
+            assert!(block_count_max >= 1);
+            assert!(block_count_max <= GRID_BLOCKS_MAX);
+            assert_eq!(words.len(), free_set_word_count(block_count_max));
+            let last_mask = last_word_mask(block_count_max);
+            let first_free_word = find_first_free_word(&words, last_mask);
+            ReservedWords {
+                words,
+                last_word_mask: last_mask,
+                first_free_word,
+            }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            assert!(!self.words.is_empty());
+            self.words.len()
+        }
+
+        pub(super) fn word(&self, word_index: usize) -> u64 {
+            assert!(word_index < self.words.len());
+            self.words[word_index]
+        }
+
+        pub(super) fn first_free_word(&self) -> Option<usize> {
+            if let Some(word_index) = self.first_free_word {
+                assert!(word_index < self.words.len());
+            }
+            self.first_free_word
+        }
+
+        pub(super) fn free_bits(&self, word_index: usize) -> u64 {
+            let full_mask = self.full_word_mask(word_index);
+            let word = self.words[word_index];
+            assert_eq!(word & !full_mask, 0);
+            !word & full_mask
+        }
+
+        pub(super) fn set_bit(&mut self, word_index: usize, mask: u64) {
+            let full_mask = self.full_word_mask(word_index);
+            assert_eq!(mask.count_ones(), 1);
+            assert_eq!(mask & !full_mask, 0);
+            let first_free = self
+                .first_free_word
+                .expect("setting a free bit requires a free word");
+            assert!(word_index >= first_free);
+            assert_eq!(self.words[word_index] & mask, 0);
+            self.words[word_index] |= mask;
+            if self.words[first_free] == self.full_word_mask(first_free) {
+                self.first_free_word =
+                    find_first_free_word(&self.words[first_free..], self.last_word_mask)
+                        .map(|offset| first_free + offset);
+            }
+            if let Some(next_free) = self.first_free_word {
+                assert_ne!(self.words[next_free], self.full_word_mask(next_free));
+            } else {
+                let &last_word = self.words.last().expect("free set has at least one word");
+                assert_eq!(last_word, self.last_word_mask);
+            }
+        }
+
+        pub(super) fn copy_from_slice(&mut self, source: &[u64]) {
+            assert_eq!(source.len(), self.words.len());
+            let first_free_word = find_first_free_word(source, self.last_word_mask);
+            self.words.copy_from_slice(source);
+            self.first_free_word = first_free_word;
+        }
+
+        fn full_word_mask(&self, word_index: usize) -> u64 {
+            assert!(word_index < self.words.len());
+            assert_ne!(self.last_word_mask, 0);
+            if word_index + 1 == self.words.len() {
+                self.last_word_mask
+            } else {
+                u64::MAX
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FreeSet {
     block_count_max: u64,
     committed: Vec<u64>,
-    reserved: Vec<u64>,
+    reserved: reserved_words::ReservedWords,
     released: Vec<u64>,
     committed_count: u64,
     reserved_count: u64,
@@ -558,7 +702,7 @@ impl FreeSet {
         FreeSet {
             block_count_max,
             committed: vec![0; words],
-            reserved: vec![0; words],
+            reserved: reserved_words::ReservedWords::new(block_count_max),
             released: vec![0; words],
             committed_count: 0,
             reserved_count: 0,
@@ -596,6 +740,11 @@ impl FreeSet {
         available.unwrap_or(0)
     }
 
+    #[cfg(test)]
+    fn first_free_word(&self) -> Option<usize> {
+        self.reserved.first_free_word()
+    }
+
     pub(crate) fn is_committed(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.committed[word_index] & mask) != 0
@@ -603,7 +752,7 @@ impl FreeSet {
 
     pub(crate) fn is_acquired_uncommitted(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
-        (self.reserved[word_index] & !self.committed[word_index] & mask) != 0
+        (self.reserved.word(word_index) & !self.committed[word_index] & mask) != 0
     }
 
     pub(crate) fn is_pending_release(&self, address: BlockAddress) -> bool {
@@ -613,25 +762,24 @@ impl FreeSet {
 
     pub(crate) fn is_allocated(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
-        let reserved = self.reserved[word_index] & mask;
+        let reserved = self.reserved.word(word_index) & mask;
         let released = self.released[word_index] & mask;
         reserved != 0 && released == 0
     }
 
     fn peek_available(&self) -> Option<BlockAddress> {
-        for word_index in 0..self.reserved.len() {
-            let reserved = self.reserved[word_index];
-            if reserved == u64::MAX {
-                continue;
-            }
-            let bit = u64::from((!reserved).trailing_zeros());
-            let index = (word_index as u64) * 64 + bit;
-            if index < self.block_count_max {
-                let address = BlockAddress::new(index + 1).expect("index within block_count_max");
-                return Some(address);
-            }
-        }
-        None
+        let Some(word_index) = self.reserved.first_free_word() else {
+            assert_eq!(self.reserved_count, self.block_count_max);
+            return None;
+        };
+        assert!(self.reserved_count < self.block_count_max);
+        let free_bits = self.reserved.free_bits(word_index);
+        assert_ne!(free_bits, 0);
+        Some(block_address_from_bit(
+            word_index,
+            free_bits.trailing_zeros(),
+            self.block_count_max,
+        ))
     }
 
     fn peek_contiguous_available(&self, max_blocks: usize) -> Option<(BlockAddress, usize)> {
@@ -646,7 +794,7 @@ impl FreeSet {
             }
             let next_address = BlockAddress::new(next_raw).expect("index within block_count_max");
             let (word_index, mask) = bit_position(next_address, self.block_count_max);
-            if (self.reserved[word_index] & mask) != 0 {
+            if (self.reserved.word(word_index) & mask) != 0 {
                 break;
             }
             run_len += 1;
@@ -656,11 +804,14 @@ impl FreeSet {
 
     fn acquire_specific(&mut self, address: BlockAddress) {
         let (word_index, mask) = bit_position(address, self.block_count_max);
-        assert_eq!(self.reserved[word_index] & mask, 0);
         assert_eq!(self.released[word_index] & mask, 0);
-        self.reserved[word_index] |= mask;
+        self.reserved.set_bit(word_index, mask);
         self.reserved_count += 1;
         assert!(self.reserved_count <= self.block_count_max);
+        assert_eq!(
+            self.reserved.first_free_word().is_none(),
+            self.reserved_count == self.block_count_max
+        );
     }
 
     #[cfg(test)]
@@ -687,6 +838,10 @@ impl FreeSet {
         self.released.fill(0);
         self.released_count = 0;
         assert_eq!(self.allocated_count(), self.committed_count);
+        assert_eq!(
+            self.reserved.first_free_word().is_none(),
+            self.reserved_count == self.block_count_max
+        );
     }
 
     fn prepare_checkpoint(
@@ -702,19 +857,23 @@ impl FreeSet {
         if self.available_count() < chunk_count as u64 {
             return None;
         }
+        let start_word = self
+            .reserved
+            .first_free_word()
+            .expect("available_count >= chunk_count guarantees a free word");
+        assert_ne!(self.reserved.free_bits(start_word), 0);
         let mut new_addresses = Vec::with_capacity(chunk_count);
-        for word_index in 0..self.reserved.len() {
+        for word_index in start_word..self.reserved.len() {
             if new_addresses.len() == chunk_count {
                 break;
             }
-            let mut free_bits = !self.reserved[word_index];
+            let mut free_bits = self.reserved.free_bits(word_index);
             while free_bits != 0 && new_addresses.len() < chunk_count {
-                let bit = u64::from(free_bits.trailing_zeros());
-                let index = (word_index as u64) * 64 + bit;
-                if index >= self.block_count_max {
-                    break;
-                }
-                let address = BlockAddress::new(index + 1).expect("index within block_count_max");
+                let address = block_address_from_bit(
+                    word_index,
+                    free_bits.trailing_zeros(),
+                    self.block_count_max,
+                );
                 new_addresses.push(address);
                 free_bits &= free_bits - 1;
             }
@@ -723,7 +882,7 @@ impl FreeSet {
 
         let mut next_committed = Vec::with_capacity(self.reserved.len());
         for word_index in 0..self.reserved.len() {
-            let word = self.reserved[word_index] & !self.released[word_index];
+            let word = self.reserved.word(word_index) & !self.released[word_index];
             next_committed.push(word);
         }
         for &old_address in old_free_set_addresses {
@@ -764,11 +923,18 @@ impl FreeSet {
         assert_eq!(prepared.next_committed.len(), self.committed.len());
         assert!(prepared.next_allocated_count <= self.block_count_max);
         self.committed.copy_from_slice(&prepared.next_committed);
-        self.reserved = prepared.next_committed;
+        self.reserved = reserved_words::ReservedWords::from_words(
+            self.block_count_max,
+            prepared.next_committed,
+        );
         self.committed_count = prepared.next_allocated_count;
         self.reserved_count = prepared.next_allocated_count;
         self.released.fill(0);
         self.released_count = 0;
+        assert_eq!(
+            self.reserved.first_free_word().is_none(),
+            self.reserved_count == self.block_count_max
+        );
     }
 
     #[cfg(test)]
@@ -776,15 +942,19 @@ impl FreeSet {
         assert_eq!(self.reserved.len(), self.committed.len());
         let next_count = self.allocated_count();
         for word_index in 0..self.committed.len() {
-            let next_word = self.reserved[word_index] & !self.released[word_index];
-            self.committed[word_index] = next_word;
-            self.reserved[word_index] = next_word;
+            self.committed[word_index] =
+                self.reserved.word(word_index) & !self.released[word_index];
         }
+        self.reserved.copy_from_slice(&self.committed);
         self.committed_count = next_count;
         self.reserved_count = next_count;
         self.released.fill(0);
         self.released_count = 0;
         assert!(self.committed_count <= self.block_count_max);
+        assert_eq!(
+            self.reserved.first_free_word().is_none(),
+            self.reserved_count == self.block_count_max
+        );
     }
 
     #[cfg(test)]
@@ -838,14 +1008,10 @@ impl FreeSet {
             }
         }
         assert_eq!(committed.len(), expected_words);
-        let trailing_bits = block_count_max % 64;
-        if trailing_bits != 0 {
-            let valid_mask = (1u64 << trailing_bits) - 1;
-            if let Some(&last_word) = committed.last()
-                && (last_word & !valid_mask) != 0
-            {
-                return Err(GridCorruptReason::FreeSet);
-            }
+        let valid_mask = last_word_mask(block_count_max);
+        let &last_word = committed.last().expect("free set has at least one word");
+        if (last_word & !valid_mask) != 0 {
+            return Err(GridCorruptReason::FreeSet);
         }
         let actual_popcount: u64 = committed
             .iter()
@@ -854,7 +1020,12 @@ impl FreeSet {
         if actual_popcount != expected_allocated_count {
             return Err(GridCorruptReason::FreeSet);
         }
-        let reserved = committed.clone();
+        let reserved =
+            reserved_words::ReservedWords::from_words(block_count_max, committed.clone());
+        assert_eq!(
+            reserved.first_free_word().is_none(),
+            expected_allocated_count == block_count_max
+        );
         Ok(FreeSet {
             block_count_max,
             committed,
@@ -4828,17 +4999,50 @@ mod tests {
         );
 
         let mut word1_fs = super::FreeSet::new(70);
+        assert_eq!(word1_fs.first_free_word(), Some(0));
         for _ in 0..64 {
             word1_fs.acquire().unwrap();
         }
+        assert_eq!(word1_fs.first_free_word(), Some(1));
         let prepared_word1 = word1_fs.prepare_checkpoint(&[]).unwrap();
         assert_eq!(prepared_word1.new_addresses, vec![addr(65)]);
+        for expected in 65..=69u64 {
+            assert_eq!(word1_fs.acquire(), Some(addr(expected)));
+        }
+        assert_eq!(word1_fs.first_free_word(), Some(1));
+        let prepared_last = word1_fs.prepare_checkpoint(&[]).unwrap();
+        assert_eq!(prepared_last.new_addresses, vec![addr(70)]);
+        assert_eq!(word1_fs.acquire(), Some(addr(70)));
+        assert_eq!(word1_fs.first_free_word(), None);
+        assert_eq!(word1_fs.peek_available(), None);
+        assert_eq!(word1_fs.acquire(), None);
+        assert!(word1_fs.prepare_checkpoint(&[]).is_none());
+        word1_fs.commit_working();
+        assert_eq!(word1_fs.first_free_word(), None);
+        let word1_encoded = word1_fs.encode_checkpoint();
+        let word1_refs: Vec<&[u8]> = word1_encoded.iter().map(Vec::as_slice).collect();
+        let word1_decoded =
+            super::FreeSet::decode_checkpoint(70, word1_fs.committed_count(), &word1_refs).unwrap();
+        assert_eq!(word1_decoded.first_free_word(), None);
+        assert_eq!(word1_decoded, word1_fs);
 
         let multi_cap = super::FREE_SET_CHUNK_BITS_MAX + 65;
         let mut multi_fs = super::FreeSet::new(multi_cap);
         assert_eq!(multi_fs.chunk_count(), 2);
         let prepared_multi = multi_fs.prepare_checkpoint(&[]).unwrap();
         assert_eq!(prepared_multi.new_addresses, vec![addr(1), addr(2)]);
+        for raw in 1..=63u64 {
+            multi_fs.acquire_specific(addr(raw));
+        }
+        for raw in 65..=128u64 {
+            multi_fs.acquire_specific(addr(raw));
+        }
+        let prepared_across_full = multi_fs.prepare_checkpoint(&[]).unwrap();
+        assert_eq!(
+            prepared_across_full.new_addresses,
+            vec![addr(64), addr(129)]
+        );
+        multi_fs.rollback();
         let m1 = multi_fs.acquire().unwrap();
         assert_eq!(m1, addr(1));
         multi_fs.commit_working();
@@ -4862,13 +5066,139 @@ mod tests {
         for _ in 0..64 {
             exact_64.acquire().unwrap();
         }
+        assert_eq!(exact_64.first_free_word(), None);
+        assert_eq!(exact_64.peek_available(), None);
         exact_64.commit_working();
+        assert_eq!(exact_64.first_free_word(), None);
         let exact_encoded = exact_64.encode_checkpoint();
         let exact_refs: Vec<&[u8]> = exact_encoded.iter().map(Vec::as_slice).collect();
-        assert_eq!(
-            super::FreeSet::decode_checkpoint(64, 64, &exact_refs).unwrap(),
-            exact_64
-        );
+        let exact_decoded = super::FreeSet::decode_checkpoint(64, 64, &exact_refs).unwrap();
+        assert_eq!(exact_decoded.first_free_word(), None);
+        assert_eq!(exact_decoded, exact_64);
+    }
+
+    #[test]
+    fn free_set_first_free_word_cursor_across_transitions() {
+        let mut fs = super::FreeSet::new(192);
+        assert_eq!(fs.first_free_word(), Some(0));
+
+        for raw in 65..=128u64 {
+            fs.acquire_specific(addr(raw));
+        }
+        assert_eq!(fs.first_free_word(), Some(0));
+
+        for expected in 1..=64u64 {
+            assert_eq!(fs.acquire(), Some(addr(expected)));
+        }
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.peek_available(), Some(addr(129)));
+
+        let prepared = fs.prepare_checkpoint(&[]).unwrap();
+        assert_eq!(prepared.new_addresses, vec![addr(129)]);
+        fs.apply_checkpoint(prepared);
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.peek_available(), Some(addr(130)));
+
+        fs.release(addr(10));
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.peek_available(), Some(addr(130)));
+        assert_eq!(fs.acquire(), Some(addr(130)));
+        for expected in 131..=192u64 {
+            assert_eq!(fs.acquire(), Some(addr(expected)));
+        }
+        assert_eq!(fs.first_free_word(), None);
+        assert_eq!(fs.peek_available(), None);
+        assert_eq!(fs.acquire(), None);
+
+        fs.rollback();
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.peek_available(), Some(addr(130)));
+
+        fs.release(addr(10));
+        let prepared_after_release = fs.prepare_checkpoint(&[addr(129)]).unwrap();
+        assert_eq!(prepared_after_release.new_addresses, vec![addr(130)]);
+        fs.apply_checkpoint(prepared_after_release);
+        assert_eq!(fs.first_free_word(), Some(0));
+        assert_eq!(fs.peek_available(), Some(addr(10)));
+
+        assert_eq!(fs.acquire(), Some(addr(10)));
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.peek_available(), Some(addr(129)));
+        fs.commit_working();
+        assert_eq!(fs.first_free_word(), Some(2));
+
+        fs.release(addr(64));
+        assert_eq!(fs.first_free_word(), Some(2));
+        fs.commit_working();
+        assert_eq!(fs.first_free_word(), Some(0));
+        assert_eq!(fs.peek_available(), Some(addr(64)));
+
+        assert_eq!(fs.acquire(), Some(addr(64)));
+        assert_eq!(fs.first_free_word(), Some(2));
+        assert_eq!(fs.acquire(), Some(addr(129)));
+        for expected in 131..=192u64 {
+            assert_eq!(fs.acquire(), Some(addr(expected)));
+        }
+        assert_eq!(fs.first_free_word(), None);
+        assert_eq!(fs.peek_available(), None);
+        fs.commit_working();
+        assert_eq!(fs.first_free_word(), None);
+
+        let encoded = fs.encode_checkpoint();
+        let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        let decoded = super::FreeSet::decode_checkpoint(192, 192, &refs).unwrap();
+        assert_eq!(decoded.first_free_word(), None);
+        assert_eq!(decoded, fs);
+
+        let mut partial = super::FreeSet::new(70);
+        for raw in 65..=70u64 {
+            partial.acquire_specific(addr(raw));
+        }
+        assert_eq!(partial.first_free_word(), Some(0));
+        for expected in 1..=64u64 {
+            assert_eq!(partial.acquire(), Some(addr(expected)));
+        }
+        assert_eq!(partial.first_free_word(), None);
+        assert_eq!(partial.peek_available(), None);
+        partial.commit_working();
+        assert_eq!(partial.first_free_word(), None);
+
+        partial.release(addr(70));
+        assert_eq!(partial.first_free_word(), None);
+        assert_eq!(partial.peek_available(), None);
+        partial.commit_working();
+        assert_eq!(partial.first_free_word(), Some(1));
+        assert_eq!(partial.peek_available(), Some(addr(70)));
+
+        let prepared_partial = partial.prepare_checkpoint(&[addr(65)]).unwrap();
+        assert_eq!(prepared_partial.new_addresses, vec![addr(70)]);
+        partial.apply_checkpoint(prepared_partial);
+        assert_eq!(partial.first_free_word(), Some(1));
+        assert_eq!(partial.peek_available(), Some(addr(65)));
+
+        assert_eq!(partial.acquire(), Some(addr(65)));
+        assert_eq!(partial.first_free_word(), None);
+        partial.rollback();
+        assert_eq!(partial.first_free_word(), Some(1));
+        assert_eq!(partial.peek_available(), Some(addr(65)));
+
+        for boundary_cap in [1u64, 63u64] {
+            let mut boundary = super::FreeSet::new(boundary_cap);
+            assert_eq!(boundary.first_free_word(), Some(0));
+            for expected in 1..=boundary_cap {
+                assert_eq!(boundary.acquire(), Some(addr(expected)));
+            }
+            assert_eq!(boundary.first_free_word(), None);
+            assert_eq!(boundary.peek_available(), None);
+            boundary.commit_working();
+            assert_eq!(boundary.first_free_word(), None);
+            let encoded = boundary.encode_checkpoint();
+            let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+            let decoded =
+                super::FreeSet::decode_checkpoint(boundary_cap, boundary_cap, &refs).unwrap();
+            assert_eq!(decoded.first_free_word(), None);
+            assert_eq!(decoded, boundary);
+        }
     }
 
     #[test]
