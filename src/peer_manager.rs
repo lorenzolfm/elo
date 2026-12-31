@@ -106,6 +106,14 @@ impl PeerRole {
             None => crate::tx_relay::Relay::BlocksOnly,
         }
     }
+
+    pub(crate) const fn relay_for(self, blocksonly: bool) -> crate::tx_relay::Relay {
+        if blocksonly {
+            crate::tx_relay::Relay::BlocksOnly
+        } else {
+            self.relay()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -8221,6 +8229,14 @@ mod tests {
                     198, 51, 100, 23
                 )))
         );
+    }
+
+    #[test]
+    fn peer_role_relay_for_respects_blocksonly() {
+        for role in super::PeerRole::ALL {
+            assert_eq!(role.relay_for(false), role.relay());
+            assert_eq!(role.relay_for(true), crate::tx_relay::Relay::BlocksOnly);
+        }
     }
 
     #[test]

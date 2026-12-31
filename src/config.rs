@@ -466,6 +466,7 @@ pub struct Section {
     pub zmqpubhashtxhwm: Option<Spanned<crate::zmq::HighWaterMark>>,
     pub zmqpubsequencehwm: Option<Spanned<crate::zmq::HighWaterMark>>,
     pub v1: Option<Spanned<bool>>,
+    pub blocksonly: Option<Spanned<bool>>,
     pub listen: Option<Spanned<bool>>,
     pub listenonion: Option<Spanned<bool>>,
     pub torcontrol: Option<Spanned<crate::torcontrol::TorControlEndpoint>>,
@@ -1876,6 +1877,7 @@ impl Config {
             zmqpubhashtxhwm: specific.zmqpubhashtxhwm.or(self.global.zmqpubhashtxhwm),
             zmqpubsequencehwm: specific.zmqpubsequencehwm.or(self.global.zmqpubsequencehwm),
             v1: specific.v1.or(self.global.v1),
+            blocksonly: specific.blocksonly.or(self.global.blocksonly),
             listen,
             listenonion,
             torcontrol,
@@ -3109,6 +3111,10 @@ fn apply_key(
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
         }
+        "blocksonly" => {
+            let flag = expect_bool("blocksonly", value)?;
+            set_once(&mut section.blocksonly, "blocksonly", flag, line)
+        }
         "listen" => {
             let flag = expect_bool("listen", value)?;
             set_once(&mut section.listen, "listen", flag, line)
@@ -3336,9 +3342,13 @@ pub(crate) mod fuzz {
             peers,
             signet,
             signet_seed_nodes,
+            blocksonly,
         } = section;
         if let Some(listen) = listen {
             assert!(listen.line.get() <= line_count);
+        }
+        if let Some(blocksonly) = blocksonly {
+            assert!(blocksonly.line.get() <= line_count);
         }
         if let Some(listenonion) = listenonion {
             assert!(listenonion.line.get() <= line_count);
@@ -3616,6 +3626,7 @@ pub(crate) mod fuzz {
             zmqpubhashtxhwm,
             zmqpubsequencehwm,
             v1,
+            blocksonly,
             listen,
             listenonion,
             torcontrol,
@@ -3680,6 +3691,7 @@ pub(crate) mod fuzz {
         assert_eq!(value(zmqpubhashtxhwm), value(&right.zmqpubhashtxhwm));
         assert_eq!(value(zmqpubsequencehwm), value(&right.zmqpubsequencehwm));
         assert_eq!(value(v1), value(&right.v1));
+        assert_eq!(value(blocksonly), value(&right.blocksonly));
         assert_eq!(value(listen), value(&right.listen));
         assert_eq!(value(listenonion), value(&right.listenonion));
         assert_eq!(value(torcontrol), value(&right.torcontrol));
@@ -3906,7 +3918,15 @@ pub(crate) mod fuzz {
             peers,
             signet,
             signet_seed_nodes,
+            blocksonly,
         } = section;
+        if let Some(blocksonly) = blocksonly {
+            out.push_str(if blocksonly.value {
+                "blocksonly = true\n"
+            } else {
+                "blocksonly = false\n"
+            });
+        }
         if let Some(listen) = listen {
             out.push_str(if listen.value {
                 "listen = true\n"
@@ -7643,6 +7663,59 @@ electrum-public-host = 'signet.example.org'
         ] {
             assert_eq!(super::ElectrumPublicHost::new(host).unwrap().as_str(), host);
         }
+    }
+
+    #[test]
+    fn blocksonly_parses_inherits_overrides_and_rejects_invalid_values() {
+        let config = parse(
+            "blocksonly = true\n\
+             [regtest]\n\
+             blocksonly = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config
+                .for_network(Network::Mainnet)
+                .blocksonly
+                .map(|s| s.value),
+            Some(true)
+        );
+        assert_eq!(
+            config
+                .for_network(Network::Regtest)
+                .blocksonly
+                .map(|s| s.value),
+            Some(false)
+        );
+        assert_eq!(
+            config
+                .for_network(Network::Signet)
+                .blocksonly
+                .map(|s| s.value),
+            Some(true)
+        );
+
+        let section_only = parse("[testnet4]\nblocksonly = true\n").unwrap();
+        assert_eq!(section_only.for_network(Network::Mainnet).blocksonly, None);
+        assert_eq!(
+            section_only
+                .for_network(Network::Testnet4)
+                .blocksonly
+                .map(|s| s.value),
+            Some(true)
+        );
+
+        let dup = parse("blocksonly = true\nblocksonly = false\n").unwrap_err();
+        assert_eq!(dup.kind, ConfigErrorKind::DuplicateKey("blocksonly"));
+
+        let bad_type = parse("blocksonly = 1\n").unwrap_err();
+        assert_eq!(
+            bad_type.kind,
+            ConfigErrorKind::InvalidType {
+                key: "blocksonly",
+                expected: "boolean",
+            }
+        );
     }
 
     #[test]

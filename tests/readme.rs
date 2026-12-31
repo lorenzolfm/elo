@@ -720,6 +720,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-rpc-whitelist",
     "--no-rpc-whitelist-default",
     "--no-v1",
+    "--no-blocksonly",
     "--no-listen",
     "--no-listenonion",
     "--no-externalip",
