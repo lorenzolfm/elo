@@ -1595,13 +1595,6 @@ impl ConnectionType {
         }
     }
 
-    const fn relays_transactions(self) -> bool {
-        matches!(
-            self.peer_role().relay(),
-            crate::tx_relay::Relay::Transactions
-        )
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             ConnectionType::BlockRelayOnly => "block-relay-only",
@@ -1637,6 +1630,7 @@ pub(crate) struct PeerInfoInit<'a> {
     pub(crate) connection_type: ConnectionType,
     pub(crate) mapped_as: Option<std::num::NonZeroU32>,
     pub(crate) tx_relay_protocol: crate::tx_relay::PeerProtocol,
+    pub(crate) local_relay: crate::tx_relay::Relay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1671,8 +1665,9 @@ impl PeerInfo {
         let offset = i128::from(init.version.timestamp()) - i128::from(init.conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
             .expect("clamped offset fits in i64");
+        let relay = init.connection_type.peer_role().relay_for(init.local_relay);
         let relays_transactions =
-            init.connection_type.relays_transactions() && init.version.relay();
+            relay == crate::tx_relay::Relay::Transactions && init.version.relay();
         PeerInfo {
             id: init.id,
             address: init.address,
@@ -1732,6 +1727,7 @@ impl PeerInfo {
             connection_type,
             mapped_as,
             tx_relay_protocol: crate::tx_relay::PeerProtocol::Txid,
+            local_relay: crate::tx_relay::Relay::Transactions,
         })
     }
 
@@ -1753,6 +1749,7 @@ impl PeerInfo {
             connection_type: ConnectionType::Inbound,
             mapped_as,
             tx_relay_protocol: crate::tx_relay::PeerProtocol::Txid,
+            local_relay: crate::tx_relay::Relay::Transactions,
         })
     }
 
@@ -2250,6 +2247,7 @@ pub struct Server {
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
     local_services: crate::protocol::ServiceFlags,
+    local_relay: crate::tx_relay::Relay,
     local_addresses: crate::net::SharedLocalAddresses,
     indexes: crate::index::IndexConfig,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
@@ -2325,6 +2323,7 @@ impl Server {
             stale_tip: Box::new(stale_tip),
             proxy,
             local_services: crate::protocol::ServiceFlags::NONE,
+            local_relay: crate::tx_relay::Relay::Transactions,
             local_addresses: crate::net::SharedLocalAddresses::new(),
             indexes: crate::index::IndexConfig::default(),
             utreexo_bridge: None,
@@ -2389,6 +2388,12 @@ impl Server {
     #[must_use]
     pub fn with_local_services(mut self, local_services: crate::protocol::ServiceFlags) -> Self {
         self.local_services = local_services;
+        self
+    }
+
+    #[must_use]
+    pub fn with_blocksonly(mut self, blocksonly: bool) -> Self {
+        self.local_relay = crate::tx_relay::Relay::from_blocksonly(blocksonly);
         self
     }
 
@@ -4529,7 +4534,10 @@ impl Server {
                 String::from("localservicesnames"),
                 service_flag_names_json(local_services),
             ),
-            (String::from("localrelay"), crate::json::Value::Bool(true)),
+            (
+                String::from("localrelay"),
+                crate::json::Value::Bool(self.local_relay == crate::tx_relay::Relay::Transactions),
+            ),
             (String::from("timeoffset"), crate::json::Value::integer(0)),
             (
                 String::from("networkactive"),
@@ -7167,6 +7175,7 @@ pub(crate) mod fuzz {
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
                 local_services: crate::protocol::ServiceFlags::NONE,
+                local_relay: crate::tx_relay::Relay::Transactions,
                 local_addresses: crate::net::SharedLocalAddresses::new(),
                 indexes: crate::index::IndexConfig::default(),
                 utreexo_bridge: None,
@@ -16212,6 +16221,7 @@ mod tests {
             connection_type: super::ConnectionType::OutboundFullRelay,
             mapped_as: None,
             tx_relay_protocol: crate::tx_relay::PeerProtocol::Wtxid,
+            local_relay: crate::tx_relay::Relay::Transactions,
         });
         low_bw_wtxid.set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::LowBandwidth);
         low_bw_wtxid.set_min_fee_filter(1_500);
@@ -16225,6 +16235,7 @@ mod tests {
             connection_type: super::ConnectionType::Manual,
             mapped_as: None,
             tx_relay_protocol: crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+            local_relay: crate::tx_relay::Relay::Transactions,
         });
         high_bw_packages
             .set_compact_block_v2(crate::net_processing::CompactBlockV2Mode::HighBandwidth);
@@ -17718,5 +17729,103 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(perms, ["noban", "mempool", "relay", "download", "addr"]);
+    }
+
+    #[test]
+    fn blocksonly_rpc_reports_localrelay_false_peer_relaytxes_false_and_accepts_local_tx() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let version = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket("127.0.0.1:18444".parse().unwrap()),
+            1_700_000_000,
+            7,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            0,
+        );
+        let addr: crate::net::RemoteAddr =
+            crate::net::RemoteAddr::Socket("127.0.0.1:41050".parse().unwrap());
+        let outbound_blocksonly = super::PeerInfo::connected(super::PeerInfoInit {
+            id: 1,
+            address: addr.clone(),
+            version: &version,
+            conntime: 1_700_000_001,
+            session_id: None,
+            connection_type: super::ConnectionType::OutboundFullRelay,
+            mapped_as: None,
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::Wtxid,
+            local_relay: crate::tx_relay::Relay::BlocksOnly,
+        });
+        let inbound_blocksonly = super::PeerInfo::connected(super::PeerInfoInit {
+            id: 2,
+            address: addr,
+            version: &version,
+            conntime: 1_700_000_002,
+            session_id: None,
+            connection_type: super::ConnectionType::Inbound,
+            mapped_as: None,
+            tx_relay_protocol: crate::tx_relay::PeerProtocol::Wtxid,
+            local_relay: crate::tx_relay::Relay::BlocksOnly,
+        });
+        assert!(!outbound_blocksonly.relays_transactions());
+        assert!(!inbound_blocksonly.relays_transactions());
+
+        let peers = vec![outbound_blocksonly, inbound_blocksonly];
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("rpc-blocksonly"),
+            std::time::Instant::now(),
+            move || peers.clone(),
+            || false,
+        )
+        .unwrap()
+        .with_blocksonly(true);
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+
+        let net_info = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":1,"method":"getnetworkinfo","params":[]}"#,
+        ));
+        assert_eq!(
+            field(field(&net_info, "result"), "localrelay").as_bool(),
+            Some(false)
+        );
+
+        let peer_info = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","id":2,"method":"getpeerinfo","params":[]}"#,
+        ));
+        let crate::json::Value::Array(list) = field(&peer_info, "result") else {
+            panic!("expected peer array");
+        };
+        assert_eq!(list.len(), 2);
+        for peer in list {
+            assert_eq!(field(peer, "relaytxes").as_bool(), Some(false));
+        }
+
+        let mut rpc = super::mempool::tests::Rpc::new();
+        rpc.server = rpc.server.with_blocksonly(true);
+        let spend_tx = super::mempool::tests::spend(
+            &[super::mempool::tests::coin(0)],
+            vec![super::mempool::tests::output(9_999_000)],
+        );
+        let mut raw_bytes = Vec::new();
+        crate::serialize::Encode::encode(&spend_tx, &mut raw_bytes);
+        let raw_hex: String = raw_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let expected_txid = crate::chain::hash_display(spend_tx.txid()).to_string();
+
+        assert_eq!(
+            rpc.result("sendrawtransaction", &format!(r#"["{raw_hex}"]"#)),
+            format!("\"{expected_txid}\"")
+        );
+        assert_eq!(
+            rpc.result("getrawmempool", "[false]"),
+            format!("[\"{expected_txid}\"]")
+        );
     }
 }

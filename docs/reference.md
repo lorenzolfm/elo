@@ -200,7 +200,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--maxuploadtarget <MiB>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--blocksonly | --no-blocksonly] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--maxuploadtarget <MiB>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -297,6 +297,13 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
+`--blocksonly` disables P2P transaction relay for all peers while continuing to
+sync blocks, while `--no-blocksonly` re-enables P2P transaction relay when
+`blocksonly = true` is set in configuration. With `--blocksonly`, elo differs from
+Bitcoin Core in two ways: a transaction that you submit locally, such as with
+`sendrawtransaction`, enters the mempool but elo does not announce it to any peer, and
+the `relay` and `forcerelay` permissions do not lift the restriction. Because the mempool
+lacks the transactions of new blocks, elo asks for full blocks, not compact blocks.
 `--listen` enables inbound P2P connections (off by default unless `--listen`, `--bind`, or `--whitebind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
 and suppresses inherited `bind`, `port`, `maxconnections`, `whitebind`, `listenonion`, `torcontrol`, and `torpassword` from configuration.
@@ -485,13 +492,13 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 75 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 76 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubhashblockhwm`, `zmqpubrawtx`, `no-zmqpubrawtx`, `zmqpubrawtxhwm`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubhashtxhwm`, `zmqpubsequence`, `no-zmqpubsequence`, `zmqpubsequencehwm`, `v1`,
-`listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `maxuploadtarget`, `whitelist`, `whitebind`,
+`blocksonly`, `listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `maxuploadtarget`, `whitelist`, `whitebind`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -1483,7 +1490,8 @@ These operational limits are fixed at compile time:
 
 elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
 exchanges them with the full outbound, manual, and inbound peers that ask for relay in their
-`version`. The 2 block-relay-only connections and the feelers carry no transactions.
+`version`. The 2 block-relay-only connections and the feelers carry no transactions, and with
+`--blocksonly` no connection does.
 
 elo names a transaction by its `wtxid` when the peer also sent `wtxidrelay` (BIP339), or else by its
 `txid`. It asks for an announced transaction with `getdata`, from one peer at a time, applying a

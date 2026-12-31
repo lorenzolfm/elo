@@ -56,6 +56,16 @@ pub(crate) enum Relay {
     BlocksOnly,
 }
 
+impl Relay {
+    pub(crate) const fn from_blocksonly(blocksonly: bool) -> Relay {
+        if blocksonly {
+            Relay::BlocksOnly
+        } else {
+            Relay::Transactions
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdKind {
     Txid,

@@ -260,6 +260,14 @@ Options:
   --no-v1
       Use BIP324 v2 P2P transport with v1 fallback (overrides config).
       Mutually exclusive with --v1.
+  --blocksonly
+      Disable P2P transaction relay for all peers, also those with the relay or
+      forcerelay permission, while continuing to sync blocks. Transactions
+      submitted locally enter the mempool but are not sent to peers. Default: off.
+      Mutually exclusive with --no-blocksonly.
+  --no-blocksonly
+      Enable P2P transaction relay (overrides config).
+      Mutually exclusive with --blocksonly.
   --listen
       Accept inbound P2P connections. Default: off unless --listen, --bind, or --whitebind is set.
       Mutually exclusive with --no-listen.
@@ -418,8 +426,8 @@ electrum-wss-key, electrum-public-host, no-electrum-public-host, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubrawblockhwm, zmqpubhashblock, no-zmqpubhashblock,
 zmqpubhashblockhwm, zmqpubrawtx, no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx,
 no-zmqpubhashtx, zmqpubhashtxhwm, zmqpubsequence, no-zmqpubsequence,
-zmqpubsequencehwm, v1, listen, listenonion, torcontrol, torpassword, externalip,
-bind, port, maxconnections, maxuploadtarget, whitelist, whitebind,
+zmqpubsequencehwm, v1, blocksonly, listen, listenonion, torcontrol, torpassword,
+externalip, bind, port, maxconnections, maxuploadtarget, whitelist, whitebind,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
@@ -807,6 +815,7 @@ struct Options {
     signet_seed_nodes: Vec<elo::net::SeedNode>,
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
+    blocksonly: bool,
     listen: Option<ListenOptions>,
     onion_bind: Option<std::net::SocketAddr>,
     tor_onion: Option<TorOnionOptions>,
@@ -1459,6 +1468,7 @@ async fn run_opened(
                 .with_rest(rpc_options.rest)
                 .with_standalone(options.peers.is_standalone())
                 .with_local_services(local_services)
+                .with_blocksonly(options.blocksonly)
                 .with_local_addresses(local_addresses.clone());
             if let Some(storage) = &options.storage {
                 server = server.with_snapshot_dir(storage.datadir.clone());
@@ -1693,6 +1703,7 @@ async fn run_opened(
     .with_submissions(submissions)
     .with_peer_commands(peer_commands)
     .with_local_services(local_services)
+    .with_blocksonly(options.blocksonly)
     .with_local_addresses(local_addresses.clone())
     .with_serve_bspent(serve_bspent)
     .with_max_upload_target(options.max_upload_target)
@@ -3365,6 +3376,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut zmqpubhashtxhwm = None;
     let mut zmqpubsequencehwm = None;
     let mut force_v1 = None;
+    let mut blocksonly = None;
     let mut listen = None;
     let mut listenonion = None;
     let mut torcontrol = None;
@@ -3908,6 +3920,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     }
                     b"--v1" | b"--no-v1" => {
                         force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
+                    }
+                    b"--blocksonly" | b"--no-blocksonly" => {
+                        blocksonly = Some(parse_switch(
+                            name,
+                            inline,
+                            blocksonly,
+                            ["--blocksonly", "--no-blocksonly"],
+                        )?);
                     }
                     b"--listen" | b"--no-listen" => {
                         listen = Some(parse_switch(
@@ -4575,6 +4595,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         zmqpubsequencehwm =
             zmqpubsequencehwm.or_else(|| section.zmqpubsequencehwm.map(|entry| entry.value));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
+        blocksonly = blocksonly.or_else(|| section.blocksonly.map(|entry| entry.value));
         listen = listen.or_else(|| {
             section
                 .listen
@@ -5272,6 +5293,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         signet_seed_nodes,
         peers,
         transport,
+        blocksonly: blocksonly.unwrap_or(false),
         listen: listen_options,
         onion_bind: resolved_onion_bind,
         tor_onion: resolved_tor_onion,
@@ -12557,6 +12579,65 @@ no-rpc-auth = true
             options.electrum_public_host,
             elo::config::ElectrumPublicHost::new("example.org")
         );
+    }
+
+    #[test]
+    fn blocksonly_cli_flags_and_config_overrides_work() {
+        let default_opts = parse_options(&["mainnet"]).unwrap();
+        assert!(!default_opts.blocksonly);
+
+        let enabled = parse_options(&["--blocksonly", "mainnet"]).unwrap();
+        assert!(enabled.blocksonly);
+
+        let disabled = parse_options(&["--no-blocksonly", "mainnet"]).unwrap();
+        assert!(!disabled.blocksonly);
+
+        assert_eq!(
+            parse_result(&["--blocksonly", "--blocksonly", "mainnet"]),
+            Err(super::ParseError::DuplicateFlag("--blocksonly"))
+        );
+        assert_eq!(
+            parse_result(&["--no-blocksonly", "--no-blocksonly", "mainnet"]),
+            Err(super::ParseError::DuplicateFlag("--no-blocksonly"))
+        );
+        assert_eq!(
+            parse_result(&["--blocksonly", "--no-blocksonly", "mainnet"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--blocksonly",
+                "--no-blocksonly"
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--blocksonly=true", "mainnet"]),
+            Err(super::ParseError::UnexpectedValue("--blocksonly"))
+        );
+        assert_eq!(
+            parse_result(&["--no-blocksonly=true", "mainnet"]),
+            Err(super::ParseError::UnexpectedValue("--no-blocksonly"))
+        );
+
+        let dir = temp_dir("blocksonly-conf");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "blocksonly = true\n[testnet4]\nblocksonly = false\n",
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+
+        let from_conf = parse_options(&["--conf", conf, "mainnet"]).unwrap();
+        assert!(from_conf.blocksonly);
+
+        let cli_disables = parse_options(&["--conf", conf, "--no-blocksonly", "mainnet"]).unwrap();
+        assert!(!cli_disables.blocksonly);
+
+        let section_disables = parse_options(&["--conf", conf, "testnet4"]).unwrap();
+        assert!(!section_disables.blocksonly);
+
+        let cli_enables = parse_options(&["--conf", conf, "--blocksonly", "testnet4"]).unwrap();
+        assert!(cli_enables.blocksonly);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
