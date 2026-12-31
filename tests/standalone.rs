@@ -3793,15 +3793,45 @@ fn rest_core_data_endpoints_serve_tx_mempool_utxos_filters_and_spenttxouts() {
     elo.stop();
 
     let no_index = Elo::start(&datadir, &["--rest"]);
-    let (head, _) = no_index.request("GET", &format!("/rest/tx/{confirmed_txid}.json"));
+    let (head, body) = no_index.request("GET", &format!("/rest/tx/{confirmed_txid}.json"));
     assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
-    let (head, _) = no_index.request("GET", &format!("/rest/blockfilter/basic/{mined_hash}.json"));
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!(
+            "{confirmed_txid} not found (enable --txindex to serve confirmed transactions)\r\n"
+        )
+    );
+    let (head, body) =
+        no_index.request("GET", &format!("/rest/blockfilter/basic/{mined_hash}.json"));
     assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
-    let (head, _) = no_index.request(
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "Index is not enabled for filtertype basic (enable --blockfilterindex)\r\n"
+    );
+    let (head, body) = no_index.request(
         "GET",
         &format!("/rest/blockfilterheaders/basic/1/{mined_hash}.json"),
     );
     assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "Index is not enabled for filtertype basic (enable --blockfilterindex)\r\n"
+    );
+    let (head, body) = no_index.request(
+        "GET",
+        &format!("/rest/blockfilter/unknown/{mined_hash}.json"),
+    );
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "Unknown filtertype unknown (available: basic)\r\n"
+    );
+    let (head, body) = no_index.request("GET", &format!("/rest/blockfilter/{mined_hash}.json"));
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "Invalid URI format. Expected /rest/blockfilter/<filtertype>/<blockhash>.<ext>\r\n"
+    );
     no_index.stop();
 }
 
