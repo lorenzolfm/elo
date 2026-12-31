@@ -1356,6 +1356,7 @@ These operational limits are fixed at compile time:
 | Concurrent connections | `64` |
 | Subscriptions per connection | `4,096` |
 | Batch requests per JSON-RPC batch | `4,096` |
+| Checkpoint requests per JSON-RPC batch | `16` |
 | Request line cap | `1 MiB` |
 | Response cap | `4 MiB` |
 | Headers per `blockchain.block.headers` call | `2,016` |

@@ -24,6 +24,10 @@ pub const BATCH_CHECKPOINT_REQUESTS_MAX: usize = 16;
 
 const CHECKPOINT_BRANCH_CACHE_MAX: usize = 64;
 
+const _: () = assert!(BATCH_CHECKPOINT_REQUESTS_MAX > 0);
+const _: () = assert!(BATCH_CHECKPOINT_REQUESTS_MAX <= BATCH_REQUESTS_MAX);
+const _: () = assert!(CHECKPOINT_BRANCH_CACHE_MAX > 0);
+
 pub const SCRIPT_HASH_CANDIDATES_MAX: usize = 10_000;
 
 pub const RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
@@ -403,32 +407,64 @@ pub fn listen(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CheckpointBranchKey {
-    cp_hash: [u8; 32],
-    cp_height: usize,
+    checkpoint_hash: [u8; 32],
+    checkpoint_height: std::num::NonZeroUsize,
     target_height: usize,
 }
 
-#[derive(Default)]
+impl CheckpointBranchKey {
+    fn new(
+        checkpoint_hash: [u8; 32],
+        checkpoint_height: std::num::NonZeroUsize,
+        target_height: usize,
+    ) -> Self {
+        assert!(target_height <= checkpoint_height.get());
+        Self {
+            checkpoint_hash,
+            checkpoint_height,
+            target_height,
+        }
+    }
+}
+
 struct CheckpointBranchCache {
     entries: std::collections::VecDeque<(CheckpointBranchKey, crate::merkle::Branch)>,
 }
 
 impl CheckpointBranchCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(CHECKPOINT_BRANCH_CACHE_MAX),
+        }
+    }
+
     fn get(&mut self, key: CheckpointBranchKey) -> Option<crate::merkle::Branch> {
-        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
-        let entry = self.entries.remove(pos)?;
+        assert!(self.entries.len() <= CHECKPOINT_BRANCH_CACHE_MAX);
+        assert!(key.target_height <= key.checkpoint_height.get());
+        let position = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self
+            .entries
+            .remove(position)
+            .expect("found checkpoint cache entry index is valid");
         let branch = entry.1.clone();
+        assert!(!branch.siblings.is_empty());
         self.entries.push_back(entry);
         assert!(self.entries.len() <= CHECKPOINT_BRANCH_CACHE_MAX);
         Some(branch)
     }
 
     fn insert(&mut self, key: CheckpointBranchKey, branch: crate::merkle::Branch) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            let _ = self.entries.remove(pos);
-        } else if self.entries.len() >= CHECKPOINT_BRANCH_CACHE_MAX {
-            let _ = self.entries.pop_front();
+        assert!(self.entries.len() <= CHECKPOINT_BRANCH_CACHE_MAX);
+        assert!(key.target_height <= key.checkpoint_height.get());
+        assert!(!branch.siblings.is_empty());
+        if let Some(position) = self.entries.iter().position(|(k, _)| *k == key) {
+            let removed = self.entries.remove(position);
+            assert!(removed.is_some());
+        } else if self.entries.len() == CHECKPOINT_BRANCH_CACHE_MAX {
+            let evicted = self.entries.pop_front();
+            assert!(evicted.is_some());
         }
+        assert!(self.entries.len() < CHECKPOINT_BRANCH_CACHE_MAX);
         self.entries.push_back((key, branch));
         assert!(self.entries.len() <= CHECKPOINT_BRANCH_CACHE_MAX);
     }
@@ -454,7 +490,7 @@ impl Server {
                 BLOCK_READ_CONCURRENCY_MAX,
             )),
             checkpoint_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                CheckpointBranchCache::default(),
+                CheckpointBranchCache::new(),
             )),
             candidates_max: SCRIPT_HASH_CANDIDATES_MAX,
             subscriptions_max: SUBSCRIPTIONS_PER_CONNECTION_MAX,
@@ -477,6 +513,20 @@ impl Server {
         self.subscriptions_max = subscriptions_max;
         self.response_bytes_max = response_bytes_max;
         self
+    }
+
+    fn checkpoint_cache_get(&self, key: CheckpointBranchKey) -> Option<crate::merkle::Branch> {
+        self.checkpoint_cache
+            .lock()
+            .expect("checkpoint branch cache mutex poisoned")
+            .get(key)
+    }
+
+    fn checkpoint_cache_insert(&self, key: CheckpointBranchKey, branch: crate::merkle::Branch) {
+        self.checkpoint_cache
+            .lock()
+            .expect("checkpoint branch cache mutex poisoned")
+            .insert(key, branch);
     }
 
     pub fn into_runner(self, listener: tokio::net::TcpListener) -> Runner {
@@ -1979,19 +2029,21 @@ async fn handle_request_line(
                 );
             }
             assert!(items.len() <= BATCH_REQUESTS_MAX);
-            let checkpoint_requests = items
-                .iter()
-                .filter(|item| is_checkpoint_request(item))
-                .count();
-            if checkpoint_requests > BATCH_CHECKPOINT_REQUESTS_MAX {
-                return error_response(
-                    RequestId::Null,
-                    ERR_INVALID_REQUEST,
-                    &format!(
-                        "batch exceeds maximum checkpoint requests (max {BATCH_CHECKPOINT_REQUESTS_MAX} requests)"
-                    ),
-                    server.response_bytes_max,
-                );
+            let mut checkpoint_requests = 0usize;
+            for item in items {
+                if is_checkpoint_request(item) {
+                    checkpoint_requests += 1;
+                    if checkpoint_requests > BATCH_CHECKPOINT_REQUESTS_MAX {
+                        return error_response(
+                            RequestId::Null,
+                            ERR_INVALID_REQUEST,
+                            &format!(
+                                "batch exceeds maximum checkpoint requests (max {BATCH_CHECKPOINT_REQUESTS_MAX} requests)"
+                            ),
+                            server.response_bytes_max,
+                        );
+                    }
+                }
             }
             assert!(checkpoint_requests <= BATCH_CHECKPOINT_REQUESTS_MAX);
             let overflow_message = response_size_exceeded_message(server.response_bytes_max);
@@ -2009,6 +2061,7 @@ async fn handle_request_line(
             out.write_str("[")
                 .expect("batch opening bracket fits in pre-checked budget");
             let mut written_bytes = 1usize;
+            let mut executed_checkpoint_requests = 0usize;
             for (index, (item, fallback_len)) in items.iter().zip(fallback_lens).enumerate() {
                 if index > 0 {
                     out.write_str(",")
@@ -2026,12 +2079,18 @@ async fn handle_request_line(
                     &overflow_message,
                     server.response_bytes_max,
                 );
-                let encoded = dispatch_single(server, state, deltas_rx, item, budget).await;
+                let (encoded, is_checkpoint) =
+                    dispatch_single(server, state, deltas_rx, item, budget).await;
+                if is_checkpoint {
+                    executed_checkpoint_requests += 1;
+                    assert!(executed_checkpoint_requests <= BATCH_CHECKPOINT_REQUESTS_MAX);
+                }
                 assert!(encoded.len() <= item_budget);
                 out.write_str(&encoded)
                     .expect("batch item fits in reserved budget");
                 written_bytes += encoded.len();
             }
+            assert_eq!(executed_checkpoint_requests, checkpoint_requests);
             assert_eq!(remaining_fallback_bytes, 0);
             out.write_str("]")
                 .expect("batch closing bracket fits in pre-checked budget");
@@ -2050,6 +2109,7 @@ async fn handle_request_line(
                 ResponseBudget::single(server.response_bytes_max),
             )
             .await
+            .0
         }
     }
 }
@@ -2060,7 +2120,7 @@ async fn dispatch_single(
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     value: &Value,
     budget: ResponseBudget<'_>,
-) -> String {
+) -> (String, bool) {
     let expected_id = RequestId::from_request_value(value);
     let (id, request) = match parse_request(value) {
         Ok(parsed) => parsed,
@@ -2069,10 +2129,11 @@ async fn dispatch_single(
             let encoded = budget.encode_error(id, error.code, &error.message);
             assert!(!encoded.is_empty());
             assert!(encoded.len() <= budget.bytes_max());
-            return encoded;
+            return (encoded, false);
         }
     };
     assert_eq!(id, expected_id);
+    let is_checkpoint = request.has_checkpoint();
     let encoded =
         match execute_request(server, state, deltas_rx, id, budget.bytes_max(), request).await {
             Ok(encoded) => encoded,
@@ -2081,7 +2142,7 @@ async fn dispatch_single(
         };
     assert!(!encoded.is_empty());
     assert!(encoded.len() <= budget.bytes_max());
-    encoded
+    (encoded, is_checkpoint)
 }
 
 fn encode_result_envelope(
@@ -2517,18 +2578,15 @@ fn merkle_branch_json(siblings: &[[u8; 32]]) -> Value {
     )
 }
 
-fn headers_with_checkpoint_error(error: crate::chain::HeadersWithCheckpointError) -> RpcError {
+fn checkpoint_headers_error(error: crate::chain::CheckpointHeadersError) -> RpcError {
     match error {
-        crate::chain::HeadersWithCheckpointError::CheckpointExceedsTip => {
+        crate::chain::CheckpointHeadersError::ExceedsTip => {
             RpcError::new(ERR_ELECTRUM, "cp_height exceeds current chain tip")
         }
-        crate::chain::HeadersWithCheckpointError::CheckpointRequiresHeaders => {
+        crate::chain::CheckpointHeadersError::RequiresHeaders => {
             RpcError::new(ERR_INVALID_PARAMS, "cp_height requires at least one header")
         }
-        crate::chain::HeadersWithCheckpointError::HeightOverflow => {
-            RpcError::new(ERR_INVALID_PARAMS, "height overflow")
-        }
-        crate::chain::HeadersWithCheckpointError::CheckpointBelowRange => RpcError::new(
+        crate::chain::CheckpointHeadersError::BelowRange => RpcError::new(
             ERR_INVALID_PARAMS,
             "cp_height must be at least start_height + count - 1",
         ),
@@ -2540,102 +2598,71 @@ async fn compute_merkle_branch_off_thread(
     hashes: Vec<[u8; 32]>,
     target_height: usize,
 ) -> Result<crate::merkle::Branch, RpcError> {
-    assert!(!hashes.is_empty());
+    assert!(hashes.len() >= 2);
     assert!(target_height < hashes.len());
-    tokio::task::spawn_blocking(move || {
+    let branch = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         crate::merkle::branch(hashes, target_height)
     })
     .await
-    .map_err(|_| RpcError::new(ERR_INTERNAL, "merkle branch task failed"))
+    .map_err(|_| RpcError::new(ERR_INTERNAL, "merkle branch task failed"))?;
+    assert!(!branch.siblings.is_empty());
+    Ok(branch)
 }
 
 async fn fetch_checkpoint_branch(
     server: &Server,
     start_height: usize,
     count: usize,
-    cp: std::num::NonZeroUsize,
+    checkpoint_height: std::num::NonZeroUsize,
 ) -> Result<(Vec<crate::block::BlockHeader>, crate::merkle::Branch), RpcError> {
+    assert!(count >= 1);
+    assert!(count <= BLOCK_HEADERS_COUNT_MAX);
+    assert!(start_height <= checkpoint_height.get());
     let probe = server
         .chain
-        .headers_with_checkpoint(
-            start_height,
-            count,
-            crate::chain::CheckpointRequest::HeaderOnly(cp),
-        )
+        .checkpoint_headers_probe(start_height, count, checkpoint_height)
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-        .map_err(headers_with_checkpoint_error)?;
+        .map_err(checkpoint_headers_error)?;
     assert!(!probe.headers.is_empty());
-    let probe_last_height = start_height + probe.headers.len() - 1;
-    assert!(probe_last_height <= cp.get());
-    let crate::chain::CheckpointData::HeaderHash(probe_cp_hash) = probe.checkpoint else {
-        return Err(RpcError::new(
-            ERR_INTERNAL,
-            "unexpected checkpoint response",
-        ));
-    };
-    let probe_key = CheckpointBranchKey {
-        cp_hash: probe_cp_hash,
-        cp_height: cp.get(),
-        target_height: probe_last_height,
-    };
-    if let Some(branch) = server
-        .checkpoint_cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(probe_key)
-    {
+    assert_eq!(probe.last_height, start_height + probe.headers.len() - 1);
+    assert!(probe.last_height <= checkpoint_height.get());
+    let probe_key =
+        CheckpointBranchKey::new(probe.checkpoint_hash, checkpoint_height, probe.last_height);
+    if let Some(branch) = server.checkpoint_cache_get(probe_key) {
         return Ok((probe.headers, branch));
     }
     let permit = std::sync::Arc::clone(&server.read_slots)
         .acquire_owned()
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "server shutting down"))?;
-    if let Some(branch) = server
-        .checkpoint_cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(probe_key)
-    {
+    if let Some(branch) = server.checkpoint_cache_get(probe_key) {
         drop(permit);
         return Ok((probe.headers, branch));
     }
+    drop(probe);
     let fetched = server
         .chain
-        .headers_with_checkpoint(
-            start_height,
-            count,
-            crate::chain::CheckpointRequest::Hashes(cp),
-        )
+        .checkpoint_headers_with_hashes(start_height, count, checkpoint_height)
         .await
         .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-        .map_err(headers_with_checkpoint_error)?;
+        .map_err(checkpoint_headers_error)?;
     assert!(!fetched.headers.is_empty());
-    let last_height = start_height + fetched.headers.len() - 1;
-    assert!(last_height <= cp.get());
-    let crate::chain::CheckpointData::Hashes {
-        checkpoint_hash,
-        hashes,
-    } = fetched.checkpoint
-    else {
-        return Err(RpcError::new(
-            ERR_INTERNAL,
-            "unexpected checkpoint response",
-        ));
-    };
-    assert_eq!(hashes.len(), cp.get() + 1);
-    let branch = compute_merkle_branch_off_thread(permit, hashes, last_height).await?;
-    let key = CheckpointBranchKey {
-        cp_hash: checkpoint_hash,
-        cp_height: cp.get(),
-        target_height: last_height,
-    };
-    server
-        .checkpoint_cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, branch.clone());
+    assert_eq!(
+        fetched.last_height,
+        start_height + fetched.headers.len() - 1
+    );
+    assert!(fetched.last_height <= checkpoint_height.get());
+    assert_eq!(fetched.hashes.len(), checkpoint_height.get() + 1);
+    let branch =
+        compute_merkle_branch_off_thread(permit, fetched.hashes, fetched.last_height).await?;
+    let key = CheckpointBranchKey::new(
+        fetched.checkpoint_hash,
+        checkpoint_height,
+        fetched.last_height,
+    );
+    server.checkpoint_cache_insert(key, branch.clone());
     Ok((fetched.headers, branch))
 }
 
@@ -2644,20 +2671,19 @@ async fn handle_block_header(
     height: usize,
     checkpoint: Option<std::num::NonZeroUsize>,
 ) -> Result<Value, RpcError> {
-    let Some(cp) = checkpoint else {
-        let fetched = server
+    let Some(checkpoint_height) = checkpoint else {
+        let headers = server
             .chain
-            .headers_with_checkpoint(height, 1, crate::chain::CheckpointRequest::None)
+            .headers_range(height, 1)
             .await
-            .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-            .map_err(headers_with_checkpoint_error)?;
-        let Some(header) = fetched.headers.first() else {
+            .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+        let Some(header) = headers.first() else {
             return Err(RpcError::new(ERR_ELECTRUM, "header height out of range"));
         };
         return Ok(Value::String(encode_header_hex(header)));
     };
-    assert!(height <= cp.get());
-    let (headers, branch) = fetch_checkpoint_branch(server, height, 1, cp).await?;
+    assert!(height <= checkpoint_height.get());
+    let (headers, branch) = fetch_checkpoint_branch(server, height, 1, checkpoint_height).await?;
     assert_eq!(headers.len(), 1);
     let header_hex = encode_header_hex(&headers[0]);
     Ok(Value::Object(vec![
@@ -2682,17 +2708,16 @@ async fn handle_block_headers(
     assert!(count <= BLOCK_HEADERS_COUNT_MAX);
     let (headers, branch) = match checkpoint {
         None => {
-            let fetched = server
+            let headers = server
                 .chain
-                .headers_with_checkpoint(start_height, count, crate::chain::CheckpointRequest::None)
+                .headers_range(start_height, count)
                 .await
-                .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-                .map_err(headers_with_checkpoint_error)?;
-            (fetched.headers, None)
+                .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+            (headers, None)
         }
-        Some(cp) => {
+        Some(checkpoint_height) => {
             let (headers, branch) =
-                fetch_checkpoint_branch(server, start_height, count, cp).await?;
+                fetch_checkpoint_branch(server, start_height, count, checkpoint_height).await?;
             (headers, Some(branch))
         }
     };
@@ -7078,17 +7103,17 @@ mod tests {
     #[test]
     fn checkpoint_requests_validate_range_cache_branches_invalidate_on_reorg_and_bound_read_slots()
     {
-        let mut cache = CheckpointBranchCache::default();
+        let mut cache = CheckpointBranchCache::new();
         let dummy_branch = crate::merkle::Branch {
-            siblings: Vec::new(),
+            siblings: vec![[3; 32]],
             root: [7; 32],
         };
         for index in 0..=CHECKPOINT_BRANCH_CACHE_MAX {
-            let key = CheckpointBranchKey {
-                cp_hash: [0; 32],
-                cp_height: index + 1,
-                target_height: index,
-            };
+            let key = CheckpointBranchKey::new(
+                [0; 32],
+                std::num::NonZeroUsize::new(index + 1).unwrap(),
+                index,
+            );
             cache.insert(key, dummy_branch.clone());
             if index == 0 {
                 assert!(cache.get(key).is_some());
@@ -7097,20 +7122,20 @@ mod tests {
         assert_eq!(cache.entries.len(), CHECKPOINT_BRANCH_CACHE_MAX);
         assert!(
             cache
-                .get(CheckpointBranchKey {
-                    cp_hash: [0; 32],
-                    cp_height: 1,
-                    target_height: 0,
-                })
+                .get(CheckpointBranchKey::new(
+                    [0; 32],
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    0,
+                ))
                 .is_none()
         );
         assert!(
             cache
-                .get(CheckpointBranchKey {
-                    cp_hash: [0; 32],
-                    cp_height: CHECKPOINT_BRANCH_CACHE_MAX + 1,
-                    target_height: CHECKPOINT_BRANCH_CACHE_MAX,
-                })
+                .get(CheckpointBranchKey::new(
+                    [0; 32],
+                    std::num::NonZeroUsize::new(CHECKPOINT_BRANCH_CACHE_MAX + 1).unwrap(),
+                    CHECKPOINT_BRANCH_CACHE_MAX,
+                ))
                 .is_some()
         );
 
@@ -7154,7 +7179,7 @@ mod tests {
             let mut deltas_rx = None;
 
             let held_permits = std::sync::Arc::clone(&server.read_slots)
-                .acquire_many_owned(BLOCK_READ_CONCURRENCY_MAX as u32)
+                .acquire_many_owned(u32::try_from(BLOCK_READ_CONCURRENCY_MAX).unwrap())
                 .await
                 .unwrap();
 
@@ -7223,7 +7248,7 @@ mod tests {
             );
 
             let held_permits = std::sync::Arc::clone(&server.read_slots)
-                .acquire_many_owned(BLOCK_READ_CONCURRENCY_MAX as u32)
+                .acquire_many_owned(u32::try_from(BLOCK_READ_CONCURRENCY_MAX).unwrap())
                 .await
                 .unwrap();
 
