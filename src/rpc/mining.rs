@@ -1006,8 +1006,16 @@ fn proposal_storage_error(error: &crate::storage::StorageError) -> super::RpcErr
     internal_mining_error("Block proposal check failed due to storage error", error)
 }
 
-fn template_assembly_error(error: &crate::mempool::Error) -> super::RpcError {
-    internal_mining_error("Failed to assemble block template", error)
+fn template_assembly_error(error: &crate::mempool_desk::BlockTemplateError) -> super::RpcError {
+    match error {
+        crate::mempool_desk::BlockTemplateError::UnsettledReorg => super::RpcError::new(
+            RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            "elo is waiting for blocks to settle a chain reorganization...",
+        ),
+        crate::mempool_desk::BlockTemplateError::Mempool(error) => {
+            internal_mining_error("Failed to assemble block template", error)
+        }
+    }
 }
 
 fn prioritise_graph_error(error: &crate::txgraph::Error) -> super::RpcError {
@@ -1720,6 +1728,253 @@ mod tests {
     }
 
     #[test]
+    fn getblocktemplate_rejects_unsettled_reorg_and_resumes_after_settlement() {
+        let mut inner = crate::chain::ChainInner::new_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let mut pool = crate::submission::BlockPool::default();
+        let genesis = inner.header(inner.header_hash_at(0)).unwrap();
+        let mut prev = genesis;
+        let first = crate::submission::support::block_on(prev, 1, 0, 0, Vec::new());
+        crate::submission::support::submit(&mut inner, &mut pool, &first).unwrap();
+        prev = first.header;
+        for height in 2..=101 {
+            let block = crate::submission::support::block_on(prev, height, 0, 0, Vec::new());
+            crate::submission::support::submit(&mut inner, &mut pool, &block).unwrap();
+            prev = block.header;
+        }
+        let fork_header = prev;
+        let fork_height = 101;
+        let coinbase_txid = first.transactions.unwrap().first.txid();
+
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(inner);
+        let server = start_server(&chain, temp_cookie("gbt-unsettled-reorg")).unwrap();
+
+        let script_pubkey = crate::mempool_accept::support::witness_script_hash(&[
+            crate::mempool_accept::support::OP_TRUE,
+        ]);
+        let parent = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: coinbase_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(&[]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000_000,
+                script_pubkey: script_pubkey.clone(),
+            }],
+            0,
+        )
+        .unwrap();
+        let child = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: parent.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(&[vec![
+                    crate::mempool_accept::support::OP_TRUE,
+                ]]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 999_000,
+                script_pubkey: script_pubkey.clone(),
+            }],
+            0,
+        )
+        .unwrap();
+
+        let old_1 =
+            crate::submission::support::block_on(fork_header, fork_height + 1, 0, 0, vec![parent]);
+        let old_2 =
+            crate::submission::support::block_on(old_1.header, fork_height + 2, 0, 0, Vec::new());
+        let clock = crate::submission::support::clock();
+        chain
+            .block_on(
+                chain
+                    .handle
+                    .submit_block(crate::mining::encode_block(&old_1), clock),
+            )
+            .unwrap()
+            .unwrap();
+        chain
+            .block_on(
+                chain
+                    .handle
+                    .submit_block(crate::mining::encode_block(&old_2), clock),
+            )
+            .unwrap()
+            .unwrap();
+
+        let child_hex = super::super::mempool::tests::hex(&child);
+        let sent = rpc_result(
+            &server,
+            "sendrawtransaction",
+            &format!(r#"["{child_hex}"]"#),
+        );
+        assert_eq!(
+            sent.as_str(),
+            Some(
+                crate::chain::hash_display(child.txid())
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        let before_reorg = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        let crate::json::Value::Array(before_txs) = field(&before_reorg, "transactions") else {
+            panic!("transactions is not an array");
+        };
+        assert_eq!(before_txs.len(), 1);
+        assert_eq!(
+            field(&before_txs[0], "txid").as_str(),
+            Some(
+                crate::chain::hash_display(child.txid())
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        let conflict = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: coinbase_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::mempool_accept::support::witness(&[]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 900_000,
+                script_pubkey,
+            }],
+            0,
+        )
+        .unwrap();
+        let new_1 = crate::submission::support::block_on(
+            fork_header,
+            fork_height + 1,
+            1,
+            0,
+            vec![conflict],
+        );
+        let new_2 =
+            crate::submission::support::block_on(new_1.header, fork_height + 2, 1, 0, Vec::new());
+        let new_3 =
+            crate::submission::support::block_on(new_2.header, fork_height + 3, 1, 0, Vec::new());
+
+        let longpollid = field(&before_reorg, "longpollid").as_str().unwrap();
+        let poll_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{longpollid}"}}]}}"#
+        );
+        let auth = basic_auth(&server);
+        let woken = chain.block_on(async {
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: poll_body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("expected longpoll request to enter Wait phase");
+            };
+            let reorg = chain.handle.extend_on_locator(
+                crate::fixtures::headers_batch(&[new_1.header, new_2.header, new_3.header]),
+                clock,
+                crate::pow::Work::ZERO,
+            );
+            let (response, extended) = join2(wait.reply, reorg).await;
+            extended.unwrap().unwrap();
+            ok_json(response)
+        });
+        assert_eq!(
+            field(field(&woken, "error"), "code").as_i64(),
+            Some(super::RPC_CLIENT_IN_INITIAL_DOWNLOAD)
+        );
+
+        let (code, message) = rpc_error(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        assert_eq!(code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+        assert!(message.contains("waiting for blocks"), "{message}");
+
+        let batch_body = r#"[{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]}]"#;
+        let batch_reply = ok_json(post(&server, Some(&basic_auth(&server)), batch_body));
+        let crate::json::Value::Array(batch_items) = &batch_reply else {
+            panic!("expected batch array reply");
+        };
+        assert_eq!(batch_items.len(), 1);
+        assert_eq!(
+            field(field(&batch_items[0], "error"), "code").as_i64(),
+            Some(super::RPC_CLIENT_IN_INITIAL_DOWNLOAD)
+        );
+
+        chain.connect_range(fork_height + 1, &[new_1]);
+        let (code, _) = rpc_error(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        assert_eq!(code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+
+        chain.connect_range(fork_height + 2, std::slice::from_ref(&new_2));
+        let after_settle = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        assert_eq!(
+            field(&after_settle, "previousblockhash").as_str(),
+            Some(
+                crate::chain::hash_display(new_2.header.hash())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            field(&after_settle, "height").as_i64(),
+            Some(i64::try_from(fork_height + 3).unwrap())
+        );
+        let crate::json::Value::Array(settled_txs) = field(&after_settle, "transactions") else {
+            panic!("transactions is not an array");
+        };
+        assert!(settled_txs.is_empty());
+
+        let proposal = build_block_from_template(&after_settle, false);
+        let proposal_hex = super::hex_lower(&crate::mining::encode_block(&proposal));
+        let proposal_result = rpc_result(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"mode":"proposal","data":"{proposal_hex}"}}]"#),
+        );
+        assert!(proposal_result.is_null(), "{proposal_result:?}");
+
+        chain.connect_range(fork_height + 3, std::slice::from_ref(&new_3));
+        let on_tip = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        assert_eq!(
+            field(&on_tip, "previousblockhash").as_str(),
+            Some(
+                crate::chain::hash_display(new_3.header.hash())
+                    .to_string()
+                    .as_str()
+            )
+        );
+        let mined = build_block_from_template(&on_tip, true);
+        chain
+            .block_on(
+                chain
+                    .handle
+                    .submit_block(crate::mining::encode_block(&mined), crate::net::clock()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.handle.snapshot().block_count(), fork_height + 4);
+    }
+
+    #[test]
     fn internal_mining_errors_preserve_underlying_display_causes() {
         let io_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         for storage_err in [
@@ -1738,11 +1993,19 @@ mod tests {
             );
         }
 
+        let reorg_err = super::template_assembly_error(
+            &crate::mempool_desk::BlockTemplateError::UnsettledReorg,
+        );
+        assert_eq!(reorg_err.code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+        assert!(reorg_err.message.contains("waiting for blocks"));
+
         for mempool_err in [
             crate::mempool::Error::Oversized,
             crate::mempool::Error::Graph(crate::txgraph::Error::UnknownTransaction),
         ] {
-            let rpc_err = super::template_assembly_error(&mempool_err);
+            let rpc_err = super::template_assembly_error(
+                &crate::mempool_desk::BlockTemplateError::Mempool(mempool_err),
+            );
             assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
             assert_eq!(
                 rpc_err.message,

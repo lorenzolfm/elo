@@ -549,7 +549,7 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<
             Result<
                 (crate::chain::MiningBase, crate::mempool::TemplateSelection),
-                crate::mempool::Error,
+                crate::mempool_desk::BlockTemplateError,
             >,
         >,
     },
@@ -2523,7 +2523,7 @@ impl ChainHandle {
     ) -> Result<
         Result<
             (crate::chain::MiningBase, crate::mempool::TemplateSelection),
-            crate::mempool::Error,
+            crate::mempool_desk::BlockTemplateError,
         >,
         ChainCallError,
     > {

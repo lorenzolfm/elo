@@ -1332,14 +1332,16 @@ indexes as they were.
 `getblocktemplate` implements BIP 22, BIP 23, BIP 9, and BIP 145 block template assembly. Callers
 must pass `{"rules": ["segwit"]}` when SegWit is active, and `{"rules": ["segwit", "signet"]}` on
 signet, where the template also has the rule `!signet` and `signet_challenge`, the block challenge in
-hex. On non-regtest networks, it returns error
-`-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
-set to the value returned by a previous template, the request uses one of the 16 slots in the
-[wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
-timeout) until a new tip connects or the mempool changes. A `getblocktemplate` template request
-with `longpollid` in a batch gets error `-32600`. With `mode` set to `"proposal"` and `data`
-set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
-work) without connecting it and returns `null` when valid or a reject reason string otherwise.
+hex. On non-regtest networks, it returns error `-9` when no peers are connected and error `-10`
+during initial block download. On all networks (including regtest), a template request also returns
+error `-10` while a chain reorganization is unsettled and waiting for new branch blocks to connect.
+With `longpollid` set to the value returned by a previous template, the request uses one of the 16
+slots in the [wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange timeout)
+until the tip or the mempool changes. A request that waits when a reorganization starts can thus get
+error `-10`. A `getblocktemplate` template request with `longpollid` in a batch gets error `-32600`.
+With `mode` set to `"proposal"` and `data` set to a serialized block in hex, elo checks the block
+against consensus rules (excluding proof of work) without connecting it and returns `null` when
+valid or a reject reason string otherwise.
 
 `prioritisetransaction` adds a signed satoshi fee delta (stored in a bounded table of up to 4,096
 entries) that adjusts transaction priority for block template assembly and updates `fees.modified`

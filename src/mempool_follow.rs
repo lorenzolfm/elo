@@ -94,6 +94,10 @@ impl MempoolFollower {
         self.confirmed.contains(hash)
     }
 
+    pub(crate) fn has_unsettled_reorg(&self) -> bool {
+        self.reorg.is_some()
+    }
+
     pub(crate) fn reset_to_chain(
         &mut self,
         chain: &mut crate::chain::ChainInner,
@@ -820,5 +824,68 @@ mod tests {
             deltas.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         );
+    }
+
+    #[test]
+    fn has_unsettled_reorg_tracks_disconnect_until_new_branch_settles() {
+        let mut node = Node::new();
+        assert!(!node.follower.has_unsettled_reorg());
+        let parent = pay(&[node.coin(0)], &[VALUE - 1_000]);
+        node.mine(vec![parent.clone()]);
+        node.mine(Vec::new());
+        let child = pay(&[output(&parent, u32::MAX)], &[VALUE - 2_000]);
+        node.accept(&child);
+        assert!(!node.follower.has_unsettled_reorg());
+
+        let (_, height) = node.tip();
+        let fork_height = height - 2;
+        let fork_header = node.header_at(fork_height);
+        let conflict = pay(&[node.coin(0)], &[VALUE]);
+        let new_1 = block_on(fork_header, fork_height + 1, 1, 0, vec![conflict]);
+        let new_2 = block_on(new_1.header, fork_height + 2, 1, 0, Vec::new());
+        let new_3 = block_on(new_2.header, fork_height + 3, 1, 0, Vec::new());
+
+        node.chain
+            .commit_branch(fork_height, vec![new_1.header, new_2.header, new_3.header])
+            .unwrap();
+        assert!(
+            node.follower
+                .follow(&mut node.chain, &mut node.mempool, clock())
+                .is_none()
+        );
+        assert!(node.follower.has_unsettled_reorg());
+        assert!(node.has(&child));
+
+        let checked_1 = crate::block::CheckedBlock::decode_raw(
+            node.chain
+                .block_position(std::num::NonZeroUsize::new(fork_height + 1).unwrap())
+                .unwrap(),
+            &crate::mining::encode_block(&new_1),
+        )
+        .unwrap();
+        node.chain.connect_whole_batch(&checked_1, &[]).unwrap();
+        assert!(
+            node.follower
+                .follow(&mut node.chain, &mut node.mempool, clock())
+                .is_none()
+        );
+        assert!(node.follower.has_unsettled_reorg());
+        assert!(node.has(&child));
+
+        let checked_2 = crate::block::CheckedBlock::decode_raw(
+            node.chain
+                .block_position(std::num::NonZeroUsize::new(fork_height + 2).unwrap())
+                .unwrap(),
+            &crate::mining::encode_block(&new_2),
+        )
+        .unwrap();
+        node.chain.connect_whole_batch(&checked_2, &[]).unwrap();
+        assert!(
+            node.follower
+                .follow(&mut node.chain, &mut node.mempool, clock())
+                .is_none()
+        );
+        assert!(!node.follower.has_unsettled_reorg());
+        assert!(!node.has(&child));
     }
 }
