@@ -168,9 +168,31 @@ Options:
   --electrum-tls-key <path>
       Path to the PEM private key file for --electrum-tls.
       Requires --electrum-tls.
+  --electrum-ws [<ip>:]<port>
+      Serve the Electrum 1.4-1.6 JSON-RPC protocol over cleartext WebSocket
+      (RFC 6455). Port alone binds 127.0.0.1:<port>. Requires --electrumindex.
+      Mutually exclusive with --no-electrum-ws.
+  --no-electrum-ws
+      Clear the configured Electrum WebSocket address (overrides config).
+      Mutually exclusive with --electrum-ws.
+  --electrum-wss [<ip>:]<port>
+      Serve the Electrum 1.4-1.6 JSON-RPC protocol over encrypted WebSocket
+      (RFC 6455 over TLS 1.2/1.3). Port alone binds 127.0.0.1:<port>. Requires
+      --electrumindex, --electrum-wss-cert, and --electrum-wss-key.
+      Mutually exclusive with --no-electrum-wss.
+  --no-electrum-wss
+      Clear the configured Electrum WSS server address (overrides config).
+      Mutually exclusive with --electrum-wss.
+  --electrum-wss-cert <path>
+      Path to the PEM certificate chain file for --electrum-wss.
+      Requires --electrum-wss.
+  --electrum-wss-key <path>
+      Path to the PEM private key file for --electrum-wss.
+      Requires --electrum-wss.
   --electrum-public-host <host>
-      Advertise <host> with the bound Electrum tcp_port and/or ssl_port in
-      server.features hosts. Requires --electrum or --electrum-tls.
+      Advertise <host> with the bound Electrum tcp_port, ssl_port, ws_port,
+      and/or wss_port in server.features hosts. Requires --electrum,
+      --electrum-tls, --electrum-ws, or --electrum-wss.
       <host> is a host name or IP address without a scheme or port.
       Mutually exclusive with --no-electrum-public-host.
   --no-electrum-public-host
@@ -330,9 +352,9 @@ Options:
   -V, --version
       Print version information and exit.
 
-For --metrics, --rpc, --electrum, --electrum-tls, --zmqpubrawblock,
---zmqpubhashblock, --zmqpubrawtx, --zmqpubhashtx, and --zmqpubsequence,
-localhost:<port> binds 127.0.0.1:<port>.
+For --metrics, --rpc, --electrum, --electrum-tls, --electrum-ws, --electrum-wss,
+--zmqpubrawblock, --zmqpubhashblock, --zmqpubrawtx, --zmqpubhashtx, and
+--zmqpubsequence, localhost:<port> binds 127.0.0.1:<port>.
 For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
@@ -345,20 +367,22 @@ utreexoproofsfrom, serve-bspent, nursery-bytes, prune, mempool-bytes, metrics,
 no-metrics, rpc, no-rpc, rpc-cookie, no-rpc-cookie, rpc-auth, no-rpc-auth,
 rpc-allowip, rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum,
 electrum-tls, no-electrum-tls, electrum-tls-cert, electrum-tls-key,
-electrum-public-host, no-electrum-public-host, zmqpubrawblock,
-no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock, zmqpubrawtx,
-no-zmqpubrawtx, zmqpubhashtx, no-zmqpubhashtx, zmqpubsequence,
+electrum-ws, no-electrum-ws, electrum-wss, no-electrum-wss, electrum-wss-cert,
+electrum-wss-key, electrum-public-host, no-electrum-public-host,
+zmqpubrawblock, no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock,
+zmqpubrawtx, no-zmqpubrawtx, zmqpubhashtx, no-zmqpubhashtx, zmqpubsequence,
 no-zmqpubsequence, v1, listen, bind, port, maxconnections, whitelist, whitebind,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
 no-rpc = true, no-rpc-cookie = true, no-proxy = true, no-onion = true,
 no-rpc-auth = true, no-electrum = true, no-electrum-tls = true,
-no-electrum-public-host = true, no-zmqpubrawblock = true,
-no-zmqpubhashblock = true, no-zmqpubrawtx = true, no-zmqpubhashtx = true, or
-no-zmqpubsequence = true to clear an inherited metrics address, rpc address
-(and suppress inherited RPC-dependent keys), rpc-cookie path, proxy address,
-onion address, rpc-auth list, electrum address, electrum TLS address, electrum
+no-electrum-ws = true, no-electrum-wss = true, no-electrum-public-host = true,
+no-zmqpubrawblock = true, no-zmqpubhashblock = true, no-zmqpubrawtx = true,
+no-zmqpubhashtx = true, or no-zmqpubsequence = true to clear an inherited
+metrics address, rpc address (and suppress inherited RPC-dependent keys),
+rpc-cookie path, proxy address, onion address, rpc-auth list, electrum address,
+electrum TLS address, electrum WS address, electrum WSS address, electrum
 public host, or ZMQ endpoint (false is an error). Use a single-line or
 multi-line string array for onlynet (distinct ipv4, ipv6, or onion values; an
 empty array clears inherited restrictions), for rpc-auth (1 to 16 entries), for
@@ -546,6 +570,8 @@ struct BoundListeners<'a> {
     metrics: Option<BoundTcpListener>,
     electrum: Option<BoundTcpListener>,
     electrum_tls: Option<BoundElectrumTlsListener>,
+    electrum_ws: Option<BoundTcpListener>,
+    electrum_wss: Option<BoundElectrumTlsListener>,
     zmq: Option<(elo::zmq::MessageSender, elo::zmq::Publisher)>,
     rpc: Option<BoundRpcListener<'a>>,
 }
@@ -608,6 +634,30 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
             })
         })
         .transpose()?;
+    let electrum_ws = options
+        .electrum_ws
+        .map(|address| {
+            let (listener, address) = elo::electrum::listen(address)
+                .map_err(|error| format!("electrum-ws: {address}: {error}"))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundTcpListener { listener, address })
+        })
+        .transpose()?;
+    let electrum_wss = options
+        .electrum_wss
+        .as_ref()
+        .map(|wss| {
+            let acceptor = elo::electrum::load_wss_tls_acceptor(&wss.cert, &wss.key)
+                .map_err(|error| format!("electrum-wss: {error}"))?;
+            let (listener, address) = elo::electrum::listen(wss.address)
+                .map_err(|error| format!("electrum-wss: {}: {error}", wss.address))?;
+            assert_ne!(address.port(), 0);
+            Ok::<_, String>(BoundElectrumTlsListener {
+                tcp: BoundTcpListener { listener, address },
+                acceptor,
+            })
+        })
+        .transpose()?;
     let zmq_addresses = elo::zmq::Addresses {
         rawblock: options.zmqpubrawblock,
         hashblock: options.zmqpubhashblock,
@@ -638,6 +688,8 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
     assert_eq!(metrics.is_some(), options.metrics.is_some());
     assert_eq!(electrum.is_some(), options.electrum.is_some());
     assert_eq!(electrum_tls.is_some(), options.electrum_tls.is_some());
+    assert_eq!(electrum_ws.is_some(), options.electrum_ws.is_some());
+    assert_eq!(electrum_wss.is_some(), options.electrum_wss.is_some());
     assert_eq!(zmq.is_some(), zmq_configured);
     assert_eq!(rpc.is_some(), options.rpc.is_some());
     Ok(BoundListeners {
@@ -645,6 +697,8 @@ fn bind_listeners(options: &Options) -> Result<BoundListeners<'_>, String> {
         metrics,
         electrum,
         electrum_tls,
+        electrum_ws,
+        electrum_wss,
         zmq,
         rpc,
     })
@@ -672,6 +726,8 @@ struct Options {
     rpc: Option<RpcOptions>,
     electrum: Option<std::net::SocketAddr>,
     electrum_tls: Option<ElectrumTlsOptions>,
+    electrum_ws: Option<std::net::SocketAddr>,
+    electrum_wss: Option<ElectrumTlsOptions>,
     electrum_public_host: Option<elo::config::ElectrumPublicHost>,
     zmqpubrawblock: Option<std::net::SocketAddr>,
     zmqpubhashblock: Option<std::net::SocketAddr>,
@@ -1213,6 +1269,8 @@ async fn run_opened(
     let metrics_listener = bound_listeners.metrics;
     let electrum_listener = bound_listeners.electrum;
     let electrum_tls_listener = bound_listeners.electrum_tls;
+    let electrum_ws_listener = bound_listeners.electrum_ws;
+    let electrum_wss_listener = bound_listeners.electrum_wss;
     let zmq_publisher = match bound_listeners.zmq {
         Some((sender, publisher)) => {
             chain
@@ -1327,8 +1385,12 @@ async fn run_opened(
             log(&event).map_err(RunFailure::StartupStdout)?;
         }
     }
-    let electrum_endpoints =
-        elo::electrum::Endpoints::new(electrum_listener, electrum_tls_listener);
+    let electrum_endpoints = elo::electrum::Endpoints::new(
+        electrum_listener,
+        electrum_tls_listener,
+        electrum_ws_listener,
+        electrum_wss_listener,
+    );
     let mut electrum_runner = match electrum_endpoints {
         None => None,
         Some(endpoints) => {
@@ -1345,6 +1407,19 @@ async fn run_opened(
                 })
                 .map_err(RunFailure::StartupStdout)?;
             }
+            if let Some(BoundTcpListener { address, .. }) = endpoints.ws() {
+                log(&elo::logging::Event::ElectrumWs { address: *address })
+                    .map_err(RunFailure::StartupStdout)?;
+                if let Some(event) = electrum_exposed_event(*address) {
+                    log(&event).map_err(RunFailure::StartupStdout)?;
+                }
+            }
+            if let Some(BoundElectrumTlsListener { tcp, .. }) = endpoints.wss() {
+                log(&elo::logging::Event::ElectrumWss {
+                    address: tcp.address,
+                })
+                .map_err(RunFailure::StartupStdout)?;
+            }
             let bound_port = |address: std::net::SocketAddr| {
                 std::num::NonZeroU16::new(address.port()).expect("bound port is non-zero")
             };
@@ -1355,6 +1430,8 @@ async fn run_opened(
                     ports: endpoints.as_ref().map(
                         |tcp| bound_port(tcp.address),
                         |tls| bound_port(tls.tcp.address),
+                        |ws| bound_port(ws.address),
+                        |wss| bound_port(wss.tcp.address),
                     ),
                 });
             }
@@ -1363,6 +1440,11 @@ async fn run_opened(
                 |tls| elo::electrum::TlsListener {
                     listener: tls.tcp.listener,
                     acceptor: tls.acceptor,
+                },
+                |ws| ws.listener,
+                |wss| elo::electrum::TlsListener {
+                    listener: wss.tcp.listener,
+                    acceptor: wss.acceptor,
                 },
             )))
         }
@@ -3121,6 +3203,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrum_tls = None;
     let mut electrum_tls_cert = None;
     let mut electrum_tls_key = None;
+    let mut electrum_ws = None;
+    let mut electrum_wss = None;
+    let mut electrum_wss_cert = None;
+    let mut electrum_wss_key = None;
     let mut electrum_public_host = None;
     let mut zmqpubrawblock = None;
     let mut zmqpubhashblock = None;
@@ -3505,6 +3591,60 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--electrum-tls-key", inline, args, &mut index)?;
                         electrum_tls_key = Some(parse_path("electrum-tls-key", value)?);
+                    }
+                    b"--electrum-ws" => {
+                        electrum_ws = Some(parse_electrum_setting(
+                            FlagPolarity::Positive,
+                            inline,
+                            electrum_ws,
+                            ["--electrum-ws", "--no-electrum-ws"],
+                            args,
+                            &mut index,
+                        )?);
+                    }
+                    b"--no-electrum-ws" => {
+                        electrum_ws = Some(parse_electrum_setting(
+                            FlagPolarity::Negative,
+                            inline,
+                            electrum_ws,
+                            ["--electrum-ws", "--no-electrum-ws"],
+                            args,
+                            &mut index,
+                        )?);
+                    }
+                    b"--electrum-wss" => {
+                        electrum_wss = Some(parse_electrum_setting(
+                            FlagPolarity::Positive,
+                            inline,
+                            electrum_wss,
+                            ["--electrum-wss", "--no-electrum-wss"],
+                            args,
+                            &mut index,
+                        )?);
+                    }
+                    b"--no-electrum-wss" => {
+                        electrum_wss = Some(parse_electrum_setting(
+                            FlagPolarity::Negative,
+                            inline,
+                            electrum_wss,
+                            ["--electrum-wss", "--no-electrum-wss"],
+                            args,
+                            &mut index,
+                        )?);
+                    }
+                    b"--electrum-wss-cert" => {
+                        if electrum_wss_cert.is_some() {
+                            return Err(ParseError::DuplicateFlag("--electrum-wss-cert"));
+                        }
+                        let value = take_value("--electrum-wss-cert", inline, args, &mut index)?;
+                        electrum_wss_cert = Some(parse_path("electrum-wss-cert", value)?);
+                    }
+                    b"--electrum-wss-key" => {
+                        if electrum_wss_key.is_some() {
+                            return Err(ParseError::DuplicateFlag("--electrum-wss-key"));
+                        }
+                        let value = take_value("--electrum-wss-key", inline, args, &mut index)?;
+                        electrum_wss_key = Some(parse_path("electrum-wss-key", value)?);
                     }
                     b"--electrum-public-host" => {
                         electrum_public_host = Some(parse_electrum_public_host_setting(
@@ -3958,6 +4098,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut electrum_tls = electrum_tls.map(|setting| (setting, OptionSource::Cli));
     let mut electrum_tls_cert = electrum_tls_cert.map(|path| (path, OptionSource::Cli));
     let mut electrum_tls_key = electrum_tls_key.map(|path| (path, OptionSource::Cli));
+    let mut electrum_ws = electrum_ws.map(|setting| (setting, OptionSource::Cli));
+    let mut electrum_wss = electrum_wss.map(|setting| (setting, OptionSource::Cli));
+    let mut electrum_wss_cert = electrum_wss_cert.map(|path| (path, OptionSource::Cli));
+    let mut electrum_wss_key = electrum_wss_key.map(|path| (path, OptionSource::Cli));
     let mut electrum_public_host = electrum_public_host.map(|setting| (setting, OptionSource::Cli));
     let mut listen = listen.map(|flag| (flag, OptionSource::Cli));
     let mut bind = bind.map(|addr| (addr, OptionSource::Cli));
@@ -4097,6 +4241,26 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         electrum_tls_key = electrum_tls_key.or_else(|| {
             section
                 .electrum_tls_key
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        electrum_ws = electrum_ws.or_else(|| {
+            section
+                .electrum_ws
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrum_wss = electrum_wss.or_else(|| {
+            section
+                .electrum_wss
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrum_wss_cert = electrum_wss_cert.or_else(|| {
+            section
+                .electrum_wss_cert
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        electrum_wss_key = electrum_wss_key.or_else(|| {
+            section
+                .electrum_wss_key
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
         electrum_public_host = electrum_public_host.or_else(|| {
@@ -4453,10 +4617,80 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 None
             }
         };
+    let electrum_ws_cli_disabled = matches!(
+        electrum_ws,
+        Some((ElectrumSetting::Disabled, OptionSource::Cli))
+    );
+    let electrum_ws = match electrum_ws {
+        Some((ElectrumSetting::Address(address), source)) => {
+            if !storage.as_ref().is_some_and(|s| s.electrumindex) {
+                return Err(source.setting_error(
+                    elo::config::SettingError::RequiresElectrumindex("electrum-ws"),
+                ));
+            }
+            Some(address)
+        }
+        Some((ElectrumSetting::Disabled, _)) | None => None,
+    };
+    let electrum_wss_cli_disabled = matches!(
+        electrum_wss,
+        Some((ElectrumSetting::Disabled, OptionSource::Cli))
+    );
+    let electrum_wss =
+        match electrum_wss {
+            Some((ElectrumSetting::Address(address), source)) => {
+                if !storage.as_ref().is_some_and(|s| s.electrumindex) {
+                    return Err(source.setting_error(
+                        elo::config::SettingError::RequiresElectrumindex("electrum-wss"),
+                    ));
+                }
+                let Some((cert, _)) = electrum_wss_cert else {
+                    return Err(source.setting_error(
+                        elo::config::SettingError::ElectrumWssRequires("electrum-wss-cert"),
+                    ));
+                };
+                let Some((key, _)) = electrum_wss_key else {
+                    return Err(source.setting_error(
+                        elo::config::SettingError::ElectrumWssRequires("electrum-wss-key"),
+                    ));
+                };
+                Some(ElectrumTlsOptions { address, cert, key })
+            }
+            Some((ElectrumSetting::Disabled, _)) | None => {
+                for (setting, source) in [
+                    (
+                        "electrum-wss-cert",
+                        electrum_wss_cert.map(|(_, source)| source),
+                    ),
+                    (
+                        "electrum-wss-key",
+                        electrum_wss_key.map(|(_, source)| source),
+                    ),
+                ] {
+                    if let Some(source) = source {
+                        let suppressed =
+                            electrum_wss_cli_disabled && matches!(source, OptionSource::Config(..));
+                        if !suppressed {
+                            return Err(source.setting_error(
+                                elo::config::SettingError::RequiresElectrumWss(setting),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+        };
     let electrum_public_host = match electrum_public_host {
         Some((elo::config::ElectrumPublicHostSetting::Host(host), source)) => {
-            if electrum.is_none() && electrum_tls.is_none() {
-                let suppressed = (electrum_cli_disabled || electrum_tls_cli_disabled)
+            if electrum.is_none()
+                && electrum_tls.is_none()
+                && electrum_ws.is_none()
+                && electrum_wss.is_none()
+            {
+                let suppressed = (electrum_cli_disabled
+                    || electrum_tls_cli_disabled
+                    || electrum_ws_cli_disabled
+                    || electrum_wss_cli_disabled)
                     && matches!(source, OptionSource::Config(..));
                 if suppressed {
                     None
@@ -4673,6 +4907,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         rpc,
         electrum,
         electrum_tls,
+        electrum_ws,
+        electrum_wss,
         electrum_public_host,
         zmqpubrawblock: zmqpubrawblock.and_then(ZmqEndpointSetting::address),
         zmqpubhashblock: zmqpubhashblock.and_then(ZmqEndpointSetting::address),
@@ -11829,6 +12065,153 @@ no-rpc-auth = true
         assert_eq!(
             options.electrum_public_host,
             elo::config::ElectrumPublicHost::new("example.org")
+        );
+    }
+
+    #[test]
+    fn electrum_ws_and_wss_cli_validation() {
+        assert_eq!(
+            parse_result(&[
+                "--datadir",
+                "/tmp/elo-ws-test",
+                "--txindex",
+                "--electrum-ws",
+                "50003",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrumindex("electrum-ws")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--datadir",
+                "/tmp/elo-ws-test",
+                "--txindex",
+                "--electrum-wss",
+                "50004",
+                "--electrum-wss-cert",
+                "/tmp/a.crt",
+                "--electrum-wss-key",
+                "/tmp/a.key",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrumindex("electrum-wss")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--datadir",
+                "/tmp/elo-ws-test",
+                "--txindex",
+                "--electrumindex",
+                "--electrum-wss",
+                "127.0.0.1:50004",
+                "--electrum-wss-key",
+                "/tmp/a.key",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::ElectrumWssRequires("electrum-wss-cert")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--datadir",
+                "/tmp/elo-ws-test",
+                "--txindex",
+                "--electrumindex",
+                "--electrum-wss",
+                "127.0.0.1:50004",
+                "--electrum-wss-cert",
+                "/tmp/a.crt",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::ElectrumWssRequires("electrum-wss-key")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["--electrum-wss-cert", "/tmp/a.crt", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrumWss("electrum-wss-cert")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["--electrum-wss-key", "/tmp/a.key", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrumWss("electrum-wss-key")
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["--electrum-ws", "50003", "--no-electrum-ws", "mainnet"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum-ws",
+                "--no-electrum-ws"
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["--electrum-wss", "50004", "--no-electrum-wss", "mainnet"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum-wss",
+                "--no-electrum-wss"
+            ))
+        );
+
+        let ws_only = parse_options(&[
+            "--datadir",
+            "/tmp/elo-ws-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-ws",
+            "50003",
+            "--electrum-public-host",
+            "example.org",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            ws_only.electrum_ws,
+            Some("127.0.0.1:50003".parse().unwrap())
+        );
+        assert_eq!(ws_only.electrum_wss, None);
+        assert_eq!(
+            ws_only.electrum_public_host,
+            elo::config::ElectrumPublicHost::new("example.org")
+        );
+
+        let wss_only = parse_options(&[
+            "--datadir",
+            "/tmp/elo-ws-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-wss",
+            "50004",
+            "--electrum-wss-cert",
+            "/tmp/a.crt",
+            "--electrum-wss-key",
+            "/tmp/a.key",
+            "--electrum-public-host",
+            "example.org",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(wss_only.electrum_ws, None);
+        assert_eq!(
+            wss_only.electrum_wss,
+            Some(super::ElectrumTlsOptions {
+                address: "127.0.0.1:50004".parse().unwrap(),
+                cert: std::path::PathBuf::from("/tmp/a.crt"),
+                key: std::path::PathBuf::from("/tmp/a.key"),
+            })
         );
     }
 }

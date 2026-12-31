@@ -244,6 +244,12 @@ pub enum Event<'a> {
     ElectrumTls {
         address: std::net::SocketAddr,
     },
+    ElectrumWs {
+        address: std::net::SocketAddr,
+    },
+    ElectrumWss {
+        address: std::net::SocketAddr,
+    },
     ElectrumExposed {
         address: std::net::SocketAddr,
     },
@@ -407,6 +413,8 @@ impl Event<'_> {
             Event::ZmqDropped { .. } => "zmq_dropped",
             Event::Electrum { .. } => "electrum",
             Event::ElectrumTls { .. } => "electrum_tls",
+            Event::ElectrumWs { .. } => "electrum_ws",
+            Event::ElectrumWss { .. } => "electrum_wss",
             Event::ElectrumExposed { .. } => "electrum_exposed",
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
@@ -454,6 +462,8 @@ impl Event<'_> {
             | Event::Zmq { .. }
             | Event::Electrum { .. }
             | Event::ElectrumTls { .. }
+            | Event::ElectrumWs { .. }
+            | Event::ElectrumWss { .. }
             | Event::P2pListen { .. }
             | Event::Index { .. }
             | Event::UtreexoBridge { .. }
@@ -763,6 +773,8 @@ impl Event<'_> {
             }
             Event::Electrum { address } => line.field("address", address),
             Event::ElectrumTls { address } => line.field("address", address),
+            Event::ElectrumWs { address } => line.field("address", address),
+            Event::ElectrumWss { address } => line.field("address", address),
             Event::ElectrumExposed { address } => {
                 assert!(!address.ip().to_canonical().is_loopback());
                 line.field("address", address);
@@ -1518,6 +1530,14 @@ mod tests {
             (
                 super::Event::ElectrumTls { address: PEER },
                 "level=info event=electrum_tls address=127.0.0.1:18444",
+            ),
+            (
+                super::Event::ElectrumWs { address: PEER },
+                "level=info event=electrum_ws address=127.0.0.1:18444",
+            ),
+            (
+                super::Event::ElectrumWss { address: PEER },
+                "level=info event=electrum_wss address=127.0.0.1:18444",
             ),
             (
                 super::Event::Rpc {

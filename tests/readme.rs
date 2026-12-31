@@ -741,6 +741,8 @@ const RESET_SETTINGS: &[&str] = &[
     "no-rpc-auth = true",
     "no-electrum = true",
     "no-electrum-tls = true",
+    "no-electrum-ws = true",
+    "no-electrum-wss = true",
     "no-electrum-public-host = true",
     "no-zmqpubrawblock = true",
     "no-zmqpubhashblock = true",
@@ -1324,6 +1326,13 @@ fn format_grouped_usize(value: usize) -> String {
     grouped
 }
 
+fn format_exact_kib(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    assert!(bytes > 0);
+    assert!(bytes.is_multiple_of(KIB));
+    format!("`{} KiB`", bytes / KIB)
+}
+
 fn format_exact_mib(bytes: usize) -> String {
     const MIB: usize = 1024 * 1024;
     assert!(bytes > 0);
@@ -1463,6 +1472,14 @@ fn check_electrum_limits_table(rows: &[Vec<String>]) -> Result<(), String> {
         (
             "TLS handshake timeout".to_owned(),
             format_exact_secs(elo::electrum::TLS_HANDSHAKE_TIMEOUT),
+        ),
+        (
+            "WebSocket handshake timeout".to_owned(),
+            format_exact_secs(elo::electrum::WS_HANDSHAKE_TIMEOUT),
+        ),
+        (
+            "WebSocket handshake header cap".to_owned(),
+            format_exact_kib(elo::electrum::WS_HANDSHAKE_HEAD_BYTES_MAX),
         ),
     ];
     let mut seen = std::collections::BTreeSet::new();
