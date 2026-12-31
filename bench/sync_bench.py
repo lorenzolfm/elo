@@ -1312,6 +1312,14 @@ def detect_version(node: NodeKind, binary: Path, temp_home: Path) -> str:
     return parse_bitcoind_version(proc.stdout)
 
 
+def format_with_log_tail(message: str, log_paths: Sequence[Path]) -> str:
+    assert len(message) > 0
+    tail = read_log_tail(log_paths)
+    if not tail:
+        return message
+    return f"{message}\n{tail}"
+
+
 def format_exit_reason(
     node: NodeKind,
     returncode: int,
@@ -1325,9 +1333,10 @@ def format_exit_reason(
         oom_note = " (killed by cgroup OOM)"
     elif memory_limit_bytes is not None and returncode in (-signal.SIGKILL, 137):
         oom_note = " (SIGKILL; possibly cgroup OOM)"
-    tail = read_log_tail(log_paths)
-    suffix = f"\n{tail}" if tail else ""
-    return f"{node.value} exited with status {returncode}{oom_note}{suffix}"
+    return format_with_log_tail(
+        f"{node.value} exited with status {returncode}{oom_note}",
+        log_paths,
+    )
 
 
 def try_reap_child(proc: subprocess.Popen[bytes]) -> tuple[int, Any] | None:
@@ -1516,18 +1525,31 @@ def wait_for_rpc_ready(
             )
         if time.monotonic() >= ready_deadline:
             raise BenchError(
-                f"{node.value} timed out waiting for RPC readiness"
+                format_with_log_tail(
+                    f"{node.value} timed out waiting for RPC readiness",
+                    log_paths,
+                )
             )
         try:
             rpc.call("getblockcount", [], timeout_seconds=5.0)
             return
         except RpcError as error:
             if error.code != RPC_IN_WARMUP:
-                raise BenchError(f"{node.value} RPC failed during startup: {error}") from error
+                raise BenchError(
+                    format_with_log_tail(
+                        f"{node.value} RPC failed during startup: {error}",
+                        log_paths,
+                    )
+                ) from error
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(RPC_READY_POLL_SECONDS)
-    raise BenchError(f"{node.value} timed out waiting for RPC readiness")
+    raise BenchError(
+        format_with_log_tail(
+            f"{node.value} timed out waiting for RPC readiness",
+            log_paths,
+        )
+    )
 
 
 def wait_for_target_height(
@@ -1566,7 +1588,10 @@ def wait_for_target_height(
         now = time.monotonic()
         if deadline is not None and now >= deadline:
             raise BenchError(
-                f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})"
+                format_with_log_tail(
+                    f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})",
+                    log_paths,
+                )
             )
 
         slice_ms = WAIT_SLICE_MS
@@ -1574,7 +1599,10 @@ def wait_for_target_height(
             remaining_ms = int((deadline - now) * 1000)
             if remaining_ms <= 0:
                 raise BenchError(
-                    f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})"
+                    format_with_log_tail(
+                        f"{node.value} timed out after {config.timeout_seconds}s at height {max(max_seen_height, 0)} (target {config.height})",
+                        log_paths,
+                    )
                 )
             slice_ms = min(slice_ms, max(100, remaining_ms))
 
@@ -1598,7 +1626,12 @@ def wait_for_target_height(
                         log_paths,
                     )
                 ) from error
-            raise BenchError(f"{node.value} waitforblockheight RPC failed: {error}") from error
+            raise BenchError(
+                format_with_log_tail(
+                    f"{node.value} waitforblockheight RPC failed: {error}",
+                    log_paths,
+                )
+            ) from error
 
         metrics.sample(proc.pid)
         current_height = parse_wait_reply_height(node, wait_reply)
@@ -1617,7 +1650,10 @@ def wait_for_target_height(
             and now - last_progress_time >= config.stall_timeout_seconds
         ):
             raise BenchError(
-                f"{node.value} stalled at height {current_height} for {config.stall_timeout_seconds}s (target {config.height})"
+                format_with_log_tail(
+                    f"{node.value} stalled at height {current_height} for {config.stall_timeout_seconds}s (target {config.height})",
+                    log_paths,
+                )
             )
 
         if now - last_progress_time >= PEER_SHORT_CHAIN_GRACE_SECONDS:
@@ -1632,8 +1668,11 @@ def wait_for_target_height(
                 blocks = parse_optional_int(chain_info.get("blocks", current_height))
                 shown_blocks = current_height if blocks is None else blocks
                 raise BenchError(
-                    f"{node.value} cannot reach height {config.height}: "
-                    f"peer tip is {peer_tip} and node stopped at height {shown_blocks}"
+                    format_with_log_tail(
+                        f"{node.value} cannot reach height {config.height}: "
+                        f"peer tip is {peer_tip} and node stopped at height {shown_blocks}",
+                        log_paths,
+                    )
                 )
 
 
@@ -1669,7 +1708,10 @@ def shutdown_and_collect_rusage(
 
     if returncode is None:
         raise BenchError(
-            f"{node.value} did not shut down cleanly within {SHUTDOWN_TIMEOUT_SECONDS}s"
+            format_with_log_tail(
+                f"{node.value} did not shut down cleanly within {SHUTDOWN_TIMEOUT_SECONDS}s",
+                log_paths,
+            )
         )
     if returncode != 0:
         raise BenchError(
@@ -1818,7 +1860,10 @@ def run_single(
                     )
                 ) from error
             raise BenchError(
-                f"{node.value} getblockhash({config.height}) RPC failed: {error}"
+                format_with_log_tail(
+                    f"{node.value} getblockhash({config.height}) RPC failed: {error}",
+                    log_paths,
+                )
             ) from error
 
         if not isinstance(raw_hash, str) or not HEX64_RE.match(raw_hash):
@@ -1885,7 +1930,12 @@ def run_single(
             force_stop_child(proc)
         if direct_cgroup is not None:
             direct_cgroup.cleanup()
-        if not config.keep_datadir:
+        if config.keep_datadir:
+            print(
+                f"sync-bench: kept datadir for {node.value} run {run_index}: {run_root}",
+                file=sys.stderr,
+            )
+        else:
             shutil.rmtree(run_root, ignore_errors=True)
 
 
@@ -1964,7 +2014,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keep-datadir",
         action="store_true",
-        help="Keep per-run temporary datadirs after measuring their size.",
+        help="Keep per-run temporary datadirs and print their paths to stderr.",
     )
     parser.add_argument(
         "--elo",
