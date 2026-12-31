@@ -22264,6 +22264,10 @@ mod tests {
                     source_entries.push(super::TableEntry::new(op, super::TableValue::Tombstone));
                     dest_a_entries.push(super::TableEntry::new(
                         op,
+                        super::TableValue::Coin(coin_dst.clone()),
+                    ));
+                    dest_b_entries.push(super::TableEntry::new(
+                        op,
                         super::TableValue::Coin(coin_dst),
                     ));
                 }
@@ -22409,7 +22413,7 @@ mod tests {
                     };
 
                     if first_limit.is_none() {
-                        assert_eq!(raw_outcome.coins_annihilated, u64::from(GROUPS));
+                        assert_eq!(raw_outcome.coins_annihilated, 2 * u64::from(GROUPS));
                         let dropped = match mode {
                             super::CompactionMode::Intermediate => 0,
                             super::CompactionMode::BottomLevel => 2 * u64::from(GROUPS),
