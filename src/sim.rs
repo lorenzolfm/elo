@@ -2621,7 +2621,7 @@ impl SimBlockDownloader {
             let mut height = window_start;
             while height <= window_end && picked.len() < free {
                 if !self.is_slot_occupied(connected_height, height)
-                    && sim_candidate_eligible_for_height(*candidate, height, has_tip_or_unknown)
+                    && (!has_tip_or_unknown || sim_candidate_can_serve(*candidate, height))
                 {
                     picked.push(height);
                 }
@@ -2640,13 +2640,7 @@ impl SimBlockDownloader {
         }
 
         assert!(requests.len() <= candidates.len());
-        self.refresh_window_stall(
-            connected_height,
-            tip_height,
-            &ordered,
-            has_tip_or_unknown,
-            now,
-        );
+        self.refresh_window_stall(connected_height, tip_height, &ordered, now);
         self.assert_invariants(connected_height);
         requests
     }
@@ -2902,7 +2896,6 @@ impl SimBlockDownloader {
         connected_height: u64,
         tip_height: u64,
         candidates: &[SimDownloadCandidate],
-        has_tip_or_unknown: bool,
         now: SimTime,
     ) {
         let Some((holder, base_height)) = self.window.as_ref().and_then(|window| {
@@ -2931,7 +2924,7 @@ impl SimBlockDownloader {
         let has_waiting_peer = candidates.iter().any(|candidate| {
             candidate.peer != holder
                 && self.peer_in_flight_count(candidate.peer) < IN_FLIGHT_PER_PEER_MAX
-                && sim_candidate_eligible_for_height(*candidate, blocked_height, has_tip_or_unknown)
+                && sim_candidate_can_serve(*candidate, blocked_height)
         });
         let window = self.window.as_mut().expect("active window exists");
         if !has_waiting_peer {
@@ -2980,15 +2973,9 @@ fn sim_candidate_tier(candidate: SimDownloadCandidate, tip_height: u64) -> SimCa
     }
 }
 
-fn sim_candidate_eligible_for_height(
-    candidate: SimDownloadCandidate,
-    height: u64,
-    has_tip_or_unknown: bool,
-) -> bool {
+fn sim_candidate_can_serve(candidate: SimDownloadCandidate, height: u64) -> bool {
     assert!(height >= 1);
-    candidate
-        .best_height
-        .is_none_or(|best| height <= best || !has_tip_or_unknown)
+    candidate.best_height.is_none_or(|best| height <= best)
 }
 
 #[cfg(test)]
@@ -11063,6 +11050,27 @@ mod tests {
         assert_eq!(reqs_fallback.len(), 1);
         assert_eq!(reqs_fallback[0].0, p_low);
         assert_eq!(reqs_fallback[0].1.heights(), &(1..=16).collect::<Vec<_>>());
+
+        let mut uncontested = super::SimBlockDownloader::new();
+        let behind = [
+            super::SimDownloadCandidate {
+                peer: p_low,
+                best_height: Some(5),
+                is_inbound: false,
+            },
+            super::SimDownloadCandidate {
+                peer: p_tip,
+                best_height: Some(5),
+                is_inbound: false,
+            },
+        ];
+        let assigned = uncontested.assign_blocks(5, 6, &behind, None, t0);
+        assert_eq!(assigned.len(), 1);
+        assert!(
+            uncontested
+                .tick(t0.saturating_add(super::BLOCK_STALLING_TIMEOUT_DEFAULT), 5)
+                .is_empty()
+        );
 
         let mut mixed_low = super::SimBlockDownloader::new();
         let _ = mixed_low.assign_blocks(

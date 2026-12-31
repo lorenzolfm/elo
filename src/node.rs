@@ -3849,6 +3849,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 wake = wake.min(retry_at);
             }
         }
+        if let Some(retry) = self.downloader.next_retry() {
+            wake = wake.min(tokio::time::Instant::from_std(retry));
+        }
         if let Some(download_wake) = self.downloader.next_wake() {
             wake = wake.min(tokio::time::Instant::from_std(download_wake));
         }
@@ -8210,7 +8213,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 let mut tip_advanced = chain_tip_changed;
                 let mut should_schedule = tip_advanced;
-                let mut filter = crate::block_download::CandidateFilter::All;
+                let retry_block = matches!(outcome, PeerMessageOutcome::RetryBlock);
                 if let Some(tip) = announced_tip {
                     if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
                         info.set_synced_headers(tip.height());
@@ -8234,12 +8237,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         | PeerMessageOutcome::SwiftSyncUpdated
                         | PeerMessageOutcome::CompactBlockReady(_)
                         | PeerMessageOutcome::GetBlockTxn(_)
-                        | PeerMessageOutcome::CompactFallback
-                        | PeerMessageOutcome::BlockNotFound
+                        | PeerMessageOutcome::RetryBlock
                 );
                 match outcome {
                     PeerMessageOutcome::None | PeerMessageOutcome::SyncProgress(_) => {}
-                    PeerMessageOutcome::BlockQueued | PeerMessageOutcome::SwiftSyncUpdated => {
+                    PeerMessageOutcome::BlockQueued
+                    | PeerMessageOutcome::SwiftSyncUpdated
+                    | PeerMessageOutcome::RetryBlock => {
                         should_schedule = true;
                     }
                     PeerMessageOutcome::BackgroundBlock(checked) => {
@@ -8306,14 +8310,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             self.recover_after_peer_drop(on_log).await?;
                             return Ok(());
                         }
-                    }
-                    PeerMessageOutcome::CompactFallback => {
-                        should_schedule = true;
-                        filter = crate::block_download::CandidateFilter::Deprioritize(peer_id);
-                    }
-                    PeerMessageOutcome::BlockNotFound => {
-                        should_schedule = true;
-                        filter = crate::block_download::CandidateFilter::Exclude(peer_id);
                     }
                     PeerMessageOutcome::Pong(nonce) => {
                         if let Err(error) = self
@@ -8391,9 +8387,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     let is_inbound = self.connected.get(&peer_id).is_some_and(|session| {
                         session.meta.role == crate::peer_manager::PeerRole::Inbound
                     });
-                    let preferred = (tip_advanced && !is_inbound).then_some(peer_id);
+                    let preference = if retry_block {
+                        crate::block_download::DownloadPreference::Deprioritize(
+                            std::slice::from_ref(&peer_id),
+                        )
+                    } else {
+                        (tip_advanced && !is_inbound).then_some(peer_id).into()
+                    };
                     if self
-                        .schedule_block_downloads_with_filter(preferred, filter, on_log)
+                        .schedule_block_downloads_with_preference(preference, on_log)
                         .await?
                     {
                         any_dropped = true;
@@ -9089,18 +9091,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         preferred: Option<crate::peer_manager::PeerId>,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<bool, RunStop> {
-        self.schedule_block_downloads_with_filter(
-            preferred,
-            crate::block_download::CandidateFilter::All,
-            on_log,
-        )
-        .await
+        self.schedule_block_downloads_with_preference(preferred.into(), on_log)
+            .await
     }
 
-    async fn schedule_block_downloads_with_filter(
+    async fn schedule_block_downloads_with_preference(
         &mut self,
-        preferred: Option<crate::peer_manager::PeerId>,
-        filter: crate::block_download::CandidateFilter,
+        preference: crate::block_download::DownloadPreference<'_>,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<bool, RunStop> {
         if self.swiftsync.is_some() {
@@ -9186,8 +9183,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 tip,
                 &self.window_positions,
                 &candidates,
-                preferred,
-                filter,
+                preference,
                 allow_compact,
                 now,
             );
@@ -9329,11 +9325,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         hash: bitcoin_hashes::sha256d::Hash,
         now: std::time::Instant,
     ) -> PeerMessageOutcome {
-        self.downloader.mark_compact_fallback(hash);
-        let _ = self
+        if self
             .downloader
-            .release_in_flight(peer_id, hash, self.synced_connected_height, now);
-        PeerMessageOutcome::CompactFallback
+            .release_compact(peer_id, hash, self.synced_connected_height, now)
+        {
+            PeerMessageOutcome::RetryBlock
+        } else {
+            PeerMessageOutcome::None
+        }
     }
 
     fn is_high_bandwidth_peer(&self, peer_id: crate::peer_manager::PeerId) -> bool {
@@ -9866,14 +9865,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             crate::compact_block::FillOutcome::Unknown => return Ok(PeerMessageOutcome::None),
             crate::compact_block::FillOutcome::Fallback(position) => {
-                if self
-                    .downloader
-                    .find_in_flight_position(peer_id, position.hash())
-                    .is_some()
-                {
-                    return Ok(self.fallback_to_witness_block(peer_id, position.hash(), now));
-                }
-                return Ok(PeerMessageOutcome::None);
+                return Ok(self.fallback_to_witness_block(peer_id, position.hash(), now));
             }
             crate::compact_block::FillOutcome::Complete(filled) => filled,
         };
@@ -9934,9 +9926,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             Err(_) => return Ok(PeerMessageOutcome::None),
         };
-        let mut compact_fallback = false;
-        let mut witness_released = false;
-        let mut swiftsync_matched = false;
+        let mut outcome = PeerMessageOutcome::None;
         for item in not_found.items() {
             if let Some(swiftsync) = self.swiftsync.as_mut() {
                 if item.is_block_spent() {
@@ -9945,7 +9935,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         item.hash,
                         crate::swiftsync_download::SwiftSyncHalfKind::Spent,
                     ) {
-                        swiftsync_matched = true;
+                        outcome = PeerMessageOutcome::SwiftSyncUpdated;
                     }
                     continue;
                 }
@@ -9956,7 +9946,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         item.hash,
                         crate::swiftsync_download::SwiftSyncHalfKind::Block,
                     ) {
-                        swiftsync_matched = true;
+                        outcome = PeerMessageOutcome::SwiftSyncUpdated;
                     }
                     continue;
                 }
@@ -9969,40 +9959,34 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         .is_some();
                     let had_pending_compact = state.take_compact_reply(item.hash);
                     if (had_partial || had_pending_compact)
-                        && self.downloader.release_in_flight(
+                        && self.downloader.release_compact(
                             peer_id,
                             item.hash,
                             self.synced_connected_height,
                             now,
                         )
                     {
-                        self.downloader.mark_compact_fallback(item.hash);
-                        compact_fallback = true;
+                        outcome = PeerMessageOutcome::RetryBlock;
                     }
                 }
                 Some(crate::protocol::BlockInvKind::Witness) => {
-                    let _ = state.take_block_reply(item.hash);
-                    if self.downloader.release_in_flight(
-                        peer_id,
-                        item.hash,
-                        self.synced_connected_height,
-                        now,
-                    ) {
-                        witness_released = true;
+                    if let Some(position) =
+                        self.downloader.find_in_flight_position(peer_id, item.hash)
+                        && state.take_witness_reply(item.hash)
+                    {
+                        self.downloader.witness_not_found(
+                            peer_id,
+                            position,
+                            self.synced_connected_height,
+                            now,
+                        );
+                        outcome = PeerMessageOutcome::RetryBlock;
                     }
                 }
                 Some(crate::protocol::BlockInvKind::Legacy) | None => {}
             }
         }
-        if compact_fallback {
-            Ok(PeerMessageOutcome::CompactFallback)
-        } else if witness_released {
-            Ok(PeerMessageOutcome::BlockNotFound)
-        } else if swiftsync_matched {
-            Ok(PeerMessageOutcome::SwiftSyncUpdated)
-        } else {
-            Ok(PeerMessageOutcome::None)
-        }
+        Ok(outcome)
     }
 
     async fn tick_compact_blocks(
@@ -10011,37 +9995,26 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     ) -> Result<bool, RunStop> {
         let now = tokio::time::Instant::now().into_std();
         let timed_out = self.compact_blocks.take_timeouts(now);
-        let mut any_dropped = false;
-        let mut deprioritize = None;
+        assert!(timed_out.len() <= crate::p2p_bounds::COMPACT_BLOCK_IN_FLIGHT_MAX);
+        let mut deprioritize = Vec::with_capacity(timed_out.len());
         for (peer_id, position) in timed_out {
-            self.downloader.mark_compact_fallback(position.hash());
-            if !self.downloader.release_in_flight(
+            if self.downloader.release_compact(
                 peer_id,
                 position.hash(),
                 self.synced_connected_height,
                 now,
             ) {
-                continue;
+                deprioritize.push(peer_id);
             }
-            if let Some(session) = self.connected.get_mut(&peer_id)
-                && let PeerSync::Synced(state) = &mut session.sync
-            {
-                let _ = state.take_compact_reply(position.hash());
-            }
-            deprioritize = Some(peer_id);
         }
-        if let Some(timed_out_peer) = deprioritize
-            && self
-                .schedule_block_downloads_with_filter(
-                    None,
-                    crate::block_download::CandidateFilter::Deprioritize(timed_out_peer),
-                    on_log,
-                )
-                .await?
-        {
-            any_dropped = true;
+        if deprioritize.is_empty() {
+            return Ok(false);
         }
-        Ok(any_dropped)
+        self.schedule_block_downloads_with_preference(
+            crate::block_download::DownloadPreference::Deprioritize(&deprioritize),
+            on_log,
+        )
+        .await
     }
 
     async fn recover_after_peer_drop(
@@ -10441,6 +10414,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             self.recover_after_peer_drop(on_log).await?;
         }
+        if self.downloader.expire_refusals(now_std)
+            && self.schedule_block_downloads(None, on_log).await?
+        {
+            self.recover_after_peer_drop(on_log).await?;
+        }
         if self.bg_in_flight.is_some_and(|in_flight| {
             now_std.saturating_duration_since(in_flight.requested_at) > BACKGROUND_BLOCK_TIMEOUT
         }) && self.schedule_block_downloads(None, on_log).await?
@@ -10522,8 +10500,7 @@ enum PeerMessageOutcome {
     BackgroundBlock(Box<crate::block::CheckedBlock>),
     CompactBlockReady(Box<crate::block::CheckedBlock>),
     GetBlockTxn(crate::protocol::GetBlockTxn),
-    CompactFallback,
-    BlockNotFound,
+    RetryBlock,
     SyncProgress(Option<crate::net::SyncProgress>),
     Pong(u64),
     InitialSynced(crate::chain::Tip),
@@ -24314,6 +24291,22 @@ mod tests {
             }
             assert!(requested_compact);
 
+            let mut mismatched = Vec::new();
+            crate::serialize::write_compact_size(&mut mismatched, 1);
+            crate::protocol::BlockInvKind::Witness
+                .inv_type()
+                .encode(&mut mismatched);
+            h1_hash.encode(&mut mismatched);
+            node.handle_peer_message(
+                peer_id,
+                test_message(crate::protocol::NOTFOUND, &mismatched),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.downloader.peer_in_flight_heights(peer_id), vec![2]);
+            assert_eq!(node.downloader.next_retry(), None);
+
             let mut dup_notfound = Vec::new();
             crate::serialize::write_compact_size(&mut dup_notfound, 4);
             for _ in 0..4 {
@@ -28856,6 +28849,7 @@ mod tests {
             node.tick_peer(peer2, &mut on_log).await.unwrap();
             while rx2.try_recv().is_ok() {}
 
+            tokio::time::pause();
             let mut notfound_payload = Vec::new();
             crate::serialize::write_compact_size(&mut notfound_payload, 1);
             crate::protocol::BlockInvKind::Witness
@@ -28884,6 +28878,24 @@ mod tests {
                 }
             }
             assert!(peer2_got_request);
+            node.handle_peer_message(
+                peer2,
+                test_message(crate::protocol::NOTFOUND, &notfound_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.downloader.in_flight_count(), 0);
+            assert_eq!(node.downloader.active_stalling_peer(), None);
+            let retry = crate::block_download::BLOCK_STALLING_TIMEOUT_DEFAULT;
+            assert_eq!(
+                node.downloader.next_retry(),
+                Some((tokio::time::Instant::now() + retry).into_std())
+            );
+            tokio::time::advance(retry).await;
+            node.handle_timers(&mut on_log).await.unwrap();
+            assert_eq!(node.downloader.next_retry(), None);
+            assert_eq!(node.downloader.peer_in_flight_heights(peer1), vec![1]);
         });
     }
 
