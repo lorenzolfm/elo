@@ -78,6 +78,16 @@ fn count(value: usize) -> f64 {
     value as f64
 }
 
+fn ring_sum(ring: &[usize], start: usize, length: usize) -> usize {
+    assert!(start < ring.len());
+    assert!(length <= ring.len());
+    let (wrapped, straight) = ring.split_at(start);
+    let straight_length = length.min(straight.len());
+    let wrapped_length = length - straight_length;
+    straight[..straight_length].iter().sum::<usize>()
+        + wrapped[..wrapped_length].iter().sum::<usize>()
+}
+
 #[derive(Debug)]
 struct Stats {
     horizon: Horizon,
@@ -85,28 +95,38 @@ struct Stats {
     rate_sums: Vec<f64>,
     confirmed_within: Vec<Vec<f64>>,
     failed_within: Vec<Vec<f64>>,
-    waiting: Vec<Vec<usize>>,
+    waiting: Vec<usize>,
+    waiting_total: Vec<usize>,
     waiting_old: Vec<usize>,
 }
 
 impl Stats {
     fn new(horizon: Horizon, buckets_count: usize) -> Stats {
         let averages = vec![vec![0.0; buckets_count]; horizon.periods];
+        let slots = horizon.target_max();
         Stats {
             horizon,
             confirmed: vec![0.0; buckets_count],
             rate_sums: vec![0.0; buckets_count],
             confirmed_within: averages.clone(),
             failed_within: averages,
-            waiting: vec![vec![0; buckets_count]; horizon.target_max()],
+            waiting: vec![0; buckets_count * slots],
+            waiting_total: vec![0; buckets_count],
             waiting_old: vec![0; buckets_count],
         }
     }
 
     fn start_block(&mut self, height: usize) {
-        let slot = height % self.waiting.len();
-        for (old, waiting) in self.waiting_old.iter_mut().zip(&mut self.waiting[slot]) {
-            *old += std::mem::take(waiting);
+        let slots = self.horizon.target_max();
+        let slot = height % slots;
+        for bucket in 0..self.waiting_old.len() {
+            if self.waiting_total[bucket] == 0 {
+                continue;
+            }
+            let evicted = std::mem::take(&mut self.waiting[bucket * slots + slot]);
+            assert!(evicted <= self.waiting_total[bucket]);
+            self.waiting_old[bucket] += evicted;
+            self.waiting_total[bucket] -= evicted;
         }
         self.decay();
     }
@@ -151,32 +171,41 @@ impl Stats {
     fn from_saved(horizon: Horizon, buckets_count: usize, saved: SavedHorizon) -> Stats {
         assert_eq!(saved.periods(), horizon.periods);
         assert_eq!(saved.buckets_count(), buckets_count);
+        let slots = horizon.target_max();
         Stats {
             horizon,
             confirmed: saved.confirmed,
             rate_sums: saved.rate_sums,
             confirmed_within: saved.confirmed_within,
             failed_within: saved.failed_within,
-            waiting: vec![vec![0; buckets_count]; horizon.target_max()],
+            waiting: vec![0; buckets_count * slots],
+            waiting_total: vec![0; buckets_count],
             waiting_old: vec![0; buckets_count],
         }
     }
 
     fn add(&mut self, height: usize, bucket: usize) {
-        let slot = height % self.waiting.len();
-        self.waiting[slot][bucket] += 1;
+        let slots = self.horizon.target_max();
+        let slot = height % slots;
+        self.waiting[bucket * slots + slot] += 1;
+        self.waiting_total[bucket] += 1;
     }
 
     fn remove(&mut self, tracked: Tracked, best_height: usize) -> usize {
+        let slots = self.horizon.target_max();
         let blocks_ago = best_height.saturating_sub(tracked.height);
-        let waiting = if blocks_ago >= self.waiting.len() {
-            &mut self.waiting_old[tracked.bucket]
+        if blocks_ago >= slots {
+            let waiting = &mut self.waiting_old[tracked.bucket];
+            assert!(*waiting > 0);
+            *waiting -= 1;
         } else {
-            let slot = tracked.height % self.waiting.len();
-            &mut self.waiting[slot][tracked.bucket]
-        };
-        assert!(*waiting > 0);
-        *waiting -= 1;
+            let slot = tracked.height % slots;
+            let waiting = &mut self.waiting[tracked.bucket * slots + slot];
+            assert!(*waiting > 0);
+            *waiting -= 1;
+            assert!(self.waiting_total[tracked.bucket] > 0);
+            self.waiting_total[tracked.bucket] -= 1;
+        }
         blocks_ago
     }
 
@@ -204,13 +233,21 @@ impl Stats {
     }
 
     fn waiting_for(&self, target: usize, bucket: usize, best_height: usize) -> usize {
-        let slots = self.waiting.len();
-        let recent: usize = (target..slots)
-            .map(|blocks_ago| {
-                let slot = (best_height % slots + slots - blocks_ago) % slots;
-                self.waiting[slot][bucket]
-            })
-            .sum();
+        let slots = self.horizon.target_max();
+        let total = self.waiting_total[bucket];
+        if total == 0 || target >= slots {
+            return self.waiting_old[bucket];
+        }
+        let row = &self.waiting[bucket * slots..(bucket + 1) * slots];
+        let oldest = (best_height + 1) % slots;
+        let included = slots - target;
+        let recent = if target <= slots / 2 {
+            let excluded = ring_sum(row, (oldest + included) % slots, target);
+            assert!(excluded <= total);
+            total - excluded
+        } else {
+            ring_sum(row, oldest, included)
+        };
         recent + self.waiting_old[bucket]
     }
 
@@ -890,12 +927,12 @@ mod tests {
         failed(&estimator.short, 5);
         failed(&estimator.medium, 2);
         assert!(estimator.tracked.is_empty());
+        assert!(estimator.short.waiting.iter().all(|&count| count == 0));
         assert!(
             estimator
                 .short
-                .waiting
+                .waiting_total
                 .iter()
-                .flatten()
                 .all(|&count| count == 0)
         );
     }
@@ -1194,5 +1231,100 @@ mod tests {
         );
         restored_tracking.connect_block(6, std::iter::empty());
         assert_eq!(restored_tracking.best_height, 6);
+    }
+
+    fn reference_waiting_for(
+        stats: &super::Stats,
+        target: usize,
+        bucket: usize,
+        best_height: usize,
+    ) -> usize {
+        let slots = stats.horizon.target_max();
+        let recent: usize = (target..slots)
+            .map(|blocks_ago| {
+                let slot = (best_height % slots + slots - blocks_ago) % slots;
+                stats.waiting[bucket * slots + slot]
+            })
+            .sum();
+        recent + stats.waiting_old[bucket]
+    }
+
+    fn assert_waiting_invariants(stats: &super::Stats, best_height: usize) {
+        let slots = stats.horizon.target_max();
+        let buckets = stats.waiting_total.len();
+        assert_eq!(stats.waiting.len(), buckets * slots);
+        for bucket in 0..buckets {
+            let row_sum: usize = stats.waiting[bucket * slots..(bucket + 1) * slots]
+                .iter()
+                .sum();
+            assert_eq!(stats.waiting_total[bucket], row_sum);
+            for target in 0..=slots + 2 {
+                assert_eq!(
+                    stats.waiting_for(target, bucket, best_height),
+                    reference_waiting_for(stats, target, bucket, best_height),
+                    "bucket={bucket} best_height={best_height} target={target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_for_matches_reference_across_wrap_around_and_branches() {
+        let slots = super::SHORT.target_max();
+        let mut stats = super::Stats::new(super::SHORT, 4);
+        stats.waiting_old[1] = 5;
+        stats.waiting_old[3] = 7;
+        for slot in 0..slots {
+            for _ in 0..(slot % 3 + 1) {
+                stats.add(slot, 2);
+            }
+            if slot % 2 == 0 {
+                stats.add(slot, 3);
+            }
+        }
+        for best_height in 0..(slots * 2) {
+            assert_waiting_invariants(&stats, best_height);
+        }
+    }
+
+    #[test]
+    fn waiting_total_invariant_holds_across_add_remove_and_start_block() {
+        let slots = super::SHORT.target_max();
+        let mut stats = super::Stats::new(super::SHORT, 3);
+        let mut tracked = Vec::new();
+        let mut best_height = 0;
+
+        for height in 0..(slots * 2 + 5) {
+            if height > 0 {
+                best_height = height;
+                stats.start_block(height);
+                assert_waiting_invariants(&stats, best_height);
+            }
+            for bucket in 0..3 {
+                if (height + bucket) % 2 == 0 {
+                    stats.add(height, bucket);
+                    tracked.push(super::Tracked {
+                        height,
+                        bucket,
+                        rate: 1_000.0,
+                    });
+                    assert_waiting_invariants(&stats, best_height);
+                }
+            }
+            if height % 3 == 2 && !tracked.is_empty() {
+                let item = tracked.remove(0);
+                stats.remove(item, best_height);
+                assert_waiting_invariants(&stats, best_height);
+            }
+        }
+
+        while let Some(item) = tracked.pop() {
+            stats.remove(item, best_height);
+            assert_waiting_invariants(&stats, best_height);
+        }
+
+        assert!(stats.waiting.iter().all(|&count| count == 0));
+        assert!(stats.waiting_total.iter().all(|&count| count == 0));
+        assert!(stats.waiting_old.iter().all(|&count| count == 0));
     }
 }
