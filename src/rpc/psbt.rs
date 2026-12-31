@@ -70,6 +70,9 @@ const _: () = assert!(PSBT_MAP_ENTRIES_MAX > 0);
 const _: () = assert!(PSBT_ARRAY_ITEMS_MAX > 0);
 const _: () = assert!(PSBT_XPUB_BYTES == 78);
 const _: () = assert!(BIP32_FINGERPRINT_BYTES == 4);
+const _: () = assert!(crate::policy::STANDARD_TX_VERSION_MIN <= DEFAULT_TX_VERSION);
+const _: () = assert!(DEFAULT_TX_VERSION <= crate::policy::STANDARD_TX_VERSION_MAX);
+const _: () = assert!(DEFAULT_TX_VERSION == 2);
 const _: () = assert!(SEQUENCE_RBF < SEQUENCE_LOCKTIME_ENABLED);
 const _: () = assert!(SEQUENCE_LOCKTIME_ENABLED < SEQUENCE_FINAL);
 const _: () = assert!(TAPROOT_CONTROL_SIZE_MAX == 4_129);
@@ -86,7 +89,7 @@ const _: () = assert!(P2SH_P2WSH_SCRIPT_SIG_SIZE == 35);
 const _: () = assert!(P2WSH_SCRIPT_SIZE < crate::script::OP_PUSHDATA1 as usize);
 const _: () = assert!(P2WPKH_WITNESS_BYTES_ESTIMATE == 108);
 
-const CREATE_RAW_TRANSACTION_ARGS: [super::HelpArg; 4] = [
+const CREATE_RAW_TRANSACTION_ARGS: [super::HelpArg; 5] = [
     super::HelpArg {
         name: "inputs",
         aliases: &[],
@@ -112,8 +115,15 @@ const CREATE_RAW_TRANSACTION_ARGS: [super::HelpArg; 4] = [
         name: "replaceable",
         aliases: &[],
         arg_type: "boolean",
-        requirement: super::Requirement::Optional { default: "false" },
+        requirement: super::Requirement::Optional { default: "true" },
         description: "Marks this transaction as BIP125-replaceable",
+    },
+    super::HelpArg {
+        name: "version",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional { default: "2" },
+        description: "Transaction version",
     },
 ];
 
@@ -125,7 +135,7 @@ const COMBINE_RAW_TRANSACTION_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     description: "A json array of hex strings of partially signed raw transactions",
 }];
 
-const CREATE_PSBT_ARGS: [super::HelpArg; 4] = CREATE_RAW_TRANSACTION_ARGS;
+const CREATE_PSBT_ARGS: [super::HelpArg; 5] = CREATE_RAW_TRANSACTION_ARGS;
 
 const CONVERT_TO_PSBT_ARGS: [super::HelpArg; 3] = [
     super::HelpArg {
@@ -279,7 +289,7 @@ pub(super) const CONVERT_TO_PSBT_HELP: super::HelpEntry = super::HelpEntry {
 pub(super) const CREATE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "createpsbt",
-    synopsis: "createpsbt [{\"txid\":\"hex\",\"vout\":n,\"sequence\":n},...] [{\"address\":amount},{\"data\":\"hex\"},...] ( locktime replaceable )",
+    synopsis: "createpsbt [{\"txid\":\"hex\",\"vout\":n,\"sequence\":n},...] [{\"address\":amount},{\"data\":\"hex\"},...] ( locktime replaceable version )",
     description: "Creates a transaction in the Partially Signed Transaction format.",
     args: &CREATE_PSBT_ARGS,
     result: "\"str\"    (string) The resulting raw transaction (base64-encoded string).",
@@ -288,7 +298,7 @@ pub(super) const CREATE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
 pub(super) const CREATE_RAW_TRANSACTION_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Rawtransactions,
     name: "createrawtransaction",
-    synopsis: "createrawtransaction [{\"txid\":\"hex\",\"vout\":n,\"sequence\":n},...] [{\"address\":amount},{\"data\":\"hex\"},...] ( locktime replaceable )",
+    synopsis: "createrawtransaction [{\"txid\":\"hex\",\"vout\":n,\"sequence\":n},...] [{\"address\":amount},{\"data\":\"hex\"},...] ( locktime replaceable version )",
     description: "Create a transaction spending the given inputs and creating new outputs.",
     args: &CREATE_RAW_TRANSACTION_ARGS,
     result: "\"hex\"    (string) Hex string of the transaction.",
@@ -614,6 +624,93 @@ impl JoinedLockTime {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StandardTxVersion(u32);
+
+impl StandardTxVersion {
+    fn parse(value: Option<&crate::json::Value>) -> Result<Self, super::RpcError> {
+        let raw = parse_u32_param(value, "version", DEFAULT_TX_VERSION)?;
+        if !(crate::policy::STANDARD_TX_VERSION_MIN..=crate::policy::STANDARD_TX_VERSION_MAX)
+            .contains(&raw)
+        {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!(
+                    "Invalid parameter, version must be between {} and {}",
+                    crate::policy::STANDARD_TX_VERSION_MIN,
+                    crate::policy::STANDARD_TX_VERSION_MAX,
+                ),
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    fn to_u32(self) -> u32 {
+        assert!(self.0 >= crate::policy::STANDARD_TX_VERSION_MIN);
+        assert!(self.0 <= crate::policy::STANDARD_TX_VERSION_MAX);
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaceableOption {
+    Default,
+    ExplicitTrue,
+    ExplicitFalse,
+}
+
+impl ReplaceableOption {
+    fn parse(value: Option<&crate::json::Value>) -> Result<Self, super::RpcError> {
+        match super::optional_bool_param(value)? {
+            None => Ok(Self::Default),
+            Some(true) => Ok(Self::ExplicitTrue),
+            Some(false) => Ok(Self::ExplicitFalse),
+        }
+    }
+
+    fn default_sequence(self, lock_time: u32) -> u32 {
+        let sequence = match self {
+            Self::Default | Self::ExplicitTrue => SEQUENCE_RBF,
+            Self::ExplicitFalse => {
+                if lock_time > 0 {
+                    SEQUENCE_LOCKTIME_ENABLED
+                } else {
+                    SEQUENCE_FINAL
+                }
+            }
+        };
+        if self != Self::ExplicitFalse {
+            assert!(sequence <= SEQUENCE_RBF);
+        }
+        if lock_time > 0 {
+            assert!(sequence < SEQUENCE_FINAL);
+        }
+        sequence
+    }
+
+    fn check_inputs(self, inputs: &[crate::transaction::TxIn]) -> Result<(), super::RpcError> {
+        assert!(inputs.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        match self {
+            Self::ExplicitTrue => {
+                if inputs.is_empty() || signals_opt_in_rbf(inputs) {
+                    Ok(())
+                } else {
+                    Err(super::RpcError::new(
+                        super::RPC_INVALID_PARAMETER,
+                        "Invalid parameter combination: Sequence number(s) contradict replaceable option",
+                    ))
+                }
+            }
+            Self::Default | Self::ExplicitFalse => Ok(()),
+        }
+    }
+}
+
+fn signals_opt_in_rbf(inputs: &[crate::transaction::TxIn]) -> bool {
+    assert!(inputs.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+    inputs.iter().any(|input| input.sequence <= SEQUENCE_RBF)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1613,9 +1710,11 @@ fn build_transaction(
             .clone()
     };
     assert!(cursor.is_empty());
+    assert_eq!(tx.version(), version);
     assert_eq!(tx.inputs().len(), inputs_count);
     assert_eq!(tx.outputs().len(), outputs_count);
     assert_eq!(tx.has_witness(), has_witness);
+    assert_eq!(tx.lock_time().to_u32(), lock_time);
     Ok(tx)
 }
 
@@ -1701,6 +1800,7 @@ fn parse_construct_transaction(
     outputs_value: Option<&crate::json::Value>,
     locktime_value: Option<&crate::json::Value>,
     replaceable_value: Option<&crate::json::Value>,
+    version_value: Option<&crate::json::Value>,
     network: crate::chainparams::Network,
 ) -> Result<crate::transaction::Transaction, super::RpcError> {
     let inputs_arr = match inputs_value {
@@ -1725,15 +1825,11 @@ fn parse_construct_transaction(
         ));
     }
 
+    let version = StandardTxVersion::parse(version_value)?;
+
     let lock_time = parse_u32_param(locktime_value, "locktime", 0)?;
-    let replaceable = super::optional_bool_param(replaceable_value)?.unwrap_or(false);
-    let default_sequence = if replaceable {
-        SEQUENCE_RBF
-    } else if lock_time > 0 {
-        SEQUENCE_LOCKTIME_ENABLED
-    } else {
-        SEQUENCE_FINAL
-    };
+    let replaceable = ReplaceableOption::parse(replaceable_value)?;
+    let default_sequence = replaceable.default_sequence(lock_time);
 
     let mut tx_inputs = Vec::with_capacity(inputs_arr.len());
     for item in inputs_arr {
@@ -1810,6 +1906,9 @@ fn parse_construct_transaction(
         });
     }
 
+    assert_eq!(tx_inputs.len(), inputs_arr.len());
+    replaceable.check_inputs(&tx_inputs)?;
+
     let mut tx_outputs = Vec::new();
     match outputs_value {
         Some(crate::json::Value::Array(items)) => {
@@ -1868,7 +1967,13 @@ fn parse_construct_transaction(
         }
     }
 
-    build_transaction(DEFAULT_TX_VERSION, tx_inputs, tx_outputs, lock_time)
+    let tx = build_transaction(version.to_u32(), tx_inputs, tx_outputs, lock_time)?;
+    assert_eq!(tx.version(), version.to_u32());
+    assert!(!tx.has_witness());
+    if replaceable == ReplaceableOption::ExplicitTrue && !tx.inputs().is_empty() {
+        assert!(signals_opt_in_rbf(tx.inputs()));
+    }
+    Ok(tx)
 }
 
 fn parse_tx_output_entry(
@@ -3687,7 +3792,7 @@ impl super::Server {
         &self,
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
-        let [inputs, outputs, locktime, replaceable] =
+        let [inputs, outputs, locktime, replaceable, version] =
             super::take_params(params, &CREATE_RAW_TRANSACTION_ARGS)?;
         let network = self.chain.network();
         super::run_blocking(move || {
@@ -3696,6 +3801,7 @@ impl super::Server {
                 outputs.as_ref(),
                 locktime.as_ref(),
                 replaceable.as_ref(),
+                version.as_ref(),
                 network,
             )?;
             let mut raw = Vec::new();
@@ -3771,7 +3877,7 @@ impl super::Server {
         &self,
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
-        let [inputs, outputs, locktime, replaceable] =
+        let [inputs, outputs, locktime, replaceable, version] =
             super::take_params(params, &CREATE_PSBT_ARGS)?;
         let network = self.chain.network();
         super::run_blocking(move || {
@@ -3780,6 +3886,7 @@ impl super::Server {
                 outputs.as_ref(),
                 locktime.as_ref(),
                 replaceable.as_ref(),
+                version.as_ref(),
                 network,
             )?;
             let psbt = Psbt::from_unsigned_tx(tx)?;
@@ -4885,6 +4992,186 @@ mod tests {
             rpc.result("decoderawtransaction", &format!(r#"["{combined_hex}"]"#));
         assert!(combined_decoded.contains(r#""hex":"01aa""#));
         assert!(combined_decoded.contains(r#""txinwitness""#));
+    }
+
+    #[test]
+    fn createrawtransaction_and_createpsbt_align_with_core_v31_1() {
+        let rpc = Rpc::new();
+        let txid_a = sample_txid_hex(0x11);
+        let txid_b = sample_txid_hex(0x22);
+        let single_input = format!(r#"[{{"txid":"{txid_a}","vout":0}}]"#);
+        let single_output = format!(r#"[{{"{REGTEST_P2WPKH_ADDR}":0.25}}]"#);
+
+        let decode_created = |method: &str, params: &str| -> crate::transaction::Transaction {
+            let encoded = parse_json_str(&rpc.result(method, params));
+            if method == "createpsbt" {
+                Psbt::decode_base64_str(&encoded)
+                    .expect("valid psbt")
+                    .unsigned_tx
+            } else {
+                let raw = super::super::hex_bytes(&encoded).expect("valid hex");
+                super::super::decode_transaction_with_mode(&raw, Some(false))
+                    .expect("valid raw tx")
+                    .transaction()
+                    .clone()
+            }
+        };
+
+        for method in ["createrawtransaction", "createpsbt"] {
+            let two_arg = decode_created(method, &format!(r#"[{single_input},{single_output}]"#));
+            assert_eq!(two_arg.version(), DEFAULT_TX_VERSION);
+            assert_eq!(two_arg.lock_time().to_u32(), 0);
+            assert_eq!(two_arg.inputs()[0].sequence, SEQUENCE_RBF);
+
+            let three_arg_zero_lt =
+                decode_created(method, &format!(r#"[{single_input},{single_output},0]"#));
+            assert_eq!(three_arg_zero_lt.inputs()[0].sequence, SEQUENCE_RBF);
+
+            let three_arg_nonzero_lt =
+                decode_created(method, &format!(r#"[{single_input},{single_output},500]"#));
+            assert_eq!(three_arg_nonzero_lt.lock_time().to_u32(), 500);
+            assert_eq!(three_arg_nonzero_lt.inputs()[0].sequence, SEQUENCE_RBF);
+
+            let four_arg_null_rbf = decode_created(
+                method,
+                &format!(r#"[{single_input},{single_output},500,null]"#),
+            );
+            assert_eq!(four_arg_null_rbf.version(), DEFAULT_TX_VERSION);
+            assert_eq!(four_arg_null_rbf.inputs()[0].sequence, SEQUENCE_RBF);
+
+            let non_rbf_zero_lt = decode_created(
+                method,
+                &format!(r#"[{single_input},{single_output},0,false]"#),
+            );
+            assert_eq!(non_rbf_zero_lt.inputs()[0].sequence, SEQUENCE_FINAL);
+
+            let non_rbf_nonzero_lt = decode_created(
+                method,
+                &format!(r#"[{single_input},{single_output},500,false]"#),
+            );
+            assert_eq!(
+                non_rbf_nonzero_lt.inputs()[0].sequence,
+                SEQUENCE_LOCKTIME_ENABLED
+            );
+
+            for version in [1_u32, 2, 3] {
+                let versioned = decode_created(
+                    method,
+                    &format!(r#"[{single_input},{single_output},0,null,{version}]"#),
+                );
+                assert_eq!(versioned.version(), version);
+                assert_eq!(versioned.inputs()[0].sequence, SEQUENCE_RBF);
+            }
+
+            let null_version = decode_created(
+                method,
+                &format!(r#"[{single_input},{single_output},0,true,null]"#),
+            );
+            assert_eq!(null_version.version(), DEFAULT_TX_VERSION);
+
+            let named_v3 = decode_created(
+                method,
+                &format!(r#"{{"inputs":{single_input},"outputs":{single_output},"version":3}}"#),
+            );
+            assert_eq!(named_v3.version(), 3);
+            assert_eq!(named_v3.inputs()[0].sequence, SEQUENCE_RBF);
+
+            for bad_version in ["0", "4", "-1", "4294967296"] {
+                let err = rpc.error(
+                    method,
+                    &format!(r#"[{single_input},{single_output},0,true,{bad_version}]"#),
+                );
+                assert_eq!(err.0, super::super::RPC_INVALID_PARAMETER);
+            }
+
+            let bad_version_type = rpc.error(
+                method,
+                &format!(r#"[{single_input},{single_output},0,true,"3"]"#),
+            );
+            assert_eq!(bad_version_type.0, super::super::RPC_TYPE_ERROR);
+
+            let bad_version_float = rpc.error(
+                method,
+                &format!(r#"[{single_input},{single_output},0,true,2.5]"#),
+            );
+            assert_eq!(bad_version_float.0, super::super::RPC_TYPE_ERROR);
+
+            let too_many_args = rpc.error(
+                method,
+                &format!(r#"[{single_input},{single_output},0,true,2,0]"#),
+            );
+            assert_eq!(too_many_args.0, super::super::RPC_MISC_ERROR);
+
+            let contradictory_single = rpc.error(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":{SEQUENCE_FINAL}}}],{single_output},0,true]"#
+                ),
+            );
+            assert_eq!(contradictory_single.0, super::super::RPC_INVALID_PARAMETER);
+
+            let contradictory_multi = rpc.error(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":{SEQUENCE_LOCKTIME_ENABLED}}},{{"txid":"{txid_b}","vout":1,"sequence":{SEQUENCE_FINAL}}}],{single_output},0,true]"#
+                ),
+            );
+            assert_eq!(contradictory_multi.0, super::super::RPC_INVALID_PARAMETER);
+
+            let mixed_one_rbf = decode_created(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":{SEQUENCE_FINAL}}},{{"txid":"{txid_b}","vout":1,"sequence":{SEQUENCE_RBF}}}],{single_output},0,true]"#
+                ),
+            );
+            assert_eq!(mixed_one_rbf.inputs()[0].sequence, SEQUENCE_FINAL);
+            assert_eq!(mixed_one_rbf.inputs()[1].sequence, SEQUENCE_RBF);
+
+            let explicit_zero_seq_rbf = decode_created(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":0}}],{single_output},0,true]"#
+                ),
+            );
+            assert_eq!(explicit_zero_seq_rbf.inputs()[0].sequence, 0);
+
+            let explicit_zero_seq_non_rbf = decode_created(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":0}}],{single_output},0,false]"#
+                ),
+            );
+            assert_eq!(explicit_zero_seq_non_rbf.inputs()[0].sequence, 0);
+
+            let empty_inputs_rbf =
+                decode_created(method, &format!(r#"[[],{single_output},0,true,3]"#));
+            assert!(empty_inputs_rbf.inputs().is_empty());
+            assert_eq!(empty_inputs_rbf.version(), 3);
+
+            let omitted_rbf_explicit_final = decode_created(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":{SEQUENCE_FINAL}}}],{single_output}]"#
+                ),
+            );
+            assert_eq!(
+                omitted_rbf_explicit_final.inputs()[0].sequence,
+                SEQUENCE_FINAL
+            );
+
+            let null_rbf_explicit_final = decode_created(
+                method,
+                &format!(
+                    r#"[[{{"txid":"{txid_a}","vout":0,"sequence":{SEQUENCE_FINAL}}}],{single_output},0,null]"#
+                ),
+            );
+            assert_eq!(null_rbf_explicit_final.inputs()[0].sequence, SEQUENCE_FINAL);
+
+            let detail = parse_json_str(&rpc.result("help", &format!(r#"["{method}"]"#)));
+            assert!(detail.contains("( locktime replaceable version )"));
+            assert!(detail.contains("default=true"));
+            assert!(detail.contains("default=2"));
+        }
     }
 
     #[test]

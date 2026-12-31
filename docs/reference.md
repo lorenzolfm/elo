@@ -994,8 +994,8 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
 | `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |
 | `Rawtransactions` | `converttopsbt "hexstring" ( permitsigdata iswitness )` | Converts a network serialized transaction to a PSBT. |
-| `Rawtransactions` | `createpsbt [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Creates a transaction in the Partially Signed Transaction format. |
-| `Rawtransactions` | `createrawtransaction [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Create a transaction spending the given inputs and creating new outputs. |
+| `Rawtransactions` | `createpsbt [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable version )` | Creates a transaction in the Partially Signed Transaction format. |
+| `Rawtransactions` | `createrawtransaction [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable version )` | Create a transaction spending the given inputs and creating new outputs. |
 | `Rawtransactions` | `decodepsbt "psbt"` | Return a JSON object representing the serialized, base64-encoded partially signed Bitcoin transaction. |
 | `Rawtransactions` | `decoderawtransaction "hexstring" ( iswitness )` | Return a JSON object representing the serialized, hex-encoded transaction. |
 | `Rawtransactions` | `decodescript "hexstring"` | Decode a hex-encoded script. |
