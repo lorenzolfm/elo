@@ -193,7 +193,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -211,7 +211,7 @@ smaller. To make them all smaller, sync again into an empty datadir. An older el
 refuses a datadir of a newer format, so make a copy first if you may have to go
 back.
 
-For `--metrics`, `--rpc`, `--electrum`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`,
+For `--metrics`, `--rpc`, `--electrum`, `--electrum-tls`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`,
 `--zmqpubhashtx`, and `--zmqpubsequence`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
 `--no-metrics` clears `metrics` set in configuration (mutually exclusive with `--metrics`).
 With `--rpc [<ip>:]<port>`, elo serves JSON-RPC and requires `--datadir`,
@@ -250,8 +250,14 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
 `--electrum [<ip>:]<port>` serves the [Electrum 1.4](#electrum) JSON-RPC protocol over plain TCP and requires
-`--electrumindex` (which requires `--txindex` and `--datadir`). Terminate TLS in front of it with a reverse proxy when remote access is needed.
+`--electrumindex` (which requires `--txindex` and `--datadir`). Keep `--electrum` on loopback or use `--electrum-tls` for encrypted remote wallet access.
 `--no-electrum` clears `electrum` set in configuration (mutually exclusive with `--electrum`).
+`--electrum-tls [<ip>:]<port>` serves the [Electrum](#electrum) JSON-RPC protocol over native TLS (TLS 1.2 and TLS 1.3) and requires
+`--electrumindex`, `--electrum-tls-cert <path>`, and `--electrum-tls-key <path>`.
+`--no-electrum-tls` clears `electrum-tls` set in configuration (mutually exclusive with `--electrum-tls`).
+`--electrum-tls-cert <path>` and `--electrum-tls-key <path>` load and validate the PEM certificate chain and private key at startup; both require `--electrum-tls`.
+`--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port` and/or `tcp_port` in the Electrum server features `hosts` map and requires `--electrum` or `--electrum-tls`. `<host>` is a host name or an IP address, without a scheme, brackets or a port.
+`--no-electrum-public-host` clears `electrum-public-host` set in configuration (mutually exclusive with `--electrum-public-host`).
 `--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
 `--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
 `--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
@@ -424,10 +430,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 53 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 59 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
+`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
 `listen`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
@@ -443,7 +449,7 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
 for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
-for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
+for `metrics`, `rpc`, `electrum`, `electrum-tls`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
 `tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-metrics = true`,
 `no-rpc = true`, or `no-rpc-cookie = true` in a section to clear the global `metrics` address,
@@ -456,9 +462,9 @@ keys in the same section or on the CLI still fail validation). `no-rpc-cookie = 
 the default cookie file when `rpc` and `datadir` are set without `rpc-auth`, drops inherited
 `rpc-whitelist` rules for `__cookie__` when `rpc-auth` is set unless `rpc-whitelist` is
 overridden in the active section or on the CLI, and is also allowed
-when `rpc` is unset. Set `no-electrum = true` in a section
-to clear the global Electrum address (the TOML equivalent of `--no-electrum`); `false` is an error,
-as is pairing `electrum` with `no-electrum` in the same section. Set `no-zmqpubrawblock = true`,
+when `rpc` is unset. Set `no-electrum = true`, `no-electrum-tls = true`, or `no-electrum-public-host = true` in a section
+to clear the global Electrum address, Electrum TLS address, or Electrum public host (the TOML equivalents of `--no-electrum`, `--no-electrum-tls`, and `--no-electrum-public-host`); `false` is an error,
+as is pairing any of those keys with its `no-*` counterpart in the same section. Set `no-zmqpubrawblock = true`,
 `no-zmqpubhashblock = true`, `no-zmqpubrawtx = true`, `no-zmqpubhashtx = true`, or
 `no-zmqpubsequence = true` in a section to clear the global ZMQ endpoint (the TOML equivalent of
 `--no-zmqpubrawblock`, `--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and
@@ -615,6 +621,7 @@ level=info event=stop signal=SIGTERM
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `zmq_dropped` | `warn` | `topic` `reason` `dropped`: ZMQ dropped `dropped` notifications for active subscribers on `topic` because the internal channel (`channel`) or a subscriber queue (`queue`) was full, at most one line each 5 s per `topic` and `reason` |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
+| `electrum_tls` | `info` | `address`: elo serves the Electrum protocol over TLS there |
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
@@ -1325,20 +1332,36 @@ elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over
-plain TCP as newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds
-`127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs an `electrum` line with the
-bound `address`.
+With `--electrum [<ip>:]<port>` and/or `--electrum-tls [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` as newline-delimited JSON-RPC 2.0 over plain TCP and/or native TLS (TLS 1.2 and TLS 1.3). A port alone or `localhost:<port>` binds
+`127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs an `electrum` line for the
+plaintext `address` (with `electrum_exposed` on non-loopback plaintext binds) and an `electrum_tls`
+line for the TLS `address`.
 
-`--electrum` requires `--electrumindex`, which in turn requires `--txindex` and `--datadir` (and
-cannot be combined with `--prune`). For example:
+Both `--electrum` and `--electrum-tls` require `--electrumindex`, which in turn requires `--txindex`
+and `--datadir` (and cannot be combined with `--prune`). `--electrum-tls` also requires both
+`--electrum-tls-cert <path>` and `--electrum-tls-key <path>`, which elo loads and validates at
+startup before opening the listener. Plaintext and TLS listeners can run side by side under one
+shared 64-connection cap and graceful shutdown drain.
+
+To generate a self-signed PEM certificate and private key for LAN or private remote wallet access
+(Electrum wallets pin self-signed certificates on first connect):
 
 ```sh
-elo --datadir /path/to/datadir --txindex --electrumindex --electrum 127.0.0.1:50001 mainnet
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout electrum.key -out electrum.crt -days 3650 -subj "/CN=electrum.local"
 ```
 
-The listener speaks plain TCP only and has no built-in TLS. Keep `--electrum` on loopback and
-terminate TLS in front of it with a reverse proxy when remote access is needed.
+Start elo with native TLS (and optional loopback plaintext plus host advertisement):
+
+```sh
+elo --datadir /path/to/datadir --txindex --electrumindex \
+  --electrum 127.0.0.1:50001 \
+  --electrum-tls 0.0.0.0:50002 --electrum-tls-cert electrum.crt --electrum-tls-key electrum.key \
+  --electrum-public-host example.org mainnet
+```
+
+Keep `--electrum` on loopback when remote wallets connect via `--electrum-tls` (or terminate TLS in
+front of `--electrum` with a reverse proxy). Certificate rotation requires a node restart.
 
 `server.version` negotiates protocol `1.4` through `1.6` and rejects other versions. elo implements
 these Electrum method families:
@@ -1348,6 +1371,10 @@ these Electrum method families:
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
 | `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |
 | `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info` |
+
+Setting `--electrum-public-host <host>` makes `server.features` populate `hosts.<host>.ssl_port`
+(when `--electrum-tls` is bound) and `hosts.<host>.tcp_port` (when `--electrum` is bound) with the
+active bound ports. When omitted, `hosts` is an empty object `{}`.
 
 These operational limits are fixed at compile time:
 
@@ -1364,6 +1391,7 @@ These operational limits are fixed at compile time:
 | Unsubscribed idle timeout | `30 s` |
 | Subscribed idle timeout | `600 s` |
 | Write timeout | `30 s` |
+| TLS handshake timeout | `10 s` |
 
 ## Transaction relay
 

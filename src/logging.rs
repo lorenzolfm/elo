@@ -241,6 +241,9 @@ pub enum Event<'a> {
     Electrum {
         address: std::net::SocketAddr,
     },
+    ElectrumTls {
+        address: std::net::SocketAddr,
+    },
     ElectrumExposed {
         address: std::net::SocketAddr,
     },
@@ -403,6 +406,7 @@ impl Event<'_> {
             Event::ZmqSaturated { .. } => "zmq_saturated",
             Event::ZmqDropped { .. } => "zmq_dropped",
             Event::Electrum { .. } => "electrum",
+            Event::ElectrumTls { .. } => "electrum_tls",
             Event::ElectrumExposed { .. } => "electrum_exposed",
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
@@ -449,6 +453,7 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Zmq { .. }
             | Event::Electrum { .. }
+            | Event::ElectrumTls { .. }
             | Event::P2pListen { .. }
             | Event::Index { .. }
             | Event::UtreexoBridge { .. }
@@ -757,6 +762,7 @@ impl Event<'_> {
                 line.field("dropped", dropped);
             }
             Event::Electrum { address } => line.field("address", address),
+            Event::ElectrumTls { address } => line.field("address", address),
             Event::ElectrumExposed { address } => {
                 assert!(!address.ip().to_canonical().is_loopback());
                 line.field("address", address);
@@ -1508,6 +1514,10 @@ mod tests {
             (
                 super::Event::Electrum { address: PEER },
                 "level=info event=electrum address=127.0.0.1:18444",
+            ),
+            (
+                super::Event::ElectrumTls { address: PEER },
+                "level=info event=electrum_tls address=127.0.0.1:18444",
             ),
             (
                 super::Event::Rpc {

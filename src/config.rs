@@ -45,6 +45,30 @@ impl ElectrumSetting {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElectrumPublicHost(String);
+
+impl ElectrumPublicHost {
+    pub fn new(text: &str) -> Option<Self> {
+        let is_address = text.parse::<crate::net::NetAddr>().is_ok();
+        if is_address || crate::net::Name::new(text).is_some() {
+            Some(Self(text.to_owned()))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElectrumPublicHostSetting {
+    Host(ElectrumPublicHost),
+    Disabled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmqEndpointSetting {
     Address(std::net::SocketAddr),
@@ -355,6 +379,10 @@ pub struct Section {
     pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
     pub electrum: Option<Spanned<ElectrumSetting>>,
+    pub electrum_tls: Option<Spanned<ElectrumSetting>>,
+    pub electrum_tls_cert: Option<Spanned<String>>,
+    pub electrum_tls_key: Option<Spanned<String>>,
+    pub electrum_public_host: Option<Spanned<ElectrumPublicHostSetting>>,
     pub zmqpubrawblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubhashblock: Option<Spanned<ZmqEndpointSetting>>,
     pub zmqpubrawtx: Option<Spanned<ZmqEndpointSetting>>,
@@ -565,6 +593,10 @@ pub enum SettingError {
     RequiresTxindex(&'static str),
     IncompatibleWithPrune(&'static str),
     RequiresElectrumindex(&'static str),
+    ElectrumTlsRequires(&'static str),
+    RequiresElectrumTls(&'static str),
+    InvalidElectrumPublicHost(String),
+    ElectrumPublicHostRequiresElectrum,
     RequiresUtreexobridge(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
@@ -765,6 +797,25 @@ impl SettingError {
                 f,
                 "'{}' requires '{prefix}electrumindex'",
                 style.setting(setting)
+            ),
+            SettingError::ElectrumTlsRequires(setting) => write!(
+                f,
+                "'{prefix}electrum-tls' requires '{}'",
+                style.setting(setting)
+            ),
+            SettingError::RequiresElectrumTls(setting) => write!(
+                f,
+                "'{}' requires '{prefix}electrum-tls'",
+                style.setting(setting)
+            ),
+            SettingError::InvalidElectrumPublicHost(value) => write!(
+                f,
+                "invalid host '{}' for '{prefix}electrum-public-host' (expected a host name or IP address without a scheme or port)",
+                style.escape(value)
+            ),
+            SettingError::ElectrumPublicHostRequiresElectrum => write!(
+                f,
+                "'{prefix}electrum-public-host' requires '{prefix}electrum' or '{prefix}electrum-tls'"
             ),
             SettingError::RequiresUtreexobridge(setting) => write!(
                 f,
@@ -1483,6 +1534,52 @@ impl Config {
         if section_disables_utreexobridge {
             assert_eq!(utreexoproofsfrom, specific.utreexoproofsfrom);
         }
+        let section_disables_electrum_tls = matches!(
+            specific.electrum_tls.map(|entry| entry.value),
+            Some(ElectrumSetting::Disabled)
+        );
+        let electrum_tls_cert = if section_disables_electrum_tls {
+            specific.electrum_tls_cert.clone()
+        } else {
+            specific
+                .electrum_tls_cert
+                .clone()
+                .or_else(|| self.global.electrum_tls_cert.clone())
+        };
+        let electrum_tls_key = if section_disables_electrum_tls {
+            specific.electrum_tls_key.clone()
+        } else {
+            specific
+                .electrum_tls_key
+                .clone()
+                .or_else(|| self.global.electrum_tls_key.clone())
+        };
+        if section_disables_electrum_tls {
+            assert_eq!(electrum_tls_cert, specific.electrum_tls_cert);
+            assert_eq!(electrum_tls_key, specific.electrum_tls_key);
+        }
+        let resolved_electrum = specific.electrum.or(self.global.electrum);
+        let resolved_electrum_tls = specific.electrum_tls.or(self.global.electrum_tls);
+        let section_disables_all_electrum = (matches!(
+            specific.electrum.map(|entry| entry.value),
+            Some(ElectrumSetting::Disabled)
+        ) || section_disables_electrum_tls)
+            && !matches!(
+                resolved_electrum.map(|entry| entry.value),
+                Some(ElectrumSetting::Address(_))
+            )
+            && !matches!(
+                resolved_electrum_tls.map(|entry| entry.value),
+                Some(ElectrumSetting::Address(_))
+            );
+        let electrum_public_host = if section_disables_all_electrum {
+            specific.electrum_public_host.clone()
+        } else {
+            specific
+                .electrum_public_host
+                .clone()
+                .or_else(|| self.global.electrum_public_host.clone())
+        };
         Section {
             datadir: specific
                 .datadir
@@ -1505,7 +1602,11 @@ impl Config {
             rpc_whitelist,
             rpc_whitelist_default,
             rest,
-            electrum: specific.electrum.or(self.global.electrum),
+            electrum: resolved_electrum,
+            electrum_tls: resolved_electrum_tls,
+            electrum_tls_cert,
+            electrum_tls_key,
+            electrum_public_host,
             zmqpubrawblock: specific.zmqpubrawblock.or(self.global.zmqpubrawblock),
             zmqpubhashblock: specific.zmqpubhashblock.or(self.global.zmqpubhashblock),
             zmqpubrawtx: specific.zmqpubrawtx.or(self.global.zmqpubrawtx),
@@ -1869,6 +1970,15 @@ impl NegatableSetting for ElectrumSetting {
     }
 }
 
+impl NegatableSetting for ElectrumPublicHostSetting {
+    fn key_polarity(&self) -> KeyPolarity {
+        match self {
+            Self::Host(_) => KeyPolarity::Positive,
+            Self::Disabled => KeyPolarity::Negative,
+        }
+    }
+}
+
 impl NegatableSetting for ZmqEndpointSetting {
     fn key_polarity(&self) -> KeyPolarity {
         match self {
@@ -1950,6 +2060,9 @@ const RPC_KEYS: NegatableKeys = NegatableKeys::new("rpc", "no-rpc");
 const RPC_COOKIE_KEYS: NegatableKeys = NegatableKeys::new("rpc-cookie", "no-rpc-cookie");
 const RPC_AUTH_KEYS: NegatableKeys = NegatableKeys::new("rpc-auth", "no-rpc-auth");
 const ELECTRUM_KEYS: NegatableKeys = NegatableKeys::new("electrum", "no-electrum");
+const ELECTRUM_TLS_KEYS: NegatableKeys = NegatableKeys::new("electrum-tls", "no-electrum-tls");
+const ELECTRUM_PUBLIC_HOST_KEYS: NegatableKeys =
+    NegatableKeys::new("electrum-public-host", "no-electrum-public-host");
 const ASMAP_KEYS: NegatableKeys = NegatableKeys::new("asmap", "no-asmap");
 const PROXY_KEYS: NegatableKeys = NegatableKeys::new("proxy", "no-proxy");
 const ONION_KEYS: NegatableKeys = NegatableKeys::new("onion", "no-onion");
@@ -2407,6 +2520,77 @@ fn apply_key(
                 line,
             )
         }
+        "electrum-tls" => {
+            let address = expect_address(ELECTRUM_TLS_KEYS.positive, value)?;
+            set_negatable(
+                &mut section.electrum_tls,
+                ELECTRUM_TLS_KEYS,
+                key,
+                ElectrumSetting::Address(address),
+                line,
+            )
+        }
+        "no-electrum-tls" => {
+            expect_negation_true(ELECTRUM_TLS_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.electrum_tls,
+                ELECTRUM_TLS_KEYS,
+                key,
+                ElectrumSetting::Disabled,
+                line,
+            )
+        }
+        "electrum-tls-cert" => {
+            let text = expect_path("electrum-tls-cert", value)?;
+            set_once(
+                &mut section.electrum_tls_cert,
+                "electrum-tls-cert",
+                text,
+                line,
+            )
+        }
+        "electrum-tls-key" => {
+            let text = expect_path("electrum-tls-key", value)?;
+            set_once(
+                &mut section.electrum_tls_key,
+                "electrum-tls-key",
+                text,
+                line,
+            )
+        }
+        "electrum-public-host" => {
+            let text = match value {
+                TomlValue::String(text) => text,
+                _ => {
+                    return Err(ConfigErrorKind::InvalidType {
+                        key: ELECTRUM_PUBLIC_HOST_KEYS.positive,
+                        expected: "string",
+                    });
+                }
+            };
+            let Some(host) = ElectrumPublicHost::new(&text) else {
+                return Err(ConfigErrorKind::Setting(
+                    SettingError::InvalidElectrumPublicHost(text),
+                ));
+            };
+            set_negatable(
+                &mut section.electrum_public_host,
+                ELECTRUM_PUBLIC_HOST_KEYS,
+                key,
+                ElectrumPublicHostSetting::Host(host),
+                line,
+            )
+        }
+        "no-electrum-public-host" => {
+            expect_negation_true(ELECTRUM_PUBLIC_HOST_KEYS.negative, value)?;
+            set_negatable(
+                &mut section.electrum_public_host,
+                ELECTRUM_PUBLIC_HOST_KEYS,
+                key,
+                ElectrumPublicHostSetting::Disabled,
+                line,
+            )
+        }
         "zmqpubrawblock" => apply_zmq_key(
             section,
             key,
@@ -2643,6 +2827,10 @@ pub(crate) mod fuzz {
             rpc_whitelist_default,
             rest,
             electrum,
+            electrum_tls,
+            electrum_tls_cert,
+            electrum_tls_key,
+            electrum_public_host,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -2727,6 +2915,26 @@ pub(crate) mod fuzz {
         }
         if let Some(electrum) = electrum {
             assert!(electrum.line.get() <= line_count);
+        }
+        if let Some(electrum_tls) = electrum_tls {
+            assert!(electrum_tls.line.get() <= line_count);
+        }
+        if let Some(electrum_tls_cert) = electrum_tls_cert {
+            assert!(electrum_tls_cert.line.get() <= line_count);
+            assert_path(&electrum_tls_cert.value);
+        }
+        if let Some(electrum_tls_key) = electrum_tls_key {
+            assert!(electrum_tls_key.line.get() <= line_count);
+            assert_path(&electrum_tls_key.value);
+        }
+        if let Some(electrum_public_host) = electrum_public_host {
+            assert!(electrum_public_host.line.get() <= line_count);
+            if let super::ElectrumPublicHostSetting::Host(host) = &electrum_public_host.value {
+                assert_eq!(
+                    super::ElectrumPublicHost::new(host.as_str()).as_ref(),
+                    Some(host)
+                );
+            }
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
             assert!(zmqpubrawblock.line.get() <= line_count);
@@ -2841,6 +3049,10 @@ pub(crate) mod fuzz {
             rpc_whitelist_default,
             rest,
             electrum,
+            electrum_tls,
+            electrum_tls_cert,
+            electrum_tls_key,
+            electrum_public_host,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -2884,6 +3096,13 @@ pub(crate) mod fuzz {
         );
         assert_eq!(value(rest), value(&right.rest));
         assert_eq!(value(electrum), value(&right.electrum));
+        assert_eq!(value(electrum_tls), value(&right.electrum_tls));
+        assert_eq!(value(electrum_tls_cert), value(&right.electrum_tls_cert));
+        assert_eq!(value(electrum_tls_key), value(&right.electrum_tls_key));
+        assert_eq!(
+            value(electrum_public_host),
+            value(&right.electrum_public_host)
+        );
         assert_eq!(value(zmqpubrawblock), value(&right.zmqpubrawblock));
         assert_eq!(value(zmqpubhashblock), value(&right.zmqpubhashblock));
         assert_eq!(value(zmqpubrawtx), value(&right.zmqpubrawtx));
@@ -3061,6 +3280,10 @@ pub(crate) mod fuzz {
             rpc_whitelist_default,
             rest,
             electrum,
+            electrum_tls,
+            electrum_tls_cert,
+            electrum_tls_key,
+            electrum_public_host,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -3204,6 +3427,38 @@ pub(crate) mod fuzz {
                     out.push('\n');
                 }
                 super::ElectrumSetting::Disabled => out.push_str("no-electrum = true\n"),
+            }
+        }
+        if let Some(electrum_tls) = electrum_tls {
+            match electrum_tls.value {
+                super::ElectrumSetting::Address(address) => {
+                    out.push_str("electrum-tls = ");
+                    push_escaped_string(out, &address.to_string());
+                    out.push('\n');
+                }
+                super::ElectrumSetting::Disabled => out.push_str("no-electrum-tls = true\n"),
+            }
+        }
+        if let Some(electrum_tls_cert) = electrum_tls_cert {
+            out.push_str("electrum-tls-cert = ");
+            push_escaped_string(out, &electrum_tls_cert.value);
+            out.push('\n');
+        }
+        if let Some(electrum_tls_key) = electrum_tls_key {
+            out.push_str("electrum-tls-key = ");
+            push_escaped_string(out, &electrum_tls_key.value);
+            out.push('\n');
+        }
+        if let Some(electrum_public_host) = electrum_public_host {
+            match &electrum_public_host.value {
+                super::ElectrumPublicHostSetting::Host(host) => {
+                    out.push_str("electrum-public-host = ");
+                    push_escaped_string(out, host.as_str());
+                    out.push('\n');
+                }
+                super::ElectrumPublicHostSetting::Disabled => {
+                    out.push_str("no-electrum-public-host = true\n");
+                }
             }
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
@@ -3517,6 +3772,59 @@ pub(crate) mod fuzz {
                     assert_eq!(
                         resolved.electrum,
                         specific.electrum.or(config.global.electrum)
+                    );
+                    assert_eq!(
+                        resolved.electrum_tls,
+                        specific.electrum_tls.or(config.global.electrum_tls)
+                    );
+                    let section_disables_electrum_tls = matches!(
+                        specific.electrum_tls.map(|entry| entry.value),
+                        Some(super::ElectrumSetting::Disabled)
+                    );
+                    assert_eq!(
+                        resolved.electrum_tls_cert,
+                        if section_disables_electrum_tls {
+                            specific.electrum_tls_cert.clone()
+                        } else {
+                            specific
+                                .electrum_tls_cert
+                                .clone()
+                                .or_else(|| config.global.electrum_tls_cert.clone())
+                        }
+                    );
+                    assert_eq!(
+                        resolved.electrum_tls_key,
+                        if section_disables_electrum_tls {
+                            specific.electrum_tls_key.clone()
+                        } else {
+                            specific
+                                .electrum_tls_key
+                                .clone()
+                                .or_else(|| config.global.electrum_tls_key.clone())
+                        }
+                    );
+                    let section_disables_all_electrum = (matches!(
+                        specific.electrum.map(|entry| entry.value),
+                        Some(super::ElectrumSetting::Disabled)
+                    ) || section_disables_electrum_tls)
+                        && !matches!(
+                            resolved.electrum.map(|entry| entry.value),
+                            Some(super::ElectrumSetting::Address(_))
+                        )
+                        && !matches!(
+                            resolved.electrum_tls.map(|entry| entry.value),
+                            Some(super::ElectrumSetting::Address(_))
+                        );
+                    assert_eq!(
+                        resolved.electrum_public_host,
+                        if section_disables_all_electrum {
+                            specific.electrum_public_host.clone()
+                        } else {
+                            specific
+                                .electrum_public_host
+                                .clone()
+                                .or_else(|| config.global.electrum_public_host.clone())
+                        }
                     );
                     assert_eq!(
                         resolved.zmqpubrawblock,
@@ -6300,5 +6608,99 @@ rpc-whitelist = ['alice:uptime']
         }
         too_many_whitebind.push_str("]\n");
         assert!(parse(&too_many_whitebind).is_err());
+    }
+
+    #[test]
+    fn electrum_tls_and_public_host_keys_parse_and_override_per_network() {
+        let text = "\
+electrum-tls = 50002
+electrum-tls-cert = '/etc/elo/electrum.crt'
+electrum-tls-key = '/etc/elo/electrum.key'
+electrum-public-host = 'example.org'
+
+[regtest]
+no-electrum-tls = true
+no-electrum-public-host = true
+
+[signet]
+electrum-tls = '0.0.0.0:60602'
+electrum-public-host = 'signet.example.org'
+";
+        let config = parse(text).unwrap();
+        let main = config.for_network(Network::Mainnet);
+        assert_eq!(
+            main.electrum_tls.map(|s| s.value),
+            Some(ElectrumSetting::Address("127.0.0.1:50002".parse().unwrap()))
+        );
+        assert_eq!(
+            main.electrum_tls_cert.as_ref().map(|s| s.value.as_str()),
+            Some("/etc/elo/electrum.crt")
+        );
+        assert_eq!(
+            main.electrum_tls_key.as_ref().map(|s| s.value.as_str()),
+            Some("/etc/elo/electrum.key")
+        );
+        assert_eq!(
+            main.electrum_public_host.map(|s| s.value),
+            Some(super::ElectrumPublicHostSetting::Host(
+                super::ElectrumPublicHost::new("example.org").unwrap()
+            ))
+        );
+
+        let regtest = config.for_network(Network::Regtest);
+        assert_eq!(
+            regtest.electrum_tls.map(|s| s.value),
+            Some(ElectrumSetting::Disabled)
+        );
+        assert_eq!(regtest.electrum_tls_cert, None);
+        assert_eq!(regtest.electrum_tls_key, None);
+        assert_eq!(
+            regtest.electrum_public_host.map(|s| s.value),
+            Some(super::ElectrumPublicHostSetting::Disabled)
+        );
+
+        let signet = config.for_network(Network::Signet);
+        assert_eq!(
+            signet.electrum_tls.map(|s| s.value),
+            Some(ElectrumSetting::Address("0.0.0.0:60602".parse().unwrap()))
+        );
+        assert_eq!(
+            signet.electrum_public_host.map(|s| s.value),
+            Some(super::ElectrumPublicHostSetting::Host(
+                super::ElectrumPublicHost::new("signet.example.org").unwrap()
+            ))
+        );
+
+        let conflict = parse("electrum-tls = 50002\nno-electrum-tls = true\n").unwrap_err();
+        assert_eq!(
+            conflict.kind,
+            ConfigErrorKind::ConflictingKeys("electrum-tls", "no-electrum-tls")
+        );
+        let bad_neg = parse("no-electrum-tls = false\n").unwrap_err();
+        assert_eq!(
+            bad_neg.kind,
+            ConfigErrorKind::NegationNotTrue("no-electrum-tls")
+        );
+        for host in [
+            "",
+            "bad host",
+            "example.org:50002",
+            "ssl://example.org",
+            "[::1]",
+        ] {
+            let bad_host = parse(&format!("electrum-public-host = '{host}'\n")).unwrap_err();
+            assert_eq!(
+                bad_host.kind,
+                ConfigErrorKind::Setting(SettingError::InvalidElectrumPublicHost(host.to_owned()))
+            );
+        }
+        for host in [
+            "example.org",
+            "electrum.local",
+            "203.0.113.7",
+            "2001:db8::7",
+        ] {
+            assert_eq!(super::ElectrumPublicHost::new(host).unwrap().as_str(), host);
+        }
     }
 }

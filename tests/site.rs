@@ -4126,8 +4126,8 @@ fn site_fact_checks_detect_stale_claims() {
     let fuzz_claim = format!("{fuzz_count} fuzz targets");
     for (from, to) in [
         (fuzz_claim.as_str(), "0 fuzz targets"),
-        ("<h2>Three dependencies", "<h2>Two dependencies"),
-        ("Three direct crates", "Four direct crates"),
+        ("<h2>Five dependencies", "<h2>Two dependencies"),
+        ("Five direct crates", "Four direct crates"),
         ("<code>tokio</code>", "<code>runtime</code>"),
         ("<code>tokio</code>", ""),
         (

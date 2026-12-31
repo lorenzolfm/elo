@@ -740,6 +740,8 @@ const RESET_SETTINGS: &[&str] = &[
     "no-onion = true",
     "no-rpc-auth = true",
     "no-electrum = true",
+    "no-electrum-tls = true",
+    "no-electrum-public-host = true",
     "no-zmqpubrawblock = true",
     "no-zmqpubhashblock = true",
     "no-zmqpubrawtx = true",
@@ -1457,6 +1459,10 @@ fn check_electrum_limits_table(rows: &[Vec<String>]) -> Result<(), String> {
         (
             "Write timeout".to_owned(),
             format_exact_secs(elo::electrum::WRITE_TIMEOUT),
+        ),
+        (
+            "TLS handshake timeout".to_owned(),
+            format_exact_secs(elo::electrum::TLS_HANDSHAKE_TIMEOUT),
         ),
     ];
     let mut seen = std::collections::BTreeSet::new();

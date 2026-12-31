@@ -181,9 +181,9 @@ event=ready headers=336367 elapsed_ms=236</code></pre>
   <div class="stage">
     <div class="steps">
       <article data-step="0">
-        <h2>Three dependencies, no unsafe code</h2>
-        <p class="crates"><code>bitcoin_hashes</code> <code>secp256k1</code> <code>tokio</code></p>
-        <p>Three direct crates. Everything else is written here, and the library doesn’t compile with an unsafe block in it.</p>
+        <h2>Five dependencies, no unsafe code</h2>
+        <p class="crates"><code>bitcoin_hashes</code> <code>rustls</code> <code>secp256k1</code> <code>tokio</code> <code>tokio-rustls</code></p>
+        <p>Five direct crates. Everything else is written here, and the library doesn’t compile with an unsafe block in it.</p>
       </article>
       <article data-step="0.44">
         <h2 id="rebuild-heading">Build it twice, get the same bytes</h2>

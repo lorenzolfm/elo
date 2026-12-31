@@ -1114,3 +1114,139 @@ fn locked_datadir_with_different_ports_preserves_running_cookie() {
     assert_eq!(exit_status.code(), Some(0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+const TEST_ELECTRUM_TLS_CERT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmjCCAUGgAwIBAgIUdNTxOzIbTE7a2t07AcGBEQqlgvswCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIzMDE1NDQzNVoYDzIxMjYxMjA2
+MTU0NDM1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASfgSmwSa+yB4F3M7Bfrb8NwhMRjF/2uSfXS2tPmV+2eGlcr1DZSD6/
+O70MGmU6sCqmVSivTHle2UWHSOjPbrRio28wbTAdBgNVHQ4EFgQUvXDROEr/N7qk
+I6x5YwElmR8h8l0wHwYDVR0jBBgwFoAUvXDROEr/N7qkI6x5YwElmR8h8l0wDwYD
+VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI
+zj0EAwIDRwAwRAIgdxDBNM63CJa6hNXCO6vl4DRPQOnryn0IHY3GrQPpTlICID9k
+KzyBoXEb7/oIfx55TJi0pnU/P6K3Xq3tQ7HTJqtc
+-----END CERTIFICATE-----
+";
+
+const TEST_ELECTRUM_TLS_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQP+Sb3zKGr4fxe/O
+9p0NVA+/AsoRZxgzGEECgZOWbUWhRANCAASfgSmwSa+yB4F3M7Bfrb8NwhMRjF/2
+uSfXS2tPmV+2eGlcr1DZSD6/O70MGmU6sCqmVSivTHle2UWHSOjPbrRi
+-----END PRIVATE KEY-----
+";
+
+const TEST_ELECTRUM_TLS_MISMATCH_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgM8aX5jlXQEejeygs
+OztmHh3YLEBv6zeKmr7GjjgGH7KhRANCAASa4u5r9O+q8VBQxE079kHX8M50Epw8
+kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
+-----END PRIVATE KEY-----
+";
+
+#[test]
+fn electrum_tls_non_loopback_omits_exposed_warning_and_rejects_mismatched_key() {
+    use std::io::BufRead;
+
+    let dir = temp_dir("electrum-tls-startup");
+    let cert_path = dir.join("electrum.crt");
+    let key_path = dir.join("electrum.key");
+    let mismatch_key_path = dir.join("mismatch.key");
+    std::fs::write(&cert_path, TEST_ELECTRUM_TLS_CERT).unwrap();
+    std::fs::write(&key_path, TEST_ELECTRUM_TLS_KEY).unwrap();
+    std::fs::write(&mismatch_key_path, TEST_ELECTRUM_TLS_MISMATCH_KEY).unwrap();
+
+    let mismatch = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-tls",
+            "127.0.0.1:0",
+            "--electrum-tls-cert",
+        ])
+        .arg(&cert_path)
+        .arg("--electrum-tls-key")
+        .arg(&mismatch_key_path)
+        .args(["--no-asmap", "--script-threads", "1", "regtest"])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
+    let mismatch_stdout = String::from_utf8(mismatch.stdout).unwrap();
+    assert!(
+        mismatch_stdout.contains("level=error event=exit reason=\"electrum-tls: "),
+        "{mismatch_stdout}"
+    );
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&dir)
+        .args([
+            "--rpc",
+            "127.0.0.1:0",
+            "--txindex",
+            "--electrumindex",
+            "--electrum-tls",
+            "0.0.0.0:0",
+            "--electrum-tls-cert",
+        ])
+        .arg(&cert_path)
+        .arg("--electrum-tls-key")
+        .arg(&key_path)
+        .args([
+            "--electrum-public-host",
+            "example.org",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    let mut saw_ready = false;
+    for _ in 0..32 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(read > 0, "elo exited before event=ready: {lines:?}");
+        let trimmed = line.trim_end().to_owned();
+        let is_ready = trimmed.starts_with("level=info event=ready ");
+        lines.push(trimmed);
+        if is_ready {
+            saw_ready = true;
+            break;
+        }
+    }
+    assert!(saw_ready, "did not observe event=ready: {lines:?}");
+
+    let signal_status = std::process::Command::new("kill")
+        .args(["-s", "TERM"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(signal_status.success());
+    let exit_status = child.wait().unwrap();
+    assert_eq!(exit_status.code(), Some(0), "{lines:?}");
+
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("level=info event=electrum_tls address=0.0.0.0:")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("event=electrum_exposed")),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
