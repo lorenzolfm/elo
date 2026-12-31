@@ -107,14 +107,7 @@ impl LocalFileKind {
         }
     }
 
-    fn expected_magic_str(self) -> &'static str {
-        match self {
-            LocalFileKind::Blocks => "ELSB",
-            LocalFileKind::Spent => "ELSS",
-        }
-    }
-
-    fn expected_magic(self) -> [u8; 4] {
+    fn magic(self) -> [u8; 4] {
         match self {
             LocalFileKind::Blocks => LOCAL_BLOCKS_MAGIC,
             LocalFileKind::Spent => LOCAL_SPENT_MAGIC,
@@ -163,11 +156,11 @@ impl std::fmt::Display for SwiftSyncInputError {
             }
             SwiftSyncInputError::InvalidMagic { file, magic } => {
                 let role = file.role();
-                let expected_str = file.expected_magic_str();
-                let expected_bytes = file.expected_magic();
+                let expected = file.magic();
                 write!(
                     f,
-                    "swiftsync {role} file invalid magic {magic:02x?}, expected {expected_str} ({expected_bytes:02x?})"
+                    "swiftsync {role} file invalid magic {magic:02x?}, expected {} ({expected:02x?})",
+                    expected.escape_ascii()
                 )
             }
             SwiftSyncInputError::UnsupportedVersion { file, version } => {
@@ -710,7 +703,7 @@ impl<R: std::io::BufRead> LocalFileReader<R> {
         read_exact_input(&mut reader, &mut header)?;
         let mut slice = header.as_slice();
         let magic = <[u8; 4]>::decode(&mut slice).expect("fixed header has magic");
-        if magic != file.expected_magic() {
+        if magic != file.magic() {
             return Err(SwiftSyncInputError::InvalidMagic { file, magic });
         }
         let version = u8::decode(&mut slice).expect("fixed header has version");
@@ -4249,14 +4242,11 @@ mod tests {
         assert_eq!(
             mismatch.to_string(),
             format!(
-                "swiftsync spent coins block hash mismatch at height 42: expected {}, got {}",
-                crate::chain::hash_display(expected_hash),
-                crate::chain::hash_display(actual_hash),
+                "swiftsync spent coins block hash mismatch at height 42: expected ab{}, got cd{}",
+                "11".repeat(31),
+                "22".repeat(31),
             )
         );
-        assert!(mismatch.to_string().contains("ab1111"));
-        assert!(mismatch.to_string().contains("cd2222"));
-        assert!(!mismatch.to_string().contains("Sha256d"));
 
         let mut txid_bytes = [0x33u8; 32];
         txid_bytes[31] = 0xef;
@@ -4271,11 +4261,9 @@ mod tests {
         assert_eq!(
             missing_coin.to_string(),
             format!(
-                "swiftsync spent coin {}:7 at block 100 does not exist in claimed creating block 50",
-                crate::chain::hash_display(txid),
+                "swiftsync spent coin ef{}:7 at block 100 does not exist in claimed creating block 50",
+                "33".repeat(31),
             )
         );
-        assert!(missing_coin.to_string().contains("ef3333"));
-        assert!(!missing_coin.to_string().contains("OutPoint"));
     }
 }

@@ -141,7 +141,8 @@ impl std::fmt::Display for HintsfileError {
             HintsfileError::UnexpectedEnd => write!(f, "hintsfile ended unexpectedly"),
             HintsfileError::InvalidMagic(magic) => write!(
                 f,
-                "hintsfile invalid magic {magic:02x?}, expected UTXO ({HINTSFILE_MAGIC:02x?})"
+                "hintsfile invalid magic {magic:02x?}, expected {} ({HINTSFILE_MAGIC:02x?})",
+                HINTSFILE_MAGIC.escape_ascii()
             ),
             HintsfileError::UnsupportedVersion(version) => {
                 write!(
@@ -198,7 +199,8 @@ impl std::fmt::Display for SnapshotError {
             SnapshotError::UnexpectedEnd => write!(f, "snapshot ended unexpectedly"),
             SnapshotError::InvalidMagic(magic) => write!(
                 f,
-                "snapshot invalid magic {magic:02x?}, expected utxo\\xff ({SNAPSHOT_MAGIC:02x?})"
+                "snapshot invalid magic {magic:02x?}, expected {} ({SNAPSHOT_MAGIC:02x?})",
+                SNAPSHOT_MAGIC.escape_ascii()
             ),
             SnapshotError::UnsupportedVersion(version) => {
                 write!(
