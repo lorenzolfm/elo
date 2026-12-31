@@ -612,8 +612,8 @@ pub(crate) enum PeerOutbound {
 }
 
 impl PeerOutbound {
-    pub(crate) fn budgeted_bytes(&self) -> usize {
-        match self {
+    pub(crate) fn budgeted_bytes(&self) -> Option<std::num::NonZeroUsize> {
+        let bytes = match self {
             PeerOutbound::Ping(_)
             | PeerOutbound::Pong(_)
             | PeerOutbound::SendHeaders
@@ -626,18 +626,19 @@ impl PeerOutbound {
             | PeerOutbound::GetBlockSpent(_)
             | PeerOutbound::GetBlockTxn(_)
             | PeerOutbound::UProof(_)
-            | PeerOutbound::BlockSpent(_) => 0,
+            | PeerOutbound::BlockSpent(_) => return None,
             PeerOutbound::Addr(reply) => reply.encoded_size(),
             PeerOutbound::Headers(headers) => headers.encoded_size(),
-            PeerOutbound::Block(raw) => raw.len().max(1),
+            PeerOutbound::Block(raw) => raw.len(),
             PeerOutbound::CmpctBlock(cmpct_block) => cmpct_block.encoded_size(),
             PeerOutbound::NotFound(not_found) => not_found.encoded_size(),
             PeerOutbound::BlockTxn(block_txn) => block_txn.encoded_size(),
             PeerOutbound::CFilter(cfilter) => cfilter.encoded_size(),
             PeerOutbound::CFHeaders(cfheaders) => cfheaders.encoded_size(),
             PeerOutbound::CFCheckPt(cfcheckpt) => cfcheckpt.encoded_size(),
-            PeerOutbound::Relay(outbound) => outbound.budgeted_bytes(),
-        }
+            PeerOutbound::Relay(outbound) => return outbound.budgeted_bytes(),
+        };
+        std::num::NonZeroUsize::new(bytes)
     }
 }
 

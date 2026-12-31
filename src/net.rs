@@ -2507,23 +2507,108 @@ fn salt_words() -> std::io::Result<([u64; 2], usize)> {
 }
 
 pub(crate) use crate::p2p_bounds::{
+    OUTBOUND_BULK_BYTES_GLOBAL_MAX, OUTBOUND_BULK_BYTES_PER_PEER_MAX,
+    OUTBOUND_REPLY_BYTES_GLOBAL_MAX, OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
+};
+
+#[cfg(test)]
+pub(crate) use crate::p2p_bounds::{
     OUTBOUND_QUEUED_BYTES_GLOBAL_MAX, OUTBOUND_QUEUED_BYTES_PER_PEER_MAX,
 };
 
 pub(crate) const UPROOF_QUEUED_BYTES_PER_PEER_MAX: usize = 16 * 1024 * 1024;
 
-pub(crate) const UPROOF_QUEUED_BYTES_GLOBAL_MAX: usize = OUTBOUND_QUEUED_BYTES_GLOBAL_MAX;
-
 const _: () =
     assert!(UPROOF_QUEUED_BYTES_PER_PEER_MAX >= crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX);
-const _: () = assert!(UPROOF_QUEUED_BYTES_PER_PEER_MAX >= OUTBOUND_QUEUED_BYTES_PER_PEER_MAX);
-const _: () = assert!(UPROOF_QUEUED_BYTES_GLOBAL_MAX >= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
-const _: () = assert!(UPROOF_QUEUED_BYTES_GLOBAL_MAX <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+const _: () = assert!(UPROOF_QUEUED_BYTES_PER_PEER_MAX >= OUTBOUND_BULK_BYTES_PER_PEER_MAX);
+const _: () = assert!(UPROOF_QUEUED_BYTES_PER_PEER_MAX <= OUTBOUND_BULK_BYTES_GLOBAL_MAX);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutboundLane {
+    Reply,
+    Bulk,
+}
+
+impl OutboundLane {
+    const fn global_max(self) -> usize {
+        match self {
+            Self::Reply => OUTBOUND_REPLY_BYTES_GLOBAL_MAX,
+            Self::Bulk => OUTBOUND_BULK_BYTES_GLOBAL_MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutboundClass {
+    Message,
+    UProof,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LaneBytes {
+    reply: usize,
+    bulk: usize,
+}
+
+impl LaneBytes {
+    fn lane_mut(&mut self, lane: OutboundLane) -> &mut usize {
+        match lane {
+            OutboundLane::Reply => &mut self.reply,
+            OutboundLane::Bulk => &mut self.bulk,
+        }
+    }
+
+    fn total(self) -> usize {
+        self.reply + self.bulk
+    }
+}
 
 #[derive(Default)]
 struct OutboundSendBudgetState {
-    global_bytes: usize,
-    peer_bytes: std::collections::BTreeMap<crate::peer_manager::PeerId, usize>,
+    global: LaneBytes,
+    peers: std::collections::BTreeMap<crate::peer_manager::PeerId, LaneBytes>,
+}
+
+impl OutboundSendBudgetState {
+    fn try_charge(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        lane: OutboundLane,
+        bytes: usize,
+        per_peer_max: usize,
+    ) -> bool {
+        assert!(bytes > 0);
+        let mut peer = self.peers.get(&peer_id).copied().unwrap_or_default();
+        let peer_used = peer.lane_mut(lane);
+        let global_used = self.global.lane_mut(lane);
+        assert!(*global_used >= *peer_used);
+        let next_peer = *peer_used + bytes;
+        let next_global = *global_used + bytes;
+        if next_peer > per_peer_max || next_global > lane.global_max() {
+            return false;
+        }
+        *peer_used = next_peer;
+        *global_used = next_global;
+        self.peers.insert(peer_id, peer);
+        true
+    }
+
+    fn release(&mut self, peer_id: crate::peer_manager::PeerId, lane: OutboundLane, bytes: usize) {
+        assert!(bytes > 0);
+        let global_used = self.global.lane_mut(lane);
+        assert!(*global_used >= bytes);
+        *global_used -= bytes;
+        let peer = self
+            .peers
+            .get_mut(&peer_id)
+            .expect("peer queued outbound bytes tracked");
+        let peer_used = peer.lane_mut(lane);
+        assert!(*peer_used >= bytes);
+        *peer_used -= bytes;
+        if peer.total() == 0 {
+            self.peers.remove(&peer_id);
+        }
+    }
 }
 
 struct OutboundSendBudgetInner {
@@ -2553,28 +2638,39 @@ impl OutboundSendBudget {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn try_acquire_with_peer_max(
+    fn try_acquire_class(
         &self,
         peer_id: crate::peer_manager::PeerId,
         bytes: usize,
-        per_peer_max: usize,
+        class: OutboundClass,
     ) -> Option<OutboundQueuedPermit> {
-        assert!(bytes > 0);
-        assert!(per_peer_max <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
-        assert!(bytes <= per_peer_max);
+        let bulk_per_peer_max = match class {
+            OutboundClass::Message => OUTBOUND_BULK_BYTES_PER_PEER_MAX,
+            OutboundClass::UProof => UPROOF_QUEUED_BYTES_PER_PEER_MAX,
+        };
+        assert!(bytes <= bulk_per_peer_max);
         let mut state = self.lock_state();
-        let peer_used = state.peer_bytes.get(&peer_id).copied().unwrap_or(0);
-        let next_peer = peer_used.checked_add(bytes)?;
-        let next_global = state.global_bytes.checked_add(bytes)?;
-        if next_peer > per_peer_max || next_global > OUTBOUND_QUEUED_BYTES_GLOBAL_MAX {
+        let takes_reply_lane = match class {
+            OutboundClass::Message => state.try_charge(
+                peer_id,
+                OutboundLane::Reply,
+                bytes,
+                OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
+            ),
+            OutboundClass::UProof => false,
+        };
+        let lane = if takes_reply_lane {
+            OutboundLane::Reply
+        } else if state.try_charge(peer_id, OutboundLane::Bulk, bytes, bulk_per_peer_max) {
+            OutboundLane::Bulk
+        } else {
             return None;
-        }
-        state.global_bytes = next_global;
-        state.peer_bytes.insert(peer_id, next_peer);
-        assert!(state.global_bytes <= OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+        };
+        drop(state);
         Some(OutboundQueuedPermit {
             budget: self.clone(),
             peer_id,
+            lane,
             bytes,
         })
     }
@@ -2584,7 +2680,7 @@ impl OutboundSendBudget {
         peer_id: crate::peer_manager::PeerId,
         bytes: usize,
     ) -> Option<OutboundQueuedPermit> {
-        self.try_acquire_with_peer_max(peer_id, bytes, OUTBOUND_QUEUED_BYTES_PER_PEER_MAX)
+        self.try_acquire_class(peer_id, bytes, OutboundClass::Message)
     }
 
     pub(crate) fn try_acquire_uproof(
@@ -2592,26 +2688,23 @@ impl OutboundSendBudget {
         peer_id: crate::peer_manager::PeerId,
         bytes: usize,
     ) -> Option<OutboundQueuedPermit> {
-        self.try_acquire_with_peer_max(peer_id, bytes, UPROOF_QUEUED_BYTES_PER_PEER_MAX)
+        self.try_acquire_class(peer_id, bytes, OutboundClass::UProof)
     }
 
-    async fn acquire_unless_closed_with_peer_max(
+    async fn acquire_class_unless_closed(
         &self,
         peer_id: crate::peer_manager::PeerId,
         bytes: usize,
-        per_peer_max: usize,
+        class: OutboundClass,
         peer_tx: &tokio::sync::mpsc::Sender<OwnerToConn>,
     ) -> Option<OutboundQueuedPermit> {
-        assert!(bytes > 0);
-        assert!(per_peer_max <= UPROOF_QUEUED_BYTES_PER_PEER_MAX);
-        assert!(bytes <= per_peer_max);
         loop {
             if peer_tx.is_closed() {
                 return None;
             }
             let mut notified = std::pin::pin!(self.inner.notify.notified());
             notified.as_mut().enable();
-            if let Some(permit) = self.try_acquire_with_peer_max(peer_id, bytes, per_peer_max) {
+            if let Some(permit) = self.try_acquire_class(peer_id, bytes, class) {
                 return Some(permit);
             }
             let mut closed = std::pin::pin!(peer_tx.closed());
@@ -2637,13 +2730,8 @@ impl OutboundSendBudget {
         bytes: usize,
         peer_tx: &tokio::sync::mpsc::Sender<OwnerToConn>,
     ) -> Option<OutboundQueuedPermit> {
-        self.acquire_unless_closed_with_peer_max(
-            peer_id,
-            bytes,
-            OUTBOUND_QUEUED_BYTES_PER_PEER_MAX,
-            peer_tx,
-        )
-        .await
+        self.acquire_class_unless_closed(peer_id, bytes, OutboundClass::Message, peer_tx)
+            .await
     }
 
     pub(crate) async fn acquire_uproof_unless_closed(
@@ -2652,33 +2740,47 @@ impl OutboundSendBudget {
         bytes: usize,
         peer_tx: &tokio::sync::mpsc::Sender<OwnerToConn>,
     ) -> Option<OutboundQueuedPermit> {
-        self.acquire_unless_closed_with_peer_max(
-            peer_id,
-            bytes,
-            UPROOF_QUEUED_BYTES_PER_PEER_MAX,
-            peer_tx,
-        )
-        .await
+        self.acquire_class_unless_closed(peer_id, bytes, OutboundClass::UProof, peer_tx)
+            .await
     }
 
     #[cfg(test)]
     pub(crate) fn peer_queued_bytes(&self, peer_id: crate::peer_manager::PeerId) -> usize {
         self.lock_state()
-            .peer_bytes
+            .peers
             .get(&peer_id)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |peer| peer.total())
     }
 
     #[cfg(test)]
     pub(crate) fn global_queued_bytes(&self) -> usize {
-        self.lock_state().global_bytes
+        self.lock_state().global.total()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fill_bulk(&self, first_peer_id: u64) -> Vec<OutboundQueuedPermit> {
+        let mut permits = Vec::new();
+        for peer_id in first_peer_id.. {
+            let free = OUTBOUND_BULK_BYTES_GLOBAL_MAX - self.lock_state().global.bulk;
+            if free == 0 {
+                break;
+            }
+            permits.push(
+                self.try_acquire_uproof(
+                    crate::peer_manager::PeerId::new(peer_id),
+                    free.min(UPROOF_QUEUED_BYTES_PER_PEER_MAX),
+                )
+                .expect("free bulk bytes are acquired"),
+            );
+        }
+        permits
     }
 }
 
 pub(crate) struct OutboundQueuedPermit {
     budget: OutboundSendBudget,
     peer_id: crate::peer_manager::PeerId,
+    lane: OutboundLane,
     bytes: usize,
 }
 
@@ -2686,6 +2788,7 @@ impl std::fmt::Debug for OutboundQueuedPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutboundQueuedPermit")
             .field("peer_id", &self.peer_id)
+            .field("lane", &self.lane)
             .field("bytes", &self.bytes)
             .finish()
     }
@@ -2703,36 +2806,19 @@ impl OutboundQueuedPermit {
         if release == 0 {
             return;
         }
-        let mut state = self.budget.lock_state();
-        assert!(state.global_bytes >= release);
-        state.global_bytes -= release;
-        let Some(entry) = state.peer_bytes.get_mut(&self.peer_id) else {
-            unreachable!("peer queued outbound bytes tracked");
-        };
-        assert!(*entry >= release);
-        *entry -= release;
-        assert!(*entry >= new_bytes);
+        self.budget
+            .lock_state()
+            .release(self.peer_id, self.lane, release);
         self.bytes = new_bytes;
-        drop(state);
         self.budget.inner.notify.notify_waiters();
     }
 }
 
 impl Drop for OutboundQueuedPermit {
     fn drop(&mut self) {
-        assert!(self.bytes > 0);
-        let mut state = self.budget.lock_state();
-        assert!(state.global_bytes >= self.bytes);
-        state.global_bytes -= self.bytes;
-        let Some(entry) = state.peer_bytes.get_mut(&self.peer_id) else {
-            unreachable!("peer queued outbound bytes tracked");
-        };
-        assert!(*entry >= self.bytes);
-        *entry -= self.bytes;
-        if *entry == 0 {
-            state.peer_bytes.remove(&self.peer_id);
-        }
-        drop(state);
+        self.budget
+            .lock_state()
+            .release(self.peer_id, self.lane, self.bytes);
         self.budget.inner.notify.notify_waiters();
     }
 }
@@ -4313,9 +4399,13 @@ async fn run_connected_loop(
         match next_conn_event(&mut from_owner, &mut socket, &peer_budget).await {
             ConnLoopEvent::Command(Some(OwnerToConn::Disconnect) | None) => return,
             ConnLoopEvent::Command(Some(OwnerToConn::Send(outbound, permit))) => {
+                assert_eq!(
+                    permit.as_ref().map(OutboundQueuedPermit::bytes),
+                    outbound.budgeted_bytes().map(std::num::NonZeroUsize::get)
+                );
                 let send_result = socket.send_peer_outbound(&outbound).await;
-                drop(permit);
                 drop(outbound);
+                drop(permit);
                 match send_result {
                     Ok((msg_type, wire_length)) => {
                         if to_owner
@@ -8883,25 +8973,10 @@ mod tests {
             assert_eq!(budget.peer_queued_bytes(peer_a), 0);
             assert_eq!(budget.global_queued_bytes(), 0);
 
-            let mut global_permits = Vec::new();
-            let slots =
-                super::UPROOF_QUEUED_BYTES_GLOBAL_MAX / super::UPROOF_QUEUED_BYTES_PER_PEER_MAX;
-            for idx in 0..slots {
-                let peer = crate::peer_manager::PeerId::new(10 + idx as u64);
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                let permit = budget
-                    .acquire_uproof_unless_closed(
-                        peer,
-                        super::UPROOF_QUEUED_BYTES_PER_PEER_MAX,
-                        &tx,
-                    )
-                    .await
-                    .unwrap();
-                global_permits.push((permit, _rx));
-            }
+            let global_permits = budget.fill_bulk(10);
             assert_eq!(
                 budget.global_queued_bytes(),
-                super::UPROOF_QUEUED_BYTES_GLOBAL_MAX
+                super::OUTBOUND_BULK_BYTES_GLOBAL_MAX
             );
 
             let budget_close = budget.clone();
@@ -8918,6 +8993,43 @@ mod tests {
             drop(global_permits);
             assert_eq!(budget.global_queued_bytes(), 0);
         });
+    }
+
+    #[test]
+    fn stalled_bulk_peers_cannot_take_the_reply_lane_of_other_peers() {
+        let budget = super::OutboundSendBudget::new();
+        let block_size = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+        let honest_peer = crate::peer_manager::PeerId::new(1_000);
+        let stalled = budget.fill_bulk(0);
+        assert!(budget.try_acquire(honest_peer, block_size).is_none());
+
+        let mut replies = Vec::new();
+        for peer in 1_000..1_000 + crate::p2p_bounds::PEERS_COUNT_MAX as u64 {
+            let peer_id = crate::peer_manager::PeerId::new(peer);
+            replies.push(
+                budget
+                    .try_acquire(peer_id, super::OUTBOUND_REPLY_BYTES_PER_PEER_MAX)
+                    .expect("each peer owns its reply lane"),
+            );
+            assert!(budget.try_acquire(peer_id, 1).is_none());
+        }
+        assert_eq!(
+            budget.global_queued_bytes(),
+            super::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX
+        );
+
+        drop(stalled);
+        let block = budget
+            .try_acquire(honest_peer, block_size)
+            .expect("bulk bytes are free again");
+        assert_eq!(
+            budget.peer_queued_bytes(honest_peer),
+            super::OUTBOUND_REPLY_BYTES_PER_PEER_MAX + block_size
+        );
+        drop(block);
+        drop(replies);
+        assert_eq!(budget.peer_queued_bytes(honest_peer), 0);
+        assert_eq!(budget.global_queued_bytes(), 0);
     }
 
     #[test]
