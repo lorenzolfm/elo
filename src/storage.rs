@@ -8459,6 +8459,7 @@ fn encode_txpos_data_sector(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VerifiedTxposDataSector<'a> {
+    sector_index: u32,
     first_chunk_index: u64,
     chunk_count: std::num::NonZeroU32,
     digest: [u8; DIGEST_SIZE],
@@ -8466,6 +8467,10 @@ struct VerifiedTxposDataSector<'a> {
 }
 
 impl<'a> VerifiedTxposDataSector<'a> {
+    fn sector_index(self) -> u32 {
+        self.sector_index
+    }
+
     fn first_chunk_index(self) -> u64 {
         self.first_chunk_index
     }
@@ -8479,19 +8484,8 @@ impl<'a> VerifiedTxposDataSector<'a> {
     }
 
     fn chunk_slice(self, dir: TxposDirEntry) -> Option<&'a [u8]> {
-        assert!(dir.len >= 1);
-        assert!(usize::from(dir.len) <= crate::txindex::TXPOS_CHUNK_BYTES_MAX);
-        let offset = usize::from(dir.offset);
-        let prefix_start = offset.checked_sub(TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE)?;
-        let end = offset + usize::from(dir.len);
-        if end > self.payload.len() {
-            return None;
-        }
-        let stored_len = u16::from_le_bytes(read_array(&self.payload[prefix_start..offset]));
-        if stored_len != dir.len {
-            return None;
-        }
-        Some(&self.payload[offset..end])
+        assert_eq!(dir.data_sector, self.sector_index);
+        txpos_data_payload_chunk_slice(self.payload, dir)
     }
 
     fn decode_chunks(self) -> Vec<Vec<u8>> {
@@ -8518,6 +8512,24 @@ impl<'a> VerifiedTxposDataSector<'a> {
     }
 }
 
+fn txpos_data_payload_chunk_slice(payload: &[u8], dir: TxposDirEntry) -> Option<&[u8]> {
+    assert!(!payload.is_empty());
+    assert!(payload.len() <= TXPOS_DATA_PACK_MAX);
+    assert!(dir.len >= 1);
+    assert!(usize::from(dir.len) <= crate::txindex::TXPOS_CHUNK_BYTES_MAX);
+    let offset = usize::from(dir.offset);
+    let prefix_start = offset.checked_sub(TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE)?;
+    let end = offset + usize::from(dir.len);
+    if end > payload.len() {
+        return None;
+    }
+    let stored_len = u16::from_le_bytes(read_array(&payload[prefix_start..offset]));
+    if stored_len != dir.len {
+        return None;
+    }
+    Some(&payload[offset..end])
+}
+
 fn verify_txpos_data_sector<B: SectorBytes>(
     network: crate::chainparams::Network,
     expected_sector_index: u64,
@@ -8538,9 +8550,12 @@ fn verify_txpos_data_sector<B: SectorBytes>(
     }
     let chunk_count = std::num::NonZeroU32::new(u32::from_le_bytes(read_array(&bytes[12..16])))?;
     let sector_index = u64::from_le_bytes(read_array(&bytes[16..24]));
-    if sector_index != expected_sector_index || u32::try_from(sector_index).is_err() {
+    if sector_index != expected_sector_index {
         return None;
     }
+    let Ok(sector_index_u32) = u32::try_from(sector_index) else {
+        return None;
+    };
     let prev_digest = read_array::<DIGEST_SIZE>(&bytes[24..56]);
     if prev_digest != expected_prev_digest {
         return None;
@@ -8578,7 +8593,10 @@ fn verify_txpos_data_sector<B: SectorBytes>(
         return None;
     }
     assert!(chunk_count_usize <= TXPOS_DATA_CHUNKS_MAX);
+    assert!(!payload.is_empty());
+    assert!(payload.len() <= TXPOS_DATA_PACK_MAX);
     Some(VerifiedTxposDataSector {
+        sector_index: sector_index_u32,
         first_chunk_index,
         chunk_count,
         digest: stored_digest,
@@ -10578,6 +10596,218 @@ fn read_index_sector(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxposDirLocation {
+    Tail { slot: usize },
+    Sector { sector_index: usize, slot: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxposFullChunkSource {
+    TailPacked { tail_index: usize },
+    Flushed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxposChunkLocation {
+    PartialTail {
+        slot: usize,
+    },
+    FullChunk {
+        chunk_index: u64,
+        slot: usize,
+        source: TxposFullChunkSource,
+    },
+}
+
+struct CachedTxposDirSector {
+    sector_index: usize,
+    entries: Box<[TxposDirEntry; TXPOS_DIR_PER_SECTOR]>,
+}
+
+impl CachedTxposDirSector {
+    fn from_verified(sector_index: usize, entries: Vec<TxposDirEntry>) -> CachedTxposDirSector {
+        assert_eq!(entries.len(), TXPOS_DIR_PER_SECTOR);
+        let entries: Box<[TxposDirEntry; TXPOS_DIR_PER_SECTOR]> = entries
+            .into_boxed_slice()
+            .try_into()
+            .expect("verified txpos dir sector has exact row count");
+        CachedTxposDirSector {
+            sector_index,
+            entries,
+        }
+    }
+
+    fn entry(&self, slot: usize) -> TxposDirEntry {
+        assert!(slot < TXPOS_DIR_PER_SECTOR);
+        self.entries[slot]
+    }
+}
+
+struct CachedTxposDataSector {
+    sector_index: u32,
+    payload: Vec<u8>,
+}
+
+impl CachedTxposDataSector {
+    fn from_verified(verified: VerifiedTxposDataSector<'_>) -> CachedTxposDataSector {
+        assert!(!verified.payload.is_empty());
+        assert!(verified.payload.len() <= TXPOS_DATA_PACK_MAX);
+        let mut payload = Vec::with_capacity(TXPOS_DATA_PACK_MAX);
+        payload.extend_from_slice(verified.payload);
+        assert_eq!(payload.len(), verified.payload.len());
+        CachedTxposDataSector {
+            sector_index: verified.sector_index(),
+            payload,
+        }
+    }
+
+    fn replace(&mut self, verified: VerifiedTxposDataSector<'_>) {
+        assert!(!verified.payload.is_empty());
+        assert!(verified.payload.len() <= TXPOS_DATA_PACK_MAX);
+        assert!(verified.payload.len() <= self.payload.capacity());
+        self.sector_index = verified.sector_index();
+        self.payload.clear();
+        self.payload.extend_from_slice(verified.payload);
+        assert_eq!(self.payload.len(), verified.payload.len());
+    }
+
+    fn chunk_slice(&self, dir: TxposDirEntry) -> Option<&[u8]> {
+        assert_eq!(dir.data_sector, self.sector_index);
+        txpos_data_payload_chunk_slice(&self.payload, dir)
+    }
+}
+
+struct CachedTxposChunk {
+    chunk_index: u64,
+    entries: Box<[crate::txindex::TxPos; crate::txindex::TXPOS_CHUNK_TXS]>,
+}
+
+impl CachedTxposChunk {
+    fn new(
+        chunk_index: u64,
+        entries: Box<[crate::txindex::TxPos; crate::txindex::TXPOS_CHUNK_TXS]>,
+        height_count: u64,
+    ) -> CachedTxposChunk {
+        assert!(
+            u64::from(entries[crate::txindex::TXPOS_CHUNK_TXS - 1].block_height) < height_count
+        );
+        CachedTxposChunk {
+            chunk_index,
+            entries,
+        }
+    }
+
+    fn entry(&self, slot: usize, height_count: u64) -> crate::txindex::TxPos {
+        assert!(slot < crate::txindex::TXPOS_CHUNK_TXS);
+        let pos = self.entries[slot];
+        assert!(u64::from(pos.block_height) < height_count);
+        pos
+    }
+}
+
+struct TxposLookupReader<'a> {
+    tables: TxposTables<'a>,
+    dir_sector: Option<CachedTxposDirSector>,
+    data_sector: Option<CachedTxposDataSector>,
+    chunk: Option<CachedTxposChunk>,
+}
+
+impl TxposLookupReader<'_> {
+    fn dir_entry(
+        &mut self,
+        chunk_index: u64,
+        read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<TxposDirEntry, ReadBlockError> {
+        match self.tables.locate_dir_entry(chunk_index) {
+            TxposDirLocation::Tail { slot } => Ok(self.tables.dir_tail[slot]),
+            TxposDirLocation::Sector { sector_index, slot } => {
+                if let Some(cached) = &self.dir_sector
+                    && cached.sector_index == sector_index
+                {
+                    return Ok(cached.entry(slot));
+                }
+                let entries = self.tables.dir_sector(sector_index, read)?;
+                let cached = CachedTxposDirSector::from_verified(sector_index, entries);
+                let entry = cached.entry(slot);
+                self.dir_sector = Some(cached);
+                Ok(entry)
+            }
+        }
+    }
+
+    fn decode_flushed_chunk(
+        &mut self,
+        chunk_index: u64,
+        read: impl Fn(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<Box<[crate::txindex::TxPos; crate::txindex::TXPOS_CHUNK_TXS]>, ReadBlockError> {
+        assert!(chunk_index < self.tables.cursor.flushed_chunk_count());
+        let dir = self.dir_entry(chunk_index, &read)?;
+        let sector_index = usize::try_from(dir.data_sector).expect("data sector fits in usize");
+        if sector_index >= self.tables.data_sector_digests.len() {
+            return Err(ReadBlockError::Corrupt);
+        }
+        let height_count = self.tables.cursor.height_count();
+        if let Some(cached) = &self.data_sector
+            && cached.sector_index == dir.data_sector
+        {
+            let chunk_bytes = cached.chunk_slice(dir).ok_or(ReadBlockError::Corrupt)?;
+            return decode_full_txpos_chunk(chunk_bytes, height_count);
+        }
+        let cached_data_sector = &mut self.data_sector;
+        self.tables
+            .with_verified_data_sector(sector_index, &read, |verified| {
+                let chunk_bytes = verified.chunk_slice(dir).ok_or(ReadBlockError::Corrupt)?;
+                let entries = decode_full_txpos_chunk(chunk_bytes, height_count)?;
+                match cached_data_sector {
+                    Some(cached) => cached.replace(verified),
+                    None => {
+                        *cached_data_sector = Some(CachedTxposDataSector::from_verified(verified));
+                    }
+                }
+                Ok(entries)
+            })
+    }
+
+    fn persisted_tx_pos(
+        &mut self,
+        tx_num: u64,
+        read: impl Fn(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<crate::txindex::TxPos, ReadBlockError> {
+        let height_count = self.tables.cursor.height_count();
+        let (chunk_index, slot, source) = match self.tables.locate_tx_num(tx_num) {
+            TxposChunkLocation::PartialTail { slot } => {
+                let pos = self.tables.data_tail.partial_txs[slot];
+                if u64::from(pos.block_height) >= height_count {
+                    return Err(ReadBlockError::Corrupt);
+                }
+                return Ok(pos);
+            }
+            TxposChunkLocation::FullChunk {
+                chunk_index,
+                slot,
+                source,
+            } => (chunk_index, slot, source),
+        };
+        if let Some(cached) = &self.chunk
+            && cached.chunk_index == chunk_index
+        {
+            return Ok(cached.entry(slot, height_count));
+        }
+        let entries = match source {
+            TxposFullChunkSource::TailPacked { tail_index } => decode_full_txpos_chunk(
+                &self.tables.data_tail.packed_chunks[tail_index],
+                height_count,
+            )?,
+            TxposFullChunkSource::Flushed => self.decode_flushed_chunk(chunk_index, &read)?,
+        };
+        let cached = CachedTxposChunk::new(chunk_index, entries, height_count);
+        let pos = cached.entry(slot, height_count);
+        self.chunk = Some(cached);
+        Ok(pos)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TxposTables<'a> {
     network: crate::chainparams::Network,
@@ -10588,7 +10818,61 @@ struct TxposTables<'a> {
     data_tail: &'a TxposDataTail,
 }
 
-impl TxposTables<'_> {
+impl<'a> TxposTables<'a> {
+    fn lookup_reader(self) -> TxposLookupReader<'a> {
+        TxposLookupReader {
+            tables: self,
+            dir_sector: None,
+            data_sector: None,
+            chunk: None,
+        }
+    }
+
+    fn locate_dir_entry(self, chunk_index: u64) -> TxposDirLocation {
+        assert!(chunk_index < self.cursor.flushed_chunk_count());
+        let chunk_usize = usize::try_from(chunk_index).expect("chunk index fits in usize");
+        let full_count = self.dir_sector_digests.len() * TXPOS_DIR_PER_SECTOR;
+        if chunk_usize >= full_count {
+            let slot = chunk_usize - full_count;
+            assert!(slot < self.dir_tail.len());
+            return TxposDirLocation::Tail { slot };
+        }
+        let sector_index = chunk_usize / TXPOS_DIR_PER_SECTOR;
+        let slot = chunk_usize % TXPOS_DIR_PER_SECTOR;
+        assert!(sector_index < self.dir_sector_digests.len());
+        assert!(slot < TXPOS_DIR_PER_SECTOR);
+        TxposDirLocation::Sector { sector_index, slot }
+    }
+
+    fn locate_tx_num(self, tx_num: u64) -> TxposChunkLocation {
+        assert!(tx_num < self.cursor.tx_count());
+        let chunk_txs = u64::try_from(crate::txindex::TXPOS_CHUNK_TXS)
+            .expect("txpos chunk tx count fits in u64");
+        let chunk_index = tx_num / chunk_txs;
+        let slot = usize::try_from(tx_num % chunk_txs).expect("txpos chunk slot fits in usize");
+        assert!(slot < crate::txindex::TXPOS_CHUNK_TXS);
+        let total_full_chunks = self.cursor.tx_count() / chunk_txs;
+        assert!(chunk_index <= total_full_chunks);
+        if chunk_index == total_full_chunks {
+            assert!(slot < self.data_tail.partial_txs.len());
+            return TxposChunkLocation::PartialTail { slot };
+        }
+        let flushed_chunk_count = self.cursor.flushed_chunk_count();
+        let source = if chunk_index >= flushed_chunk_count {
+            let tail_index = usize::try_from(chunk_index - flushed_chunk_count)
+                .expect("tail chunk index fits in usize");
+            assert!(tail_index < self.data_tail.packed_chunks.len());
+            TxposFullChunkSource::TailPacked { tail_index }
+        } else {
+            TxposFullChunkSource::Flushed
+        };
+        TxposChunkLocation::FullChunk {
+            chunk_index,
+            slot,
+            source,
+        }
+    }
+
     fn dir_sector(
         self,
         sector_index: usize,
@@ -10606,14 +10890,14 @@ impl TxposTables<'_> {
         chunk_index: u64,
         read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<TxposDirEntry, ReadBlockError> {
-        assert!(chunk_index < self.cursor.flushed_chunk_count());
-        let chunk_usize = usize::try_from(chunk_index).expect("chunk index fits in usize");
-        let full_count = self.dir_sector_digests.len() * TXPOS_DIR_PER_SECTOR;
-        if chunk_usize >= full_count {
-            return Ok(self.dir_tail[chunk_usize - full_count]);
+        match self.locate_dir_entry(chunk_index) {
+            TxposDirLocation::Tail { slot } => Ok(self.dir_tail[slot]),
+            TxposDirLocation::Sector { sector_index, slot } => {
+                let entries = self.dir_sector(sector_index, read)?;
+                assert_eq!(entries.len(), TXPOS_DIR_PER_SECTOR);
+                Ok(entries[slot])
+            }
         }
-        let entries = self.dir_sector(chunk_usize / TXPOS_DIR_PER_SECTOR, read)?;
-        Ok(entries[chunk_usize % TXPOS_DIR_PER_SECTOR])
     }
 
     fn with_verified_data_sector<T>(
@@ -10654,41 +10938,65 @@ impl TxposTables<'_> {
         tx_num: u64,
         read: impl Fn(FileId, u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<crate::txindex::TxPos, ReadBlockError> {
-        assert!(tx_num < self.cursor.tx_count());
-        let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
-        let chunk_index = tx_num / chunk_txs;
-        let slot = (tx_num % chunk_txs) as usize;
-        let total_full_chunks = self.cursor.tx_count() / chunk_txs;
-        let flushed_chunk_count = self.cursor.flushed_chunk_count();
-        let pos = if chunk_index == total_full_chunks {
-            self.data_tail.partial_txs[slot]
-        } else if chunk_index >= flushed_chunk_count {
-            let tail_index = usize::try_from(chunk_index - flushed_chunk_count)
-                .expect("tail chunk index fits in usize");
-            decode_full_txpos_chunk(&self.data_tail.packed_chunks[tail_index])?[slot]
-        } else {
-            let dir = self.dir_entry(chunk_index, &read)?;
-            let sector_index = usize::try_from(dir.data_sector).expect("data sector fits in usize");
-            if sector_index >= self.data_sector_digests.len() {
-                return Err(ReadBlockError::Corrupt);
+        let height_count = self.cursor.height_count();
+        match self.locate_tx_num(tx_num) {
+            TxposChunkLocation::PartialTail { slot } => {
+                let pos = self.data_tail.partial_txs[slot];
+                if u64::from(pos.block_height) >= height_count {
+                    return Err(ReadBlockError::Corrupt);
+                }
+                Ok(pos)
             }
-            self.with_verified_data_sector(sector_index, &read, |verified| {
-                let chunk_bytes = verified.chunk_slice(dir).ok_or(ReadBlockError::Corrupt)?;
-                Ok(decode_full_txpos_chunk(chunk_bytes)?[slot])
-            })?
-        };
-        if u64::from(pos.block_height) >= self.cursor.height_count() {
-            return Err(ReadBlockError::Corrupt);
+            TxposChunkLocation::FullChunk {
+                slot,
+                source: TxposFullChunkSource::TailPacked { tail_index },
+                ..
+            } => {
+                let entries = decode_full_txpos_chunk(
+                    &self.data_tail.packed_chunks[tail_index],
+                    height_count,
+                )?;
+                let pos = entries[slot];
+                assert!(u64::from(pos.block_height) < height_count);
+                Ok(pos)
+            }
+            TxposChunkLocation::FullChunk {
+                chunk_index,
+                slot,
+                source: TxposFullChunkSource::Flushed,
+            } => {
+                let dir = self.dir_entry(chunk_index, &read)?;
+                let sector_index =
+                    usize::try_from(dir.data_sector).expect("data sector fits in usize");
+                if sector_index >= self.data_sector_digests.len() {
+                    return Err(ReadBlockError::Corrupt);
+                }
+                self.with_verified_data_sector(sector_index, &read, |verified| {
+                    let chunk_bytes = verified.chunk_slice(dir).ok_or(ReadBlockError::Corrupt)?;
+                    let entries = decode_full_txpos_chunk(chunk_bytes, height_count)?;
+                    let pos = entries[slot];
+                    assert!(u64::from(pos.block_height) < height_count);
+                    Ok(pos)
+                })
+            }
         }
-        Ok(pos)
     }
 }
 
-fn decode_full_txpos_chunk(bytes: &[u8]) -> Result<Vec<crate::txindex::TxPos>, ReadBlockError> {
+fn decode_full_txpos_chunk(
+    bytes: &[u8],
+    height_count: u64,
+) -> Result<Box<[crate::txindex::TxPos; crate::txindex::TXPOS_CHUNK_TXS]>, ReadBlockError> {
     let entries = crate::txindex::decode_txpos_chunk(bytes).map_err(|_| ReadBlockError::Corrupt)?;
-    if entries.len() != crate::txindex::TXPOS_CHUNK_TXS {
+    let entries: Box<[crate::txindex::TxPos; crate::txindex::TXPOS_CHUNK_TXS]> = entries
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| ReadBlockError::Corrupt)?;
+    let last_height = entries[crate::txindex::TXPOS_CHUNK_TXS - 1].block_height;
+    if u64::from(last_height) >= height_count {
         return Err(ReadBlockError::Corrupt);
     }
+    assert!(u64::from(entries[0].block_height) <= u64::from(last_height));
     Ok(entries)
 }
 
@@ -11211,6 +11519,15 @@ impl StoredTxIndexLookupPlan {
         candidates.dedup();
         assert!(candidates.len() <= self.candidates_max);
 
+        let mut txpos_reader = TxposTables {
+            network: self.network,
+            cursor: self.txpos,
+            dir_sector_digests: &self.txpos_dir_sector_digests,
+            dir_tail: &self.txpos_dir_tail,
+            data_sector_digests: &self.txpos_data_sector_digests,
+            data_tail: &self.txpos_data_tail,
+        }
+        .lookup_reader();
         let mut out = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let tx_num = candidate.get();
@@ -11221,26 +11538,14 @@ impl StoredTxIndexLookupPlan {
                 out.push(TxCandidatePos::Buffered { tx_num });
                 continue;
             }
-            let pos = self
-                .read_persisted_tx_pos(tx_num)
+            let pos = txpos_reader
+                .persisted_tx_pos(tx_num, |file, index, out| {
+                    self.reader.read_sector(file, index, out)
+                })
                 .map_err(|error| TxCandidateLookupError::Txpos { tx_num, error })?;
             out.push(TxCandidatePos::Persisted { tx_num, pos });
         }
         Ok(out)
-    }
-
-    fn read_persisted_tx_pos(&self, tx_num: u64) -> Result<crate::txindex::TxPos, ReadBlockError> {
-        TxposTables {
-            network: self.network,
-            cursor: self.txpos,
-            dir_sector_digests: &self.txpos_dir_sector_digests,
-            dir_tail: &self.txpos_dir_tail,
-            data_sector_digests: &self.txpos_data_sector_digests,
-            data_tail: &self.txpos_data_tail,
-        }
-        .persisted_tx_pos(tx_num, |file, index, out| {
-            self.reader.read_sector(file, index, out)
-        })
     }
 }
 
@@ -27171,6 +27476,8 @@ mod tests {
     struct CountingReadStorage {
         inner: super::test_support::SharedSimStorage,
         block_meta_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        txpos_dir_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        txpos_data_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl CountingReadStorage {
@@ -27178,6 +27485,8 @@ mod tests {
             CountingReadStorage {
                 inner,
                 block_meta_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                txpos_dir_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                txpos_data_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
 
@@ -27190,6 +27499,23 @@ mod tests {
             self.block_meta_reads
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn reset_txpos_reads(&self) {
+            self.txpos_dir_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.txpos_data_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn txpos_dir_reads(&self) -> usize {
+            self.txpos_dir_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn txpos_data_reads(&self) -> usize {
+            self.txpos_data_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl super::Storage for CountingReadStorage {
@@ -27199,9 +27525,20 @@ mod tests {
             start_sector: u64,
             out: &mut [super::Sector],
         ) -> Result<(), super::StorageError> {
-            if file == super::FileId::BlockMeta {
-                self.block_meta_reads
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match file {
+                super::FileId::BlockMeta => {
+                    self.block_meta_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                super::FileId::TxposDir => {
+                    self.txpos_dir_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                super::FileId::TxposData => {
+                    self.txpos_data_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
             }
             self.inner.read_sectors(file, start_sector, out)
         }
@@ -27253,6 +27590,10 @@ mod tests {
 
         fn index_sector_reader(&self) -> super::IndexSectorReader {
             std::sync::Arc::new(self.clone())
+        }
+
+        fn index_storage(&self, index: crate::index::IndexName) -> Option<Box<dyn super::Storage>> {
+            self.inner.index_storage(index)
         }
     }
 
@@ -37003,5 +37344,663 @@ mod tests {
             ),
             Err(super::ReadBlockError::Corrupt)
         ));
+    }
+
+    fn synthetic_txpos(tx_num: u64) -> crate::txindex::TxPos {
+        crate::txindex::TxPos {
+            block_height: u32::try_from(tx_num / 4).unwrap(),
+            offset: 82 + u32::try_from((tx_num % 4) * 120).unwrap(),
+            len: 120,
+        }
+    }
+
+    struct SyntheticTxposFixture {
+        network: crate::chainparams::Network,
+        cursor: super::TxposCursor,
+        dir_sectors: Vec<super::Sector>,
+        dir_digests: Vec<[u8; super::DIGEST_SIZE]>,
+        dir_tail: Vec<super::TxposDirEntry>,
+        data_sectors: Vec<super::Sector>,
+        data_digests: Vec<[u8; super::DIGEST_SIZE]>,
+        data_tail: super::TxposDataTail,
+    }
+
+    impl SyntheticTxposFixture {
+        fn build(
+            flushed_chunks: usize,
+            chunks_per_data_sector: usize,
+            tail_packed_chunks: usize,
+            partial_txs_count: usize,
+        ) -> SyntheticTxposFixture {
+            let network = crate::chainparams::Network::Regtest;
+            let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS;
+            let mut data_sectors = Vec::new();
+            let mut data_digests = Vec::new();
+            let mut all_dir_entries = Vec::with_capacity(flushed_chunks);
+            let mut data_prev_digest = [0u8; super::DIGEST_SIZE];
+            let mut chunk_idx = 0usize;
+            while chunk_idx < flushed_chunks {
+                let end_chunk = (chunk_idx + chunks_per_data_sector).min(flushed_chunks);
+                let mut encoded_chunks = Vec::with_capacity(end_chunk - chunk_idx);
+                for c in chunk_idx..end_chunk {
+                    let base = (c * chunk_txs) as u64;
+                    let entries: Vec<_> = (0..chunk_txs)
+                        .map(|slot| synthetic_txpos(base + slot as u64))
+                        .collect();
+                    encoded_chunks.push(crate::txindex::encode_txpos_chunk(&entries));
+                }
+                let sector_index = data_sectors.len() as u64;
+                let (sector, digest, dirs) = super::encode_txpos_data_sector(
+                    network,
+                    sector_index,
+                    data_prev_digest,
+                    chunk_idx as u64,
+                    &encoded_chunks,
+                );
+                data_sectors.push(sector);
+                data_digests.push(digest);
+                data_prev_digest = digest;
+                all_dir_entries.extend(dirs);
+                chunk_idx = end_chunk;
+            }
+
+            let dir_full_sectors = flushed_chunks / super::TXPOS_DIR_PER_SECTOR;
+            let mut dir_sectors = Vec::with_capacity(dir_full_sectors);
+            let mut dir_digests = Vec::with_capacity(dir_full_sectors);
+            let mut dir_prev_digest = [0u8; super::DIGEST_SIZE];
+            for sector_idx in 0..dir_full_sectors {
+                let start = sector_idx * super::TXPOS_DIR_PER_SECTOR;
+                let end = start + super::TXPOS_DIR_PER_SECTOR;
+                let (sector, digest) = super::encode_chained_rows(
+                    network,
+                    sector_idx as u64,
+                    dir_prev_digest,
+                    &all_dir_entries[start..end],
+                );
+                dir_sectors.push(sector);
+                dir_digests.push(digest);
+                dir_prev_digest = digest;
+            }
+            let dir_tail =
+                all_dir_entries[dir_full_sectors * super::TXPOS_DIR_PER_SECTOR..].to_vec();
+
+            let mut packed_chunks = Vec::with_capacity(tail_packed_chunks);
+            for offset in 0..tail_packed_chunks {
+                let c = flushed_chunks + offset;
+                let base = (c * chunk_txs) as u64;
+                let entries: Vec<_> = (0..chunk_txs)
+                    .map(|slot| synthetic_txpos(base + slot as u64))
+                    .collect();
+                packed_chunks.push(crate::txindex::encode_txpos_chunk(&entries));
+            }
+            let partial_base = ((flushed_chunks + tail_packed_chunks) * chunk_txs) as u64;
+            let partial_txs: Vec<_> = (0..partial_txs_count)
+                .map(|slot| synthetic_txpos(partial_base + slot as u64))
+                .collect();
+            let total_txs = partial_base + partial_txs_count as u64;
+            let height_count = (total_txs / 4) + 2;
+            let cursor = super::TxposCursor::Populated(super::NonEmptyTxposCursor {
+                height_count: std::num::NonZeroU64::new(height_count).unwrap(),
+                tx_count: std::num::NonZeroU64::new(total_txs).unwrap(),
+                flushed_chunk_count: flushed_chunks as u64,
+                data_full_sectors: data_sectors.len() as u64,
+                dir_full_sectors: dir_sectors.len() as u64,
+                meta_full_sectors: 0,
+                data_last_digest: data_prev_digest,
+                dir_last_digest: dir_prev_digest,
+                meta_last_digest: [0u8; super::DIGEST_SIZE],
+                tip_block_hash: [0u8; 32],
+            });
+            SyntheticTxposFixture {
+                network,
+                cursor,
+                dir_sectors,
+                dir_digests,
+                dir_tail,
+                data_sectors,
+                data_digests,
+                data_tail: super::TxposDataTail {
+                    packed_chunks,
+                    partial_txs,
+                },
+            }
+        }
+
+        fn tables(&self) -> super::TxposTables<'_> {
+            super::TxposTables {
+                network: self.network,
+                cursor: self.cursor,
+                dir_sector_digests: &self.dir_digests,
+                dir_tail: &self.dir_tail,
+                data_sector_digests: &self.data_digests,
+                data_tail: &self.data_tail,
+            }
+        }
+    }
+
+    #[test]
+    fn txpos_tables_persisted_tx_pos_cached_reuses_sectors_and_chunks() {
+        let flushed_chunks = 2 * super::TXPOS_DIR_PER_SECTOR + 2;
+        let chunks_per_data_sector = 10usize;
+        let fixture = SyntheticTxposFixture::build(flushed_chunks, chunks_per_data_sector, 1, 3);
+        let tables = fixture.tables();
+        let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
+
+        let dir_reads = std::cell::Cell::new(0usize);
+        let data_reads = std::cell::Cell::new(0usize);
+        let read_sector = |file: super::FileId, index: u64, out: &mut super::Sector| {
+            let idx = usize::try_from(index).unwrap();
+            match file {
+                super::FileId::TxposDir => {
+                    dir_reads.set(dir_reads.get() + 1);
+                    *out = fixture.dir_sectors[idx];
+                    Ok(())
+                }
+                super::FileId::TxposData => {
+                    data_reads.set(data_reads.get() + 1);
+                    *out = fixture.data_sectors[idx];
+                    Ok(())
+                }
+                _ => panic!("unexpected file read: {file:?}"),
+            }
+        };
+
+        let mut reader = tables.lookup_reader();
+        let candidates: Vec<u64> = vec![
+            0,
+            5,
+            63,
+            chunk_txs,
+            chunk_txs + 17,
+            10 * chunk_txs,
+            10 * chunk_txs + 12,
+            11 * chunk_txs + 3,
+            500 * chunk_txs,
+            500 * chunk_txs + 40,
+            501 * chunk_txs + 2,
+            1000 * chunk_txs,
+            1000 * chunk_txs + 63,
+            1001 * chunk_txs + 11,
+            1002 * chunk_txs,
+            1002 * chunk_txs + 63,
+            1003 * chunk_txs,
+            1003 * chunk_txs + 2,
+        ];
+
+        for &tx_num in &candidates {
+            let cached = reader.persisted_tx_pos(tx_num, read_sector).unwrap();
+            assert_eq!(cached, synthetic_txpos(tx_num));
+            let uncached = tables
+                .persisted_tx_pos(tx_num, |file, index, out| {
+                    let idx = usize::try_from(index).unwrap();
+                    match file {
+                        super::FileId::TxposDir => {
+                            *out = fixture.dir_sectors[idx];
+                            Ok(())
+                        }
+                        super::FileId::TxposData => {
+                            *out = fixture.data_sectors[idx];
+                            Ok(())
+                        }
+                        _ => panic!("unexpected file read: {file:?}"),
+                    }
+                })
+                .unwrap();
+            assert_eq!(cached, uncached);
+        }
+
+        assert_eq!(dir_reads.get(), 2);
+        assert_eq!(data_reads.get(), 4);
+        assert_eq!(
+            reader.dir_sector.as_ref().map(|entry| entry.sector_index),
+            Some(1)
+        );
+        assert_eq!(
+            reader.data_sector.as_ref().map(|entry| entry.sector_index),
+            Some(100)
+        );
+        assert_eq!(
+            reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.payload.capacity()),
+            Some(super::TXPOS_DATA_PACK_MAX)
+        );
+        assert_eq!(
+            reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(1002)
+        );
+
+        let mut chunk_only_reader = tables.lookup_reader();
+        dir_reads.set(0);
+        data_reads.set(0);
+        assert_eq!(
+            chunk_only_reader.persisted_tx_pos(0, read_sector).unwrap(),
+            synthetic_txpos(0)
+        );
+        assert_eq!(dir_reads.get(), 1);
+        assert_eq!(data_reads.get(), 1);
+        chunk_only_reader.dir_sector = None;
+        chunk_only_reader.data_sector = None;
+        assert_eq!(
+            chunk_only_reader.persisted_tx_pos(63, read_sector).unwrap(),
+            synthetic_txpos(63)
+        );
+        assert_eq!(dir_reads.get(), 1);
+        assert_eq!(data_reads.get(), 1);
+    }
+
+    #[test]
+    fn txpos_tables_persisted_tx_pos_cached_rejects_corrupt_and_io_without_mutating_cache() {
+        let flushed_chunks = super::TXPOS_DIR_PER_SECTOR + 3;
+        let chunks_per_data_sector = 10usize;
+        let fixture = SyntheticTxposFixture::build(flushed_chunks, chunks_per_data_sector, 1, 1);
+        let tables = fixture.tables();
+        let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
+
+        let read_good = |file: super::FileId, index: u64, out: &mut super::Sector| {
+            let idx = usize::try_from(index).unwrap();
+            match file {
+                super::FileId::TxposDir => {
+                    *out = fixture.dir_sectors[idx];
+                    Ok(())
+                }
+                super::FileId::TxposData => {
+                    *out = fixture.data_sectors[idx];
+                    Ok(())
+                }
+                _ => panic!("unexpected file read: {file:?}"),
+            }
+        };
+
+        let mut reader = tables.lookup_reader();
+        assert_eq!(
+            reader.persisted_tx_pos(0, read_good).unwrap(),
+            synthetic_txpos(0)
+        );
+        assert_eq!(
+            reader.dir_sector.as_ref().map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            reader.data_sector.as_ref().map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(0)
+        );
+
+        assert!(matches!(
+            reader.persisted_tx_pos(10 * chunk_txs, |file, index, out| {
+                let idx = usize::try_from(index).unwrap();
+                match file {
+                    super::FileId::TxposDir => {
+                        *out = fixture.dir_sectors[idx];
+                        Ok(())
+                    }
+                    super::FileId::TxposData => {
+                        let mut bad = fixture.data_sectors[idx];
+                        bad.0[super::SECTOR_SIZE - 1] ^= 1;
+                        *out = bad;
+                        Ok(())
+                    }
+                    _ => panic!("unexpected file read: {file:?}"),
+                }
+            }),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            reader.dir_sector.as_ref().map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            reader.data_sector.as_ref().map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(0)
+        );
+
+        assert!(matches!(
+            reader.persisted_tx_pos(10 * chunk_txs, |file, _, _| match file {
+                super::FileId::TxposData => Err(super::StorageError::Io {
+                    file: super::FileId::TxposData,
+                    operation: super::Operation::Read,
+                    kind: std::io::ErrorKind::Other,
+                    os_code: None,
+                }),
+                _ => panic!("unexpected file read: {file:?}"),
+            }),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        assert_eq!(
+            reader.data_sector.as_ref().map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(0)
+        );
+
+        let mut empty_reader = tables.lookup_reader();
+        assert!(matches!(
+            empty_reader.persisted_tx_pos(0, |file, index, out| {
+                let idx = usize::try_from(index).unwrap();
+                match file {
+                    super::FileId::TxposDir => {
+                        let mut bad = fixture.dir_sectors[idx];
+                        bad.0[super::SECTOR_SIZE - 1] ^= 1;
+                        *out = bad;
+                        Ok(())
+                    }
+                    _ => panic!("unexpected file read: {file:?}"),
+                }
+            }),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert!(empty_reader.dir_sector.is_none());
+        assert!(empty_reader.data_sector.is_none());
+        assert!(empty_reader.chunk.is_none());
+
+        assert!(matches!(
+            empty_reader.persisted_tx_pos(0, |file, _, _| match file {
+                super::FileId::TxposDir => Err(super::StorageError::Io {
+                    file: super::FileId::TxposDir,
+                    operation: super::Operation::Read,
+                    kind: std::io::ErrorKind::Other,
+                    os_code: None,
+                }),
+                _ => panic!("unexpected file read: {file:?}"),
+            }),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        assert!(empty_reader.dir_sector.is_none());
+
+        let mut dir_tail_corrupt = fixture.dir_tail.clone();
+        dir_tail_corrupt[0] = super::TxposDirEntry {
+            data_sector: 0,
+            offset: 0,
+            len: 1,
+        };
+        dir_tail_corrupt[1].data_sector = u32::try_from(fixture.data_digests.len()).unwrap();
+        dir_tail_corrupt[2].data_sector = 0;
+        let corrupt_tail_tables = super::TxposTables {
+            dir_tail: &dir_tail_corrupt,
+            ..tables
+        };
+        let mut corrupt_tail_reader = corrupt_tail_tables.lookup_reader();
+        assert_eq!(
+            corrupt_tail_reader.persisted_tx_pos(0, read_good).unwrap(),
+            synthetic_txpos(0)
+        );
+        assert!(matches!(
+            corrupt_tail_reader.persisted_tx_pos(
+                (super::TXPOS_DIR_PER_SECTOR as u64) * chunk_txs,
+                |_, _, _| panic!("cached data sector should be used without reading"),
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            corrupt_tail_reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            corrupt_tail_reader
+                .chunk
+                .as_ref()
+                .map(|entry| entry.chunk_index),
+            Some(0)
+        );
+
+        assert!(matches!(
+            corrupt_tail_reader.persisted_tx_pos(
+                ((super::TXPOS_DIR_PER_SECTOR + 1) as u64) * chunk_txs,
+                |_, _, _| panic!("out-of-bounds data sector must fail before read"),
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            corrupt_tail_reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            corrupt_tail_reader
+                .chunk
+                .as_ref()
+                .map(|entry| entry.chunk_index),
+            Some(0)
+        );
+
+        assert_eq!(
+            corrupt_tail_reader
+                .persisted_tx_pos(10 * chunk_txs, read_good)
+                .unwrap(),
+            synthetic_txpos(10 * chunk_txs)
+        );
+        assert_eq!(
+            corrupt_tail_reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.sector_index),
+            Some(1)
+        );
+        assert_eq!(
+            corrupt_tail_reader
+                .chunk
+                .as_ref()
+                .map(|entry| entry.chunk_index),
+            Some(10)
+        );
+
+        assert!(matches!(
+            corrupt_tail_reader.persisted_tx_pos(
+                ((super::TXPOS_DIR_PER_SECTOR + 2) as u64) * chunk_txs,
+                |file, index, out| {
+                    assert_eq!(file, super::FileId::TxposData);
+                    assert_eq!(index, 0);
+                    let mut bad = fixture.data_sectors[0];
+                    bad.0[super::SECTOR_SIZE - 1] ^= 1;
+                    *out = bad;
+                    Ok(())
+                },
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            corrupt_tail_reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.sector_index),
+            Some(1)
+        );
+        assert_eq!(
+            corrupt_tail_reader
+                .chunk
+                .as_ref()
+                .map(|entry| entry.chunk_index),
+            Some(10)
+        );
+
+        let chunk10_last_height = u64::from(synthetic_txpos(11 * chunk_txs - 1).block_height);
+        let super::TxposCursor::Populated(mut tight_cursor) = fixture.cursor else {
+            panic!("fixture cursor must be populated");
+        };
+        tight_cursor.height_count = std::num::NonZeroU64::new(chunk10_last_height).unwrap();
+        let tight_tables = super::TxposTables {
+            cursor: super::TxposCursor::Populated(tight_cursor),
+            ..tables
+        };
+        let mut tight_reader = tight_tables.lookup_reader();
+        assert_eq!(
+            tight_reader.persisted_tx_pos(0, read_good).unwrap(),
+            synthetic_txpos(0)
+        );
+        assert!(matches!(
+            tight_reader.persisted_tx_pos(10 * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            tight_reader
+                .data_sector
+                .as_ref()
+                .map(|entry| entry.sector_index),
+            Some(0)
+        );
+        assert_eq!(
+            tight_reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(0)
+        );
+        assert!(matches!(
+            tight_reader.persisted_tx_pos((flushed_chunks as u64) * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert_eq!(
+            tight_reader.chunk.as_ref().map(|entry| entry.chunk_index),
+            Some(0)
+        );
+        assert!(matches!(
+            tight_reader.persisted_tx_pos(((flushed_chunks + 1) as u64) * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert!(matches!(
+            tight_tables.persisted_tx_pos(10 * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert!(matches!(
+            tight_tables.persisted_tx_pos((flushed_chunks as u64) * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert!(matches!(
+            tight_tables.persisted_tx_pos(((flushed_chunks + 1) as u64) * chunk_txs, read_good),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn stored_tx_index_lookup_plan_caches_txpos_sectors_and_chunks() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let counting = CountingReadStorage::new(shared);
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(counting.clone()), network, 1024)
+                .unwrap();
+
+        let block_count = 320usize;
+        let headers = regtest_chain_headers(block_count - 1);
+        let hashes: Vec<[u8; 32]> = headers
+            .iter()
+            .map(|header| header.hash().to_byte_array())
+            .collect();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(13, 180);
+        let dummy_undo = synthetic_payload(14, 64);
+        let block_records: Vec<_> = (1..headers.len())
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 16,
+                out_count: 16,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        let shared_prefix = [0x5Au8; crate::txindex::TXID_PREFIX_BYTES];
+        let mut expected_positions = Vec::new();
+        let mut next_tx_num = 0u64;
+        let persisted_blocks = block_count - 2;
+        for (height, &block_hash) in hashes.iter().enumerate() {
+            let txs_in_block = if height == 0 { 1 } else { 16 };
+            let mut positions = Vec::with_capacity(txs_in_block);
+            let mut keys = Vec::with_capacity(txs_in_block);
+            let mut offset = 82u32;
+            for slot in 0..txs_in_block {
+                let len = 100 + (slot as u32) * 17;
+                let pos = crate::txindex::TxPos {
+                    block_height: height as u32,
+                    offset,
+                    len,
+                };
+                offset += len;
+                positions.push(pos);
+                let tx_num = crate::txindex::TxNum::new(next_tx_num).unwrap();
+                let mut txid_bytes = [0u8; 32];
+                if slot % 2 == 0 {
+                    txid_bytes[..crate::txindex::TXID_PREFIX_BYTES].copy_from_slice(&shared_prefix);
+                    expected_positions.push((next_tx_num, pos, height < persisted_blocks));
+                } else {
+                    txid_bytes[0] = 0xA5;
+                }
+                txid_bytes[8..16].copy_from_slice(&next_tx_num.to_le_bytes());
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+                keys.push(crate::txindex::TxidKey::from_txid(txid, tx_num));
+                next_tx_num += 1;
+            }
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash,
+                    positions: &positions,
+                }])
+                .unwrap();
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash,
+                    keys: &keys,
+                }])
+                .unwrap();
+            if height + 1 == persisted_blocks {
+                store.flush_txpos().unwrap();
+                store.flush_txid().unwrap();
+            }
+        }
+
+        let data_sectors = usize::try_from(store.txpos.data_full_sectors()).unwrap();
+        let dir_sectors = usize::try_from(store.txpos.dir_full_sectors()).unwrap();
+        assert!(data_sectors >= 2);
+        assert!(expected_positions.len() > 200);
+
+        let plan = store.tx_index_lookup_plan(shared_prefix).unwrap().unwrap();
+        counting.reset_txpos_reads();
+        let resolved = plan.find_candidate_positions().unwrap();
+        let dir_reads = counting.txpos_dir_reads();
+        let data_reads = counting.txpos_data_reads();
+
+        assert_eq!(resolved.len(), expected_positions.len());
+        for (actual, &(tx_num, expected_pos, is_persisted)) in
+            resolved.iter().zip(expected_positions.iter())
+        {
+            if is_persisted {
+                assert_eq!(
+                    *actual,
+                    super::TxCandidatePos::Persisted {
+                        tx_num,
+                        pos: expected_pos,
+                    }
+                );
+                assert_eq!(store.read_tx_pos(tx_num).unwrap(), expected_pos);
+            } else {
+                assert_eq!(*actual, super::TxCandidatePos::Buffered { tx_num });
+            }
+        }
+        assert!(dir_reads <= dir_sectors);
+        assert!(data_reads <= data_sectors);
+        assert!(data_reads < expected_positions.len() / 10);
     }
 }
