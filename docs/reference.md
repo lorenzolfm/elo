@@ -920,6 +920,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockstats hash_or_height ( ["stats",...] )` | Compute per block statistics for a given window. All amounts are in satoshis. Non-header fields on blocks other than genesis require --datadir; fee and UTXO-size fields fail if undo data exceeds 4 MiB. |
 | `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
+| `Blockchain` | `getdescriptoractivity ( ["blockhash",...] [scanobjects,...] include_mempool )` | Get spend and receive activity associated with a set of descriptors for a set of blocks (requires --blockfilterindex). |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
 | `Blockchain` | `getmempoolancestors "txid" ( verbose )` | Returns all in-mempool ancestors of a transaction. |
@@ -942,6 +943,8 @@ progress continue. Send the request again later.
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `reconsiderblock "blockhash"` | Removes invalidity status of a block, its ancestors and its descendants, reconsider them for activation. |
 | `Blockchain` | `savemempool` | Dumps the mempool to disk under --datadir. Requires --datadir. |
+| `Blockchain` | `scanblocks "action" ( [scanobjects,...] start_height stop_height "filtertype" options )` | Return relevant blockhashes for given descriptors (requires --blockfilterindex). Not available in a batch. |
+| `Blockchain` | `scantxoutset "action" ( [scanobjects,...] )` | Scans the unspent transaction output set for entries that match certain output descriptors. Not available in a batch. |
 | `Blockchain` | `verifychain ( checklevel nblocks )` | Verifies blockchain database. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
@@ -987,8 +990,11 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
-| `Rawtransactions` | `utxoupdatepsbt "psbt" ( descriptors )` | Updates PSBT inputs only with UTXO data from the UTXO set and mempool. Output descriptors are unsupported. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo. |
+| `Rawtransactions` | `utxoupdatepsbt "psbt" ( ["",{"desc":"str","range":n or [n,n]},...] )` | Updates PSBT inputs and outputs with data from output descriptors, the UTXO set, and the mempool. Legacy inputs use the mempool when unconfirmed, or --txindex or stored blocks when confirmed; pruned blocks cannot populate non_witness_utxo. |
+| `Util` | `createmultisig nrequired ["key",...] ( "address_type" )` | Creates a multi-signature address with n signature of m keys required. |
+| `Util` | `deriveaddresses "descriptor" ( range )` | Derives one or more addresses corresponding to an output descriptor. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
+| `Util` | `getdescriptorinfo "descriptor"` | Analyses a descriptor. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
 

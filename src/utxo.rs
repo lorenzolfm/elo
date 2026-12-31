@@ -465,6 +465,33 @@ pub(crate) struct UtxoScan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScannedUtxo {
+    pub(crate) outpoint: crate::transaction::OutPoint,
+    pub(crate) script_pubkey: Vec<u8>,
+    pub(crate) desc: String,
+    pub(crate) amount: i64,
+    pub(crate) coinbase: bool,
+    pub(crate) height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TxOutSetScanOutcome {
+    Completed {
+        unspents: Vec<ScannedUtxo>,
+        total_amount: i64,
+    },
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TxOutSetScanResult {
+    pub(crate) outcome: TxOutSetScanOutcome,
+    pub(crate) txouts: u64,
+    pub(crate) height: usize,
+    pub(crate) best_block: bitcoin_hashes::sha256d::Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DumpTxOutSetInfo {
     pub(crate) coins_written: u64,
     pub(crate) base_hash: bitcoin_hashes::sha256d::Hash,
@@ -683,6 +710,83 @@ impl UtxoScan {
             self.coins_count,
             tally,
         ))
+    }
+
+    pub(crate) fn scan_scripts(
+        self,
+        scripts: &std::collections::HashMap<Vec<u8>, String>,
+        stop: &std::sync::atomic::AtomicBool,
+        progress_per_mille: &std::sync::atomic::AtomicU64,
+    ) -> Result<TxOutSetScanResult, crate::storage::StorageError> {
+        struct Aborted;
+
+        assert!(!scripts.is_empty());
+        let total_coins = self.coins_count;
+        let mut scanned = 0u64;
+        let mut unspents = Vec::new();
+        let mut total_amount = 0i64;
+        let outcome = self.coins.try_for_each_coin(|outpoint, coin| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Aborted);
+            }
+            scanned = scanned.saturating_add(1);
+            if total_coins > 0 && (scanned & 0xff == 0 || scanned == total_coins) {
+                let permille = (scanned.saturating_mul(1_000) / total_coins).min(1_000);
+                assert!(permille <= 1_000);
+                progress_per_mille.store(permille, std::sync::atomic::Ordering::Relaxed);
+            }
+            let spk = coin.script_pubkey().as_slice();
+            if let Some(desc) = scripts.get(spk) {
+                let amount = coin.value().satoshis();
+                assert!(amount >= 0);
+                total_amount = total_amount
+                    .checked_add(amount)
+                    .expect("scanned utxo total amount fits in i64");
+                unspents.push(ScannedUtxo {
+                    outpoint: outpoint.outpoint(),
+                    script_pubkey: spk.to_vec(),
+                    desc: desc.clone(),
+                    amount,
+                    coinbase: coin.is_coinbase(),
+                    height: coin.height().get(),
+                });
+            }
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => {
+                assert!(total_amount >= 0);
+                assert!(u64::try_from(unspents.len()).expect("len fits in u64") <= scanned);
+                progress_per_mille.store(1_000, std::sync::atomic::Ordering::Relaxed);
+                Ok(TxOutSetScanResult {
+                    outcome: TxOutSetScanOutcome::Completed {
+                        unspents,
+                        total_amount,
+                    },
+                    txouts: scanned,
+                    height: self.height,
+                    best_block: self.best_block,
+                })
+            }
+            Err(crate::utxo_forest::CoinVisitError::Visit(Aborted)) => Ok(TxOutSetScanResult {
+                outcome: TxOutSetScanOutcome::Aborted,
+                txouts: scanned,
+                height: self.height,
+                best_block: self.best_block,
+            }),
+            Err(crate::utxo_forest::CoinVisitError::Forest(error)) => {
+                let storage_error = error.to_storage_error();
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(TxOutSetScanResult {
+                        outcome: TxOutSetScanOutcome::Aborted,
+                        txouts: scanned,
+                        height: self.height,
+                        best_block: self.best_block,
+                    });
+                }
+                Err(storage_error)
+            }
+        }
     }
 
     pub(crate) fn dump_snapshot(

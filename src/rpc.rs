@@ -8,6 +8,7 @@ use crate::serialize::Decode;
 mod auth;
 pub(crate) mod block_details;
 mod block_stats;
+mod descriptor;
 pub(crate) mod mempool;
 mod mining;
 mod peer_control;
@@ -165,6 +166,7 @@ enum RpcMethod {
     GetBlockStats,
     GetChainStates,
     GetChainTips,
+    GetDescriptorActivity,
     GetDifficulty,
     GetIndexInfo,
     GetMempoolAncestors,
@@ -187,6 +189,8 @@ enum RpcMethod {
     PruneBlockchain,
     ReconsiderBlock,
     SaveMempool,
+    ScanBlocks,
+    ScanTxOutSet,
     VerifyChain,
     VerifyTxOutProof,
     Help,
@@ -230,7 +234,10 @@ enum RpcMethod {
     SubmitPackage,
     TestMempoolAccept,
     UtxoUpdatePsbt,
+    CreateMultiSig,
+    DeriveAddresses,
     EstimateSmartFee,
+    GetDescriptorInfo,
     ValidateAddress,
     GetZmqNotifications,
     Wait(WaitMethod),
@@ -553,6 +560,7 @@ impl RpcMethod {
         RpcMethod::GetBlockStats,
         RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
+        RpcMethod::GetDescriptorActivity,
         RpcMethod::GetDifficulty,
         RpcMethod::GetIndexInfo,
         RpcMethod::GetMempoolAncestors,
@@ -575,6 +583,8 @@ impl RpcMethod {
         RpcMethod::PruneBlockchain,
         RpcMethod::ReconsiderBlock,
         RpcMethod::SaveMempool,
+        RpcMethod::ScanBlocks,
+        RpcMethod::ScanTxOutSet,
         RpcMethod::VerifyChain,
         RpcMethod::VerifyTxOutProof,
         RpcMethod::Wait(WaitMethod::Block),
@@ -621,7 +631,10 @@ impl RpcMethod {
         RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
         RpcMethod::UtxoUpdatePsbt,
+        RpcMethod::CreateMultiSig,
+        RpcMethod::DeriveAddresses,
         RpcMethod::EstimateSmartFee,
+        RpcMethod::GetDescriptorInfo,
         RpcMethod::ValidateAddress,
         RpcMethod::GetZmqNotifications,
     ];
@@ -1196,6 +1209,12 @@ For verbose = true:
   }
 }",
             },
+            RpcMethod::CreateMultiSig => descriptor::CREATE_MULTISIG_HELP,
+            RpcMethod::DeriveAddresses => descriptor::DERIVE_ADDRESSES_HELP,
+            RpcMethod::GetDescriptorInfo => descriptor::GET_DESCRIPTOR_INFO_HELP,
+            RpcMethod::GetDescriptorActivity => descriptor::GET_DESCRIPTOR_ACTIVITY_HELP,
+            RpcMethod::ScanBlocks => descriptor::SCAN_BLOCKS_HELP,
+            RpcMethod::ScanTxOutSet => descriptor::SCAN_TX_OUT_SET_HELP,
             RpcMethod::ValidateAddress => HelpEntry {
                 category: HelpCategory::Util,
                 name: "validateaddress",
@@ -2127,6 +2146,8 @@ pub struct Server {
     mempool_save: std::sync::Arc<tokio::sync::Mutex<()>>,
     mempool_import: std::sync::Arc<tokio::sync::Mutex<()>>,
     last_template: std::sync::Mutex<Option<mining::LastTemplateStats>>,
+    utxo_scan_coordinator: descriptor::UtxoScanCoordinator,
+    block_scan_coordinator: descriptor::BlockScanCoordinator,
     submitter: Option<crate::submission::BlockSubmitter>,
     peer_controller: Option<crate::peer_control::PeerController>,
     snapshot_dir: Option<std::path::PathBuf>,
@@ -2200,6 +2221,8 @@ impl Server {
             mempool_save: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             mempool_import: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             last_template: std::sync::Mutex::new(None),
+            utxo_scan_coordinator: descriptor::UtxoScanCoordinator::default(),
+            block_scan_coordinator: descriptor::BlockScanCoordinator::default(),
             submitter: None,
             peer_controller: None,
             snapshot_dir: None,
@@ -2601,6 +2624,14 @@ impl Server {
                 return Ok(self
                     .answer_load_tx_out_set(request.params, request.reply)
                     .await);
+            }
+            Some(RpcMethod::ScanTxOutSet) => {
+                return Ok(self
+                    .answer_scan_tx_out_set(request.params, request.reply)
+                    .await);
+            }
+            Some(RpcMethod::ScanBlocks) => {
+                return Ok(self.answer_scan_blocks(request.params, request.reply).await);
             }
             Some(RpcMethod::GetBlockTemplate) => {
                 return Ok(self
@@ -3064,6 +3095,7 @@ impl Server {
                 require_no_params(params)?;
                 self.get_chain_tips()
             }
+            RpcMethod::GetDescriptorActivity => self.get_descriptor_activity(params).await?,
             RpcMethod::GetDifficulty => {
                 require_no_params(params)?;
                 self.get_difficulty()
@@ -3166,6 +3198,9 @@ impl Server {
             }
             RpcMethod::DecodeRawTransaction => self.decode_raw_transaction(params).await?,
             RpcMethod::DecodeScript => self.decode_script(params).await?,
+            RpcMethod::CreateMultiSig => self.create_multisig(params).await?,
+            RpcMethod::DeriveAddresses => self.derive_addresses(params).await?,
+            RpcMethod::GetDescriptorInfo => self.get_descriptor_info(params).await?,
             RpcMethod::ValidateAddress => self.validate_address(params)?,
             RpcMethod::Uptime => {
                 require_no_params(params)?;
@@ -3179,7 +3214,9 @@ impl Server {
             | RpcMethod::GetTxOutSetInfo
             | RpcMethod::DumpSwiftSyncHints
             | RpcMethod::DumpTxOutSet
-            | RpcMethod::LoadTxOutSet => {
+            | RpcMethod::LoadTxOutSet
+            | RpcMethod::ScanTxOutSet
+            | RpcMethod::ScanBlocks => {
                 return Err(RpcError::new(
                     RPC_INVALID_REQUEST,
                     format!("{} is not available in a batch", method.help().name),
@@ -7003,6 +7040,8 @@ pub(crate) mod fuzz {
                 mempool_save: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 mempool_import: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 last_template: std::sync::Mutex::new(None),
+                utxo_scan_coordinator: super::descriptor::UtxoScanCoordinator::default(),
+                block_scan_coordinator: super::descriptor::BlockScanCoordinator::default(),
                 submitter: None,
                 peer_controller: None,
                 snapshot_dir: None,

@@ -21,6 +21,7 @@ mod cluster_linearize;
 mod coin_compression;
 mod compact_block;
 pub mod config;
+mod descriptor;
 pub mod electrum;
 mod fee_estimator;
 pub mod fee_persist;
