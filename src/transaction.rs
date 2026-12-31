@@ -226,7 +226,7 @@ pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
 #[cfg(test)]
 std::thread_local! {
     static SPENDABLE_SCRIPT_NEW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SPENDABLE_SCRIPT_FROM_SLICE_CALLS: std::cell::Cell<usize> =
+    static SPENDABLE_SCRIPTS_FROM_SLICE: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
@@ -236,8 +236,8 @@ pub(crate) fn spendable_script_new_calls() -> usize {
 }
 
 #[cfg(test)]
-pub(crate) fn spendable_script_from_slice_calls() -> usize {
-    SPENDABLE_SCRIPT_FROM_SLICE_CALLS.get()
+pub(crate) fn spendable_scripts_from_slice() -> usize {
+    SPENDABLE_SCRIPTS_FROM_SLICE.get()
 }
 
 impl SpendableScript {
@@ -252,10 +252,11 @@ impl SpendableScript {
     }
 
     pub(crate) fn from_slice(script_pubkey: &[u8]) -> Option<SpendableScript> {
-        #[cfg(test)]
-        SPENDABLE_SCRIPT_FROM_SLICE_CALLS.set(SPENDABLE_SCRIPT_FROM_SLICE_CALLS.get() + 1);
-        is_spendable_script(script_pubkey)
-            .then(|| SpendableScript(std::sync::Arc::from(script_pubkey)))
+        is_spendable_script(script_pubkey).then(|| {
+            #[cfg(test)]
+            SPENDABLE_SCRIPTS_FROM_SLICE.set(SPENDABLE_SCRIPTS_FROM_SLICE.get() + 1);
+            SpendableScript(std::sync::Arc::from(script_pubkey))
+        })
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -2311,9 +2312,6 @@ impl<'a> RawTransactionSpan<'a> {
         let mut input = self.transfers_slice();
         let input_count = crate::serialize::read_compact_size(&mut input)
             .expect("validated raw transaction span has input count");
-        if input_count == 0 {
-            return None;
-        }
         scan_inputs(&mut input, input_count, |_| {})
             .expect("validated raw transaction span has valid inputs");
         let output_count = crate::serialize::read_compact_size(&mut input)
@@ -2334,12 +2332,7 @@ impl<'a> RawTransactionSpan<'a> {
         txid: bitcoin_hashes::sha256d::Hash,
     ) -> Result<CheckedCoinbase, TransactionError> {
         assert!(self.is_coinbase());
-        let size_without_witness = self.size_without_witness();
-        if size_without_witness > BLOCK_BASE_SIZE_MAX {
-            return self
-                .decode_transaction()
-                .into_checked_coinbase_with_txid(txid, size_without_witness);
-        }
+        assert!(self.size_without_witness() <= BLOCK_BASE_SIZE_MAX);
         let mut input = self.transfers_slice();
         let input_count = crate::serialize::read_compact_size(&mut input)
             .expect("validated raw transaction span has input count");
@@ -2351,16 +2344,9 @@ impl<'a> RawTransactionSpan<'a> {
             .expect("validated raw transaction span has coinbase scriptSig");
         let sequence =
             u32::decode(&mut input).expect("validated raw transaction span has coinbase sequence");
-        let output_count = crate::serialize::read_compact_size(&mut input)
-            .expect("validated raw transaction span has output count");
-        if output_count == 0 {
-            return Err(TransactionError::OutputsEmpty);
-        }
         let mut sigops = script_sigop_count(script_sig, SigOpMode::Legacy);
-        let (outputs, value_out) = decode_checked_outputs(&mut input, output_count, &mut sigops)?;
-        assert!(sigops <= TX_LEGACY_SIGOPS_MAX);
-        let script_length = script_sig.len();
-        if !(COINBASE_SCRIPT_SIZE_MIN..=COINBASE_SCRIPT_SIZE_MAX).contains(&script_length) {
+        let (outputs, value_out) = decode_checked_outputs(&mut input, &mut sigops)?;
+        if !(COINBASE_SCRIPT_SIZE_MIN..=COINBASE_SCRIPT_SIZE_MAX).contains(&script_sig.len()) {
             return Err(TransactionError::CoinbaseScriptSize);
         }
         Ok(CheckedCoinbase {
@@ -2381,60 +2367,22 @@ impl<'a> RawTransactionSpan<'a> {
     ) -> Result<CheckedRegularTransaction, TransactionError> {
         assert!(!self.is_coinbase());
         let size_without_witness = self.size_without_witness();
+        assert!(size_without_witness <= BLOCK_BASE_SIZE_MAX);
         let witness_bytes = self.witness_bytes();
-        if size_without_witness > BLOCK_BASE_SIZE_MAX
-            || size_without_witness
-                .saturating_mul(WITNESS_SCALE_FACTOR)
-                .saturating_add(witness_bytes)
-                > BLOCK_WEIGHT_MAX
-        {
-            return self
-                .decode_transaction()
-                .into_checked_regular_with_txid_and_seen(
-                    txid,
-                    size_without_witness,
-                    witness_bytes,
-                    seen,
-                );
-        }
-        let mut version_bytes = &self.raw[..size_of::<u32>()];
-        let version =
-            u32::decode(&mut version_bytes).expect("validated raw transaction span has version");
-        assert!(version_bytes.is_empty());
         let mut input = self.transfers_slice();
         let input_count = crate::serialize::read_compact_size(&mut input)
             .expect("validated raw transaction span has input count");
         if input_count == 0 {
             return Err(TransactionError::InputsEmpty);
         }
-        assert!(input_count <= TX_INPUTS_COUNT_MAX);
-        let mut witness_input = self.witness_slice();
         let mut sigops: usize = 0;
-        let mut decode_input =
-            |input: &mut &[u8], witness_input: &mut Option<&[u8]>| -> Option<RegularTxIn> {
-                let raw_outpoint = OutPoint::decode(input)
-                    .expect("validated raw transaction span has input outpoint");
-                let previous_output = NonNullOutPoint::new(raw_outpoint)?;
-                let script_sig = crate::serialize::read_bytes(input)
-                    .expect("validated raw transaction span has input scriptSig");
-                sigops = sigops.saturating_add(script_sigop_count(script_sig, SigOpMode::Legacy));
-                let sequence =
-                    u32::decode(input).expect("validated raw transaction span has input sequence");
-                let witness = match witness_input {
-                    Some(witness_input) => CheckedWitness::from_bounded(
-                        Witness::decode(witness_input)
-                            .expect("validated raw transaction span has witness"),
-                    ),
-                    None => CheckedWitness::default(),
-                };
-                Some(RegularTxIn {
-                    previous_output,
-                    script_sig: script_sig.to_vec(),
-                    sequence,
-                    witness,
-                })
-            };
-        let Some(first_input) = decode_input(&mut input, &mut witness_input) else {
+        let weight = size_without_witness * WITNESS_SCALE_FACTOR + witness_bytes;
+        let regular_inputs = if weight <= BLOCK_WEIGHT_MAX {
+            self.decode_regular_inputs(&mut input, input_count, &mut sigops)
+        } else {
+            None
+        };
+        let Some((first_input, rest_inputs)) = regular_inputs else {
             return self
                 .decode_transaction()
                 .into_checked_regular_with_txid_and_seen(
@@ -2444,30 +2392,7 @@ impl<'a> RawTransactionSpan<'a> {
                     seen,
                 );
         };
-        let mut rest_inputs = Vec::with_capacity(input_count - 1);
-        for _ in 1..input_count {
-            let Some(regular_input) = decode_input(&mut input, &mut witness_input) else {
-                return self
-                    .decode_transaction()
-                    .into_checked_regular_with_txid_and_seen(
-                        txid,
-                        size_without_witness,
-                        witness_bytes,
-                        seen,
-                    );
-            };
-            rest_inputs.push(regular_input);
-        }
-        if let Some(witness_input) = witness_input {
-            assert!(witness_input.is_empty());
-        }
-        let output_count = crate::serialize::read_compact_size(&mut input)
-            .expect("validated raw transaction span has output count");
-        if output_count == 0 {
-            return Err(TransactionError::OutputsEmpty);
-        }
-        let (outputs, value_out) = decode_checked_outputs(&mut input, output_count, &mut sigops)?;
-        assert!(sigops <= TX_LEGACY_SIGOPS_MAX);
+        let (outputs, value_out) = decode_checked_outputs(&mut input, &mut sigops)?;
         match rest_inputs.as_slice() {
             [] => {}
             [second] => {
@@ -2486,6 +2411,9 @@ impl<'a> RawTransactionSpan<'a> {
                 assert_eq!(seen.len(), input_count);
             }
         }
+        let mut version_bytes = self.raw;
+        let version =
+            u32::decode(&mut version_bytes).expect("validated raw transaction span has version");
         Ok(CheckedRegularTransaction {
             version,
             first_input,
@@ -2496,6 +2424,47 @@ impl<'a> RawTransactionSpan<'a> {
             legacy_sigop_count: sigops,
             lock_time: self.lock_time(),
         })
+    }
+
+    fn decode_regular_inputs(
+        self,
+        input: &mut &[u8],
+        input_count: usize,
+        sigops: &mut usize,
+    ) -> Option<(RegularTxIn, Vec<RegularTxIn>)> {
+        assert!(input_count >= 1);
+        assert!(input_count <= TX_INPUTS_COUNT_MAX);
+        let mut witness_input = self.witness_slice();
+        let mut decode_one = || -> Option<RegularTxIn> {
+            let previous_output = NonNullOutPoint::new(
+                OutPoint::decode(input).expect("validated raw transaction span has input outpoint"),
+            )?;
+            let script_sig = crate::serialize::read_bytes(input)
+                .expect("validated raw transaction span has input scriptSig");
+            *sigops = sigops.saturating_add(script_sigop_count(script_sig, SigOpMode::Legacy));
+            let sequence =
+                u32::decode(input).expect("validated raw transaction span has input sequence");
+            let witness = match &mut witness_input {
+                Some(witness_input) => CheckedWitness::from_bounded(
+                    Witness::decode(witness_input)
+                        .expect("validated raw transaction span has witness"),
+                ),
+                None => CheckedWitness::default(),
+            };
+            Some(RegularTxIn {
+                previous_output,
+                script_sig: script_sig.to_vec(),
+                sequence,
+                witness,
+            })
+        };
+        let first = decode_one()?;
+        let mut rest = Vec::with_capacity(input_count - 1);
+        for _ in 1..input_count {
+            rest.push(decode_one()?);
+        }
+        assert!(witness_input.is_none_or(<[u8]>::is_empty));
+        Some((first, rest))
     }
 
     pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
@@ -2567,13 +2536,16 @@ impl<'a> IdentifiedRawTransaction<'a> {
 
 fn decode_checked_outputs(
     input: &mut &[u8],
-    output_count: usize,
     sigops: &mut usize,
 ) -> Result<(CheckedOutputs, Amount), TransactionError> {
-    assert!(output_count >= 1);
+    let output_count = crate::serialize::read_compact_size(input)
+        .expect("validated raw transaction span has output count");
+    if output_count == 0 {
+        return Err(TransactionError::OutputsEmpty);
+    }
     assert!(output_count <= TX_OUTPUTS_COUNT_MAX);
     let mut total = Amount::ZERO;
-    let mut decode_one = |input: &mut &[u8]| -> Result<CheckedOutput, TransactionError> {
+    let mut decode_one = || -> Result<CheckedOutput, TransactionError> {
         let raw_value =
             i64::decode(input).expect("validated raw transaction span has output value");
         let script_pubkey = crate::serialize::read_bytes(input)
@@ -2594,12 +2566,13 @@ fn decode_checked_outputs(
             }),
         })
     };
-    let first = decode_one(input)?;
+    let first = decode_one()?;
     let mut rest = Vec::with_capacity(output_count - 1);
     for _ in 1..output_count {
-        rest.push(decode_one(input)?);
+        rest.push(decode_one()?);
     }
     assert!(input.is_empty());
+    assert!(*sigops <= TX_LEGACY_SIGOPS_MAX);
     Ok((CheckedOutputs { first, rest }, total))
 }
 
@@ -2720,10 +2693,6 @@ impl SizeMin for TxOut {
 
 impl SizeMin for Transaction {
     const SIZE_MIN: usize = 4 + 1 + 1 + 4;
-}
-
-impl SizeMin for HashedTransaction {
-    const SIZE_MIN: usize = Transaction::SIZE_MIN;
 }
 
 pub(crate) fn write_vector<T: Encode>(out: &mut Vec<u8>, items: &[T]) {
