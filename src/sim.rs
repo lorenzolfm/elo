@@ -12983,7 +12983,8 @@ mod tests {
                 )
                 .as_slice()
                 .to_vec();
-                script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+                script_sig
+                    .extend_from_slice(&u32::try_from(height).unwrap().to_le_bytes());
                 let coinbase = crate::transaction::Transaction::new(
                     1,
                     vec![crate::transaction::TxIn {
@@ -13227,6 +13228,7 @@ mod tests {
                     (p_in_3, true, rx3),
                 ];
 
+                let mut inbound_block_requests = 0usize;
                 let mut inbound_bspent_requests = 0usize;
                 let mut ignore_log = |_: &crate::logging::Event<'_>| Ok(());
                 node.test_drive_swiftsync(&mut ignore_log).await.unwrap();
@@ -13239,6 +13241,9 @@ mod tests {
                                 match outbound {
                                     crate::net_processing::PeerOutbound::GetData(get_data) => {
                                         for hash in get_data.hashes() {
+                                            if *is_inbound {
+                                                inbound_block_requests += 1;
+                                            }
                                             let raw = &raw_blocks_by_hash[hash];
                                             node.test_handle_peer_message(
                                                 *peer_id,
@@ -13287,6 +13292,7 @@ mod tests {
                     }
                     assert!(progressed, "swiftsync simulation stalled");
                 }
+                assert_eq!(inbound_block_requests, 0);
                 assert_eq!(inbound_bspent_requests, 0);
                 assert!(!node.has_swiftsync());
                 assert_eq!(node.test_connected_height(), 103);
@@ -13455,8 +13461,45 @@ mod tests {
                 owner.shutdown_without_flush_blocking().unwrap();
             }
 
-            {
-                let node_dir = SimTempDir::new("swiftsync-storage-fatal");
+            for (label, fatal_err) in [
+                (
+                    "swiftsync-storage-fatal",
+                    crate::swiftsync_ingest::SwiftSyncIngestError::from(
+                        crate::swiftsync_ingest::SwiftSyncIngestErrorKind::Storage(
+                            crate::storage::StorageError::Io {
+                                file: crate::storage::FileId::BlockMeta,
+                                operation: crate::storage::Operation::Write,
+                                kind: std::io::ErrorKind::StorageFull,
+                                os_code: None,
+                            },
+                        ),
+                    ),
+                ),
+                (
+                    "swiftsync-runsort-storage-fatal",
+                    crate::swiftsync_ingest::SwiftSyncIngestError::from(
+                        crate::swiftsync_ingest::SwiftSyncIngestErrorKind::RunSort(
+                            crate::swiftsync_ingest::RunSortError::Storage(
+                                crate::storage::StorageError::Io {
+                                    file: crate::storage::FileId::SwiftSyncRun(1),
+                                    operation: crate::storage::Operation::Write,
+                                    kind: std::io::ErrorKind::StorageFull,
+                                    os_code: None,
+                                },
+                            ),
+                        ),
+                    ),
+                ),
+                (
+                    "swiftsync-runsort-corrupt-fatal",
+                    crate::swiftsync_ingest::SwiftSyncIngestError::from(
+                        crate::swiftsync_ingest::SwiftSyncIngestErrorKind::RunSort(
+                            crate::swiftsync_ingest::RunSortError::CorruptRun(1),
+                        ),
+                    ),
+                ),
+            ] {
+                let node_dir = SimTempDir::new(label);
                 let chain = crate::chain::Chain::open(
                     network,
                     &node_dir.0,
@@ -13488,23 +13531,13 @@ mod tests {
                 )
                 .unwrap()
                 .with_swiftsync(crate::node::SwiftSyncRunConfig::new(
-                    hints_path,
+                    hints_path.clone(),
                     103,
                     network.magic(),
                 ));
 
-                let storage_err = crate::swiftsync_ingest::SwiftSyncIngestError::from(
-                    crate::swiftsync_ingest::SwiftSyncIngestErrorKind::Storage(
-                        crate::storage::StorageError::Io {
-                            file: crate::storage::FileId::BlockMeta,
-                            operation: crate::storage::Operation::Write,
-                            kind: std::io::ErrorKind::StorageFull,
-                            os_code: None,
-                        },
-                    ),
-                );
                 let stop = node
-                    .test_inject_swiftsync_finish_error(storage_err)
+                    .test_inject_swiftsync_finish_error(fatal_err)
                     .await
                     .unwrap_err();
                 assert!(matches!(stop, crate::node::RunStop::Fatal(_)));

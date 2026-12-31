@@ -2510,6 +2510,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 peer: peer_id,
                 addr: addr.into(),
                 addr_format: crate::addr_relay::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
                 now_secs,
             }
         } else {
@@ -2532,7 +2533,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let version = crate::protocol::Version {
             version: crate::protocol::PROTOCOL_VERSION,
             services,
-            timestamp: clock as i64,
+            timestamp: i64::try_from(clock).expect("clock fits in i64"),
             addr_recv: crate::protocol::Address::new(
                 crate::protocol::ServiceFlags::NONE,
                 "127.0.0.1:18444".parse().unwrap(),
@@ -2573,7 +2574,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     filter_worker: None,
                     proof_worker: None,
                     bspent_worker: None,
-                    prefers_headers: false,
                     is_utreexo_peer: false,
                     last_announced_block: None,
                     sync_throttle: crate::net::SyncProgressThrottle::default(),
@@ -4252,13 +4252,25 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    fn is_swiftsync_outbound_role(role: crate::peer_manager::PeerRole) -> bool {
+        match role {
+            crate::peer_manager::PeerRole::OutboundFull
+            | crate::peer_manager::PeerRole::BlockRelayOnly
+            | crate::peer_manager::PeerRole::Manual => true,
+            crate::peer_manager::PeerRole::Feeler | crate::peer_manager::PeerRole::Inbound => false,
+        }
+    }
+
+    fn is_swiftsync_capable_session(session: &ConnectedSession) -> bool {
+        Self::is_swiftsync_outbound_role(session.meta.role)
+            && session.meta.services.is_plausible_swiftsync()
+    }
+
     fn swiftsync_candidates(&self) -> (Vec<crate::swiftsync_download::SwiftSyncCandidate>, usize) {
         let mut synced = Vec::new();
         let mut connected_capable = 0usize;
         for (&id, session) in &self.connected {
-            if session.meta.role == crate::peer_manager::PeerRole::Inbound
-                || !session.meta.services.is_plausible_swiftsync()
-            {
+            if !Self::is_swiftsync_capable_session(session) {
                 continue;
             }
             connected_capable += 1;
@@ -4266,12 +4278,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 && state.is_synced()
                 && state.has_sent_headers()
             {
+                assert!(Self::is_swiftsync_outbound_role(session.meta.role));
                 synced.push(crate::swiftsync_download::SwiftSyncCandidate {
                     peer: id,
                     best_height: state.best().map(|best| best.height()),
                 });
             }
         }
+        assert!(synced.len() <= connected_capable);
         (synced, connected_capable)
     }
 
@@ -4289,14 +4303,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let tip = self.tip();
         let tip_height = tip.height();
         let has_work = tip.work() >= self.work_min;
-        let all_connected_synced = self
+        let all_outbound_synced = self
             .connected
             .values()
+            .filter(|s| Self::is_swiftsync_outbound_role(s.meta.role))
             .all(|s| matches!(s.sync, PeerSync::Synced(_)));
         let any_capable_syncing = self.connected.values().any(|s| {
-            s.meta.role != crate::peer_manager::PeerRole::Inbound
-                && s.meta.services.is_plausible_swiftsync()
-                && !matches!(s.sync, PeerSync::Synced(_))
+            Self::is_swiftsync_capable_session(s) && !matches!(s.sync, PeerSync::Synced(_))
         });
 
         let Some(swiftsync) = self.swiftsync.as_mut() else {
@@ -4316,8 +4329,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let connected_outbound = self
             .connected
             .values()
-            .filter(|s| s.meta.role != crate::peer_manager::PeerRole::Inbound)
+            .filter(|s| Self::is_swiftsync_outbound_role(s.meta.role))
             .count();
+        assert!(synced_candidates.len() <= connected_capable);
+        assert!(connected_capable <= connected_outbound);
 
         if self.is_connect_only
             && connected_outbound >= self.connect_only_count
@@ -4344,7 +4359,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 "swiftsync failed: no connected peer serves both blocks and spent coins (missing NODE_NETWORK | NODE_WITNESS | NODE_BSPENT); not falling back to normal sync",
             ))
         } else if !has_work || tip_height < stop_height {
-            if all_connected_synced && self.pending_dials.is_empty() {
+            if all_outbound_synced && self.pending_dials.is_empty() {
                 Some(format!(
                     "swiftsync failed: connected peers only reached header height {tip_height}, below hintsfile height {stop_height}; not falling back to normal sync"
                 ))
@@ -4718,25 +4733,30 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         }
                         Ok(())
                     }
-                    Err(error) => {
-                        if error.is_storage_error() {
+                    Err(error) => match error.finish_disposition() {
+                        crate::swiftsync_ingest::SwiftSyncFinishDisposition::Fatal => {
                             self.swiftsync = None;
-                            return Err(RunStop::Fatal(format!("swiftsync failed: {error}")));
+                            Err(RunStop::Fatal(format!("swiftsync failed: {error}")))
                         }
-                        if self.swiftsync.as_ref().is_some_and(|s| s.needs_restart) {
-                            if self.drive_swiftsync(on_log).await? {
+                        crate::swiftsync_ingest::SwiftSyncFinishDisposition::FallbackToIbd => {
+                            if self.swiftsync.as_ref().is_some_and(|s| s.needs_restart) {
+                                if self.drive_swiftsync(on_log).await? {
+                                    self.recover_after_peer_drop(on_log).await?;
+                                }
+                                return Ok(());
+                            }
+                            self.swiftsync = None;
+                            assert!(self.in_flight_connect.is_none());
+                            self.sync_connected_height_from_chain();
+                            assert_eq!(self.connected_height(), 0);
+                            assert_eq!(self.synced_connected_height, 0);
+                            self.window_positions.clear();
+                            if self.schedule_block_downloads(None, on_log).await? {
                                 self.recover_after_peer_drop(on_log).await?;
                             }
-                            return Ok(());
+                            Ok(())
                         }
-                        self.swiftsync = None;
-                        self.sync_connected_height_from_chain();
-                        self.window_positions.clear();
-                        if self.schedule_block_downloads(None, on_log).await? {
-                            self.recover_after_peer_drop(on_log).await?;
-                        }
-                        Ok(())
-                    }
+                    },
                 }
             }
         }
@@ -28330,6 +28350,132 @@ mod tests {
             );
             drop(kept_stream);
             node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn swiftsync_peer_availability_ignores_waiting_inbound_peers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let test_chain = crate::chain_owner::test_support::TestChain::new(network);
+            let clock = crate::fixtures::CLOCK;
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let addrman =
+                crate::addrman::AddrMan::new([0x77; 32], network, LoopbackOctetGroup::distinct());
+            let pm_config = crate::peer_manager::PeerManagerConfig::default_automatic()
+                .with_inbound_slots(8)
+                .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&test_chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let config = super::SwiftSyncRunConfig::new(
+                std::path::PathBuf::from("unused-hints.bin"),
+                10,
+                network.magic(),
+            );
+            let mut node = new_test_node(
+                &test_chain,
+                peer_manager,
+                DetRng(96),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .with_swiftsync(config);
+            node.work_min = work_u128(1);
+            let mut on_log = |_event: &crate::logging::Event<'_>| Ok(());
+
+            let start = tokio::time::Instant::now().into_std();
+            let synced = make_synced_on_handle(
+                &node.chain,
+                crate::pow::Work::ZERO,
+                crate::headerssync::Salt::new([5, 6], 0),
+                clock,
+                start,
+            )
+            .await;
+            let out_id = crate::peer_manager::PeerId::new(1);
+            let _out_rx = insert_synthetic_peer(
+                &mut node,
+                out_id,
+                std::net::SocketAddr::from(([1, 1, 1, 1], 18444)),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(synced),
+            );
+            node.connected.get_mut(&out_id).unwrap().meta.services =
+                crate::protocol::ServiceFlags::NETWORK_WITNESS
+                    .with(crate::protocol::ServiceFlags::BSPENT);
+
+            let inbound_id = crate::peer_manager::PeerId::new(2);
+            let inbound_addr = std::net::SocketAddr::from(([2, 2, 2, 2], 41002));
+            let inbound_dest = crate::net::Destination::Address(
+                crate::net::PeerAddress::new(inbound_addr).unwrap(),
+            );
+            let (inbound_tx, _inbound_rx) =
+                tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+            assert_eq!(
+                node.pending_inbounds.insert(
+                    inbound_id,
+                    super::PendingInboundTask {
+                        tx: inbound_tx,
+                        handle: tokio::spawn(std::future::pending::<()>()),
+                        permissions: crate::net_permissions::NetPermissions::NONE,
+                    },
+                ),
+                super::PendingInboundInsert::BelowCap
+            );
+            let mut inbound_version = fake_version();
+            inbound_version.services = crate::protocol::ServiceFlags::NETWORK_WITNESS
+                .with(crate::protocol::ServiceFlags::BSPENT);
+            node.handle_conn_event(
+                crate::net::ConnToOwner::Connected {
+                    peer_id: inbound_id,
+                    destination: inbound_dest,
+                    address: inbound_addr.into(),
+                    role: crate::peer_manager::PeerRole::Inbound,
+                    tx_relay: crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+                    version: inbound_version,
+                    addr_format: crate::addr_relay::AddrFormat::V2,
+                    session_id: None,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    traffic: crate::net::ConnTraffic::default(),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                node.connected[&inbound_id].sync,
+                super::PeerSync::Waiting(_)
+            ));
+            assert!(
+                node.swiftsync
+                    .as_ref()
+                    .unwrap()
+                    .no_capable_peer_since
+                    .is_some()
+            );
+
+            node.swiftsync.as_mut().unwrap().config.no_peer_timeout = std::time::Duration::ZERO;
+            let stop = node.check_swiftsync_peer_availability().await.unwrap_err();
+            match stop {
+                super::RunStop::Fatal(msg) => {
+                    assert!(msg.contains("below hintsfile height"), "{msg}");
+                }
+                other => panic!("expected fatal stop for below hintsfile height, got {other:?}"),
+            }
         });
     }
 }
