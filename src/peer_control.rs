@@ -49,11 +49,101 @@ pub(crate) struct Bans {
     pub(crate) bans: Vec<crate::ban::Ban>,
 }
 
+pub const UPLOAD_TARGET_TIMEFRAME_SECS: u64 = 86_400;
+pub const UPLOAD_TARGET_MIN_MIB: u64 = 144;
+pub const UPLOAD_TARGET_MAX_MIB: u64 = u64::MAX / crate::storage::MIB_BYTES;
+pub const UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS: u64 = 7 * UPLOAD_TARGET_TIMEFRAME_SECS;
+
+const _: () = assert!(UPLOAD_TARGET_TIMEFRAME_SECS == 86_400);
+const _: () = assert!(UPLOAD_TARGET_MIN_MIB == 144);
+const _: () = assert!(UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS == 604_800);
+const _: () = assert!(
+    UPLOAD_TARGET_MAX_MIB
+        .checked_mul(crate::storage::MIB_BYTES)
+        .is_some()
+);
+const _: () = assert!(UPLOAD_TARGET_MIN_MIB < UPLOAD_TARGET_MAX_MIB);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadTargetLimit(u64);
+
+impl UploadTargetLimit {
+    pub const fn from_mib(mib: u64) -> Option<Self> {
+        if mib < UPLOAD_TARGET_MIN_MIB {
+            return None;
+        }
+        match mib.checked_mul(crate::storage::MIB_BYTES) {
+            Some(bytes) => Some(Self(bytes)),
+            None => None,
+        }
+    }
+
+    pub const fn mib(self) -> u64 {
+        assert!(self.0.is_multiple_of(crate::storage::MIB_BYTES));
+        self.0 / crate::storage::MIB_BYTES
+    }
+
+    pub const fn bytes(self) -> u64 {
+        assert!(self.0 >= UPLOAD_TARGET_MIN_MIB * crate::storage::MIB_BYTES);
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadTarget {
+    #[default]
+    Unlimited,
+    Limited(UploadTargetLimit),
+}
+
+impl UploadTarget {
+    pub const fn from_mib(mib: u64) -> Option<Self> {
+        if mib == 0 {
+            return Some(Self::Unlimited);
+        }
+        match UploadTargetLimit::from_mib(mib) {
+            Some(limit) => Some(Self::Limited(limit)),
+            None => None,
+        }
+    }
+
+    pub const fn mib(self) -> u64 {
+        match self {
+            Self::Unlimited => 0,
+            Self::Limited(limit) => limit.mib(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadTargetStats {
+    pub(crate) timeframe: u64,
+    pub(crate) target: u64,
+    pub(crate) target_reached: bool,
+    pub(crate) serve_historical_blocks: bool,
+    pub(crate) bytes_left_in_cycle: u64,
+    pub(crate) time_left_in_cycle: u64,
+}
+
+impl UploadTargetStats {
+    pub(crate) const fn unlimited() -> Self {
+        Self {
+            timeframe: UPLOAD_TARGET_TIMEFRAME_SECS,
+            target: 0,
+            target_reached: false,
+            serve_historical_blocks: true,
+            bytes_left_in_cycle: 0,
+            time_left_in_cycle: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NetTotals {
     pub(crate) total_bytes_recv: u64,
     pub(crate) total_bytes_sent: u64,
     pub(crate) time_millis: u64,
+    pub(crate) upload_target: UploadTargetStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

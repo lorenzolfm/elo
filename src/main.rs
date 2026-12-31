@@ -318,6 +318,12 @@ Options:
       Maximum total P2P connections including inbound slots (1..=135; at least 20
       in automatic mode, or 9 with --connect or standalone regtest).
       Default: 135. Requires --listen, --bind, or --whitebind.
+  --maxuploadtarget <MiB>
+      Try to keep outbound P2P traffic under <MiB> per 24-hour cycle (0 for
+      unlimited, or >= 144 MiB). When the target is approached, stops serving
+      blocks older than one week and disconnects unprivileged peers requesting
+      them while continuing to serve recent blocks, compact blocks, headers,
+      and transactions. Default: 0 (unlimited).
   --script-threads <count>
       Number of script verification threads (1..=64).
       Default: CPUs - 1 clamped to 1..=64.
@@ -413,7 +419,7 @@ no-zmqpubrawblock, zmqpubrawblockhwm, zmqpubhashblock, no-zmqpubhashblock,
 zmqpubhashblockhwm, zmqpubrawtx, no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx,
 no-zmqpubhashtx, zmqpubhashtxhwm, zmqpubsequence, no-zmqpubsequence,
 zmqpubsequencehwm, v1, listen, listenonion, torcontrol, torpassword, externalip,
-bind, port, maxconnections, whitelist, whitebind,
+bind, port, maxconnections, maxuploadtarget, whitelist, whitebind,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
@@ -805,6 +811,7 @@ struct Options {
     onion_bind: Option<std::net::SocketAddr>,
     tor_onion: Option<TorOnionOptions>,
     externalip: Vec<elo::net::NetSocketAddr>,
+    max_upload_target: elo::peer_control::UploadTarget,
     whitelist: Vec<elo::net_permissions::WhitelistEntry>,
     storage: Option<StorageOptions>,
     mempool_bytes: std::num::NonZeroUsize,
@@ -1688,6 +1695,7 @@ async fn run_opened(
     .with_local_services(local_services)
     .with_local_addresses(local_addresses.clone())
     .with_serve_bspent(serve_bspent)
+    .with_max_upload_target(options.max_upload_target)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     if let Some(stop_height) = swiftsync_stop_height {
         let hints_path = options
@@ -3067,6 +3075,22 @@ fn parse_prune(value: &std::ffi::OsStr) -> Result<elo::chain::PruneMode, ParseEr
     elo::chain::PruneMode::from_mib(mib).ok_or_else(invalid)
 }
 
+fn parse_max_upload_target(
+    value: &std::ffi::OsStr,
+) -> Result<elo::peer_control::UploadTarget, ParseError> {
+    let invalid = || {
+        ParseError::Setting(elo::config::SettingError::InvalidMaxUploadTarget(
+            value.to_string_lossy().into_owned(),
+        ))
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let mib: u64 = text.parse().map_err(|_| invalid())?;
+    elo::peer_control::UploadTarget::from_mib(mib).ok_or_else(invalid)
+}
+
 fn parse_script_threads(
     value: &std::ffi::OsStr,
 ) -> Result<elo::script_pool::ScriptThreads, ParseError> {
@@ -3352,6 +3376,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut whitebind: Option<ListOption<elo::net_permissions::WhitebindEntry>> = None;
     let mut port = None;
     let mut maxconnections = None;
+    let mut maxuploadtarget = None;
     let mut script_threads = None;
     let mut asmap = None;
     let mut proxy = None;
@@ -4067,6 +4092,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--maxconnections", inline, args, &mut index)?;
                         maxconnections = Some(parse_max_connections(value)?);
                     }
+                    b"--maxuploadtarget" => {
+                        if maxuploadtarget.is_some() {
+                            return Err(ParseError::DuplicateFlag("--maxuploadtarget"));
+                        }
+                        let value = take_value("--maxuploadtarget", inline, args, &mut index)?;
+                        maxuploadtarget = Some(parse_max_upload_target(value)?);
+                    }
                     b"--script-threads" => {
                         if script_threads.is_some() {
                             return Err(ParseError::DuplicateFlag("--script-threads"));
@@ -4591,6 +4623,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .maxconnections
                 .map(|entry| (entry.value, source(entry.line)))
         });
+        maxuploadtarget =
+            maxuploadtarget.or_else(|| section.maxuploadtarget.map(|entry| entry.value));
         script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
             section.asmap.map(|entry| match entry.value {
@@ -5242,6 +5276,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         onion_bind: resolved_onion_bind,
         tor_onion: resolved_tor_onion,
         externalip: externalip_entries,
+        max_upload_target: maxuploadtarget.unwrap_or(elo::peer_control::UploadTarget::Unlimited),
         whitelist: whitelist_entries,
         storage,
         mempool_bytes: mempool_bytes.unwrap_or(elo::chain::DEFAULT_MEMPOOL_BYTES),
@@ -12850,5 +12885,90 @@ no-rpc-auth = true
                 assert_eq!(bound, origins, "{args:?}");
             }
         });
+    }
+
+    #[test]
+    fn maxuploadtarget_cli_and_config_precedence() {
+        let default_options = parse_options(&["mainnet"]).unwrap();
+        assert_eq!(
+            default_options.max_upload_target,
+            elo::peer_control::UploadTarget::Unlimited
+        );
+
+        let cli_options = parse_options(&["--maxuploadtarget", "5000", "mainnet"]).unwrap();
+        assert_eq!(
+            cli_options.max_upload_target,
+            elo::peer_control::UploadTarget::from_mib(5000).unwrap()
+        );
+
+        let inline_options = parse_options(&["--maxuploadtarget=144", "mainnet"]).unwrap();
+        assert_eq!(
+            inline_options.max_upload_target,
+            elo::peer_control::UploadTarget::from_mib(144).unwrap()
+        );
+
+        let zero_options = parse_options(&["--maxuploadtarget=0", "mainnet"]).unwrap();
+        assert_eq!(
+            zero_options.max_upload_target,
+            elo::peer_control::UploadTarget::Unlimited
+        );
+
+        for invalid in ["-1", "1", "143", "abc", "17592186044416"] {
+            assert_eq!(
+                parse_result(&["--maxuploadtarget", invalid, "mainnet"]),
+                Err(super::ParseError::Setting(
+                    elo::config::SettingError::InvalidMaxUploadTarget(invalid.to_owned())
+                ))
+            );
+        }
+
+        assert_eq!(
+            parse_result(&[
+                "--maxuploadtarget",
+                "144",
+                "--maxuploadtarget",
+                "5000",
+                "mainnet"
+            ]),
+            Err(super::ParseError::DuplicateFlag("--maxuploadtarget"))
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-maxuploadtarget-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "maxuploadtarget = 5000\n\n[testnet4]\nmaxuploadtarget = 1000\n\n[signet]\nmaxuploadtarget = 0\n",
+        )
+        .unwrap();
+        let conf_str = conf_path.to_str().unwrap();
+
+        let mainnet_conf = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(
+            mainnet_conf.max_upload_target,
+            elo::peer_control::UploadTarget::from_mib(5000).unwrap()
+        );
+
+        let testnet4_conf = parse_options(&["--conf", conf_str, "testnet4"]).unwrap();
+        assert_eq!(
+            testnet4_conf.max_upload_target,
+            elo::peer_control::UploadTarget::from_mib(1000).unwrap()
+        );
+
+        let signet_conf = parse_options(&["--conf", conf_str, "signet"]).unwrap();
+        assert_eq!(
+            signet_conf.max_upload_target,
+            elo::peer_control::UploadTarget::Unlimited
+        );
+
+        let cli_override =
+            parse_options(&["--conf", conf_str, "--maxuploadtarget", "0", "testnet4"]).unwrap();
+        assert_eq!(
+            cli_override.max_upload_target,
+            elo::peer_control::UploadTarget::Unlimited
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

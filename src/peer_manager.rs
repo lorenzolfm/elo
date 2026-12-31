@@ -494,6 +494,7 @@ pub enum DisconnectReason {
     InboundDisabled,
     Requested,
     Banned,
+    UploadTarget,
     InvalidAddr(crate::addr_relay::AddrError),
     Misbehavior(crate::misbehavior::Violation),
 }
@@ -515,6 +516,7 @@ impl std::fmt::Display for DisconnectReason {
             Self::InboundDisabled => f.write_str("inbound connections are disabled"),
             Self::Requested => f.write_str("disconnect requested over RPC"),
             Self::Banned => f.write_str("peer address is banned"),
+            Self::UploadTarget => f.write_str("upload target reached"),
             Self::InvalidAddr(error) => write!(f, "peer: {error}"),
             Self::Misbehavior(violation) => write!(f, "misbehavior: {violation}"),
         }
@@ -6034,6 +6036,7 @@ mod tests {
             super::DisconnectReason::ConnectOnlyMode,
             super::DisconnectReason::FeelerComplete,
             super::DisconnectReason::ExtraOutboundEvicted,
+            super::DisconnectReason::UploadTarget,
             super::DisconnectReason::InvalidAddr(crate::addr_relay::AddrError::TooMany(1001)),
             super::DisconnectReason::Misbehavior(crate::misbehavior::Violation::InvalidHeader),
         ];
@@ -6044,7 +6047,7 @@ mod tests {
             assert_ne!(text, "the peer closed the connection");
             assert!(texts.insert(text));
         }
-        assert_eq!(texts.len(), 12);
+        assert_eq!(texts.len(), 13);
     }
 
     #[test]

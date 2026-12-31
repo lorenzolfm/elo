@@ -200,7 +200,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--maxuploadtarget <MiB>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -332,6 +332,18 @@ inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or 
 `--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap), and
 `--maxconnections` must leave at least one inbound slot: at least `20` in automatic mode (19 outbound
 slots reserved), or at least `9` with `--connect` or standalone regtest (8 manual slots reserved).
+`--maxuploadtarget <MiB>` tries to keep outbound P2P traffic under `<MiB>` per 24-hour
+cycle (`0` for unlimited, default, or an integer `>= 144` MiB). When the target is approached
+(remaining bytes in the cycle are at or below the recent-block relay reserve), elo stops serving
+historical blocks, whose header time is more than one week (`604,800` seconds) before the best
+header time, over `getdata` and `getblocktxn`, and disconnects unprivileged peers requesting them,
+while continuing to serve recent blocks, compact-block `getblocktxn` replies for recent blocks,
+headers, and transactions. The reserve is 4,000,000 bytes for each full 10 minutes left in the
+cycle, so a target below 550 MiB refuses historical blocks from the start of each cycle.
+Replies to `getbspent`, `getuproof`, and the BIP157 filter requests count towards the target but
+are not refused. Manual peers (`--peer`, `--connect`, `addnode`)
+and peers with the `download` permission are exempt from disconnection. Live budget and cycle
+reset fields are reported by `getnettotals`.
 `--whitelist [permissions@]<ip|cidr>` grants P2P permissions to peers matching the given IPv4/IPv6 host,
 CIDR prefix, or netmask (repeatable up to 64 times), while `--no-whitelist` clears `whitelist` set in
 configuration. `--whitebind [permissions@]<ip>[:<port>]` binds an inbound P2P listener
@@ -473,13 +485,13 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 74 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 75 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubhashblockhwm`, `zmqpubrawtx`, `no-zmqpubrawtx`, `zmqpubrawtxhwm`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubhashtxhwm`, `zmqpubsequence`, `no-zmqpubsequence`, `zmqpubsequencehwm`, `v1`,
-`listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
+`listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `maxuploadtarget`, `whitelist`, `whitebind`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -539,8 +551,8 @@ active network section's `onlynet` replaces the global list, and CLI `--onlynet`
 or `--no-onlynet` replaces or clears the configured set.
 
 `listen` takes a boolean, `listenonion` takes a boolean (default `true` when listening, except on `regtest`), `torcontrol` takes a quoted `<ip>:<port>`, `localhost:<port>`, or `unix:<path>` string, `torpassword` takes a quoted string, `externalip` takes an array of up to 16 routable `<ip>[:<port>]` or `<v3>.onion[:<port>]` strings (`externalip = []` clears inherited entries, the TOML equivalent of `--no-externalip`), `bind` takes a quoted `<ip>[:<port>][=onion]` or `localhost[:<port>][=onion]`
-string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
-(`1..=135`). `whitelist` takes an array of up to 64 `[permissions@]<ip|cidr>` strings
+string, `port` takes an integer (`1..=65535`), `maxconnections` takes an integer
+(`1..=135`), and `maxuploadtarget` takes an integer (`0` for unlimited, or `>= 144` MiB). `whitelist` takes an array of up to 64 `[permissions@]<ip|cidr>` strings
 (`whitelist = []` clears inherited rules, the TOML equivalent of `--no-whitelist`), and
 `whitebind` takes an array of up to 16 `[permissions@]<ip>[:<port>]` strings
 (`whitebind = []` clears inherited listeners, the TOML equivalent of `--no-whitebind`).
