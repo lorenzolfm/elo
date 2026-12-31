@@ -149,11 +149,26 @@ pub(crate) struct PackageTxResult {
     pub(crate) outcome: PackageTxOutcome,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubmittedTx {
+    pub(crate) txid: crate::mempool::Hash,
+    pub(crate) wtxid: crate::mempool::Hash,
+}
+
+impl SubmittedTx {
+    fn new(transaction: &crate::transaction::Transaction) -> SubmittedTx {
+        SubmittedTx {
+            txid: transaction.txid(),
+            wtxid: transaction.wtxid(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PackageResult {
     Invalid {
         error: PackageError,
-        submitted: Vec<(crate::mempool::Hash, crate::mempool::Hash)>,
+        submitted: Vec<SubmittedTx>,
     },
     Evaluated {
         tx_results: Vec<PackageTxResult>,
@@ -1997,6 +2012,15 @@ impl crate::mempool::Mempool {
         })
     }
 
+    fn abort_package(&mut self, fault: Fault, accepted_count: usize, now: u64) -> Fault {
+        assert!(accepted_count < PACKAGE_COUNT_MAX);
+        self.count_accept_error();
+        if accepted_count > 0 && self.limit(now).is_err() {
+            self.count_accept_error();
+        }
+        fault
+    }
+
     pub(crate) fn accept_package(
         &mut self,
         chain: &mut crate::chain::ChainInner,
@@ -2013,10 +2037,7 @@ impl crate::mempool::Mempool {
             }
         });
         if let Err(error) = package_check {
-            let submitted = transactions
-                .iter()
-                .map(|tx| (tx.txid(), tx.wtxid()))
-                .collect();
+            let submitted = transactions.iter().map(SubmittedTx::new).collect();
             return Ok(PackageResult::Invalid { error, submitted });
         }
         let tx_count = transactions.len();
@@ -2069,11 +2090,7 @@ impl crate::mempool::Mempool {
                     });
                 }
                 Err(SingleAttemptError::Fault(fault)) => {
-                    if !accepted_txids.is_empty() {
-                        let _ = self.limit(now);
-                    }
-                    self.count_accept_error();
-                    return Err(fault);
+                    return Err(self.abort_package(fault, accepted_txids.len(), now));
                 }
                 Err(SingleAttemptError::FeeTooHigh(fee_too_high)) => {
                     assert_eq!(Some(fee_too_high.sat_per_kvb_max()), sat_per_kvb_max);
@@ -2139,11 +2156,7 @@ impl crate::mempool::Mempool {
                                 });
                             }
                             Err(SubPackageFailure::Fault(fault)) => {
-                                if !accepted_txids.is_empty() {
-                                    let _ = self.limit(now);
-                                }
-                                self.count_accept_error();
-                                return Err(fault);
+                                return Err(self.abort_package(fault, accepted_txids.len(), now));
                             }
                             Err(SubPackageFailure::Parent(parent_reject)) => {
                                 match parent_reject {
@@ -2234,9 +2247,8 @@ impl crate::mempool::Mempool {
             })?;
             accepted_txids.retain(|&txid| self.get(txid).is_some());
             for result in &mut tx_results {
-                if matches!(result.outcome, PackageTxOutcome::Accepted { .. })
-                    && self.get(result.txid).is_none()
-                {
+                let was_in_mempool = !matches!(result.outcome, PackageTxOutcome::Rejected(_));
+                if was_in_mempool && self.get(result.txid).is_none() {
                     let reject = Reject::Rule(Rule::MempoolFull);
                     self.count_reject(reject);
                     result.outcome = PackageTxOutcome::Rejected(PackageTxReject::Policy(reject));
@@ -2244,6 +2256,11 @@ impl crate::mempool::Mempool {
             }
         }
         assert_eq!(tx_results.len(), tx_count);
+        let accepted_count = tx_results
+            .iter()
+            .filter(|result| matches!(result.outcome, PackageTxOutcome::Accepted { .. }))
+            .count();
+        assert_eq!(accepted_txids.len(), accepted_count);
         Ok(PackageResult::Evaluated {
             tx_results,
             replaced_transactions,
@@ -5685,7 +5702,7 @@ mod tests {
             vec![parent_a.clone(), child_a1.clone(), child_a2],
             vec![parent_a.clone(), child_a1, grandchild],
         ] {
-            let expected_submitted: Vec<_> = bad.iter().map(|tx| (tx.txid(), tx.wtxid())).collect();
+            let expected_submitted: Vec<_> = bad.iter().map(super::SubmittedTx::new).collect();
             let result = pool.accept_package(&mut chain, bad, 0, 0).unwrap();
             assert_eq!(result.package_msg(), "package-not-child-with-parents");
             assert!(result.tx_results().is_empty());
@@ -5804,5 +5821,57 @@ mod tests {
             )))
         );
         evict_pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_rejects_mempool_parents_that_the_final_trim_evicts() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let filler1 = spend(&[confirmed(1)], &[VALUE - 80_000]);
+        let filler2 = spend(&[confirmed(2)], &[VALUE - 80_000]);
+        let parent = spend(&[confirmed(3)], &[VALUE - 1_000]);
+        let parent_other_witness = spend_to(
+            &[confirmed(3)],
+            vec![vec![1], vec![OP_TRUE]],
+            plain_outputs(&[VALUE - 1_000]),
+        );
+        assert_eq!(parent.txid(), parent_other_witness.txid());
+        assert_ne!(parent.wtxid(), parent_other_witness.wtxid());
+        let child = spend(&[output_of(&parent)], &[VALUE - 4_000]);
+
+        let mut measure = pool(100_000_000);
+        for transaction in [&filler1, &filler2, &parent] {
+            assert_eq!(measure.accept(&mut chain, transaction.clone(), 0), Ok(()));
+        }
+        let bytes_with_parent = measure.watch_stats().borrow().bytes;
+
+        for submitted_parent in [&parent, &parent_other_witness] {
+            let mut full = pool(bytes_with_parent);
+            for transaction in [&filler1, &filler2, &parent] {
+                assert_eq!(full.accept(&mut chain, transaction.clone(), 0), Ok(()));
+            }
+            assert!(full.get(parent.txid()).is_some());
+
+            let result = full
+                .accept_package(
+                    &mut chain,
+                    vec![submitted_parent.clone(), child.clone()],
+                    0,
+                    0,
+                )
+                .unwrap();
+            assert!(full.get(parent.txid()).is_none());
+            assert!(full.get(child.txid()).is_none());
+            assert_eq!(result.package_msg(), "transaction failed");
+            assert!(result.accepted_txids().is_empty());
+            for entry in result.tx_results() {
+                assert_eq!(
+                    entry.outcome,
+                    super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(
+                        super::Reject::Rule(super::Rule::MempoolFull)
+                    ))
+                );
+            }
+            full.assert_consistent();
+        }
     }
 }

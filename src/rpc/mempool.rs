@@ -687,6 +687,34 @@ fn package_error(transactions: &[Transaction]) -> Option<&'static str> {
         .map(crate::mempool_accept::PackageError::name)
 }
 
+fn check_package_submission(
+    transactions: &[Transaction],
+    burn_max: i64,
+) -> Result<(), super::RpcError> {
+    assert!(!transactions.is_empty());
+    assert!(transactions.len() <= PACKAGE_COUNT_MAX);
+    if let Some((index, transaction)) = transactions
+        .iter()
+        .enumerate()
+        .find(|(_, transaction)| burns_more_than(transaction, burn_max))
+    {
+        let txid = crate::chain::hash_display(transaction.txid());
+        return Err(super::RpcError::new(
+            super::RPC_VERIFY_ERROR,
+            format!(
+                "Unspendable output exceeds maximum configured by user (maxburnamount) at index {index} ({txid})"
+            ),
+        ));
+    }
+    if transactions.len() > 1 && !crate::mempool_accept::is_child_with_parents_tree(transactions) {
+        return Err(super::RpcError::new(
+            super::RPC_VERIFY_ERROR,
+            "package topology disallowed. not child-with-parents or parents depend on each other.",
+        ));
+    }
+    Ok(())
+}
+
 fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> crate::json::Value {
     use crate::mempool_accept::PackageTxOutcome;
     let mut entries = vec![(String::from("txid"), hash_value(result.txid))];
@@ -755,7 +783,7 @@ pub(crate) fn package_result_json(
         crate::mempool_accept::PackageResult::Invalid { submitted, .. } => {
             let mut seen = std::collections::HashSet::with_capacity(submitted.len());
             let mut entries = Vec::with_capacity(submitted.len());
-            for &(txid, wtxid) in submitted {
+            for &crate::mempool_accept::SubmittedTx { txid, wtxid } in submitted {
                 if seen.insert(wtxid) {
                     entries.push((
                         crate::chain::hash_display(wtxid).to_string(),
@@ -1669,31 +1697,12 @@ impl super::Server {
             super::take_params(params, &SUBMIT_PACKAGE_ARGS)?;
         let sat_per_kvb_max = max_fee_rate_param(rate_value.as_ref())?;
         let burn_max = amount_param(burn_value.as_ref(), 0)?;
-        let transactions =
-            super::run_blocking(move || package_param(package_value.as_ref(), "package")).await??;
-        assert!(!transactions.is_empty());
-        assert!(transactions.len() <= PACKAGE_COUNT_MAX);
-        if let Some((index, transaction)) = transactions
-            .iter()
-            .enumerate()
-            .find(|(_, transaction)| burns_more_than(transaction, burn_max))
-        {
-            let txid = crate::chain::hash_display(transaction.txid());
-            return Err(super::RpcError::new(
-                super::RPC_VERIFY_ERROR,
-                format!(
-                    "Unspendable output exceeds maximum configured by user (maxburnamount) at index {index} ({txid})"
-                ),
-            ));
-        }
-        if transactions.len() > 1
-            && !crate::mempool_accept::is_child_with_parents_tree(&transactions)
-        {
-            return Err(super::RpcError::new(
-                super::RPC_VERIFY_ERROR,
-                "package topology disallowed. unsupported package type.",
-            ));
-        }
+        let transactions = super::run_blocking(move || {
+            let transactions = package_param(package_value.as_ref(), "package")?;
+            check_package_submission(&transactions, burn_max)?;
+            Ok(transactions)
+        })
+        .await??;
         let result = self
             .chain
             .submit_package(transactions, sat_per_kvb_max, true, crate::net::clock())
@@ -3052,7 +3061,7 @@ pub(super) mod tests {
             ),
             error(
                 -25,
-                "package topology disallowed. unsupported package type."
+                "package topology disallowed. not child-with-parents or parents depend on each other."
             )
         );
 
@@ -3065,7 +3074,7 @@ pub(super) mod tests {
             ),
             error(
                 -25,
-                "package topology disallowed. unsupported package type."
+                "package topology disallowed. not child-with-parents or parents depend on each other."
             )
         );
         let conflict_child = spend(
@@ -3154,7 +3163,7 @@ pub(super) mod tests {
 
         let expected = error(
             -25,
-            "package topology disallowed. unsupported package type.",
+            "package topology disallowed. not child-with-parents or parents depend on each other.",
         );
         for disallowed in [
             vec![&parent_a, &child_a1, &grandchild],
