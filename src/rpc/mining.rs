@@ -190,10 +190,37 @@ enum TemplateMode {
     Proposal,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClientRules {
+    segwit: bool,
+    signet: bool,
+}
+
+impl ClientRules {
+    fn check(
+        self,
+        network: crate::chainparams::Network,
+        next_height: usize,
+    ) -> Result<(), super::RpcError> {
+        if network.signet_challenge().is_some() && !self.signet {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"segwit\", \"signet\"]})",
+            ));
+        }
+        if next_height >= network.segwit_height() && !self.segwit {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})",
+            ));
+        }
+        Ok(())
+    }
+}
+
 enum TemplateRequest {
     Template {
-        has_segwit_rule: bool,
-        has_signet_rule: bool,
+        client_rules: ClientRules,
         longpoll: Option<LongPollTarget>,
     },
     Proposal {
@@ -231,12 +258,10 @@ impl super::Server {
                 .into();
             }
             TemplateRequest::Template {
-                has_segwit_rule,
-                has_signet_rule,
+                client_rules,
                 longpoll,
             } => {
-                if let Err(error) = self.check_template_readiness(has_segwit_rule, has_signet_rule)
-                {
+                if let Err(error) = self.check_template_readiness(client_rules) {
                     return super::reply_singleton(reply, async |_| Err(error.into()))
                         .await
                         .into();
@@ -260,7 +285,7 @@ impl super::Server {
                             permit,
                             reply: Box::pin(super::reply_singleton(reply, async move |target| {
                                 self.wait_for_template_change(target_poll).await?;
-                                self.check_template_readiness(has_segwit_rule, has_signet_rule)?;
+                                self.check_template_readiness(client_rules)?;
                                 self.encode_block_template(target).await
                             })),
                         });
@@ -286,8 +311,7 @@ impl super::Server {
                 super::encode_reply(&value, target)
             }
             TemplateRequest::Template {
-                has_segwit_rule,
-                has_signet_rule,
+                client_rules,
                 longpoll,
             } => {
                 if longpoll.is_some() {
@@ -297,17 +321,13 @@ impl super::Server {
                     )
                     .into());
                 }
-                self.check_template_readiness(has_segwit_rule, has_signet_rule)?;
+                self.check_template_readiness(client_rules)?;
                 self.encode_block_template(target).await
             }
         }
     }
 
-    fn check_template_readiness(
-        &self,
-        has_segwit_rule: bool,
-        has_signet_rule: bool,
-    ) -> Result<(), super::RpcError> {
+    fn check_template_readiness(&self, client_rules: ClientRules) -> Result<(), super::RpcError> {
         let network = self.chain.network();
         let clock = crate::net::clock();
         if network != crate::chainparams::Network::Regtest {
@@ -325,7 +345,7 @@ impl super::Server {
             }
         }
         let next_height = self.chain.snapshot().block_count().saturating_add(1);
-        check_template_rules(network, next_height, has_segwit_rule, has_signet_rule)
+        client_rules.check(network, next_height)
     }
 
     async fn wait_for_template_change(
@@ -669,27 +689,6 @@ impl super::Server {
     }
 }
 
-fn check_template_rules(
-    network: crate::chainparams::Network,
-    next_height: usize,
-    has_segwit_rule: bool,
-    has_signet_rule: bool,
-) -> Result<(), super::RpcError> {
-    if next_height >= network.segwit_height() && !has_segwit_rule {
-        return Err(super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})",
-        ));
-    }
-    if network.signet_challenge().is_some() && !has_signet_rule {
-        return Err(super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"signet\"]})",
-        ));
-    }
-    Ok(())
-}
-
 fn format_block_template(
     base: crate::chain::MiningBase,
     selection: crate::mempool::TemplateSelection,
@@ -884,8 +883,7 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
         };
 
     let mut mode = TemplateMode::Template;
-    let mut has_segwit_rule = false;
-    let mut has_signet_rule = false;
+    let mut client_rules = ClientRules::default();
     let mut longpoll = None;
     let mut data = None;
 
@@ -942,8 +940,8 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
                     }
                     for item in items {
                         match super::parse_str_param(item)? {
-                            "segwit" => has_segwit_rule = true,
-                            "signet" => has_signet_rule = true,
+                            "segwit" => client_rules.segwit = true,
+                            "signet" => client_rules.signet = true,
                             _ => {}
                         }
                     }
@@ -965,8 +963,7 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
 
     match mode {
         TemplateMode::Template => Ok(TemplateRequest::Template {
-            has_segwit_rule,
-            has_signet_rule,
+            client_rules,
             longpoll,
         }),
         TemplateMode::Proposal => {
@@ -1061,6 +1058,9 @@ mod tests {
         basic_auth, field, has_field, ok_json, post, start_server, temp_cookie,
     };
     use crate::serialize::Decode;
+
+    const SIGNET_RULE_MISSING: &str = "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"segwit\", \"signet\"]})";
+    const SEGWIT_RULE_MISSING: &str = "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})";
 
     fn rpc_call(server: &super::super::Server, method: &str, params: &str) -> crate::json::Value {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
@@ -1367,35 +1367,7 @@ mod tests {
             signet_chain.handle.clone(),
             temp_cookie("gbt-signet-ibd"),
             std::time::Instant::now(),
-            || {
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 38333));
-                let version = crate::protocol::Version {
-                    version: 70016,
-                    services: crate::protocol::ServiceFlags::NONE,
-                    timestamp: 1_700_000_000,
-                    addr_recv: crate::protocol::Address::new(
-                        crate::protocol::ServiceFlags::NONE,
-                        addr,
-                    ),
-                    addr_from: crate::protocol::Address::new(
-                        crate::protocol::ServiceFlags::NONE,
-                        addr,
-                    ),
-                    nonce: 1,
-                    user_agent: crate::protocol::UserAgent::try_from(b"/elo/".to_vec()).unwrap(),
-                    start_height: 0,
-                    relay: true,
-                };
-                vec![super::super::PeerInfo::outbound(
-                    1,
-                    addr,
-                    &version,
-                    1_700_000_000,
-                    None,
-                    super::super::ConnectionType::OutboundFullRelay,
-                    None,
-                )]
-            },
+            connected_peer,
             || false,
         )
         .unwrap();
@@ -1821,14 +1793,6 @@ mod tests {
         )]
     }
 
-    fn build_template(
-        runtime: &tokio::runtime::Runtime,
-        server: &super::super::Server,
-    ) -> crate::json::Value {
-        let (base, selection) = runtime.block_on(server.fetch_block_template()).unwrap();
-        super::format_block_template(base, selection)
-    }
-
     #[test]
     fn getblocktemplate_proposal_requires_string_data_with_type_error() {
         let chain = crate::chain_owner::test_support::TestChain::from_inner(
@@ -1862,23 +1826,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn getblocktemplate_enforces_signet_rule_and_emits_signet_fields() {
-        let custom_trivial = crate::chainparams::SignetConfig::from_hex("51")
+    fn trivial_signet() -> crate::chainparams::Network {
+        crate::chainparams::SignetConfig::from_hex("51")
             .unwrap()
-            .into_network();
-        let custom_mutinynet = crate::fixtures::mutinynet();
-        let signet_error_message = "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"signet\"]})";
+            .into_network()
+    }
+
+    #[test]
+    fn client_rules_require_signet_before_segwit_on_every_signet() {
+        let neither = super::ClientRules::default();
+        let segwit = super::ClientRules {
+            segwit: true,
+            signet: false,
+        };
+        let signet = super::ClientRules {
+            segwit: false,
+            signet: true,
+        };
+        let both = super::ClientRules {
+            segwit: true,
+            signet: true,
+        };
+        let message = |rules: super::ClientRules, network, height| {
+            rules.check(network, height).err().map(|error| {
+                assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
+                error.message
+            })
+        };
 
         for network in [
             crate::chainparams::Network::Signet,
-            custom_trivial,
-            custom_mutinynet,
+            trivial_signet(),
+            crate::fixtures::mutinynet(),
         ] {
-            let err = super::check_template_rules(network, 1, true, false).unwrap_err();
-            assert_eq!(err.code, super::super::RPC_INVALID_PARAMETER);
-            assert_eq!(err.message, signet_error_message);
-            assert!(super::check_template_rules(network, 1, true, true).is_ok());
+            assert_eq!(
+                message(neither, network, 1).as_deref(),
+                Some(SIGNET_RULE_MISSING)
+            );
+            assert_eq!(
+                message(segwit, network, 1).as_deref(),
+                Some(SIGNET_RULE_MISSING)
+            );
+            assert_eq!(
+                message(signet, network, 1).as_deref(),
+                Some(SEGWIT_RULE_MISSING)
+            );
+            assert_eq!(message(both, network, 1), None);
         }
 
         for network in [
@@ -1887,130 +1880,111 @@ mod tests {
             crate::chainparams::Network::Testnet4,
         ] {
             let height = network.segwit_height().max(1);
-            assert!(super::check_template_rules(network, height, true, false).is_ok());
+            assert_eq!(
+                message(signet, network, height).as_deref(),
+                Some(SEGWIT_RULE_MISSING)
+            );
+            assert_eq!(message(segwit, network, height), None);
         }
+        let mainnet = crate::chainparams::Network::Mainnet;
+        assert_eq!(message(neither, mainnet, mainnet.segwit_height() - 1), None);
+    }
 
+    #[test]
+    fn block_template_has_signet_fields_only_on_a_signet() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-
-        let signet_chain =
-            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Signet);
-        let signet_server = start_server(&signet_chain, temp_cookie("gbt-signet-fields")).unwrap();
-        let signet_template = build_template(&runtime, &signet_server);
-        assert!(rule_names(&signet_template).contains(&"!signet"));
-        assert_eq!(
-            field(&signet_template, "signet_challenge").as_str(),
-            Some(super::hex_lower(&crate::chainparams::SIGNET_CHALLENGE_DEFAULT).as_str())
-        );
-
-        let mutinynet_chain = crate::chain_owner::test_support::TestChain::new(custom_mutinynet);
-        let mutinynet_server =
-            start_server(&mutinynet_chain, temp_cookie("gbt-mutinynet-fields")).unwrap();
-        let mutinynet_template = build_template(&runtime, &mutinynet_server);
-        assert!(rule_names(&mutinynet_template).contains(&"!signet"));
-        assert_eq!(
-            field(&mutinynet_template, "signet_challenge").as_str(),
-            Some(crate::fixtures::MUTINYNET_CHALLENGE)
-        );
-
-        for (network, cookie_name) in [
+        let default_challenge = super::hex_lower(&crate::chainparams::SIGNET_CHALLENGE_DEFAULT);
+        for (network, challenge) in [
             (
-                crate::chainparams::Network::Regtest,
-                "gbt-non-signet-regtest",
+                crate::chainparams::Network::Signet,
+                Some(default_challenge.as_str()),
             ),
             (
-                crate::chainparams::Network::Mainnet,
-                "gbt-non-signet-mainnet",
+                crate::fixtures::mutinynet(),
+                Some(crate::fixtures::MUTINYNET_CHALLENGE),
             ),
-            (
-                crate::chainparams::Network::Testnet4,
-                "gbt-non-signet-testnet4",
-            ),
+            (crate::chainparams::Network::Regtest, None),
+            (crate::chainparams::Network::Mainnet, None),
+            (crate::chainparams::Network::Testnet4, None),
         ] {
             let chain = crate::chain_owner::test_support::TestChain::new(network);
-            let server = start_server(&chain, temp_cookie(cookie_name)).unwrap();
-            let template = build_template(&runtime, &server);
-            assert!(!rule_names(&template).contains(&"!signet"));
-            assert!(!has_field(&template, "signet_challenge"));
+            let server = start_server(&chain, temp_cookie("gbt-signet-fields")).unwrap();
+            let (base, selection) = runtime.block_on(server.fetch_block_template()).unwrap();
+            let template = super::format_block_template(base, selection);
+            assert_eq!(
+                rule_names(&template).contains(&"!signet"),
+                challenge.is_some(),
+                "{network:?}"
+            );
+            assert_eq!(
+                has_field(&template, "signet_challenge"),
+                challenge.is_some(),
+                "{network:?}"
+            );
+            if let Some(challenge) = challenge {
+                assert_eq!(
+                    field(&template, "signet_challenge").as_str(),
+                    Some(challenge)
+                );
+            }
         }
+    }
 
-        let custom_chain = crate::chain_owner::test_support::TestChain::new(custom_trivial);
-        let custom_server = super::super::Server::start_with_handle(
-            custom_chain.handle.clone(),
-            temp_cookie("gbt-custom-signet-rpc"),
+    #[test]
+    fn getblocktemplate_requires_the_signet_rule_alone_and_in_a_batch() {
+        let network = trivial_signet();
+        let genesis = network.genesis();
+        let tip = crate::block::BlockHeader {
+            prev: genesis.hash(),
+            time: u32::try_from(crate::net::clock()).unwrap(),
+            ..genesis
+        };
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::chain::ChainInner::with_coins(network, &[tip], Vec::new()),
+        );
+        let server = super::super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("gbt-signet-rule"),
             std::time::Instant::now(),
             connected_peer,
             || false,
         )
         .unwrap();
-        let initial_template = build_template(&runtime, &custom_server);
-        let mut block1 = build_block_from_template(&initial_template, false);
-        let mut mined = None;
-        for nonce in 0..=u32::MAX {
-            block1.header.nonce = nonce;
-            if crate::pow::proven(&block1.header, custom_trivial).is_some() {
-                mined = Some(block1);
-                break;
-            }
+
+        for (params, expected) in [
+            ("[]", SIGNET_RULE_MISSING),
+            (r#"[{"rules":["segwit"]}]"#, SIGNET_RULE_MISSING),
+            (r#"[{"rules":["signet"]}]"#, SEGWIT_RULE_MISSING),
+        ] {
+            let (code, message) = rpc_error(&server, "getblocktemplate", params);
+            assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(message, expected);
         }
-        let block1 = mined.expect("custom signet block 1 nonce found");
-        runtime
-            .block_on(
-                custom_chain
-                    .handle
-                    .submit_block(crate::mining::encode_block(&block1), crate::net::clock()),
-            )
-            .unwrap()
-            .unwrap();
-        assert!(
-            !custom_chain
-                .handle
-                .snapshot()
-                .is_initial_download(crate::net::clock())
-        );
-
-        let (code, message) = rpc_error(
-            &custom_server,
-            "getblocktemplate",
-            r#"[{"rules":["segwit"]}]"#,
-        );
-        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
-        assert_eq!(message, signet_error_message);
-
         let template = rpc_result(
-            &custom_server,
+            &server,
             "getblocktemplate",
             r#"[{"rules":["segwit","signet"]}]"#,
         );
-        assert!(rule_names(&template).contains(&"!signet"));
         assert_eq!(field(&template, "signet_challenge").as_str(), Some("51"));
 
         let batch_body = r#"[{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{"rules":["segwit"]}]},{"jsonrpc":"2.0","id":2,"method":"getblocktemplate","params":[{"rules":["segwit","signet"]}]}]"#;
-        let batch_reply = ok_json(post(
-            &custom_server,
-            Some(&basic_auth(&custom_server)),
-            batch_body,
-        ));
+        let batch_reply = ok_json(post(&server, Some(&basic_auth(&server)), batch_body));
         let crate::json::Value::Array(items) = &batch_reply else {
             panic!("expected batch array reply");
         };
         assert_eq!(items.len(), 2);
-        let batch_error = field(&items[0], "error");
+        let error = field(&items[0], "error");
         assert_eq!(
-            field(batch_error, "code").as_i64(),
+            field(error, "code").as_i64(),
             Some(super::super::RPC_INVALID_PARAMETER)
         );
-        assert_eq!(
-            field(batch_error, "message").as_str(),
-            Some(signet_error_message)
-        );
+        assert_eq!(field(error, "message").as_str(), Some(SIGNET_RULE_MISSING));
         assert!(!has_field(&items[1], "error"), "{:?}", items[1]);
-        let batch_template = field(&items[1], "result");
-        assert!(rule_names(batch_template).contains(&"!signet"));
         assert_eq!(
-            field(batch_template, "signet_challenge").as_str(),
+            field(field(&items[1], "result"), "signet_challenge").as_str(),
             Some("51")
         );
     }
