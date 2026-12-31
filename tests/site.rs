@@ -2626,6 +2626,10 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
 const LIVE_PORTRAIT_MEDIA: &str = STILL_HERO_MEDIA;
 const LIVE_COLUMN_MAX_WIDTH: &str = "min(50vw, 1080px)";
 const LIVE_RIGHT_COLUMN_WIDTH: &str = "min(46vw, 960px)";
+const LIVE_HERO_WORDMARK_WIDTH: &str = "min(100%, 200svh - 480px)";
+const LIVE_HERO_LEDE_WIDTH: &str = "min(46%, 0.64 * var(--wordmark))";
+const LIVE_HERO_SHORT_MEDIA: &str = "@media (max-height: 799px)";
+const LIVE_HERO_SHORTEST_MEDIA: &str = "@media (max-height: 599px)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveCssScope {
@@ -2744,6 +2748,17 @@ fn scan_live_css_declarations<'a>(
 fn check_live_html_zones(html: &str) -> Result<(), String> {
     assert!(!html.is_empty());
 
+    let start = extract_tag_inner(html, "<section id=\"start\"", "</section>")?;
+    if !start.contains("<svg class=\"wordmark\"") {
+        return Err("site/index.html #start is missing .wordmark".to_owned());
+    }
+    if !start.contains("<rect class=\"hole\"") {
+        return Err("site/index.html #start is missing .hole".to_owned());
+    }
+    if !start.contains("<div class=\"lede\">") {
+        return Err("site/index.html #start is missing .lede".to_owned());
+    }
+
     let status = extract_tag_inner(html, "<section id=\"status\"", "</section>")?;
     let stage_start = status
         .find("<div class=\"stage\">")
@@ -2798,13 +2813,35 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     assert!(!css.is_empty());
     const { assert!(!LIVE_COLUMN_MAX_WIDTH.is_empty()) };
     const { assert!(!LIVE_RIGHT_COLUMN_WIDTH.is_empty()) };
+    const { assert!(!LIVE_HERO_WORDMARK_WIDTH.is_empty()) };
+    const { assert!(!LIVE_HERO_LEDE_WIDTH.is_empty()) };
     const { assert!(!LIVE_PORTRAIT_MEDIA.is_empty()) };
 
     check_live_html_zones(html)?;
+    check_css_media_declarations(
+        css,
+        LIVE_HERO_SHORT_MEDIA,
+        &[(
+            ".live .lede .lead",
+            "font-size",
+            "clamp(1.3125rem, 0.95rem + 1vw, 1.75rem)",
+        )],
+    )?;
+    check_css_media_declarations(
+        css,
+        LIVE_HERO_SHORTEST_MEDIA,
+        &[
+            (".live .lede", "font-size", "1.0625rem"),
+            (".live .lede .lead", "font-size", "1.3125rem"),
+        ],
+    )?;
 
     let required_base = [
         (".live .home", "background", "var(--over)"),
         (".live .top nav", "background", "var(--over)"),
+        (".live .hero", "--wordmark", LIVE_HERO_WORDMARK_WIDTH),
+        (".live .hero .wordmark", "width", "var(--wordmark)"),
+        (".live .lede", "width", LIVE_HERO_LEDE_WIDTH),
         (".live .right .steps > *", "width", LIVE_RIGHT_COLUMN_WIDTH),
         (".live #status .stage", "justify-content", "space-between"),
         (".live #status .stage", "gap", "24px"),
@@ -2813,6 +2850,9 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         (".live .install footer", "max-width", LIVE_COLUMN_MAX_WIDTH),
     ];
     let required_portrait = [
+        (".live .hero .wordmark", "width", "100%"),
+        (".live .lede", "width", "100%"),
+        (".live .lede", "max-width", "27em"),
         (".live .right .steps > *", "width", "100%"),
         (".live .install", "padding-top", "34svh"),
         (".live .install .inside", "max-width", "none"),
@@ -2822,6 +2862,9 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     let forbidden_anywhere = [
         (".live .home", "background-color"),
         (".live .top nav", "background-color"),
+        (".live .hero .wordmark", "inline-size"),
+        (".live .lede", "inline-size"),
+        (".live .lede", "max-inline-size"),
         (".live .right .steps", "background"),
         (".live .right .steps", "background-color"),
         (".live .right .steps", "background-image"),
@@ -2849,10 +2892,14 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     let forbidden_outside_base = [
         (".live .home", "background"),
         (".live .top nav", "background"),
+        (".live .hero", "--wordmark"),
         (".live #status .stage", "justify-content"),
         (".live #status .stage", "gap"),
     ];
     let forbidden_in_other_conditional = [
+        (".live .hero .wordmark", "width"),
+        (".live .lede", "width"),
+        (".live .lede", "max-width"),
         (".live .right .steps > *", "width"),
         (".live .install", "padding-top"),
         (".live .install .inside", "max-width"),
@@ -2860,8 +2907,8 @@ fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
         ("#status .stage > div", "max-width"),
     ];
 
-    let mut base_actual: [Option<&str>; 8] = [None; 8];
-    let mut portrait_actual: [Option<&str>; 5] = [None; 5];
+    let mut base_actual: [Option<&str>; 11] = [None; 11];
+    let mut portrait_actual: [Option<&str>; 8] = [None; 8];
     assert_eq!(base_actual.len(), required_base.len());
     assert_eq!(portrait_actual.len(), required_portrait.len());
 
@@ -3977,6 +4024,9 @@ fn site_live_contrast_layout_detects_drift() {
     check_live_contrast_layout(&html, &css).unwrap();
 
     for (from, to) in [
+        ("<svg class=\"wordmark\"", "<svg"),
+        ("<rect class=\"hole\"", "<rect"),
+        ("<div class=\"lede\">", "<div>"),
         ("<div class=\"built\">", "<div>"),
         ("<div class=\"unbuilt\">", "<div>"),
         (
@@ -4003,6 +4053,37 @@ fn site_live_contrast_layout_detects_drift() {
     }
 
     for (from, to) in [
+        (
+            ".live .hero { --wordmark: min(100%, 200svh - 480px); height: 170vh; }",
+            ".live .hero { --wordmark: 100%; height: 170vh; }",
+        ),
+        (
+            ".live .hero .wordmark { width: var(--wordmark); }",
+            ".live .hero .wordmark { width: 100%; }",
+        ),
+        (
+            ".live .lede { margin-top: auto; width: min(46%, 0.64 * var(--wordmark)); }",
+            ".live .lede { margin-top: auto; width: 46%; }",
+        ),
+        (
+            ".live .lede { margin-top: auto; width: min(46%, 0.64 * var(--wordmark)); }",
+            ".live .lede { margin-top: auto; }",
+        ),
+        (".live .hero .wordmark { width: 100%; }", ""),
+        (
+            ".live .lede .lead { font-size: clamp(1.3125rem, 0.95rem + 1vw, 1.75rem); }",
+            "",
+        ),
+        (".live .lede { font-size: 1.0625rem; }", ""),
+        (".live .lede .lead { font-size: 1.3125rem; }", ""),
+        (
+            ".live .lede { width: 100%; max-width: 27em; }",
+            ".live .lede { max-width: 27em; }",
+        ),
+        (
+            ".live .lede { width: 100%; max-width: 27em; }",
+            ".live .lede { width: 100%; }",
+        ),
         (
             ".live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }",
             ".live .install .inside { min-height: 100vh; }",
@@ -4053,6 +4134,17 @@ fn site_live_contrast_layout_detects_drift() {
     }
 
     for extra in [
+        ".live .hero .wordmark { inline-size: 100%; }",
+        ".live .lede { inline-size: 46%; }",
+        ".live .lede { max-inline-size: 46%; }",
+        "@media (max-height: 719px) { .live .lede { width: 46%; } }",
+        "@media (max-height: 719px) { .live .hero { --wordmark: 100%; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .hero { --wordmark: 100%; } }",
+        "@media (max-height: 799px) { .live .lede .lead { font-size: 2.25rem; } }",
+        "@media (max-height: 599px) { .live .lede .lead { font-size: 2.25rem; } }",
+        "@media (max-height: 599px) { .live .lede { font-size: 1.625rem; } }",
+        "@media (max-width: 1024px) { .live .hero .wordmark { width: 100%; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .lede { width: 46%; } }",
         ".live .right .steps { background: var(--blue); }",
         ".live .right .steps { background-color: var(--blue); }",
         ".live .right .steps { background-image: linear-gradient(var(--blue), var(--blue)); }",
