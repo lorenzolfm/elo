@@ -831,6 +831,132 @@ impl std::fmt::Display for NetSocketAddr {
     }
 }
 
+pub const LOCAL_ADDRESSES_MAX: usize = 64;
+
+const _: () = assert!(LOCAL_ADDRESSES_MAX == 64);
+
+impl NetAddr {
+    pub fn is_routable(self) -> bool {
+        match self.canonical() {
+            Self::V4(v4) => RoutableIp::from_ip(std::net::IpAddr::V4(v4)).is_some(),
+            Self::V6(v6) => RoutableIp::from_ip(std::net::IpAddr::V6(v6)).is_some(),
+            Self::TorV3(pubkey) => pubkey != [0u8; TORV3_PUBKEY_LEN],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocalScore {
+    Bind = 1,
+    Onion = 3,
+    Manual = 4,
+}
+
+impl LocalScore {
+    pub const fn as_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAddress {
+    pub addr: NetSocketAddr,
+    pub score: LocalScore,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalAddresses {
+    entries: Vec<LocalAddress>,
+}
+
+impl LocalAddresses {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, addr: NetSocketAddr, score: LocalScore) -> bool {
+        let addr = addr.canonical();
+        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.addr == addr) {
+            if score > existing.score {
+                existing.score = score;
+            }
+            return true;
+        }
+        if self.entries.len() >= LOCAL_ADDRESSES_MAX {
+            return false;
+        }
+        self.entries.push(LocalAddress { addr, score });
+        assert!(self.entries.len() <= LOCAL_ADDRESSES_MAX);
+        true
+    }
+
+    pub fn remove(&mut self, addr: NetSocketAddr) -> bool {
+        let addr = addr.canonical();
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.addr != addr);
+        self.entries.len() < before
+    }
+
+    pub fn entries(&self) -> &[LocalAddress] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SharedLocalAddresses {
+    inner: std::sync::Arc<std::sync::RwLock<LocalAddresses>>,
+}
+
+impl SharedLocalAddresses {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_socket_addrs(addrs: Vec<std::net::SocketAddr>) -> Self {
+        let shared = Self::new();
+        for addr in addrs {
+            shared.insert(NetSocketAddr::from_socket_addr(addr), LocalScore::Bind);
+        }
+        shared
+    }
+
+    pub fn insert(&self, addr: NetSocketAddr, score: LocalScore) -> bool {
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(addr, score)
+    }
+
+    pub fn remove(&self, addr: NetSocketAddr) -> bool {
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(addr)
+    }
+
+    pub fn snapshot(&self) -> Vec<LocalAddress> {
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entries().to_vec()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RemoteAddr {
     Socket(NetSocketAddr),

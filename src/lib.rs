@@ -68,6 +68,7 @@ pub mod submission;
 pub mod swiftsync;
 mod swiftsync_download;
 mod swiftsync_ingest;
+pub mod torcontrol;
 mod transaction;
 mod transport;
 mod tx_relay;

@@ -1074,6 +1074,57 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         reply
     }
 
+    pub(crate) fn set_peer_addr_format(
+        &mut self,
+        peer: PeerId,
+        format: crate::addr_relay::AddrFormat,
+    ) {
+        if let Some(active) = self.peers.get_mut(&peer)
+            && let Some(relay) = active.addr_relay.as_mut()
+        {
+            relay.relay.set_format(format);
+        }
+    }
+
+    pub(crate) fn collect_self_advertisements(
+        &mut self,
+        now_secs: u64,
+        listen: bool,
+        local_services: u64,
+        local_addrs: &[crate::net::LocalAddress],
+        rng: &mut impl crate::addrman::AddrRng,
+    ) -> Vec<(PeerId, crate::addr_relay::AddrReply)> {
+        self.assert_invariants();
+        if !listen || local_addrs.is_empty() {
+            return Vec::new();
+        }
+        let onlynet = self.proxy.onlynet;
+        let mut replies = Vec::new();
+        for (&peer_id, active) in &mut self.peers {
+            let Some(relay) = active.addr_relay.as_mut() else {
+                continue;
+            };
+            let peer_network = match &active.addr {
+                crate::net::RemoteAddr::Socket(sock) => {
+                    crate::addr_relay::AddrNetwork::from_net_addr(sock.addr())
+                }
+                crate::net::RemoteAddr::Domain { .. } => crate::addr_relay::AddrNetwork::Ipv4,
+            };
+            if let Some(reply) = relay.relay.maybe_self_advertise(
+                peer_network,
+                now_secs,
+                local_services,
+                local_addrs,
+                onlynet,
+                rng,
+            ) {
+                replies.push((peer_id, reply));
+            }
+        }
+        self.assert_invariants();
+        replies
+    }
+
     pub fn slot_counts(&self) -> SlotCounts {
         let mut counts = SlotCounts::default();
         for active in self.peers.values() {
@@ -8100,6 +8151,113 @@ mod tests {
                 .contains(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                     198, 51, 100, 23
                 )))
+        );
+    }
+
+    #[test]
+    fn self_advertisement_respects_listen_addrv2_and_onlynet() {
+        let mut rng = TestRng(77);
+        let mut mgr = super::PeerManager::new(
+            super::PeerManagerConfig::new(
+                super::PeerPolicy::Standalone,
+                super::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap(),
+            crate::addrman::AddrMan::new(
+                [3_u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        let now = 1_700_000_000;
+        let v1_peer = super::PeerId::new(1);
+        let v2_peer = super::PeerId::new(2);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: v1_peer,
+                addr: crate::net::NetSocketAddr::from_socket_addr(
+                    "198.51.100.1:40001".parse().unwrap(),
+                ),
+                addr_format: super::AddrFormat::V1,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: v2_peer,
+                addr: crate::net::NetSocketAddr::from_socket_addr(
+                    "198.51.100.2:40002".parse().unwrap(),
+                ),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+
+        let onion = crate::net::NetSocketAddr::tor_v3([0x99u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+        let local_addrs = vec![crate::net::LocalAddress {
+            addr: onion,
+            score: crate::net::LocalScore::Onion,
+        }];
+
+        assert!(
+            mgr.collect_self_advertisements(now, false, 9, &local_addrs, &mut rng)
+                .is_empty()
+        );
+
+        let adverts = mgr.collect_self_advertisements(now, true, 9, &local_addrs, &mut rng);
+        assert_eq!(adverts.len(), 1);
+        assert_eq!(adverts[0].0, v2_peer);
+        assert_eq!(adverts[0].1.format(), super::AddrFormat::V2);
+
+        let mut ipv4_only_mgr = super::PeerManager::new(
+            super::PeerManagerConfig::new(
+                super::PeerPolicy::Standalone,
+                super::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap()
+            .with_proxy(crate::net::ProxyConfig {
+                proxy: None,
+                onion: None,
+                onlynet: crate::net::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: false,
+                    onion: false,
+                },
+            }),
+            crate::addrman::AddrMan::new(
+                [4_u8; 32],
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        ipv4_only_mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: v2_peer,
+                addr: crate::net::NetSocketAddr::from_socket_addr(
+                    "198.51.100.2:40002".parse().unwrap(),
+                ),
+                addr_format: super::AddrFormat::V2,
+                permissions: crate::net_permissions::NetPermissions::NONE,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(
+            ipv4_only_mgr
+                .collect_self_advertisements(now, true, 9, &local_addrs, &mut rng)
+                .is_empty()
         );
     }
 }

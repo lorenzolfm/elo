@@ -2482,6 +2482,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     accept_backoff_until: Option<tokio::time::Instant>,
     inbound_accept_failure_throttle: InboundFailureLogThrottle,
     local_services: crate::protocol::ServiceFlags,
+    local_addresses: crate::net::SharedLocalAddresses,
     serve_bspent: bool,
     swiftsync: Option<SwiftSyncRuntime>,
     pending_dials: std::collections::BTreeMap<crate::peer_manager::PeerId, PendingDialTask>,
@@ -2644,6 +2645,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             accept_backoff_until: None,
             inbound_accept_failure_throttle: InboundFailureLogThrottle::default(),
             local_services: crate::protocol::ServiceFlags::NONE,
+            local_addresses: crate::net::SharedLocalAddresses::new(),
             serve_bspent: false,
             swiftsync: None,
             pending_dials: std::collections::BTreeMap::new(),
@@ -2729,6 +2731,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
     pub fn with_local_services(mut self, services: crate::protocol::ServiceFlags) -> Self {
         self.local_services = services;
+        self
+    }
+
+    pub fn with_local_addresses(
+        mut self,
+        local_addresses: crate::net::SharedLocalAddresses,
+    ) -> Self {
+        self.local_addresses = local_addresses;
         self
     }
 
@@ -3772,6 +3782,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .map_err(RunStop::Stdout)?;
         }
         self.execute_peer_actions(actions, on_log)?;
+        self.advertise_local_addresses(now_secs, on_log)?;
 
         self.drive_seeds(now_instant, now_secs, on_log)?;
 
@@ -3992,6 +4003,36 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             },
         );
         assert!(previous.is_none());
+        Ok(())
+    }
+
+    fn advertise_local_addresses(
+        &mut self,
+        now_secs: u64,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let listen = !self.p2p_listeners.is_empty();
+        if !listen {
+            return Ok(());
+        }
+        let snapshot = self.local_addresses.snapshot();
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        let adverts = self.peer_manager.collect_self_advertisements(
+            now_secs,
+            listen,
+            self.local_services.bits(),
+            &snapshot,
+            &mut self.rng,
+        );
+        for (peer_id, reply) in adverts {
+            if let Err(error) =
+                self.send_to_peer(peer_id, crate::net_processing::PeerOutbound::Addr(reply))
+            {
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+            }
+        }
         Ok(())
     }
 
@@ -5728,6 +5769,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     }
                 };
                 self.peer_manager.handle(event, &mut self.rng, &mut actions);
+                self.peer_manager.set_peer_addr_format(peer_id, addr_format);
                 self.metrics.record_peer_connect(role);
                 assert!(actions.len() <= 1);
                 let mut evicted = false;

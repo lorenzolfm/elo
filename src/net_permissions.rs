@@ -4,12 +4,12 @@ pub const P2P_WHITEBIND_MAX: usize = 16;
 
 pub const P2P_PERMISSIONS_PER_RULE_MAX: usize = 8;
 
-pub const P2P_LISTENERS_MAX: usize = 1 + P2P_WHITEBIND_MAX;
+pub const P2P_LISTENERS_MAX: usize = 2 + P2P_WHITEBIND_MAX;
 
 const _: () = assert!(P2P_WHITELIST_MAX >= 1);
 const _: () = assert!(P2P_WHITEBIND_MAX >= 1);
 const _: () = assert!(P2P_PERMISSIONS_PER_RULE_MAX >= 8);
-const _: () = assert!(P2P_LISTENERS_MAX == 1 + P2P_WHITEBIND_MAX);
+const _: () = assert!(P2P_LISTENERS_MAX == 2 + P2P_WHITEBIND_MAX);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NetPermissions(u32);
@@ -269,6 +269,9 @@ impl WhitebindEntry {
         let Some(bind) = crate::config::P2pBindAddr::parse(target) else {
             return Err(PermissionParseError::InvalidTarget(target.to_owned()));
         };
+        if bind.onion {
+            return Err(PermissionParseError::InvalidTarget(target.to_owned()));
+        }
         let entry = Self { permissions, bind };
         assert!(!entry.permissions().is_empty());
         Ok(entry)

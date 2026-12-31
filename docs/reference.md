@@ -193,7 +193,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -292,9 +292,16 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--listen` enables inbound P2P connections (off by default unless `--listen`, `--bind`, or `--whitebind` is set),
 while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`)
-and suppresses inherited `bind`, `port`, `maxconnections`, and `whitebind` from configuration. `--bind <ip>[:<port>]` sets
+and suppresses inherited `bind`, `port`, `maxconnections`, `whitebind`, `listenonion`, `torcontrol`, and `torpassword` from configuration.
+`--listenonion` automatically provisions an ephemeral or persisted Tor v3 onion service via Tor ControlPort when listening is active (enabled by default when listening on non-regtest networks), while `--no-listenonion` disables automatic onion service provisioning (mutually exclusive with `--listenonion`).
+`--torcontrol <ip:port|unix:path>` sets the Tor ControlPort TCP address or Unix domain socket path (default `127.0.0.1:9051`, accepts `localhost:<port>` without DNS lookup).
+`--torpassword <pass>` sets the Tor ControlPort password for `HASHEDPASSWORD` authentication (never logged); when omitted, elo negotiates `SAFECOOKIE`, `COOKIE`, or `NULL` authentication via `PROTOCOLINFO`.
+With `--datadir`, the onion service Ed25519 v3 private key is persisted to `<datadir>/<network>/onion_v3_private_key` with `0600` permissions and reused across restarts; on clean shutdown elo sends `DEL_ONION` to remove the service.
+`--externalip <addr[:port]>` adds a routable IPv4, IPv6, or Tor v3 `.onion` address to advertise to peers and report in `getnetworkinfo` `localaddresses` (repeatable up to 16 times, defaulting to the listening port when omitted), while `--no-externalip` clears inherited `externalip` entries from configuration (mutually exclusive with `--externalip`).
+`--bind <ip>[:<port>][=onion]` sets
 the bind address for inbound P2P connections (implies `--listen` unless `--no-listen` is set; default
-`0.0.0.0:<port>`). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
+`0.0.0.0:<port>`). Appending `=onion` binds a dedicated loopback listener for inbound Tor onion traffic
+(defaults to `127.0.0.1:<port+1>` with ephemeral fallback when `--listenonion` is active without an explicit `=onion` bind). `--port <port>` sets the default TCP port for inbound P2P connections (`1..=65535`;
 defaults to the network port: `8333` on `mainnet`, `48333` on `testnet4`, `38333` on `signet`, and
 `18444` on `regtest`) and `--maxconnections <count>` sets the maximum total P2P connections including
 inbound slots (`1..=135`, default `135`); both require `--listen`, `--bind`, or `--whitebind`. Inbound slots equal
@@ -442,13 +449,13 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 70 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 74 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubhashblockhwm`, `zmqpubrawtx`, `no-zmqpubrawtx`, `zmqpubrawtxhwm`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubhashtxhwm`, `zmqpubsequence`, `no-zmqpubsequence`, `zmqpubsequencehwm`, `v1`,
-`listen`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
+`listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `whitelist`, `whitebind`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -507,7 +514,7 @@ restrictions to allow all networks (the TOML equivalent of `--no-onlynet`). The
 active network section's `onlynet` replaces the global list, and CLI `--onlynet`
 or `--no-onlynet` replaces or clears the configured set.
 
-`listen` takes a boolean, `bind` takes a quoted `<ip>[:<port>]` or `localhost[:<port>]`
+`listen` takes a boolean, `listenonion` takes a boolean (default `true` when listening), `torcontrol` takes a quoted `<ip>:<port>`, `localhost:<port>`, or `unix:<path>` string, `torpassword` takes a quoted string, `externalip` takes an array of up to 16 routable `<ip>[:<port>]` or `<v3>.onion[:<port>]` strings (`externalip = []` clears inherited entries, the TOML equivalent of `--no-externalip`), `bind` takes a quoted `<ip>[:<port>][=onion]` or `localhost[:<port>][=onion]`
 string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
 (`1..=135`). `whitelist` takes an array of up to 64 `[permissions@]<ip|cidr>` strings
 (`whitelist = []` clears inherited rules, the TOML equivalent of `--no-whitelist`), and
@@ -517,7 +524,7 @@ string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an int
 `--listen`/`--bind`/`--whitebind`), and `maxconnections` must be at least `20` in automatic mode or
 `9` with `connect` or standalone regtest. Setting `listen = false` in a network section
 (or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
-global `bind`, `port`, `maxconnections`, and `whitebind` keys.
+global `bind`, `port`, `maxconnections`, `whitebind`, `listenonion`, `torcontrol`, and `torpassword` keys.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every
@@ -1088,6 +1095,9 @@ Bitcoin Core does not do).
 
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
+`localaddresses` reflects live routable local IPv4, IPv6, and Tor v3 `.onion` addresses from
+`--externalip`, Tor ControlPort onion service provisioning, and routable bound listeners with their
+associated scores (`4` manual, `3` onion, `1` bind).
 
 ### Waiting for blocks
 

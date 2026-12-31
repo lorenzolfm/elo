@@ -2236,7 +2236,7 @@ pub struct Server {
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
     local_services: crate::protocol::ServiceFlags,
-    local_addresses: Vec<std::net::SocketAddr>,
+    local_addresses: crate::net::SharedLocalAddresses,
     indexes: crate::index::IndexConfig,
     utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
     zmq_notifications: crate::zmq::Notifications,
@@ -2311,7 +2311,7 @@ impl Server {
             stale_tip: Box::new(stale_tip),
             proxy,
             local_services: crate::protocol::ServiceFlags::NONE,
-            local_addresses: Vec::new(),
+            local_addresses: crate::net::SharedLocalAddresses::new(),
             indexes: crate::index::IndexConfig::default(),
             utreexo_bridge: None,
             zmq_notifications: crate::zmq::Notifications::default(),
@@ -2380,6 +2380,15 @@ impl Server {
 
     #[must_use]
     pub fn with_local_addresses(mut self, local_addresses: Vec<std::net::SocketAddr>) -> Self {
+        self.local_addresses = crate::net::SharedLocalAddresses::from_socket_addrs(local_addresses);
+        self
+    }
+
+    #[must_use]
+    pub fn with_shared_local_addresses(
+        mut self,
+        local_addresses: crate::net::SharedLocalAddresses,
+    ) -> Self {
         self.local_addresses = local_addresses;
         self
     }
@@ -4419,18 +4428,22 @@ impl Server {
         let local_services = self.local_services.with(utreexo_services);
         let local_addresses = self
             .local_addresses
-            .iter()
-            .map(|addr| {
+            .snapshot()
+            .into_iter()
+            .map(|entry| {
                 crate::json::Value::Object(vec![
                     (
                         String::from("address"),
-                        crate::json::Value::String(addr.ip().to_string()),
+                        crate::json::Value::String(entry.addr.addr().to_string()),
                     ),
                     (
                         String::from("port"),
-                        crate::json::Value::unsigned(u64::from(addr.port())),
+                        crate::json::Value::unsigned(u64::from(entry.addr.port())),
                     ),
-                    (String::from("score"), crate::json::Value::unsigned(1)),
+                    (
+                        String::from("score"),
+                        crate::json::Value::unsigned(entry.score.as_u64()),
+                    ),
                 ])
             })
             .collect();
@@ -7146,7 +7159,7 @@ pub(crate) mod fuzz {
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
                 local_services: crate::protocol::ServiceFlags::NONE,
-                local_addresses: Vec::new(),
+                local_addresses: crate::net::SharedLocalAddresses::new(),
                 indexes: crate::index::IndexConfig::default(),
                 utreexo_bridge: None,
                 zmq_notifications: crate::zmq::Notifications::default(),
@@ -15924,6 +15937,61 @@ mod tests {
             let found = fields.iter().find(|(name, _)| name == "signet_challenge");
             assert_eq!(found.and_then(|(_, value)| value.as_str()), challenge);
         }
+    }
+
+    #[test]
+    fn getnetworkinfo_localaddresses_tracks_externalip_and_live_onion_updates() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let shared = crate::net::SharedLocalAddresses::new();
+        let ext_v4 =
+            crate::net::NetSocketAddr::from_socket_addr("203.0.113.10:8333".parse().unwrap());
+        let ext_v6 =
+            crate::net::NetSocketAddr::from_socket_addr("[2001:db8::10]:8333".parse().unwrap());
+        let onion = crate::net::NetSocketAddr::tor_v3([0x77u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+        shared.insert(ext_v4, crate::net::LocalScore::Manual);
+        shared.insert(ext_v6, crate::net::LocalScore::Manual);
+
+        let server = super::Server::start_with_handle_and_proxy(
+            chain.handle.clone(),
+            super::AuthConfig::new(Some(temp_cookie("live_local_addrs")), Vec::new()).unwrap(),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+            crate::net::ProxyConfig::default(),
+        )
+        .unwrap()
+        .with_shared_local_addresses(shared.clone());
+
+        let info = server.get_network_info();
+        let crate::json::Value::Array(addrs) = field(&info, "localaddresses") else {
+            panic!("expected array");
+        };
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(field(&addrs[0], "address").as_str(), Some("203.0.113.10"));
+        assert_eq!(field(&addrs[0], "score").as_i64(), Some(4));
+        assert_eq!(field(&addrs[1], "address").as_str(), Some("2001:db8::10"));
+        assert_eq!(field(&addrs[1], "score").as_i64(), Some(4));
+
+        shared.insert(onion, crate::net::LocalScore::Onion);
+        let info = server.get_network_info();
+        let crate::json::Value::Array(addrs) = field(&info, "localaddresses") else {
+            panic!("expected array");
+        };
+        assert_eq!(addrs.len(), 3);
+        assert_eq!(
+            field(&addrs[2], "address").as_str(),
+            Some(onion.addr().to_string().as_str())
+        );
+        assert_eq!(field(&addrs[2], "port").as_i64(), Some(8333));
+        assert_eq!(field(&addrs[2], "score").as_i64(), Some(3));
+
+        shared.remove(onion);
+        let info = server.get_network_info();
+        let crate::json::Value::Array(addrs) = field(&info, "localaddresses") else {
+            panic!("expected array");
+        };
+        assert_eq!(addrs.len(), 2);
     }
 
     #[test]
