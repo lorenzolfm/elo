@@ -33,7 +33,9 @@ const P2PK_UNCOMPRESSED_SCRIPT_SIZE: usize = 67;
 
 const HASH160_SIZE: usize = 20;
 
-pub(crate) const PUBKEY_X_SIZE: usize = 32;
+const PUBKEY_X_SIZE: usize = 32;
+
+pub(crate) const SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX: usize = PUBKEY_X_SIZE;
 
 const PUBKEY_COMPRESSED_SIZE: usize = 33;
 
@@ -66,6 +68,8 @@ const _: () = assert!(P2PK_COMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_COMPRESSED_SIZE 
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_UNCOMPRESSED_SIZE + 1);
 const _: () = assert!(PUBKEY_COMPRESSED_SIZE == 1 + PUBKEY_X_SIZE);
 const _: () = assert!(PUBKEY_UNCOMPRESSED_SIZE == 1 + 2 * PUBKEY_X_SIZE);
+const _: () = assert!(HASH160_SIZE <= SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX);
+const _: () = assert!(PUBKEY_X_SIZE <= SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX);
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE <= crate::script::SCRIPT_SIZE_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
