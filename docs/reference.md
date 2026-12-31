@@ -1661,18 +1661,31 @@ shard waits for the next pass.
 
 The entrypoint writes `mutants.json`, `outcomes.json` and the diffs under
 `/data/projects/elo/reports/$GARIMPO_RUN_ID`. An interrupted run can also leave a report.
-From that directory, check that the baseline passed and every listed mutant has an outcome,
-then print the survivors with their file, line and change.
+Run this in the report directory. It prints the inventory size and the survivors only if
+the baseline passed and every listed mutant has a final outcome.
 
 ```sh
-jq -e --slurpfile inventory mutants.json '
-  .end_time != null and .outcomes[0].summary == "Success" and
-  ([.outcomes[1:][].scenario.Mutant.name] | sort) == ($inventory[0] | map(.name) | sort)
-' outcomes.json
-jq -r '.outcomes[] | select(.summary == "MissedMutant") | .scenario.Mutant.name' outcomes.json
+jq -ers '
+  .[0] as $inventory | .[1] as $report |
+  $report.outcomes[0] as $baseline | $report.outcomes[1:] as $results |
+  if length == 2 and $report.end_time != null and
+     $baseline.scenario == "Baseline" and $baseline.summary == "Success" and
+     ($inventory | length) > 0 and
+     ($results | map(.scenario.Mutant.name) | sort) == ($inventory | map(.name) | sort) and
+     all($results[]; .summary | IN("CaughtMutant", "MissedMutant", "Unviable", "Timeout"))
+  then
+    "Completed \($results | length) mutants",
+    ($results[] | select(.summary == "MissedMutant") | .scenario.Mutant.name)
+  else error("Incomplete or invalid mutation report")
+  end
+' mutants.json outcomes.json
 ```
 
-With survivors, cargo-mutants exits with code 2. Garimpo reports them as findings and
+This checks the inventory of one invocation. A filtered retry can pass with only part of a
+shard. To verify shard coverage, compare the names in `jq -r '.[].name' mutants.json` with
+the shard listing above using the same revision and shard index.
+
+With survivors and no timeouts, cargo-mutants exits with code 2. Garimpo reports them as findings and
 marks a completed scheduled run successful.
 
 ## Sync benchmark
