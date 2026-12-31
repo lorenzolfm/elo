@@ -28392,7 +28392,8 @@ mod tests {
                 None,
             )
             .with_swiftsync(config);
-            node.work_min = work_u128(1);
+            node.work_min = work_u128(10);
+            assert!(node.tip().work() < node.work_min);
             let mut on_log = |_event: &crate::logging::Event<'_>| Ok(());
 
             let start = tokio::time::Instant::now().into_std();
