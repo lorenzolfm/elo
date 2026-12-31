@@ -527,6 +527,44 @@ impl BlockDownloader {
         crate::block::MatchedHeader::new(position, header)
     }
 
+    pub(crate) fn claim_unsolicited_compact(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        header: crate::block::BlockHeader,
+        now: std::time::Instant,
+        connected_height: usize,
+    ) -> Option<crate::block::MatchedHeader> {
+        self.assert_invariants(connected_height);
+        assert_eq!(position.hash(), header.hash());
+        let height = position.height().get();
+        if height <= connected_height {
+            return None;
+        }
+        let offset = height - (connected_height + 1);
+        if offset >= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW {
+            return None;
+        }
+        if offset > 0 && self.is_buffer_full() {
+            return None;
+        }
+        if self.is_compact_fallback(position.hash()) {
+            return None;
+        }
+        if let Some(window) = &self.window
+            && let Some(slot) = window.slots.get(offset)
+            && !matches!(slot, WindowSlot::Unassigned)
+        {
+            return None;
+        }
+        if self.peer_in_flight_count(peer) >= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX {
+            return None;
+        }
+        self.mark_in_flight(connected_height, position, peer, now);
+        self.assert_invariants(connected_height);
+        crate::block::MatchedHeader::new(position, header)
+    }
+
     pub(crate) fn begin_validation(
         &mut self,
         peer: crate::p2p_bounds::PeerId,

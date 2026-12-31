@@ -897,6 +897,37 @@ pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, In
     Ok(items)
 }
 
+const BLOCK_INV_SINGLE_BYTES: usize = 1 + INV_ENTRY_SIZE;
+
+const _: () = assert!(BLOCK_INV_SINGLE_BYTES == 37);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockInv {
+    hash: bitcoin_hashes::sha256d::Hash,
+}
+
+impl BlockInv {
+    pub(crate) const fn single(hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self { hash }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn hash(self) -> bitcoin_hashes::sha256d::Hash {
+        self.hash
+    }
+}
+
+impl Encode for BlockInv {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.reserve(BLOCK_INV_SINGLE_BYTES);
+        crate::serialize::write_compact_size(out, 1);
+        INV_TYPE_BLOCK.encode(out);
+        self.hash.encode(out);
+        assert_eq!(out.len() - start, BLOCK_INV_SINGLE_BYTES);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotFound {
     items: Vec<InvItem>,
@@ -1004,6 +1035,11 @@ pub(crate) struct SendCmpct {
 impl SendCmpct {
     pub(crate) const LOW_BANDWIDTH_V2: Self = Self {
         announce: false,
+        version: COMPACT_BLOCK_VERSION_2,
+    };
+
+    pub(crate) const HIGH_BANDWIDTH_V2: Self = Self {
+        announce: true,
         version: COMPACT_BLOCK_VERSION_2,
     };
 
@@ -1118,7 +1154,7 @@ impl Encode for AncPkgInfo {
 pub(crate) struct ShortTxId([u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES]);
 
 impl ShortTxId {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) const fn from_bytes(
         bytes: [u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES],
     ) -> Self {
@@ -4684,5 +4720,31 @@ mod tests {
         assert!(!super::ServiceFlags::NETWORK_WITNESS.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::BSPENT.is_plausible_swiftsync());
         assert!(!super::ServiceFlags::ALL_BITS.is_plausible_swiftsync());
+    }
+
+    #[test]
+    fn block_inv_and_high_bandwidth_sendcmpct_encode_and_decode() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+        let inv = super::BlockInv::single(hash);
+        assert_eq!(inv.hash(), hash);
+        let mut encoded_inv = Vec::new();
+        inv.encode(&mut encoded_inv);
+        assert_eq!(encoded_inv.len(), super::BLOCK_INV_SINGLE_BYTES);
+        let mut input = encoded_inv.as_slice();
+        let decoded = super::Inv::decode(&mut input).unwrap();
+        assert!(decoded.has_block());
+        assert!(input.is_empty());
+        let mut item_input = encoded_inv.as_slice();
+        let items = super::decode_getdata_items(&mut item_input).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].inv_type, super::INV_TYPE_BLOCK);
+        assert_eq!(items[0].hash, hash);
+        assert!(item_input.is_empty());
+
+        let mut encoded_cmpct = Vec::new();
+        super::SendCmpct::HIGH_BANDWIDTH_V2.encode(&mut encoded_cmpct);
+        let decoded_cmpct = super::SendCmpct::from_bytes(&encoded_cmpct).unwrap();
+        assert!(decoded_cmpct.announce);
+        assert_eq!(decoded_cmpct.version, super::COMPACT_BLOCK_VERSION_2);
     }
 }

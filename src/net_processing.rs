@@ -579,11 +579,13 @@ pub(crate) enum PeerOutbound {
     Ping(u64),
     Pong(u64),
     SendHeaders,
+    SendCmpct(crate::protocol::SendCmpct),
     GetAddr,
     Addr(crate::addr_relay::AddrReply),
     GetHeaders(crate::protocol::GetHeaders),
     Headers(crate::protocol::Headers),
     BlockInv(bitcoin_hashes::sha256d::Hash),
+    Inv(crate::protocol::BlockInv),
     GetData(crate::protocol::GetData),
     Block(Vec<u8>),
     CmpctBlock(Box<crate::protocol::CmpctBlock>),
@@ -653,6 +655,21 @@ impl SyncedOutbound {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HighBandwidthReceiveMode {
+    Disabled,
+    DemotedGrace,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactBlockHeaderReceipt {
+    Requested,
+    UnsolicitedHighBandwidth,
+    DemotedHeaderOnly,
+    Ignored,
+}
+
 #[derive(Debug)]
 pub(crate) enum WaitingReceived {
     NoReply,
@@ -710,6 +727,8 @@ struct PeerActivity {
     unconnected_headers: u8,
     unsolicited_blocks: Option<(std::time::Instant, u8)>,
     compact_block_v2: CompactBlockV2Mode,
+    prefers_headers: bool,
+    last_announced_tip: Option<bitcoin_hashes::sha256d::Hash>,
 }
 
 impl PeerActivity {
@@ -742,9 +761,20 @@ impl PeerActivity {
         )
     }
 
-    #[cfg(test)]
     fn wants_compact_block_announce(&self) -> bool {
         self.compact_block_v2.is_high_bandwidth()
+    }
+
+    fn prefers_headers(&self) -> bool {
+        self.prefers_headers
+    }
+
+    fn last_announced_tip(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.last_announced_tip
+    }
+
+    fn record_announced_tip(&mut self, hash: bitcoin_hashes::sha256d::Hash) {
+        self.last_announced_tip = Some(hash);
     }
 
     fn receive_sendcmpct(&mut self, payload: &[u8]) {
@@ -831,6 +861,9 @@ impl PeerActivity {
         } else if msg_type == crate::protocol::SENDCMPCT {
             self.receive_sendcmpct(message.payload());
             Ok(LocalReceive::NoReply(()))
+        } else if msg_type == crate::protocol::SENDHEADERS {
+            self.prefers_headers = true;
+            Ok(LocalReceive::NoReply(()))
         } else if msg_type == crate::protocol::WTXIDRELAY {
             Err(PeerError::LateWtxidRelay)
         } else if msg_type == crate::protocol::SENDADDRV2 {
@@ -873,6 +906,22 @@ impl WaitingState {
         nonce: u64,
     ) -> Option<(u64, std::time::Instant)> {
         self.activity.request_ping(now, nonce)
+    }
+
+    pub(crate) fn wants_compact_block_announce(&self) -> bool {
+        self.activity.wants_compact_block_announce()
+    }
+
+    pub(crate) fn prefers_headers(&self) -> bool {
+        self.activity.prefers_headers()
+    }
+
+    pub(crate) fn last_announced_tip(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.activity.last_announced_tip()
+    }
+
+    pub(crate) fn record_announced_tip(&mut self, hash: bitcoin_hashes::sha256d::Hash) {
+        self.activity.record_announced_tip(hash);
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
@@ -2051,6 +2100,22 @@ impl SyncingState {
         }
     }
 
+    pub(crate) fn wants_compact_block_announce(&self) -> bool {
+        self.activity.wants_compact_block_announce()
+    }
+
+    pub(crate) fn prefers_headers(&self) -> bool {
+        self.activity.prefers_headers()
+    }
+
+    pub(crate) fn last_announced_tip(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.activity.last_announced_tip()
+    }
+
+    pub(crate) fn record_announced_tip(&mut self, hash: bitcoin_hashes::sha256d::Hash) {
+        self.activity.record_announced_tip(hash);
+    }
+
     pub(crate) fn progress(
         &self,
         chain: &impl crate::chain::ChainAccess,
@@ -2388,6 +2453,10 @@ impl SyncedState {
         matches!(self.sync, PostSyncState::Synced)
     }
 
+    pub(crate) fn has_losing_branch_tip(&self) -> bool {
+        self.branch_tip.is_some()
+    }
+
     pub(crate) fn has_sent_headers(&self) -> bool {
         self.send_headers.is_sent()
     }
@@ -2402,6 +2471,22 @@ impl SyncedState {
 
     pub(crate) fn compact_block_v2(&self) -> CompactBlockV2Mode {
         self.activity.compact_block_v2()
+    }
+
+    pub(crate) fn wants_compact_block_announce(&self) -> bool {
+        self.activity.wants_compact_block_announce()
+    }
+
+    pub(crate) fn prefers_headers(&self) -> bool {
+        self.activity.prefers_headers()
+    }
+
+    pub(crate) fn last_announced_tip(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.activity.last_announced_tip()
+    }
+
+    pub(crate) fn record_announced_tip(&mut self, hash: bitcoin_hashes::sha256d::Hash) {
+        self.activity.record_announced_tip(hash);
     }
 
     pub(crate) fn record_block_request(
@@ -2441,13 +2526,33 @@ impl SyncedState {
     pub(crate) fn receive_compact_block_header(
         &mut self,
         header: crate::block::BlockHeader,
+        high_bandwidth: HighBandwidthReceiveMode,
         now: std::time::Instant,
-    ) -> Result<bool, PeerError> {
-        if !self.send_headers.take_compact_reply(header.hash()) {
-            self.activity.unsolicited_block(now)?;
-            return Ok(false);
+    ) -> Result<CompactBlockHeaderReceipt, PeerError> {
+        if self.send_headers.take_compact_reply(header.hash()) {
+            return Ok(CompactBlockHeaderReceipt::Requested);
         }
-        Ok(true)
+        if self.is_synced() && self.activity.supports_compact_block_v2() {
+            match high_bandwidth {
+                HighBandwidthReceiveMode::Active => {
+                    return Ok(CompactBlockHeaderReceipt::UnsolicitedHighBandwidth);
+                }
+                HighBandwidthReceiveMode::DemotedGrace => {
+                    self.activity.unsolicited_block(now)?;
+                    return Ok(CompactBlockHeaderReceipt::DemotedHeaderOnly);
+                }
+                HighBandwidthReceiveMode::Disabled => {}
+            }
+        }
+        self.activity.unsolicited_block(now)?;
+        Ok(CompactBlockHeaderReceipt::Ignored)
+    }
+
+    pub(crate) fn record_unsolicited_block(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<(), PeerError> {
+        self.activity.unsolicited_block(now)
     }
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
@@ -4438,6 +4543,9 @@ pub(crate) mod fuzz {
         seed!("time-ping-wake-before-headers-wake", "PeerOpen { height: 2000, synced: false }"),
         seed!("time-skipped-message-moves-nothing", "PeerRefused(HeadersTimeout)"),
         seed!("time-their-ping-does-not-move-ours", "PeerRefused(PingTimeout)"),
+        seed!("sendheaders-after-sync", "PeerOpen { height: 1, synced: true }"),
+        seed!("getheaders-after-sync", "PeerOpen { height: 1, synced: true }"),
+        seed!("cmpctblock-high-bandwidth-after-sync", "PeerOpen { height: 1, synced: true }"),
     ];
 
     pub fn machines(data: &[u8]) {
@@ -4594,7 +4702,40 @@ pub(crate) mod fuzz {
                         ),
                     })
                 }
-                FuzzPeer::Synced { state, mut blocks } => {
+                FuzzPeer::Synced {
+                    mut state,
+                    mut blocks,
+                } => {
+                    if message.msg_type() == crate::protocol::CMPCTBLOCK
+                        && let Ok(cmpct) =
+                            crate::protocol::CmpctBlock::from_bytes(message.payload())
+                    {
+                        let high_bandwidth = if state.wants_compact_block_announce() {
+                            super::HighBandwidthReceiveMode::Active
+                        } else {
+                            super::HighBandwidthReceiveMode::Disabled
+                        };
+                        let _ = state.receive_compact_block_header(
+                            cmpct.header(),
+                            high_bandwidth,
+                            now,
+                        )?;
+                        return Ok((
+                            FuzzPeer::Synced { state, blocks },
+                            super::SyncedReceived::NoReply,
+                        ));
+                    }
+                    if message.msg_type() == crate::protocol::GETHEADERS
+                        && let Ok(request) =
+                            crate::protocol::GetHeaders::decode(&mut message.payload())
+                    {
+                        let headers = chain.headers_for_locator(
+                            request.locator(),
+                            request.hash_stop(),
+                            crate::protocol::HEADERS_COUNT_MAX,
+                        );
+                        assert!(headers.len() <= crate::protocol::HEADERS_COUNT_MAX);
+                    }
                     let (state, received) =
                         match state.receive_step(chain, &mut blocks, true, message, clock, now)? {
                             super::SyncedStateStep::Done(state, received) => (state, received),
@@ -4605,6 +4746,20 @@ pub(crate) mod fuzz {
                         };
                     Ok((FuzzPeer::Synced { state, blocks }, received))
                 }
+            }
+        }
+
+        fn prefers_headers(&self) -> bool {
+            match self {
+                FuzzPeer::Syncing(state) => state.prefers_headers(),
+                FuzzPeer::Synced { state, .. } => state.prefers_headers(),
+            }
+        }
+
+        fn wants_compact_block_announce(&self) -> bool {
+            match self {
+                FuzzPeer::Syncing(state) => state.wants_compact_block_announce(),
+                FuzzPeer::Synced { state, .. } => state.wants_compact_block_announce(),
             }
         }
 
@@ -4877,7 +5032,14 @@ pub(crate) mod fuzz {
     ) -> Result<FuzzPeer, super::PeerError> {
         let actual = peer.receive(chain, message, clock, now);
         let received = match (actual, model.receive(message, now)) {
-            (Ok((peer, super::SyncedReceived::NoReply)), Ok(ReceivedExpected::NoReply)) => Ok(peer),
+            (Ok((peer, super::SyncedReceived::NoReply)), Ok(ReceivedExpected::NoReply)) => {
+                assert_eq!(peer.prefers_headers(), model.prefers_headers);
+                assert_eq!(
+                    peer.wants_compact_block_announce(),
+                    model.compact_block_v2 == super::CompactBlockV2Mode::HighBandwidth
+                );
+                Ok(peer)
+            }
             (
                 Ok((peer, super::SyncedReceived::Pong(nonce))),
                 Ok(ReceivedExpected::Pong(expected)),
@@ -4996,6 +5158,10 @@ pub(crate) mod fuzz {
                     u64::from(self.byte() % 3).to_le_bytes().to_vec(),
                 ),
                 2 if kind / 8 == 27 => (crate::protocol::ANCPKGINFO, vec![self.byte(); 32]),
+                2 if kind / 8 == 26 => (crate::protocol::SENDHEADERS, Vec::new()),
+                2 if kind / 8 == 25 => (crate::protocol::GETHEADERS, self.getheaders_payload(base)),
+                2 if kind / 8 == 24 => (crate::protocol::SENDCMPCT, self.sendcmpct_payload()),
+                2 if kind / 8 == 23 => (crate::protocol::CMPCTBLOCK, self.cmpctblock_payload(base)),
                 2 => (crate::protocol::VERACK, Vec::new()),
                 3 => (crate::protocol::PING, self.nonce().to_le_bytes().to_vec()),
                 4 => (crate::protocol::PONG, self.pong_payload(base.ping_nonce)),
@@ -5077,6 +5243,44 @@ pub(crate) mod fuzz {
             let mut payload = vec![1];
             payload.extend_from_slice(&u32::from(self.byte()).to_le_bytes());
             payload.extend_from_slice(&[0xbb; 32]);
+            payload
+        }
+
+        fn getheaders_payload(&mut self, base: &MessageBase) -> Vec<u8> {
+            let locator = vec![base.last.0];
+            let mut payload = Vec::new();
+            crate::protocol::GetHeaders::new(locator).encode(&mut payload);
+            payload
+        }
+
+        fn sendcmpct_payload(&mut self) -> Vec<u8> {
+            let flags = self.byte();
+            let announce = (flags & 1) != 0;
+            let version = match (flags >> 1) % 3 {
+                0 => crate::protocol::COMPACT_BLOCK_VERSION_2,
+                1 => 1,
+                _ => 3,
+            };
+            let mut payload = Vec::new();
+            crate::protocol::SendCmpct { announce, version }.encode(&mut payload);
+            payload
+        }
+
+        fn cmpctblock_payload(&mut self, base: &MessageBase) -> Vec<u8> {
+            let nonce = self.nonce();
+            let header = self
+                .header_by_hash
+                .get(&base.last.0)
+                .map_or_else(|| FRAME_NETWORK.genesis(), |&(header, _, _, _)| header);
+            let cmpct = crate::protocol::CmpctBlock::new(
+                header,
+                nonce,
+                vec![crate::protocol::ShortTxId::from_bytes([1; 6])],
+                Vec::new(),
+            )
+            .expect("single-short-id compact block is valid");
+            let mut payload = Vec::new();
+            cmpct.encode(&mut payload);
             payload
         }
 
@@ -5318,6 +5522,8 @@ pub(crate) mod fuzz {
         cancelled_block_requests: Vec<bitcoin_hashes::sha256d::Hash>,
         unsolicited_block_deadline: Option<std::time::Instant>,
         unsolicited_blocks: u8,
+        prefers_headers: bool,
+        compact_block_v2: super::CompactBlockV2Mode,
         ping_deadline: std::time::Instant,
         ping_nonce: u64,
         ping_outstanding: bool,
@@ -5439,6 +5645,8 @@ pub(crate) mod fuzz {
                 cancelled_block_requests: Vec::new(),
                 unsolicited_block_deadline: None,
                 unsolicited_blocks: 0,
+                prefers_headers: false,
+                compact_block_v2: super::CompactBlockV2Mode::Unsupported,
                 ping_deadline: now,
                 ping_nonce: 0,
                 ping_outstanding: false,
@@ -5863,14 +6071,33 @@ pub(crate) mod fuzz {
                 }
                 Ok(ReceivedExpected::Blocks(connected))
             } else if msg_type == crate::protocol::CMPCTBLOCK {
-                if self.unsolicited_block_deadline.is_none_or(|end| now >= end) {
-                    self.unsolicited_block_deadline =
-                        Some(now + crate::p2p_bounds::UNSOLICITED_BLOCK_INTERVAL);
-                    self.unsolicited_blocks = 0;
+                let accepted_high_bandwidth = self.is_synced()
+                    && self.compact_block_v2 == super::CompactBlockV2Mode::HighBandwidth
+                    && crate::protocol::CmpctBlock::from_bytes(message.payload()).is_ok();
+                if !accepted_high_bandwidth {
+                    if self.unsolicited_block_deadline.is_none_or(|end| now >= end) {
+                        self.unsolicited_block_deadline =
+                            Some(now + crate::p2p_bounds::UNSOLICITED_BLOCK_INTERVAL);
+                        self.unsolicited_blocks = 0;
+                    }
+                    self.unsolicited_blocks += 1;
+                    if self.unsolicited_blocks > crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+                        return Err(super::PeerError::UnsolicitedBlockFlood);
+                    }
                 }
-                self.unsolicited_blocks += 1;
-                if self.unsolicited_blocks > crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
-                    return Err(super::PeerError::UnsolicitedBlockFlood);
+                Ok(ReceivedExpected::NoReply)
+            } else if msg_type == crate::protocol::SENDHEADERS {
+                self.prefers_headers = true;
+                Ok(ReceivedExpected::NoReply)
+            } else if msg_type == crate::protocol::SENDCMPCT {
+                if let Ok(send_cmpct) = crate::protocol::SendCmpct::from_bytes(message.payload())
+                    && send_cmpct.version == crate::protocol::COMPACT_BLOCK_VERSION_2
+                {
+                    self.compact_block_v2 = if send_cmpct.announce {
+                        super::CompactBlockV2Mode::HighBandwidth
+                    } else {
+                        super::CompactBlockV2Mode::LowBandwidth
+                    };
                 }
                 Ok(ReceivedExpected::NoReply)
             } else if msg_type == crate::protocol::INV {
@@ -11831,5 +12058,90 @@ mod tests {
             Some((91, now + super::PING_STALL_WARN))
         );
         assert_eq!(synced.request_ping(now, 92), None);
+    }
+
+    #[test]
+    fn peer_activity_tracks_sendheaders_last_announced_tip_and_high_bandwidth_cmpct() {
+        let now = std::time::Instant::now();
+        let waiting = super::WaitingState::new(crate::headerssync::Salt::new([7, 8], 0), 0);
+        assert!(!waiting.prefers_headers());
+        assert!(!waiting.wants_compact_block_announce());
+        assert_eq!(waiting.last_announced_tip(), None);
+
+        let sendheaders =
+            crate::transport::Message::from_parts(crate::protocol::SENDHEADERS, Vec::new());
+        let super::LocalReceive::NoReply(waiting) =
+            waiting.receive_local(&sendheaders, now).unwrap()
+        else {
+            panic!("expected no reply for sendheaders");
+        };
+        assert!(waiting.prefers_headers());
+
+        let mut hb_payload = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2,
+            &mut hb_payload,
+        );
+        let sendcmpct =
+            crate::transport::Message::from_parts(crate::protocol::SENDCMPCT, hb_payload);
+        let super::LocalReceive::NoReply(mut waiting) =
+            waiting.receive_local(&sendcmpct, now).unwrap()
+        else {
+            panic!("expected no reply for sendcmpct");
+        };
+        assert!(waiting.wants_compact_block_announce());
+
+        let tip_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        waiting.record_announced_tip(tip_hash);
+        assert_eq!(waiting.last_announced_tip(), Some(tip_hash));
+
+        let mut synced = waiting.into_inbound_synced(crate::pow::Work::ZERO);
+        assert!(synced.prefers_headers());
+        assert!(synced.wants_compact_block_announce());
+        assert_eq!(synced.last_announced_tip(), Some(tip_hash));
+
+        let header = crate::chainparams::Network::Regtest.genesis();
+        assert_eq!(
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Active,
+                now,
+            ),
+            Ok(super::CompactBlockHeaderReceipt::UnsolicitedHighBandwidth)
+        );
+        assert_eq!(
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::DemotedGrace,
+                now,
+            ),
+            Ok(super::CompactBlockHeaderReceipt::DemotedHeaderOnly)
+        );
+        assert_eq!(
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Disabled,
+                now,
+            ),
+            Ok(super::CompactBlockHeaderReceipt::Ignored)
+        );
+        for _ in 2..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+            assert_eq!(
+                synced.receive_compact_block_header(
+                    header,
+                    super::HighBandwidthReceiveMode::Disabled,
+                    now,
+                ),
+                Ok(super::CompactBlockHeaderReceipt::Ignored)
+            );
+        }
+        assert_eq!(
+            synced.receive_compact_block_header(
+                header,
+                super::HighBandwidthReceiveMode::Disabled,
+                now,
+            ),
+            Err(super::PeerError::UnsolicitedBlockFlood)
+        );
     }
 }

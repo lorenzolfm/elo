@@ -3193,6 +3193,11 @@ impl PeerSocket {
                     crate::protocol::SENDHEADERS,
                     std::borrow::Cow::Borrowed(&[]),
                 ),
+                crate::net_processing::PeerOutbound::SendCmpct(send_cmpct) => {
+                    let mut payload = Vec::new();
+                    send_cmpct.encode(&mut payload);
+                    (crate::protocol::SENDCMPCT, std::borrow::Cow::Owned(payload))
+                }
                 crate::net_processing::PeerOutbound::GetAddr => {
                     (crate::protocol::GETADDR, std::borrow::Cow::Borrowed(&[]))
                 }
@@ -3216,6 +3221,11 @@ impl PeerSocket {
                 crate::net_processing::PeerOutbound::BlockInv(hash) => {
                     let mut payload = Vec::new();
                     crate::protocol::encode_block_inv(*hash, &mut payload);
+                    (crate::protocol::INV, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::Inv(inv) => {
+                    let mut payload = Vec::new();
+                    inv.encode(&mut payload);
                     (crate::protocol::INV, std::borrow::Cow::Owned(payload))
                 }
                 crate::net_processing::PeerOutbound::GetData(get_data) => {
