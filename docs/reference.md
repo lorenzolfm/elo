@@ -209,7 +209,7 @@ exceeds the stop height, or ranges over those bounds disconnect the peer and dis
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--blocksonly | --no-blocksonly] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--maxuploadtarget <MiB>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--utreexobridge | --no-utreexobridge] [--utreexoproofsfrom <height>] [--serve-bspent | --no-serve-bspent] [--swiftsync <hintsfile>] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port> | --no-metrics] [--rpc [<ip>:]<port> | --no-rpc] [--rpc-cookie <path> | --no-rpc-cookie] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--electrum-tls [<ip>:]<port> | --no-electrum-tls] [--electrum-tls-cert <path>] [--electrum-tls-key <path>] [--electrum-ws [<ip>:]<port> | --no-electrum-ws] [--electrum-wss [<ip>:]<port> | --no-electrum-wss] [--electrum-wss-cert <path>] [--electrum-wss-key <path>] [--electrum-public-host <host> | --no-electrum-public-host] [--electrum-max-connections-per-ip <count>] [--electrum-max-subscriptions-per-ip <count>] [--electrum-limit-exclude <ip|cidr> | --no-electrum-limit-exclude] [--zmqpubrawblock <endpoint> | --no-zmqpubrawblock] [--zmqpubrawblockhwm <count>] [--zmqpubhashblock <endpoint> | --no-zmqpubhashblock] [--zmqpubhashblockhwm <count>] [--zmqpubrawtx <endpoint> | --no-zmqpubrawtx] [--zmqpubrawtxhwm <count>] [--zmqpubhashtx <endpoint> | --no-zmqpubhashtx] [--zmqpubhashtxhwm <count>] [--zmqpubsequence <endpoint> | --no-zmqpubsequence] [--zmqpubsequencehwm <count>] [--v1 | --no-v1] [--blocksonly | --no-blocksonly] [--listen | --no-listen] [--listenonion | --no-listenonion] [--torcontrol <ip:port|unix:path>] [--torpassword <pass>] [--externalip <addr[:port]> | --no-externalip] [--bind <ip>[:<port>][=onion]] [--port <port>] [--maxconnections <count>] [--maxuploadtarget <MiB>] [--whitelist [permissions@]<ip|cidr> | --no-whitelist] [--whitebind [permissions@]<ip>[:<port>] | --no-whitebind] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion> | --no-onlynet] [--peer <host[:port]> | --connect <host[:port]> | --no-peer | --no-connect] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -279,6 +279,10 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--electrum-wss-cert <path>` and `--electrum-wss-key <path>` load and validate the PEM certificate chain and private key at startup; both require `--electrum-wss`.
 `--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port`, `tcp_port`, `ws_port`, and/or `wss_port` in the Electrum server features `hosts` map and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`. `<host>` is a host name or an IP address, without a scheme, brackets or a port.
 `--no-electrum-public-host` clears `electrum-public-host` set in configuration (mutually exclusive with `--electrum-public-host`).
+`--electrum-max-connections-per-ip <count>` caps concurrent Electrum connections from each non-excluded remote IP (`1..=64`, default `12`) and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
+`--electrum-max-subscriptions-per-ip <count>` caps active Electrum script hash subscriptions across all connections from each non-excluded remote IP (`1..=262144`, default `16384`) and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
+`--electrum-limit-exclude <ip|cidr>` excludes an IPv4/IPv6 address, CIDR prefix, or IP/netmask from Electrum per-IP connection and subscription limits. The flag may be repeated up to 64 times, replaces the loopback-only default (`127.0.0.0/8` and `::1/128`), and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
+`--no-electrum-limit-exclude` clears `electrum-limit-exclude` set in configuration and restores the loopback-only default (mutually exclusive with `--electrum-limit-exclude`, and also accepted when Electrum is not enabled).
 `--zmqpubrawblock <endpoint>`, `--zmqpubhashblock <endpoint>`,
 `--zmqpubrawtx <endpoint>`, `--zmqpubhashtx <endpoint>`, and
 `--zmqpubsequence <endpoint>` publish connected blocks, block disconnects, and mempool
@@ -501,10 +505,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 76 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 79 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
+`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `electrum-max-connections-per-ip`, `electrum-max-subscriptions-per-ip`, `electrum-limit-exclude`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubhashblockhwm`, `zmqpubrawtx`, `no-zmqpubrawtx`, `zmqpubrawtxhwm`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubhashtxhwm`, `zmqpubsequence`, `no-zmqpubsequence`, `zmqpubsequencehwm`, `v1`,
 `blocksonly`, `listen`, `listenonion`, `torcontrol`, `torpassword`, `externalip`, `bind`, `port`, `maxconnections`, `maxuploadtarget`, `whitelist`, `whitebind`,
@@ -519,7 +523,7 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes`, `script-threads`, `zmqpubrawblockhwm`,
+for `utreexoproofsfrom`, `nursery-bytes`, `prune`, `mempool-bytes`, `electrum-max-connections-per-ip`, `electrum-max-subscriptions-per-ip`, `script-threads`, `zmqpubrawblockhwm`,
 `zmqpubhashblockhwm`, `zmqpubrawtxhwm`, `zmqpubhashtxhwm`, and `zmqpubsequencehwm`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `electrum-tls`, `electrum-ws`, `electrum-wss`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
@@ -615,7 +619,10 @@ clears inherited whitelist rules (the TOML equivalent of `--no-rpc-whitelist`). 
 `no-rpc-auth = true`, empty `rpc-allowip` and `rpc-whitelist` arrays are allowed when `rpc`
 is not set. `rpc-whitelist-default` takes a boolean (default `true`). For both `rpc-allowip`
 and `rpc-whitelist`, the active network's list replaces the global list, and the CLI flag
-replaces the entire configured list.
+replaces the entire configured list. `electrum-limit-exclude` takes an array of up to 64
+IP/CIDR/netmask entries in the format of `--electrum-limit-exclude`; `electrum-limit-exclude = []`
+clears inherited entries and restores loopback-only exclusions (the TOML equivalent of
+`--no-electrum-limit-exclude`) and is allowed when Electrum is not set.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -828,7 +835,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
 | `elo_electrum_connections` | gauge | The open Electrum client connections, at most 64 |
-| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the 64-connection cap. A clean client disconnect does not count |
+| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the global 64-connection cap or a per-IP connection cap. A clean client disconnect does not count |
 | `elo_p2p_inbound_failures_total` | counter | The inbound P2P connections that failed before handshake completion. The `kind` label is `accept` for a non-transient accept error, `banned` for a connection dropped because the peer IP is banned or discouraged, or `handshake` for a failed inbound handshake |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
@@ -1475,6 +1482,14 @@ Setting `--electrum-public-host <host>` makes `server.features` populate `hosts.
 (when `--electrum-tls` is bound), `hosts.<host>.tcp_port` (when `--electrum` is bound),
 `hosts.<host>.ws_port` (when `--electrum-ws` is bound), and `hosts.<host>.wss_port`
 (when `--electrum-wss` is bound) with the active bound ports. When omitted, `hosts` is an empty object `{}`.
+
+Per-IP connection and subscription limits are configurable (`--electrum-max-connections-per-ip`,
+default `12`, up to `64`; `--electrum-max-subscriptions-per-ip`, default `16,384`, up to `262,144`)
+and apply per canonical remote IP address (IPv4-mapped IPv6 addresses share limits with their IPv4
+address). Loopback subnets (`127.0.0.0/8` and `::1/128`) are excluded by default so local wallets
+and Tor proxies are unaffected; override exclusions with `--electrum-limit-exclude <ip|cidr>`.
+Rejected connections increment `elo_electrum_failures_total{kind="busy"}` without triggering global
+`electrum_saturated` warnings.
 
 These operational limits are fixed at compile time:
 
