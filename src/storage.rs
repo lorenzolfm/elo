@@ -108,6 +108,25 @@ const TXID_META_SECTOR_MAGIC: [u8; 4] = *b"ELOI";
 
 const ELECTRUM_META_SECTOR_MAGIC: [u8; 4] = *b"ELOE";
 
+pub(crate) const INVALIDATED_BLOCKS_MAX: usize = 1_024;
+
+const INVALID_BLOCKS_MAGIC: [u8; 4] = *b"ELOB";
+
+const INVALID_BLOCKS_VERSION: u32 = 1;
+
+const INVALID_BLOCKS_HEADER_SIZE: usize = 64;
+
+const INVALID_BLOCKS_SLOT_SECTORS: usize = 9;
+
+const INVALID_BLOCKS_SLOT_BYTES: usize = INVALID_BLOCKS_SLOT_SECTORS * SECTOR_SIZE;
+
+const INVALID_BLOCKS_SLOT_COUNT: usize = 2;
+
+const _: () = assert!(
+    INVALID_BLOCKS_HEADER_SIZE + INVALIDATED_BLOCKS_MAX * 32 + DIGEST_SIZE
+        <= INVALID_BLOCKS_SLOT_BYTES
+);
+
 #[derive(Clone, Copy)]
 struct ChainedSectorLayout<T> {
     magic: [u8; 4],
@@ -1118,6 +1137,7 @@ pub enum FileId {
     Superblock,
     Headers,
     Reorg,
+    InvalidBlocks,
     BlockMeta,
     FilterMeta,
     TxposMeta,
@@ -1148,6 +1168,7 @@ impl FileId {
             FileId::Superblock => "superblock",
             FileId::Headers => "headers",
             FileId::Reorg => "reorg",
+            FileId::InvalidBlocks => "invalid_blocks",
             FileId::BlockMeta => "block_meta",
             FileId::FilterMeta => "filter_meta",
             FileId::TxposMeta => "txpos_meta",
@@ -1363,6 +1384,7 @@ pub enum CorruptReason {
     ElectrumGrid,
     UtxoGrid,
     BlockData,
+    InvalidBlocks,
 }
 
 impl CorruptReason {
@@ -1391,7 +1413,10 @@ impl CorruptReason {
             | CorruptReason::ElectrumMetaTruncated
             | CorruptReason::ElectrumGrid
             | CorruptReason::UtxoGrid
-            | CorruptReason::BlockData => "restore from backup or resync in a fresh data directory",
+            | CorruptReason::BlockData
+            | CorruptReason::InvalidBlocks => {
+                "restore from backup or resync in a fresh data directory"
+            }
         }
     }
 }
@@ -1425,6 +1450,7 @@ impl std::fmt::Display for CorruptReason {
             CorruptReason::ElectrumGrid => "Electrum script hash index is damaged",
             CorruptReason::UtxoGrid => "unspent transaction output (UTXO) set is damaged",
             CorruptReason::BlockData => "stored block or undo data is damaged",
+            CorruptReason::InvalidBlocks => "invalidated block list is damaged",
         })
     }
 }
@@ -3730,6 +3756,7 @@ pub(crate) struct PosixStorage {
     reader_io_scratch: std::sync::Arc<IoScratchPool>,
     cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
     active_swiftsync_run: std::sync::Mutex<Option<(u32, std::sync::Arc<std::fs::File>)>>,
+    invalid_blocks: std::sync::Mutex<Option<std::sync::Arc<std::fs::File>>>,
     io_scratch: IoScratch,
 }
 
@@ -3853,6 +3880,7 @@ impl PosixStorage {
             reader_io_scratch,
             cached_read_segments,
             active_swiftsync_run: std::sync::Mutex::new(None),
+            invalid_blocks: std::sync::Mutex::new(None),
             io_scratch: IoScratch::default(),
         })
     }
@@ -3991,6 +4019,52 @@ impl PosixStorage {
         }
     }
 
+    fn open_existing_invalid_blocks(
+        &self,
+    ) -> Result<Option<std::sync::Arc<std::fs::File>>, StorageError> {
+        {
+            let guard = self
+                .invalid_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = guard.as_ref() {
+                return Ok(Some(std::sync::Arc::clone(handle)));
+            }
+        }
+        let path = self.dir.join(FileId::InvalidBlocks.name());
+        let file = match open_existing_rw_file(&path, FileId::InvalidBlocks) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let opened = std::sync::Arc::new(file);
+        let mut guard = self
+            .invalid_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Some(std::sync::Arc::clone(guard.get_or_insert(opened))))
+    }
+
+    fn ensure_invalid_blocks_open(&self) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        {
+            let guard = self
+                .invalid_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = guard.as_ref() {
+                return Ok(std::sync::Arc::clone(handle));
+            }
+        }
+        let path = self.dir.join(FileId::InvalidBlocks.name());
+        let file = open_or_create_data_file(&path, &self.dir, FileId::InvalidBlocks)?;
+        let opened = std::sync::Arc::new(file);
+        let mut guard = self
+            .invalid_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::sync::Arc::clone(guard.get_or_insert(opened)))
+    }
+
     fn fixed_file(&self, file: FileId) -> &std::fs::File {
         match file {
             FileId::Superblock => &self.superblock,
@@ -4015,7 +4089,8 @@ impl PosixStorage {
             | FileId::UndoSegment(_)
             | FileId::FilterSegment(_)
             | FileId::UtreexoProofSegment(_)
-            | FileId::SwiftSyncRun(_) => {
+            | FileId::SwiftSyncRun(_)
+            | FileId::InvalidBlocks => {
                 panic!("not a fixed data file: {file:?}")
             }
         }
@@ -4085,6 +4160,13 @@ impl PosixStorage {
                 self.with_segment_read_handle(SegmentKind::Filter, segment, read)
             }
             FileId::SwiftSyncRun(segment) => self.with_swiftsync_run_read_handle(segment, read),
+            FileId::InvalidBlocks => {
+                let Some(handle) = self.open_existing_invalid_blocks()? else {
+                    let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                    return Err(StorageError::from_io(file, Operation::Read, &eof));
+                };
+                read(handle.as_ref())
+            }
             other => read(self.fixed_file(other)),
         }
     }
@@ -4096,6 +4178,14 @@ impl PosixStorage {
             file if file.is_block_storage_file() => self.block_files.sync(file),
             FileId::SwiftSyncRun(segment) => {
                 let handle = self.open_swiftsync_run_for_write(segment)?;
+                handle
+                    .sync_all()
+                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+            }
+            FileId::InvalidBlocks => {
+                let Some(handle) = self.open_existing_invalid_blocks()? else {
+                    return Ok(());
+                };
                 handle
                     .sync_all()
                     .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
@@ -5319,6 +5409,12 @@ impl Storage for PosixStorage {
             let handle = self.open_swiftsync_run_for_write(segment)?;
             return write_sectors_to_handle(handle.as_ref(), file, range, data, &self.io_scratch);
         }
+        if file == FileId::InvalidBlocks {
+            assert!(!data.is_empty());
+            let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+            let handle = self.ensure_invalid_blocks_open()?;
+            return write_sectors_to_handle(handle.as_ref(), file, range, data, &self.io_scratch);
+        }
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
@@ -5348,6 +5444,12 @@ impl Storage for PosixStorage {
             let handle = self.open_swiftsync_run_for_write(segment)?;
             return write_aligned_bytes_to_handle(handle.as_ref(), file, range, data);
         }
+        if file == FileId::InvalidBlocks {
+            let range =
+                SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+            let handle = self.ensure_invalid_blocks_open()?;
+            return write_aligned_bytes_to_handle(handle.as_ref(), file, range, data);
+        }
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         let (handle, _) = self.write_handle(file)?;
         write_aligned_bytes_to_handle(handle, file, range, data)
@@ -5375,6 +5477,19 @@ impl Storage for PosixStorage {
             let total_sectors = data.len().div_ceil(SECTOR_SIZE);
             let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
             let handle = self.open_swiftsync_run_for_write(segment)?;
+            return write_padded_bytes_to_handle(
+                handle.as_ref(),
+                file,
+                range,
+                data,
+                &self.io_scratch,
+            );
+        }
+        if file == FileId::InvalidBlocks {
+            assert!(!data.is_empty());
+            let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+            let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+            let handle = self.ensure_invalid_blocks_open()?;
             return write_padded_bytes_to_handle(
                 handle.as_ref(),
                 file,
@@ -5418,6 +5533,19 @@ impl Storage for PosixStorage {
                 .set_len(byte_len)
                 .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error));
         }
+        if file == FileId::InvalidBlocks {
+            let handle = if sector_count == 0 {
+                let Some(handle) = self.open_existing_invalid_blocks()? else {
+                    return Ok(());
+                };
+                handle
+            } else {
+                self.ensure_invalid_blocks_open()?
+            };
+            return handle
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error));
+        }
         let (handle, _) = self.write_handle(file)?;
         handle
             .set_len(byte_len)
@@ -5449,6 +5577,25 @@ impl Storage for PosixStorage {
                     return Ok(metadata.len());
                 }
                 let path = self.segment_path(SegmentKind::SwiftSyncRun, segment);
+                match std::fs::metadata(&path) {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+                }
+            }
+            FileId::InvalidBlocks => {
+                if let Some(handle) = self
+                    .invalid_blocks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    let metadata = handle.metadata().map_err(|error| {
+                        StorageError::from_io(file, Operation::Metadata, &error)
+                    })?;
+                    return Ok(metadata.len());
+                }
+                let path = self.dir.join(FileId::InvalidBlocks.name());
                 match std::fs::metadata(&path) {
                     Ok(metadata) => Ok(metadata.len()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
@@ -10486,6 +10633,8 @@ pub(crate) struct HeaderStore {
     electrum: KeyIndexState<ElectrumKeys>,
     prune: PruneState,
     assumeutxo: AssumeUtxoSuperblock,
+    invalid_blocks: Vec<bitcoin_hashes::sha256d::Hash>,
+    invalid_blocks_sequence: u64,
     staged: StagedBlocks,
     segment_sectors_max: u32,
     needs_recovery: bool,
@@ -12283,6 +12432,130 @@ fn load_verified_store_files(
     })
 }
 
+fn encode_invalid_blocks_slot(
+    network: crate::chainparams::Network,
+    sequence: u64,
+    hashes: &[bitcoin_hashes::sha256d::Hash],
+) -> Vec<Sector> {
+    assert!(sequence >= 1);
+    assert!(hashes.len() <= INVALIDATED_BLOCKS_MAX);
+    let mut bytes = vec![0u8; INVALID_BLOCKS_SLOT_BYTES];
+    bytes[0..4].copy_from_slice(&INVALID_BLOCKS_MAGIC);
+    bytes[4..8].copy_from_slice(&INVALID_BLOCKS_VERSION.to_le_bytes());
+    bytes[8..12].copy_from_slice(&network.magic());
+    let count = u32::try_from(hashes.len()).expect("invalid blocks count fits in u32");
+    bytes[12..16].copy_from_slice(&count.to_le_bytes());
+    bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+    for (index, hash) in hashes.iter().enumerate() {
+        let offset = INVALID_BLOCKS_HEADER_SIZE + index * 32;
+        bytes[offset..offset + 32].copy_from_slice(hash.as_byte_array());
+    }
+    let digest_offset = INVALID_BLOCKS_SLOT_BYTES - DIGEST_SIZE;
+    let digest = sha256_bytes(&bytes[..digest_offset]);
+    bytes[digest_offset..].copy_from_slice(&digest);
+    let (chunks, remainder) = bytes.as_chunks::<SECTOR_SIZE>();
+    assert!(remainder.is_empty());
+    let mut sectors = Vec::with_capacity(INVALID_BLOCKS_SLOT_SECTORS);
+    for chunk in chunks {
+        sectors.push(Sector(*chunk));
+    }
+    assert_eq!(sectors.len(), INVALID_BLOCKS_SLOT_SECTORS);
+    sectors
+}
+
+fn decode_invalid_blocks_slot(
+    network: crate::chainparams::Network,
+    sectors: &[Sector],
+) -> Option<(u64, Vec<bitcoin_hashes::sha256d::Hash>)> {
+    assert_eq!(sectors.len(), INVALID_BLOCKS_SLOT_SECTORS);
+    let mut bytes = vec![0u8; INVALID_BLOCKS_SLOT_BYTES];
+    for (index, sector) in sectors.iter().enumerate() {
+        let start = index * SECTOR_SIZE;
+        bytes[start..start + SECTOR_SIZE].copy_from_slice(&sector.0);
+    }
+    let digest_offset = INVALID_BLOCKS_SLOT_BYTES - DIGEST_SIZE;
+    let expected_digest = sha256_bytes(&bytes[..digest_offset]);
+    if bytes[digest_offset..] != expected_digest {
+        return None;
+    }
+    if bytes[0..4] != INVALID_BLOCKS_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    if version != INVALID_BLOCKS_VERSION {
+        return None;
+    }
+    if bytes[8..12] != network.magic() {
+        return None;
+    }
+    let count = usize::try_from(u32::from_le_bytes(
+        bytes[12..16].try_into().expect("4 bytes"),
+    ))
+    .expect("u32 fits in usize");
+    if count > INVALIDATED_BLOCKS_MAX {
+        return None;
+    }
+    let sequence = u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes"));
+    if sequence == 0 {
+        return None;
+    }
+    if bytes[24..INVALID_BLOCKS_HEADER_SIZE]
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    let body_end = INVALID_BLOCKS_HEADER_SIZE + count * 32;
+    if bytes[body_end..digest_offset].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let mut hashes = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    for index in 0..count {
+        let offset = INVALID_BLOCKS_HEADER_SIZE + index * 32;
+        let raw: [u8; 32] = bytes[offset..offset + 32].try_into().expect("32 bytes");
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(raw);
+        if !seen.insert(hash) {
+            return None;
+        }
+        hashes.push(hash);
+    }
+    Some((sequence, hashes))
+}
+
+fn load_invalid_blocks(
+    storage: &dyn Storage,
+    network: crate::chainparams::Network,
+) -> Result<(Vec<bitcoin_hashes::sha256d::Hash>, u64), OpenError> {
+    let file_bytes = storage.file_bytes(FileId::InvalidBlocks)?;
+    let slot_bytes = INVALID_BLOCKS_SLOT_BYTES as u64;
+    if file_bytes < slot_bytes {
+        return Ok((Vec::new(), 0));
+    }
+    let slot_count = (file_bytes / slot_bytes).min(INVALID_BLOCKS_SLOT_COUNT as u64);
+    let mut best: Option<(u64, Vec<bitcoin_hashes::sha256d::Hash>)> = None;
+    let mut sectors = vec![Sector([0; SECTOR_SIZE]); INVALID_BLOCKS_SLOT_SECTORS];
+    for slot in 0..slot_count {
+        let start_sector = slot * (INVALID_BLOCKS_SLOT_SECTORS as u64);
+        storage.read_sectors(FileId::InvalidBlocks, start_sector, &mut sectors)?;
+        if let Some((sequence, hashes)) = decode_invalid_blocks_slot(network, &sectors)
+            && (sequence - 1) % INVALID_BLOCKS_SLOT_COUNT as u64 == slot
+        {
+            let replace = match &best {
+                None => true,
+                Some((best_sequence, _)) => sequence > *best_sequence,
+            };
+            if replace {
+                best = Some((sequence, hashes));
+            }
+        }
+    }
+    match best {
+        Some((sequence, hashes)) => Ok((hashes, sequence)),
+        None => Err(OpenError::Corrupt(CorruptReason::InvalidBlocks)),
+    }
+}
+
 impl HeaderStore {
     fn from_verified(
         mut storage: Box<dyn Storage>,
@@ -12318,6 +12591,8 @@ impl HeaderStore {
         }
         let tx_indexes =
             HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &superblock)?;
+        let (invalid_blocks, invalid_blocks_sequence) =
+            load_invalid_blocks(storage.as_ref(), network)?;
         let staged =
             StagedBlocks::from_storage(storage.as_ref(), superblock.blocks, superblock.prune)?;
         let store = HeaderStore {
@@ -12349,6 +12624,8 @@ impl HeaderStore {
             electrum: KeyIndexState::new(tx_indexes.electrum),
             prune: superblock.prune,
             assumeutxo: superblock.assumeutxo,
+            invalid_blocks,
+            invalid_blocks_sequence,
             staged,
             segment_sectors_max,
             needs_recovery: false,
@@ -12881,6 +13158,7 @@ impl HeaderStore {
         let superblock_bytes = storage.file_bytes(FileId::Superblock)?;
         let headers_bytes = storage.file_bytes(FileId::Headers)?;
         let reorg_bytes = storage.file_bytes(FileId::Reorg)?;
+        let invalid_blocks_bytes = storage.file_bytes(FileId::InvalidBlocks)?;
         let block_meta_bytes = storage.file_bytes(FileId::BlockMeta)?;
         let filter_meta_bytes = storage.file_bytes(FileId::FilterMeta)?;
         let txpos_meta_bytes = storage.file_bytes(FileId::TxposMeta)?;
@@ -12898,6 +13176,7 @@ impl HeaderStore {
         if superblock_bytes != 0
             || headers_bytes != 0
             || reorg_bytes != 0
+            || invalid_blocks_bytes != 0
             || block_meta_bytes != 0
             || filter_meta_bytes != 0
             || txpos_meta_bytes != 0
@@ -13019,6 +13298,36 @@ impl HeaderStore {
 
     pub(crate) fn cached_size_on_disk(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.cached_size_on_disk)
+    }
+
+    pub(crate) fn invalid_blocks(&self) -> &[bitcoin_hashes::sha256d::Hash] {
+        &self.invalid_blocks
+    }
+
+    pub(crate) fn write_invalid_blocks(
+        &mut self,
+        hashes: &[bitcoin_hashes::sha256d::Hash],
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(!self.commit_in_flight);
+        assert!(hashes.len() <= INVALIDATED_BLOCKS_MAX);
+        let next_sequence = self.invalid_blocks_sequence.checked_add(1).ok_or_else(|| {
+            StorageError::from_io(
+                FileId::InvalidBlocks,
+                Operation::Write,
+                &std::io::ErrorKind::InvalidData.into(),
+            )
+        })?;
+        let slot = (next_sequence - 1) % (INVALID_BLOCKS_SLOT_COUNT as u64);
+        let start_sector = slot * (INVALID_BLOCKS_SLOT_SECTORS as u64);
+        let sectors = encode_invalid_blocks_slot(self.network, next_sequence, hashes);
+        self.storage
+            .write_sectors(FileId::InvalidBlocks, start_sector, &sectors)?;
+        self.storage.sync(FileId::InvalidBlocks)?;
+        self.invalid_blocks.clear();
+        self.invalid_blocks.extend_from_slice(hashes);
+        self.invalid_blocks_sequence = next_sequence;
+        Ok(())
     }
 
     fn refresh_cached_size_on_disk(&self) {
@@ -17976,6 +18285,7 @@ pub(crate) mod test_support {
         Superblock,
         Headers,
         Reorg,
+        InvalidBlocks,
         BlockMeta,
         FilterMeta,
         TxposMeta,
@@ -18002,6 +18312,7 @@ pub(crate) mod test_support {
                 super::FileId::Superblock => FileKey::Superblock,
                 super::FileId::Headers => FileKey::Headers,
                 super::FileId::Reorg => FileKey::Reorg,
+                super::FileId::InvalidBlocks => FileKey::InvalidBlocks,
                 super::FileId::BlockMeta => FileKey::BlockMeta,
                 super::FileId::FilterMeta => FileKey::FilterMeta,
                 super::FileId::TxposMeta => FileKey::TxposMeta,
@@ -37344,6 +37655,130 @@ mod tests {
             ),
             Err(super::ReadBlockError::Corrupt)
         ));
+    }
+
+    #[test]
+    fn invalid_blocks_first_write_recovers_after_interrupted_sync() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x12; 32]);
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        shared
+            .disk()
+            .set_fail_once_at(1, std::io::ErrorKind::StorageFull);
+        assert_eq!(
+            store.write_invalid_blocks(&[hash]).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert!(store.invalid_blocks().is_empty());
+        drop(store);
+        let crashes = shared.disk().crash_variants(&[
+            1,
+            super::SECTOR_SIZE,
+            super::INVALID_BLOCKS_SLOT_BYTES - 1,
+        ]);
+        for disk in crashes {
+            let complete = disk.durable_bytes(super::FileId::InvalidBlocks).len()
+                == super::INVALID_BLOCKS_SLOT_BYTES;
+            let shared = super::test_support::SharedSimStorage::new(disk);
+            let (mut store, _) =
+                super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+            if complete {
+                assert_eq!(store.invalid_blocks(), &[hash]);
+            } else {
+                assert!(store.invalid_blocks().is_empty());
+                store.write_invalid_blocks(&[hash]).unwrap();
+                drop(store);
+                let (store, _) = super::HeaderStore::open(Box::new(shared), network).unwrap();
+                assert_eq!(store.invalid_blocks(), &[hash]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_blocks_persists_across_reopen_alternates_slots_and_detects_corruption() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let hash_a = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let hash_b = bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]);
+        let hash_c = bitcoin_hashes::sha256d::Hash::from_byte_array([0x33; 32]);
+
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        assert!(store.invalid_blocks().is_empty());
+        assert_eq!(
+            shared
+                .disk()
+                .durable_bytes(super::FileId::InvalidBlocks)
+                .len(),
+            0
+        );
+
+        store.write_invalid_blocks(&[hash_a]).unwrap();
+        assert_eq!(store.invalid_blocks(), &[hash_a]);
+        store.write_invalid_blocks(&[hash_a, hash_b]).unwrap();
+        assert_eq!(store.invalid_blocks(), &[hash_a, hash_b]);
+        drop(store);
+
+        let (reopened, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        assert_eq!(reopened.invalid_blocks(), &[hash_a, hash_b]);
+        drop(reopened);
+
+        let mut corrupt_newer_slot = shared.disk().clone();
+        corrupt_newer_slot.corrupt_bit(
+            super::FileId::InvalidBlocks,
+            super::INVALID_BLOCKS_SLOT_BYTES + 8,
+            0,
+        );
+        let (fallback, _) = super::HeaderStore::open(
+            Box::new(super::test_support::SharedSimStorage::new(
+                corrupt_newer_slot,
+            )),
+            network,
+        )
+        .unwrap();
+        assert_eq!(fallback.invalid_blocks(), &[hash_a]);
+        drop(fallback);
+
+        let mut corrupt_both_slots = shared.disk().clone();
+        corrupt_both_slots.corrupt_bit(super::FileId::InvalidBlocks, 8, 0);
+        corrupt_both_slots.corrupt_bit(
+            super::FileId::InvalidBlocks,
+            super::INVALID_BLOCKS_SLOT_BYTES + 8,
+            0,
+        );
+        assert!(matches!(
+            super::HeaderStore::open(
+                Box::new(super::test_support::SharedSimStorage::new(
+                    corrupt_both_slots
+                )),
+                network,
+            ),
+            Err(super::OpenError::Corrupt(
+                super::CorruptReason::InvalidBlocks
+            ))
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-invalid-blocks-posix-{}-{}",
+            std::process::id(),
+            crate::net::nonce()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let posix = super::PosixStorage::open(&dir).unwrap();
+        let (mut posix_store, _) = super::HeaderStore::open(Box::new(posix), network).unwrap();
+        assert!(!dir.join(super::FileId::InvalidBlocks.name()).exists());
+        posix_store.write_invalid_blocks(&[hash_b, hash_c]).unwrap();
+        assert!(dir.join(super::FileId::InvalidBlocks.name()).exists());
+        drop(posix_store);
+
+        let posix_reopen = super::PosixStorage::open(&dir).unwrap();
+        let (reopened_posix, _) =
+            super::HeaderStore::open(Box::new(posix_reopen), network).unwrap();
+        assert_eq!(reopened_posix.invalid_blocks(), &[hash_b, hash_c]);
+        drop(reopened_posix);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn synthetic_txpos(tx_num: u64) -> crate::txindex::TxPos {

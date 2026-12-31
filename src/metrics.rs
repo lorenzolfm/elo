@@ -850,6 +850,29 @@ impl Metrics {
         self.synced_invalidation_epoch.set(epoch);
     }
 
+    pub(crate) fn rolled_back(&self, progress: crate::net_processing::Progress) {
+        let before = self.progress.get();
+        assert_eq!(progress.chain_id(), self.chain_id);
+        progress.forest().assert_monotonic_since(before.forest());
+        assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
+        assert!(progress.tip().work() <= before.tip().work());
+        assert_eq!(progress.tip().height(), progress.utxo().height());
+        let before_height = before.utxo().height();
+        let next_height = progress.utxo().height();
+        assert!(next_height >= before_height);
+        let delta = next_height - before_height;
+        assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        let delta = u64::try_from(delta).expect("usize fits in u64");
+        assert_eq!(
+            before.blocks_connected().saturating_add(delta),
+            progress.blocks_connected()
+        );
+        self.progress.set(progress);
+        self.tip.set(progress.tip());
+        self.synced_invalidation_epoch
+            .set(progress.invalidation_epoch());
+    }
+
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);

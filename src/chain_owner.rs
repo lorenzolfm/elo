@@ -3123,6 +3123,12 @@ pub(crate) fn connect_window_blocks(
                 assert!(index <= rest_len);
                 assert_eq!(inner.connected_height(), height_before);
                 let Some(valid_rest_len) = index.checked_sub(1) else {
+                    if let Err(storage_error) = inner.record_invalid_block_and_rollback() {
+                        return NodeConnectBlocksOutcome::Storage {
+                            error: storage_error,
+                            connected_height: inner.connected_height(),
+                        };
+                    }
                     return NodeConnectBlocksOutcome::OldestInvalid {
                         error,
                         unconnected: rest,
@@ -3137,11 +3143,18 @@ pub(crate) fn connect_window_blocks(
     assert!(connected_rest.len() <= rest_len);
     let connected_height = inner.connected_height();
     assert_eq!(connected_height, height_before + 1 + connected_rest.len());
-    let tip_height = crate::chain::ChainAccess::tip(inner).height();
     let mut unconnected = rest.split_off(connected_rest.len());
     match failure {
         Some(error) if connected_rest.len() == rest_len => {
             unconnected.remove(0);
+            if let Err(storage_error) = inner.record_invalid_block_and_rollback() {
+                return NodeConnectBlocksOutcome::Storage {
+                    error: storage_error,
+                    connected_height: inner.connected_height(),
+                };
+            }
+            let tip_height = crate::chain::ChainAccess::tip(inner).height();
+            assert_eq!(tip_height, connected_height);
             NodeConnectBlocksOutcome::BufferedInvalid {
                 first: connected_first,
                 rest: connected_rest,
@@ -3151,13 +3164,16 @@ pub(crate) fn connect_window_blocks(
                 unconnected_tail: unconnected,
             }
         }
-        Some(_) | None => NodeConnectBlocksOutcome::Connected {
-            first: connected_first,
-            rest: connected_rest,
-            connected_height,
-            tip_height,
-            unconnected,
-        },
+        Some(_) | None => {
+            let tip_height = crate::chain::ChainAccess::tip(inner).height();
+            NodeConnectBlocksOutcome::Connected {
+                first: connected_first,
+                rest: connected_rest,
+                connected_height,
+                tip_height,
+                unconnected,
+            }
+        }
     }
 }
 
