@@ -35,6 +35,8 @@ const HASH160_SIZE: usize = 20;
 
 const PUBKEY_X_SIZE: usize = 32;
 
+pub(crate) const SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX: usize = PUBKEY_X_SIZE;
+
 const PUBKEY_COMPRESSED_SIZE: usize = 33;
 
 const PUBKEY_UNCOMPRESSED_SIZE: usize = 65;
@@ -66,6 +68,8 @@ const _: () = assert!(P2PK_COMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_COMPRESSED_SIZE 
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_UNCOMPRESSED_SIZE + 1);
 const _: () = assert!(PUBKEY_COMPRESSED_SIZE == 1 + PUBKEY_X_SIZE);
 const _: () = assert!(PUBKEY_UNCOMPRESSED_SIZE == 1 + 2 * PUBKEY_X_SIZE);
+const _: () = assert!(HASH160_SIZE <= SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX);
+const _: () = assert!(PUBKEY_X_SIZE <= SPECIAL_SCRIPT_PAYLOAD_SIZE_MAX);
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE <= crate::script::SCRIPT_SIZE_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -851,5 +855,141 @@ pub(crate) mod tests {
                 Err(super::CompressionError::UnexpectedEnd)
             );
         }
+    }
+
+    #[test]
+    fn compressed_script_kind_and_decompress_script_payload_cover_all_tags() {
+        assert_eq!(
+            super::CompressedScriptKind::from_code(0),
+            Ok(super::CompressedScriptKind::P2pkh)
+        );
+        assert_eq!(super::CompressedScriptKind::P2pkh.payload_len(), 20);
+        assert_eq!(
+            super::CompressedScriptKind::from_code(1),
+            Ok(super::CompressedScriptKind::P2sh)
+        );
+        assert_eq!(super::CompressedScriptKind::P2sh.payload_len(), 20);
+        assert_eq!(
+            super::CompressedScriptKind::from_code(2),
+            Ok(super::CompressedScriptKind::P2pkCompressedEven)
+        );
+        assert_eq!(
+            super::CompressedScriptKind::P2pkCompressedEven.payload_len(),
+            32
+        );
+        assert_eq!(
+            super::CompressedScriptKind::from_code(3),
+            Ok(super::CompressedScriptKind::P2pkCompressedOdd)
+        );
+        assert_eq!(
+            super::CompressedScriptKind::P2pkCompressedOdd.payload_len(),
+            32
+        );
+        assert_eq!(
+            super::CompressedScriptKind::from_code(4),
+            Ok(super::CompressedScriptKind::P2pkUncompressedEven)
+        );
+        assert_eq!(
+            super::CompressedScriptKind::P2pkUncompressedEven.payload_len(),
+            32
+        );
+        assert_eq!(
+            super::CompressedScriptKind::from_code(5),
+            Ok(super::CompressedScriptKind::P2pkUncompressedOdd)
+        );
+        assert_eq!(
+            super::CompressedScriptKind::P2pkUncompressedOdd.payload_len(),
+            32
+        );
+        assert_eq!(
+            super::CompressedScriptKind::from_code(6),
+            Ok(super::CompressedScriptKind::Raw { len: 0 })
+        );
+        assert_eq!(super::CompressedScriptKind::Raw { len: 0 }.payload_len(), 0);
+        assert_eq!(
+            super::CompressedScriptKind::from_code(
+                crate::script::SCRIPT_SIZE_MAX as u64 + super::SPECIAL_SCRIPTS_COUNT
+            ),
+            Ok(super::CompressedScriptKind::Raw {
+                len: crate::script::SCRIPT_SIZE_MAX
+            })
+        );
+        assert_eq!(
+            super::CompressedScriptKind::from_code(
+                crate::script::SCRIPT_SIZE_MAX as u64 + 1 + super::SPECIAL_SCRIPTS_COUNT
+            ),
+            Err(super::CompressionError::ScriptTooLarge(
+                crate::script::SCRIPT_SIZE_MAX as u64 + 1
+            ))
+        );
+
+        let hash = [0x42; 20];
+        assert_eq!(
+            super::decompress_script_payload(super::CompressedScriptKind::P2pkh, &hash),
+            Ok(p2pkh_script(hash))
+        );
+        assert_eq!(
+            super::decompress_script_payload(super::CompressedScriptKind::P2sh, &hash),
+            Ok(p2sh_script(hash))
+        );
+        let x = [0x33; 32];
+        assert_eq!(
+            super::decompress_script_payload(super::CompressedScriptKind::P2pkCompressedEven, &x),
+            Ok(p2pk_compressed_script(0x02, x))
+        );
+        assert_eq!(
+            super::decompress_script_payload(super::CompressedScriptKind::P2pkCompressedOdd, &x),
+            Ok(p2pk_compressed_script(0x03, x))
+        );
+        for seed in 1..=20u8 {
+            let (script, is_odd) = p2pk_uncompressed_script(seed);
+            let kind = if is_odd {
+                super::CompressedScriptKind::P2pkUncompressedOdd
+            } else {
+                super::CompressedScriptKind::P2pkUncompressedEven
+            };
+            assert_eq!(
+                super::decompress_script_payload(kind, &script[2..34]),
+                Ok(script)
+            );
+        }
+
+        assert_eq!(
+            super::decompress_script_payload(super::CompressedScriptKind::Raw { len: 0 }, &[]),
+            Ok(Vec::new())
+        );
+        let raw = vec![0x00, 0x14, 0xaa, 0xbb, 0xcc];
+        assert_eq!(
+            super::decompress_script_payload(
+                super::CompressedScriptKind::Raw { len: raw.len() },
+                &raw
+            ),
+            Ok(raw.clone())
+        );
+
+        let canonical_p2pkh = p2pkh_script([0x99; 20]);
+        assert_eq!(
+            super::decompress_script_payload(
+                super::CompressedScriptKind::Raw {
+                    len: canonical_p2pkh.len()
+                },
+                &canonical_p2pkh
+            ),
+            Err(super::CompressionError::NonCanonicalScript)
+        );
+        assert_eq!(
+            super::decompress_script_payload(
+                super::CompressedScriptKind::P2pkUncompressedEven,
+                &[0xff; 32]
+            ),
+            Err(super::CompressionError::InvalidCompressedPubKey)
+        );
+        assert_eq!(
+            super::decompress_script_payload(
+                super::CompressedScriptKind::P2pkUncompressedOdd,
+                &[0xff; 32]
+            ),
+            Err(super::CompressionError::InvalidCompressedPubKey)
+        );
     }
 }
