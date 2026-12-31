@@ -1,6 +1,6 @@
-const STANDARD_TX_VERSION_MIN: u32 = 1;
+pub(crate) const STANDARD_TX_VERSION_MIN: u32 = 1;
 
-const STANDARD_TX_VERSION_MAX: u32 = 3;
+pub(crate) const STANDARD_TX_VERSION_MAX: u32 = 3;
 
 pub(crate) const TRUC_VERSION: u32 = 3;
 
