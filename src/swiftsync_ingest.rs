@@ -4049,7 +4049,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !self.failed")]
     fn blocks_reader_panics_on_call_after_eof_error_latch() {
         let mut bytes = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 0);
         bytes.push(0x01);
@@ -4062,7 +4062,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !self.failed")]
     fn spent_reader_panics_on_call_after_eof_error_latch() {
         let mut bytes = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 0);
         bytes.push(0x01);
@@ -4075,7 +4075,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !self.failed")]
     fn blocks_reader_panics_on_call_after_decode_error_latch() {
         let bytes = make_local_file_header(LOCAL_BLOCKS_MAGIC, LOCAL_FILE_VERSION, 1);
         let mut reader = SwiftSyncBlocksFileReader::open(std::io::Cursor::new(bytes)).unwrap();
@@ -4087,7 +4087,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !self.failed")]
     fn spent_reader_panics_on_call_after_decode_error_latch() {
         let bytes = make_local_file_header(LOCAL_SPENT_MAGIC, LOCAL_FILE_VERSION, 1);
         let mut reader = SwiftSyncSpentFileReader::open(std::io::Cursor::new(bytes)).unwrap();
