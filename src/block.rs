@@ -268,6 +268,46 @@ impl MatchedHeader {
             body: &start[..consumed],
         })
     }
+
+    pub(crate) fn decode_and_check_message(
+        self,
+        message: crate::transport::Message,
+        rest_offset: usize,
+    ) -> Result<CheckedBlock, DecodeAndCheckError> {
+        let payload = message.payload();
+        assert!(rest_offset <= payload.len());
+        let mut rest = &payload[rest_offset..];
+        let body_start = rest;
+        let (checked, raw_len) =
+            decode_and_check_raw_body(self.header, self.position.position(), &mut rest)?;
+        let body_len = body_start.len() - rest.len();
+        assert_eq!(checked.header().hash(), self.position.hash());
+        assert!(checked.header().time > self.position.prev_median_time_past());
+        assert_eq!(raw_len, BLOCK_HEADER_SIZE + body_len);
+        assert!(raw_len > BLOCK_HEADER_SIZE);
+        assert!(raw_len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        let header_bytes = checked.header().to_bytes();
+        let can_reuse_message = rest_offset == BLOCK_HEADER_SIZE
+            && payload.len() == raw_len
+            && payload[..BLOCK_HEADER_SIZE] == header_bytes;
+        let raw = if can_reuse_message {
+            RawBlockBytes::Message {
+                message,
+                len: raw_len,
+            }
+        } else {
+            let mut raw = Vec::with_capacity(raw_len);
+            raw.extend_from_slice(&header_bytes);
+            raw.extend_from_slice(&body_start[..body_len]);
+            assert_eq!(raw.len(), raw_len);
+            RawBlockBytes::Owned(raw)
+        };
+        Ok(CheckedBlock {
+            position: self.position,
+            checked,
+            raw,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,16 +337,56 @@ impl DownloadedBlock<'_> {
         Ok(CheckedBlock {
             position: self.position,
             checked,
-            raw,
+            raw: RawBlockBytes::Owned(raw),
         })
     }
 }
+
+#[derive(Clone, Debug)]
+enum RawBlockBytes {
+    Owned(Vec<u8>),
+    Message {
+        message: crate::transport::Message,
+        len: usize,
+    },
+}
+
+impl RawBlockBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            RawBlockBytes::Owned(raw) => raw.as_slice(),
+            RawBlockBytes::Message { message, len } => {
+                let payload = message.payload();
+                assert_eq!(payload.len(), *len);
+                &payload[..*len]
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            RawBlockBytes::Owned(raw) => raw.len(),
+            RawBlockBytes::Message { message, len } => {
+                assert_eq!(message.payload().len(), *len);
+                *len
+            }
+        }
+    }
+}
+
+impl PartialEq for RawBlockBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RawBlockBytes {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedBlock {
     position: crate::chain::BlockPosition,
     checked: Checked,
-    raw: Vec<u8>,
+    raw: RawBlockBytes,
 }
 
 impl CheckedBlock {
@@ -320,7 +400,7 @@ impl CheckedBlock {
         .then_some(CheckedBlock {
             position,
             checked,
-            raw: Vec::new(),
+            raw: RawBlockBytes::Owned(Vec::new()),
         })
     }
 
@@ -339,9 +419,10 @@ impl CheckedBlock {
     }
 
     pub(crate) fn raw(&self) -> &[u8] {
-        assert!(self.raw.len() > BLOCK_HEADER_SIZE);
-        assert!(self.raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
-        &self.raw
+        let raw = self.raw.as_slice();
+        assert!(raw.len() > BLOCK_HEADER_SIZE);
+        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        raw
     }
 
     pub(crate) fn buffered_bytes(&self) -> usize {
@@ -462,6 +543,12 @@ pub enum BlockError {
 pub enum CheckError {
     Mutated(MutationError),
     Invalid(BlockError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeAndCheckError {
+    Decode(crate::serialize::Error),
+    Check(CheckError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -891,6 +978,219 @@ impl Unmutated {
         };
         Ok((checked, base_size + witness_bytes))
     }
+}
+
+struct ScannedTransaction<'a> {
+    span: crate::transaction::RawTransactionSpan<'a>,
+    txid: bitcoin_hashes::sha256d::Hash,
+}
+
+fn scan_block_transactions<'a>(
+    input: &mut &'a [u8],
+) -> Result<(Vec<ScannedTransaction<'a>>, Vec<[u8; 32]>), crate::serialize::Error> {
+    let count = crate::serialize::read_compact_size(input)?;
+    let capacity = count.min(
+        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+    );
+    let mut spans = Vec::with_capacity(capacity);
+    let mut txids = Vec::with_capacity(capacity);
+    for _ in 0..count {
+        let span = crate::transaction::scan_raw(input)?;
+        let txid = span.txid();
+        txids.push(txid.to_byte_array());
+        spans.push(ScannedTransaction { span, txid });
+    }
+    assert_eq!(spans.len(), count);
+    assert_eq!(txids.len(), count);
+    Ok((spans, txids))
+}
+
+fn check_scanned_mutation(
+    header: BlockHeader,
+    spans: &[ScannedTransaction<'_>],
+    txids: Vec<[u8; 32]>,
+    position: crate::chain::Position,
+) -> Result<bool, MutationError> {
+    assert_eq!(header.hash(), position.hash());
+    match position {
+        crate::chain::Position::Block(block_position) => {
+            assert!(header.time > block_position.prev_median_time_past());
+        }
+        #[cfg(any(test, fuzzing))]
+        crate::chain::Position::Genesis { .. } => {}
+    }
+    let root = crate::merkle::root(txids);
+    if root.hash != header.merkle_root {
+        return Err(MutationError::MerkleRoot);
+    }
+    if root.mutated {
+        return Err(MutationError::DuplicateTransactions);
+    }
+    let Some((first, rest)) = spans.split_first() else {
+        return Ok(false);
+    };
+    if !first.span.is_coinbase() {
+        return if spans
+            .iter()
+            .any(|transaction| transaction.span.size_without_witness() == TRANSACTION_SIZE_MUTATED)
+        {
+            Err(MutationError::TransactionOf64Bytes)
+        } else {
+            Ok(false)
+        };
+    }
+    let commitment = if position.height() >= position.network().segwit_height() {
+        first.span.last_matching_output_script(|script_pubkey| {
+            script_pubkey
+                .strip_prefix(&WITNESS_COMMITMENT_HEADER)?
+                .first_chunk::<32>()
+        })
+    } else {
+        None
+    };
+    if let Some(commitment) = commitment {
+        let reserved_value = first
+            .span
+            .coinbase_witness_reserved_value()
+            .ok_or(MutationError::WitnessReservedValue)?;
+        let witness_root = witness_merkle_root(rest.iter().map(|transaction| {
+            transaction
+                .span
+                .wtxid_if_witness()
+                .unwrap_or(transaction.txid)
+        }));
+        let committed =
+            bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
+        return if committed.as_byte_array() == commitment {
+            Ok(true)
+        } else {
+            Err(MutationError::WitnessMerkleRoot)
+        };
+    }
+    if spans
+        .iter()
+        .any(|transaction| transaction.span.has_witness())
+    {
+        return Err(MutationError::UnexpectedWitness);
+    }
+    Ok(true)
+}
+
+fn check_scanned_consensus(
+    header: BlockHeader,
+    spans: &[ScannedTransaction<'_>],
+    first_is_coinbase: bool,
+    position: crate::chain::Position,
+) -> Result<(Checked, usize), BlockError> {
+    assert_eq!(header.hash(), position.hash());
+    let Some((first, rest)) = spans.split_first() else {
+        return Err(BlockError::Empty);
+    };
+    let base_size = block_base_size_from_sizes(
+        spans.len(),
+        spans
+            .iter()
+            .map(|transaction| transaction.span.size_without_witness()),
+    );
+    if base_size > crate::transaction::BLOCK_BASE_SIZE_MAX {
+        return Err(BlockError::BaseSizeTooLarge);
+    }
+    assert!(spans.len() <= BLOCK_TRANSACTIONS_COUNT_MAX);
+    let witness_bytes = block_witness_bytes_from_sizes(
+        spans
+            .iter()
+            .map(|transaction| transaction.span.witness_bytes()),
+    );
+    if !first_is_coinbase {
+        return Err(BlockError::CoinbaseMissing);
+    }
+    if rest
+        .iter()
+        .any(|transaction| transaction.span.is_coinbase())
+    {
+        return Err(BlockError::MultipleCoinbases);
+    }
+
+    let network = position.network();
+    if position.height() > 0
+        && let Some(challenge) = network.signet_challenge()
+    {
+        let coinbase = first.span.decode_transaction();
+        crate::signet::check_solution(
+            &challenge,
+            &header,
+            &coinbase,
+            rest.iter().map(|transaction| transaction.txid),
+        )
+        .map_err(BlockError::SignetSolution)?;
+    }
+    let (height, lock_time_cutoff, bip34_height) = match position {
+        crate::chain::Position::Block(block) => {
+            assert!(header.time > block.prev_median_time_past());
+            let lock_time_cutoff = if block.height() >= network.csv_height() {
+                block.prev_median_time_past()
+            } else {
+                header.time
+            };
+            let bip34_height = (block.height() >= network.bip34_height()).then_some(block.height());
+            (block.height().get(), lock_time_cutoff, bip34_height)
+        }
+        #[cfg(any(test, fuzzing))]
+        crate::chain::Position::Genesis { .. } => (0, header.time, None),
+    };
+
+    let coinbase = first
+        .span
+        .decode_checked_coinbase(first.txid)
+        .map_err(BlockError::Transaction)?;
+    let mut sigops = coinbase.legacy_sigop_count();
+    let mut all_final = coinbase.is_final(height, lock_time_cutoff);
+    let mut seen_outpoints = std::collections::HashSet::new();
+    let mut checked_rest = Vec::with_capacity(rest.len());
+    for transaction in rest {
+        let checked = transaction
+            .span
+            .decode_checked_regular(transaction.txid, &mut seen_outpoints)
+            .map_err(BlockError::Transaction)?;
+        sigops = sigops.saturating_add(checked.legacy_sigop_count());
+        if !checked.is_final(height, lock_time_cutoff) {
+            all_final = false;
+        }
+        checked_rest.push(checked);
+    }
+    if sigops > LEGACY_SIGOPS_MAX {
+        return Err(BlockError::SigOpsTooMany);
+    }
+    if !all_final {
+        return Err(BlockError::NonFinalTransaction);
+    }
+    if let Some(bip34_height) = bip34_height {
+        let expected = encode_bip34_height(bip34_height);
+        if !coinbase.script_sig().starts_with(expected.as_slice()) {
+            return Err(BlockError::CoinbaseHeight);
+        }
+    }
+    if weight_from_base(base_size, witness_bytes) > crate::transaction::BLOCK_WEIGHT_MAX {
+        return Err(BlockError::WeightTooLarge);
+    }
+    let checked = Checked {
+        header,
+        coinbase,
+        rest: std::sync::Arc::from(checked_rest),
+    };
+    Ok((checked, base_size + witness_bytes))
+}
+
+fn decode_and_check_raw_body(
+    header: BlockHeader,
+    position: crate::chain::Position,
+    input: &mut &[u8],
+) -> Result<(Checked, usize), DecodeAndCheckError> {
+    let (spans, txids) = scan_block_transactions(input).map_err(DecodeAndCheckError::Decode)?;
+    let first_is_coinbase = check_scanned_mutation(header, &spans, txids, position)
+        .map_err(|error| DecodeAndCheckError::Check(CheckError::Mutated(error)))?;
+    check_scanned_consensus(header, &spans, first_is_coinbase, position)
+        .map_err(|error| DecodeAndCheckError::Check(CheckError::Invalid(error)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3226,5 +3526,618 @@ mod tests {
                 super::BlockError::WeightTooLarge,
             )),
         );
+    }
+
+    fn assert_message_matches_positioned(
+        block: super::Block,
+        network: crate::chainparams::Network,
+        height: usize,
+        expected: Result<(), super::CheckError>,
+    ) {
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let block_position = crate::chain::BlockPosition::new(
+            network,
+            std::num::NonZeroUsize::new(height).unwrap(),
+            block.header.hash(),
+            block.header.time - 1,
+        );
+        let positioned_result = super::PositionedBlock::new(block, block_position.position())
+            .unwrap()
+            .check();
+        let mut input = raw.as_slice();
+        let header = super::BlockHeader::decode(&mut input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let message = crate::transport::Message::from_parts(crate::protocol::BLOCK, raw.clone());
+        let message_result = matched
+            .decode_and_check_message(message, super::BLOCK_HEADER_SIZE)
+            .map_err(|error| match error {
+                super::DecodeAndCheckError::Decode(error) => {
+                    panic!("unexpected decode error: {error}")
+                }
+                super::DecodeAndCheckError::Check(error) => error,
+            });
+        assert_eq!(
+            message_result.as_ref().map(|checked| &checked.checked),
+            positioned_result.as_ref()
+        );
+        if let Ok(checked) = &message_result {
+            assert_eq!(checked.raw(), raw.as_slice());
+        }
+        assert_eq!(message_result.map(|_| ()), expected);
+    }
+
+    #[test]
+    fn decode_and_check_message_matches_legacy_for_exact_and_trailing_payloads() {
+        for (block, network, height) in [
+            (block_103(), REGTEST, 103usize),
+            (
+                crate::fixtures::block(crate::fixtures::SIGNET_BLOCK_1),
+                crate::chainparams::Network::Signet,
+                1usize,
+            ),
+        ] {
+            let mut raw = Vec::new();
+            block.encode(&mut raw);
+            let block_position = crate::chain::BlockPosition::new(
+                network,
+                std::num::NonZeroUsize::new(height).unwrap(),
+                block.header.hash(),
+                block.header.time - 1,
+            );
+            let mut legacy_input = raw.as_slice();
+            let header = super::BlockHeader::decode(&mut legacy_input).unwrap();
+            let matched = super::MatchedHeader::new(block_position, header).unwrap();
+            let legacy = matched
+                .decode_body(&mut legacy_input)
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(legacy_input.is_empty());
+
+            let exact_message =
+                crate::transport::Message::from_parts(crate::protocol::BLOCK, raw.clone());
+            let exact_ptr = exact_message.payload().as_ptr();
+            let checked_exact = matched
+                .decode_and_check_message(exact_message, super::BLOCK_HEADER_SIZE)
+                .unwrap();
+            assert!(matches!(
+                checked_exact.raw,
+                super::RawBlockBytes::Message { .. }
+            ));
+            assert_eq!(checked_exact.raw().as_ptr(), exact_ptr);
+            assert_eq!(checked_exact.raw(), legacy.raw());
+            assert_eq!(checked_exact.buffered_bytes(), legacy.buffered_bytes());
+            assert_eq!(checked_exact.header(), legacy.header());
+            assert_eq!(checked_exact.coinbase(), legacy.coinbase());
+            assert_eq!(checked_exact.rest(), legacy.rest());
+            assert_eq!(checked_exact, legacy);
+
+            let mut trailing_payload = raw.clone();
+            trailing_payload.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            let trailing_message =
+                crate::transport::Message::from_parts(crate::protocol::BLOCK, trailing_payload);
+            let checked_trailing = matched
+                .decode_and_check_message(trailing_message, super::BLOCK_HEADER_SIZE)
+                .unwrap();
+            assert!(matches!(
+                checked_trailing.raw,
+                super::RawBlockBytes::Owned(_)
+            ));
+            assert_eq!(checked_trailing.raw().len(), raw.len());
+            assert_eq!(checked_trailing.raw(), legacy.raw());
+            assert_eq!(checked_trailing.header(), legacy.header());
+            assert_eq!(checked_trailing.coinbase(), legacy.coinbase());
+            assert_eq!(checked_trailing.rest(), legacy.rest());
+            assert_eq!(checked_trailing, legacy);
+            assert_eq!(checked_trailing, checked_exact);
+
+            let mut prefixed_payload = vec![0u8; 4];
+            prefixed_payload.extend_from_slice(&raw);
+            let prefixed_message =
+                crate::transport::Message::from_parts(crate::protocol::BLOCK, prefixed_payload);
+            let checked_prefixed = matched
+                .decode_and_check_message(prefixed_message, 4 + super::BLOCK_HEADER_SIZE)
+                .unwrap();
+            assert!(matches!(
+                checked_prefixed.raw,
+                super::RawBlockBytes::Owned(_)
+            ));
+            assert_eq!(checked_prefixed.raw(), legacy.raw());
+            assert_eq!(checked_prefixed, legacy);
+        }
+    }
+
+    #[test]
+    fn decode_and_check_message_matches_positioned_block_check_across_all_outcomes() {
+        assert_message_matches_positioned(block_103(), REGTEST, 103, Ok(()));
+        assert_message_matches_positioned(valid_block_at(103), REGTEST, 103, Ok(()));
+
+        let mut bad_merkle = block_103();
+        bad_merkle.header.merkle_root[0] ^= 1;
+        assert_message_matches_positioned(
+            bad_merkle,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(super::MutationError::MerkleRoot)),
+        );
+
+        let mut duplicate_txs = block_103();
+        let last = duplicate_txs.transactions.as_ref().unwrap().rest[1].clone();
+        duplicate_txs.transactions.as_mut().unwrap().rest.push(last);
+        assert_message_matches_positioned(
+            duplicate_txs,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::DuplicateTransactions,
+            )),
+        );
+
+        let tx_64 = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                script_sig: vec![0; 4],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1,
+                script_pubkey: Vec::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        let mutated_64 = with_merkle_root(super::Block {
+            header: REGTEST.genesis(),
+            transactions: Some(super::Transactions {
+                first: tx_64,
+                rest: Vec::new(),
+            }),
+        });
+        assert_message_matches_positioned(
+            mutated_64,
+            REGTEST,
+            1,
+            Err(super::CheckError::Mutated(
+                super::MutationError::TransactionOf64Bytes,
+            )),
+        );
+
+        let mut bad_reserved = block_103();
+        let short_reserved = [&[0x01, 0x1f][..], &[0; 31]].concat();
+        bad_reserved.transactions.as_mut().unwrap().first = changed(
+            &bad_reserved.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].witness = witness(&short_reserved);
+            },
+        );
+        assert_message_matches_positioned(
+            bad_reserved,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::WitnessReservedValue,
+            )),
+        );
+
+        let mut bad_witness_root = block_103();
+        bad_witness_root.transactions.as_mut().unwrap().rest[0] = changed(
+            &bad_witness_root.transactions.as_ref().unwrap().rest[0],
+            |inputs, _| {
+                inputs[0].witness = witness(&[0x01, 0x01, 0xbb]);
+            },
+        );
+        assert_message_matches_positioned(
+            bad_witness_root,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::WitnessMerkleRoot,
+            )),
+        );
+
+        let mut unexpected_witness = block_103();
+        unexpected_witness.transactions.as_mut().unwrap().first = changed(
+            &unexpected_witness.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs.retain(|output| {
+                    !output
+                        .script_pubkey
+                        .starts_with(&super::WITNESS_COMMITMENT_HEADER)
+                });
+            },
+        );
+        assert_message_matches_positioned(
+            with_merkle_root(unexpected_witness),
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::UnexpectedWitness,
+            )),
+        );
+
+        let empty_block = with_merkle_root(super::Block {
+            header: REGTEST.genesis(),
+            transactions: None,
+        });
+        assert_message_matches_positioned(
+            empty_block,
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::Empty)),
+        );
+
+        let mut base_too_large = valid_block_at(1);
+        base_too_large.transactions.as_mut().unwrap().first = changed(
+            &base_too_large.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs[0].script_pubkey = vec![0; crate::transaction::BLOCK_BASE_SIZE_MAX];
+            },
+        );
+        assert_message_matches_positioned(
+            with_merkle_root(base_too_large),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::BaseSizeTooLarge,
+            )),
+        );
+
+        let mut coinbase_missing = valid_block_at(1);
+        coinbase_missing.transactions.as_mut().unwrap().first = changed(
+            &coinbase_missing.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].previous_output.vout = 0;
+            },
+        );
+        assert_message_matches_positioned(
+            with_merkle_root(coinbase_missing),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::CoinbaseMissing,
+            )),
+        );
+
+        let mut multiple_coinbases = valid_block_at(1);
+        let second_coinbase = changed(
+            &multiple_coinbases.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].script_sig.push(0x01);
+            },
+        );
+        multiple_coinbases
+            .transactions
+            .as_mut()
+            .unwrap()
+            .rest
+            .push(second_coinbase);
+        assert_message_matches_positioned(
+            with_merkle_root(multiple_coinbases),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::MultipleCoinbases,
+            )),
+        );
+
+        let signet_network = crate::chainparams::SignetConfig::from_hex("51")
+            .unwrap()
+            .into_network();
+        assert_message_matches_positioned(
+            valid_block_at(1),
+            signet_network,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::SignetSolution(crate::signet::SolutionError::CommitmentMissing),
+            )),
+        );
+
+        let mut bad_tx = valid_block_at(1);
+        bad_tx.transactions.as_mut().unwrap().first =
+            changed(&bad_tx.transactions.as_ref().unwrap().first, |inputs, _| {
+                inputs[0].script_sig = vec![0x01];
+            });
+        assert_message_matches_positioned(
+            with_merkle_root(bad_tx),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::Transaction(
+                crate::transaction::TransactionError::CoinbaseScriptSize,
+            ))),
+        );
+
+        let make_regular = |inputs: Vec<crate::transaction::TxIn>,
+                            outputs: Vec<crate::transaction::TxOut>| {
+            crate::transaction::Transaction::new(2, inputs, outputs, 0).unwrap()
+        };
+        let make_input = |byte: u8, vout: u32| crate::transaction::TxIn {
+            previous_output: crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32]),
+                vout,
+            },
+            script_sig: Vec::new(),
+            sequence: u32::MAX,
+            witness: crate::transaction::Witness::default(),
+        };
+        let make_output = |value: i64| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+
+        for (tx, expected_error) in [
+            (
+                make_regular(Vec::new(), Vec::new()),
+                crate::transaction::TransactionError::InputsEmpty,
+            ),
+            (
+                make_regular(vec![make_input(1, 0)], Vec::new()),
+                crate::transaction::TransactionError::OutputsEmpty,
+            ),
+            (
+                make_regular(vec![make_input(1, 0)], vec![make_output(-1)]),
+                crate::transaction::TransactionError::OutputNegative,
+            ),
+            (
+                make_regular(
+                    vec![make_input(1, 0)],
+                    vec![make_output(crate::transaction::MONEY_MAX + 1)],
+                ),
+                crate::transaction::TransactionError::OutputTooLarge,
+            ),
+            (
+                make_regular(
+                    vec![make_input(1, 0)],
+                    vec![make_output(crate::transaction::MONEY_MAX), make_output(1)],
+                ),
+                crate::transaction::TransactionError::OutputsTotalTooLarge,
+            ),
+            (
+                make_regular(
+                    vec![make_input(1, 0), make_input(1, 0)],
+                    vec![make_output(1)],
+                ),
+                crate::transaction::TransactionError::DuplicateInputs,
+            ),
+            (
+                make_regular(
+                    vec![make_input(1, 0), make_input(2, 0), make_input(1, 0)],
+                    vec![make_output(1)],
+                ),
+                crate::transaction::TransactionError::DuplicateInputs,
+            ),
+            (
+                make_regular(
+                    vec![
+                        crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint::NULL,
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        },
+                        make_input(2, 0),
+                    ],
+                    vec![make_output(1)],
+                ),
+                crate::transaction::TransactionError::NullOutPoint,
+            ),
+            (
+                make_regular(
+                    vec![
+                        crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint::NULL,
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        },
+                        crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint::NULL,
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        },
+                    ],
+                    vec![make_output(1)],
+                ),
+                crate::transaction::TransactionError::DuplicateInputs,
+            ),
+        ] {
+            let mut block = valid_block_at(1);
+            block.transactions.as_mut().unwrap().rest.push(tx);
+            assert_message_matches_positioned(
+                with_merkle_root(block),
+                REGTEST,
+                1,
+                Err(super::CheckError::Invalid(super::BlockError::Transaction(
+                    expected_error,
+                ))),
+            );
+        }
+
+        let mut too_many_sigops = valid_block_at(1);
+        too_many_sigops.transactions.as_mut().unwrap().first = changed(
+            &too_many_sigops.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs[0].script_pubkey =
+                    vec![crate::script::OP_CHECKSIG; super::LEGACY_SIGOPS_MAX + 1];
+            },
+        );
+        assert_message_matches_positioned(
+            with_merkle_root(too_many_sigops),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::SigOpsTooMany)),
+        );
+
+        let mut non_final = valid_block_at(1);
+        let first = &non_final.transactions.as_ref().unwrap().first;
+        non_final.transactions.as_mut().unwrap().first = crate::transaction::Transaction::new(
+            first.version,
+            vec![crate::transaction::TxIn {
+                sequence: 0,
+                ..first.inputs()[0].clone()
+            }],
+            first.outputs().to_vec(),
+            10,
+        )
+        .unwrap();
+        assert_message_matches_positioned(
+            with_merkle_root(non_final),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::NonFinalTransaction,
+            )),
+        );
+
+        assert_message_matches_positioned(
+            valid_block_at(1),
+            REGTEST,
+            2,
+            Err(super::CheckError::Invalid(
+                super::BlockError::CoinbaseHeight,
+            )),
+        );
+
+        let mut weight_too_large = valid_block_at(1);
+        let witness_payload = 10_000usize;
+        let mut big_witness = vec![0x01];
+        crate::serialize::write_compact_size(&mut big_witness, witness_payload);
+        big_witness.resize(big_witness.len() + witness_payload, 0);
+        let tx_witness = witness(&big_witness);
+        for index in 0u32..2 {
+            let heavy_tx = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
+                        vout: index,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: tx_witness.clone(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1,
+                    script_pubkey: vec![0; 499_000],
+                }],
+                0,
+            )
+            .unwrap();
+            weight_too_large
+                .transactions
+                .as_mut()
+                .unwrap()
+                .rest
+                .push(heavy_tx);
+        }
+        assert_message_matches_positioned(
+            with_commitment(weight_too_large),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::WeightTooLarge,
+            )),
+        );
+
+        let valid = valid_block_at(1);
+        let mut truncated = Vec::new();
+        valid.encode(&mut truncated);
+        truncated.pop();
+        let block_position = crate::chain::BlockPosition::new(
+            REGTEST,
+            std::num::NonZeroUsize::new(1).unwrap(),
+            valid.header.hash(),
+            valid.header.time - 1,
+        );
+        let matched = super::MatchedHeader::new(block_position, valid.header).unwrap();
+        let truncated_message =
+            crate::transport::Message::from_parts(crate::protocol::BLOCK, truncated);
+        assert_eq!(
+            matched.decode_and_check_message(truncated_message, super::BLOCK_HEADER_SIZE),
+            Err(super::DecodeAndCheckError::Decode(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+    }
+
+    #[test]
+    fn decode_and_check_message_allocates_one_script_per_spendable_output_and_zero_raw_copies() {
+        let mut block = valid_block_at(1);
+        let tx_count = 16u32;
+        for index in 0..tx_count {
+            let tx = crate::transaction::Transaction::new(
+                2,
+                vec![
+                    crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                            vout: index * 2,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    },
+                    crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                            vout: index * 2 + 1,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    },
+                ],
+                vec![
+                    crate::transaction::TxOut {
+                        value: 1_000,
+                        script_pubkey: vec![0x00, 0x14, 0x11, 0x22, 0x33],
+                    },
+                    crate::transaction::TxOut {
+                        value: 2_000,
+                        script_pubkey: vec![0x51, 0x20, 0x44, 0x55, 0x66],
+                    },
+                    crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0x02],
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+            block.transactions.as_mut().unwrap().rest.push(tx);
+        }
+        let block = with_merkle_root(block);
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let block_position = crate::chain::BlockPosition::new(
+            REGTEST,
+            std::num::NonZeroUsize::new(1).unwrap(),
+            block.header.hash(),
+            block.header.time - 1,
+        );
+        let matched = super::MatchedHeader::new(block_position, block.header).unwrap();
+        let message = crate::transport::Message::from_parts(crate::protocol::BLOCK, raw.clone());
+        let payload_ptr = message.payload().as_ptr();
+
+        let new_before = crate::transaction::spendable_script_new_calls();
+        let from_slice_before = crate::transaction::spendable_script_from_slice_calls();
+        let checked = matched
+            .decode_and_check_message(message, super::BLOCK_HEADER_SIZE)
+            .unwrap();
+        let new_after = crate::transaction::spendable_script_new_calls();
+        let from_slice_after = crate::transaction::spendable_script_from_slice_calls();
+
+        let total_outputs = checked.outputs_count() as usize;
+        assert_eq!(new_after - new_before, 0);
+        assert_eq!(from_slice_after - from_slice_before, total_outputs);
+        assert!(matches!(checked.raw, super::RawBlockBytes::Message { .. }));
+        assert_eq!(checked.raw().as_ptr(), payload_ptr);
+        assert_eq!(checked.raw(), raw.as_slice());
     }
 }

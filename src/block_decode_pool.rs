@@ -182,22 +182,19 @@ fn default_worker_count() -> usize {
 
 fn decode_and_check_job(job: DecodeJob) -> DecodeOutcome {
     let position = job.matched.position();
-    let payload = job.message.payload();
-    assert!(job.rest_offset <= payload.len());
-    let mut rest = &payload[job.rest_offset..];
     let result = job
         .matched
-        .decode_body(&mut rest)
-        .map_err(crate::net_processing::PeerError::Block)
-        .and_then(|block| {
-            block.check().map_err(|error| match error {
-                crate::block::CheckError::Mutated(error) => {
-                    crate::net_processing::PeerError::BlockMutation(error)
-                }
-                crate::block::CheckError::Invalid(error) => {
-                    crate::net_processing::PeerError::BlockInvalid(error)
-                }
-            })
+        .decode_and_check_message(job.message, job.rest_offset)
+        .map_err(|error| match error {
+            crate::block::DecodeAndCheckError::Decode(error) => {
+                crate::net_processing::PeerError::Block(error)
+            }
+            crate::block::DecodeAndCheckError::Check(crate::block::CheckError::Mutated(error)) => {
+                crate::net_processing::PeerError::BlockMutation(error)
+            }
+            crate::block::DecodeAndCheckError::Check(crate::block::CheckError::Invalid(error)) => {
+                crate::net_processing::PeerError::BlockInvalid(error)
+            }
         });
     DecodeOutcome {
         peer_id: job.peer_id,
