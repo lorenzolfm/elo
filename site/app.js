@@ -501,11 +501,7 @@ const watchPace = () => {
     goStill();
     return;
   }
-  const prevWidth = canvas.width;
-  const prevHeight = canvas.height;
-  sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);
-  measure();
-  if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();
+  measure(Math.max(SHARPNESS_MIN, sharpness * 0.75));
 };
 
 const markPace = () => {
@@ -564,9 +560,26 @@ const blocksMaxRadius = (key, textLeft, width, canvasHeight, swell) => {
   return radiusMax;
 };
 
-const measure = () => {
+const measure = (nextSharpness = sharpness) => {
+  const width = innerWidth;
   const height = innerHeight;
-  const portrait = innerWidth < height * 0.86 || innerWidth < 760;
+  const portrait = width < height * 0.86 || width < 760;
+  const pixelRatio = Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2);
+  const clientHeight = canvas.clientHeight;
+  const sizeAt = (scale) => {
+    const density = Math.max(SHARPNESS_MIN, pixelRatio * scale);
+    return {
+      width: Math.max(1, Math.round(width * density)),
+      height: Math.max(1, Math.round(clientHeight * density)),
+      density,
+    };
+  };
+  const next = sizeAt(nextSharpness);
+  if (nextSharpness < sharpness) {
+    const current = sizeAt(sharpness);
+    if (next.width === current.width && next.height === current.height) return goStill();
+    sharpness = nextSharpness;
+  }
   const scroll = scrollY;
   const spans = sections.map((element) => {
     const box = element.getBoundingClientRect();
@@ -577,7 +590,7 @@ const measure = () => {
     (wide[id] || []).map((key) => ({ ...key, ...(portrait ? tall[id] : {}), ...(height < 720 ? (portrait ? lowTall : low)[id] : {}), scroll: top + key.at * length })),
   );
   const clearance = 1 - 2 * (captionEnd() / height + CHAIN_RISE + CAPTION_GAP);
-  const canvasHeight = canvas.clientHeight || height;
+  const canvasHeight = clientHeight || height;
   const band = statusBand();
   const swell = keylineWidth(portrait) / height;
   const availHalf = (band.bottom - band.top) / 2 - STATUS_GAP;
@@ -588,7 +601,7 @@ const measure = () => {
   for (const key of keys) {
     if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
     if (key.clearRight && textLeft !== null) {
-      const maxBlockR = blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell);
+      const maxBlockR = blocksMaxRadius(key, textLeft, width, canvasHeight, swell);
       key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR));
     }
     if (key.between) {
@@ -610,13 +623,11 @@ const measure = () => {
       return { scroll: top + at * length, value };
     }),
   );
-  layout = { width: innerWidth, height, portrait, spans, keys, marks };
-  const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);
-  const [w, h] = [Math.max(1, Math.round(innerWidth * density)), Math.max(1, Math.round(canvas.clientHeight * density))];
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-    paintMark(forge, wordmark.getBoundingClientRect().width * density);
+  layout = { width, height, portrait, spans, keys, marks };
+  if (canvas.width !== next.width || canvas.height !== next.height) {
+    canvas.width = next.width;
+    canvas.height = next.height;
+    paintMark(forge, wordmark.getBoundingClientRect().width * next.density);
   }
   syncStages();
 };

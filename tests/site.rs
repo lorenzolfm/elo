@@ -3099,7 +3099,7 @@ fn check_live_blocks_chain_clearance(js: &str) -> Result<(), String> {
     for needle in [
         "const textLeft = portrait ? null : blocksTextLeft();",
         "if (key.clearRight && textLeft !== null)",
-        "blocksMaxRadius(key, textLeft, innerWidth, canvasHeight, swell)",
+        "blocksMaxRadius(key, textLeft, width, canvasHeight, swell)",
         "key.r = Math.min(key.r, Math.max(BLOCKS_R_MIN, maxBlockR))",
     ] {
         if !measure_body.contains(needle) {
@@ -3468,7 +3468,7 @@ fn check_live_canvas_density_and_pace(js: &str) -> Result<(), String> {
     assert!(!js.is_empty());
 
     let sharpness_min = parse_js_positive_const(js, "SHARPNESS_MIN")?;
-    if !(sharpness_min > 0.0 && sharpness_min < 1.0) {
+    if sharpness_min >= 1.0 {
         return Err(format!(
             "site/app.js SHARPNESS_MIN must be in (0, 1), got {sharpness_min}"
         ));
@@ -3492,39 +3492,13 @@ fn check_live_canvas_density_and_pace(js: &str) -> Result<(), String> {
         "watchPace()",
         "markPace()",
     )?;
-    for needle in [
-        "if (sharpness <= SHARPNESS_MIN)",
-        "goStill();",
-        "const prevWidth = canvas.width;",
-        "const prevHeight = canvas.height;",
-        "sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);",
-        "measure();",
-        "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
-    ] {
-        if !watch_pace_body.contains(needle) {
-            return Err(format!("site/app.js watchPace() is missing '{needle}'"));
-        }
-    }
-    let prev_width_pos = watch_pace_body
-        .find("const prevWidth = canvas.width;")
-        .ok_or("site/app.js watchPace() is missing prevWidth capture")?;
-    let prev_height_pos = watch_pace_body
-        .find("const prevHeight = canvas.height;")
-        .ok_or("site/app.js watchPace() is missing prevHeight capture")?;
-    let measure_pos = watch_pace_body
-        .find("measure();")
-        .ok_or("site/app.js watchPace() is missing measure() call")?;
-    let fallback_pos = watch_pace_body
-        .find("if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();")
-        .ok_or("site/app.js watchPace() is missing non-shrinking fallback")?;
-    if !(prev_width_pos < measure_pos
-        && prev_height_pos < measure_pos
-        && measure_pos < fallback_pos)
+    if !watch_pace_body
+        .contains("if (sharpness <= SHARPNESS_MIN) {\n    goStill();\n    return;\n  }")
     {
-        return Err(
-            "site/app.js watchPace() must record canvas dimensions before measure() and fall back after"
-                .to_owned(),
-        );
+        return Err("site/app.js watchPace() must go still at minimum sharpness".to_owned());
+    }
+    if !watch_pace_body.contains("measure(Math.max(SHARPNESS_MIN, sharpness * 0.75));") {
+        return Err("site/app.js watchPace() must request a bounded sharpness step".to_owned());
     }
 
     let measure_body = js_section_between(
@@ -3534,22 +3508,33 @@ fn check_live_canvas_density_and_pace(js: &str) -> Result<(), String> {
         "measure()",
         "around()",
     )?;
-    if measure_body.contains("Math.max(1, Math.min(devicePixelRatio") {
-        return Err(
-            "site/app.js measure() must not clamp density to 1 instead of SHARPNESS_MIN".to_owned(),
-        );
+    if measure_body.matches("sharpness = nextSharpness;").count() != 1 {
+        return Err("site/app.js measure() must commit a sharpness step exactly once".to_owned());
     }
-    for needle in [
-        "const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
-        "const [w, h] = [Math.max(1, Math.round(innerWidth * density)), Math.max(1, Math.round(canvas.clientHeight * density))];",
-        "if (canvas.width !== w || canvas.height !== h)",
-        "canvas.width = w;",
-        "canvas.height = h;",
-        "paintMark(forge, wordmark.getBoundingClientRect().width * density);",
+    let mut remaining = measure_body;
+    for statement in [
+        "const measure = (nextSharpness = sharpness) => {",
+        "const width = innerWidth;",
+        "const pixelRatio = Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2);",
+        "const clientHeight = canvas.clientHeight;",
+        "const sizeAt = (scale) => {",
+        "const density = Math.max(SHARPNESS_MIN, pixelRatio * scale);",
+        "width: Math.max(1, Math.round(width * density))",
+        "height: Math.max(1, Math.round(clientHeight * density))",
+        "const next = sizeAt(nextSharpness);",
+        "if (nextSharpness < sharpness) {",
+        "const current = sizeAt(sharpness);",
+        "if (next.width === current.width && next.height === current.height) return goStill();",
+        "sharpness = nextSharpness;",
+        "if (canvas.width !== next.width || canvas.height !== next.height)",
+        "canvas.width = next.width;",
+        "canvas.height = next.height;",
+        "paintMark(forge, wordmark.getBoundingClientRect().width * next.density);",
     ] {
-        if !measure_body.contains(needle) {
-            return Err(format!("site/app.js measure() is missing '{needle}'"));
-        }
+        let (_, rest) = remaining.split_once(statement).ok_or_else(|| {
+            format!("site/app.js measure() is missing '{statement}' or runs it out of order")
+        })?;
+        remaining = rest;
     }
 
     Ok(())
@@ -4786,36 +4771,47 @@ fn site_live_canvas_density_and_pace_detects_drift() {
             "sheet.width = Math.min(4096, Math.ceil(width));",
         ),
         (
-            "const density = Math.max(SHARPNESS_MIN, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
-            "const density = Math.max(1, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);",
+            "Math.max(SHARPNESS_MIN, pixelRatio * scale)",
+            "Math.max(1, pixelRatio * scale)",
         ),
         (
-            "Math.max(1, Math.round(innerWidth * density))",
-            "Math.round(innerWidth * density)",
+            "Math.max(1, Math.round(width * density))",
+            "Math.round(width * density)",
         ),
         (
-            "Math.max(1, Math.round(canvas.clientHeight * density))",
-            "Math.round(canvas.clientHeight * density)",
+            "Math.max(1, Math.round(clientHeight * density))",
+            "Math.round(clientHeight * density)",
         ),
         ("if (sharpness <= SHARPNESS_MIN)", "if (false)"),
-        ("const prevWidth = canvas.width;", ""),
-        ("const prevHeight = canvas.height;", ""),
+        ("goStill();\n    return;", "return;"),
         (
-            "const prevWidth = canvas.width;\n  const prevHeight = canvas.height;\n  sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);\n  measure();",
-            "sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);\n  measure();\n  const prevWidth = canvas.width;\n  const prevHeight = canvas.height;",
+            "measure(Math.max(SHARPNESS_MIN, sharpness * 0.75));",
+            "measure();",
+        ),
+        ("nextSharpness = sharpness", "nextSharpness = 1"),
+        (
+            "if (nextSharpness < sharpness)",
+            "if (nextSharpness <= sharpness)",
         ),
         (
-            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
-            "",
+            "const current = sizeAt(sharpness);",
+            "const current = canvas;",
         ),
         (
-            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
-            "if (canvas.width > prevWidth && canvas.height > prevHeight) goStill();",
+            "const next = sizeAt(nextSharpness);",
+            "const next = sizeAt(sharpness);",
         ),
         (
-            "if (canvas.width >= prevWidth && canvas.height >= prevHeight) goStill();",
-            "if (canvas.width >= prevWidth || canvas.height >= prevHeight) goStill();",
+            "const current = sizeAt(sharpness);",
+            "sharpness = nextSharpness;\n    const current = sizeAt(sharpness);",
         ),
+        (
+            "next.width === current.width &&",
+            "next.width === current.width ||",
+        ),
+        ("return goStill();", "return;"),
+        ("sharpness = nextSharpness;", ""),
+        ("width * next.density", "width"),
     ] {
         let drifted = mutated(&js, from, to);
         assert!(
