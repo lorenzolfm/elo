@@ -2933,9 +2933,7 @@ impl SimBlockDownloader {
                 && self.peer_in_flight_count(candidate.peer) < IN_FLIGHT_PER_PEER_MAX
                 && sim_candidate_eligible_for_height(*candidate, blocked_height, has_tip_or_unknown)
         });
-        let Some(window) = self.window.as_mut() else {
-            return;
-        };
+        let window = self.window.as_mut().expect("active window exists");
         if !has_waiting_peer {
             window.active_stall = None;
             return;

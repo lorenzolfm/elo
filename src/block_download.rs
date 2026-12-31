@@ -1213,29 +1213,28 @@ impl BlockDownloader {
         let Some(position) = self.find_in_flight_position(peer, hash) else {
             return false;
         };
-        if let Some(window) = self.window.as_mut() {
-            let Some(offset) = position
-                .height()
-                .get()
-                .checked_sub(window.base_height.get())
-            else {
-                return false;
-            };
-            assert!(matches!(
-                window.slots.get(offset),
-                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
-                    if *slot_pos == position && *slot_peer == peer
-            ));
-            window.slots[offset] = WindowSlot::Unassigned;
-            if window.active_stall.is_some_and(|stall| {
-                stall.peer == peer && stall.blocking_height == position.height()
-            }) {
-                window.active_stall = None;
-            }
+        let window = self.window.as_mut().expect("in-flight block has window");
+        let offset = position
+            .height()
+            .get()
+            .checked_sub(window.base_height.get())
+            .expect("in-flight height at or above base");
+        assert!(matches!(
+            window.slots.get(offset),
+            Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
+                if *slot_pos == position && *slot_peer == peer
+        ));
+        window.slots[offset] = WindowSlot::Unassigned;
+        if window
+            .active_stall
+            .is_some_and(|stall| stall.peer == peer && stall.blocking_height == position.height())
+        {
+            window.active_stall = None;
         }
         self.clear_peer_in_flight_position(peer, position, now);
         self.trim_window();
         self.assert_invariants(connected_height);
+        assert!(self.find_in_flight_position(peer, hash).is_none());
         true
     }
 
@@ -1574,12 +1573,6 @@ impl BlockDownloader {
         };
 
         let blocked_height = self.find_blocked_height(connected_height, tip_height);
-        let Some(blocked_height) = blocked_height else {
-            if let Some(window) = self.window.as_mut() {
-                window.active_stall = None;
-            }
-            return;
-        };
 
         let has_waiting_peer = candidates.iter().any(|candidate| {
             candidate.peer != holder
@@ -1592,9 +1585,7 @@ impl BlockDownloader {
                     has_tip_or_unknown,
                 )
         });
-        let Some(window) = self.window.as_mut() else {
-            return;
-        };
+        let window = self.window.as_mut().expect("active window exists");
         if !has_waiting_peer {
             window.active_stall = None;
             return;
@@ -1637,9 +1628,9 @@ impl BlockDownloader {
         }
     }
 
-    fn find_blocked_height(&self, connected_height: usize, tip_height: usize) -> Option<usize> {
+    fn find_blocked_height(&self, connected_height: usize, tip_height: usize) -> usize {
         assert!(connected_height < tip_height);
-        let window = self.window.as_ref()?;
+        let window = self.window.as_ref().expect("active window exists");
         let base_height = window.base_height.get();
         assert_eq!(base_height, connected_height + 1);
         let window_limit =
@@ -1650,21 +1641,22 @@ impl BlockDownloader {
             let blocked = (base_height..=scan_end)
                 .find(|&height| !self.is_slot_occupied(connected_height, height));
             if let Some(height) = blocked {
-                assert!(height > base_height && height <= tip_height);
-                return Some(height);
+                assert!(height > base_height);
+                assert!(height <= tip_height);
+                return height;
             }
             assert!(tip_height <= window_limit);
-            return Some(base_height);
+            return base_height;
         }
 
         if tip_height <= window_limit {
-            return Some(base_height);
+            return base_height;
         }
 
         let blocked = window_limit + 1;
         assert!(blocked > base_height);
         assert!(blocked <= tip_height);
-        Some(blocked)
+        blocked
     }
 }
 

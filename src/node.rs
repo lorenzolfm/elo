@@ -4782,7 +4782,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     ) -> Result<(), RunStop> {
         let run_error =
             crate::net::RunError::from(crate::net_processing::PeerError::BlockFilter(error));
-        self.record_run_misbehavior(peer_id, &run_error);
         self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
         self.recover_after_peer_drop(on_log).await
     }
@@ -4980,7 +4979,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let run_error = crate::net::RunError::from(
                     crate::net_processing::PeerError::GetBlockSpent(error),
                 );
-                self.record_run_misbehavior(peer_id, &run_error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                 assert!(!self.connected.contains_key(&peer_id));
                 return self.recover_after_peer_drop(on_log).await;
@@ -5062,7 +5060,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             Err(error) => {
                 let run_error =
                     crate::net::RunError::from(crate::net_processing::PeerError::BlockSpent(error));
-                self.record_run_misbehavior(peer_id, &run_error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                 assert!(!self.connected.contains_key(&peer_id));
                 return self.recover_after_peer_drop(on_log).await;
@@ -5080,7 +5077,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             Err(error) => {
                 let run_error =
                     crate::net::RunError::from(crate::net_processing::PeerError::BlockSpent(error));
-                self.record_run_misbehavior(peer_id, &run_error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                 assert!(!self.connected.contains_key(&peer_id));
                 return self.recover_after_peer_drop(on_log).await;
@@ -5532,7 +5528,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             crate::net::RunError::from(crate::net_processing::PeerError::Block(
                                 crate::serialize::Error::UnexpectedEnd,
                             ));
-                        self.record_run_misbehavior(blamed, &run_error);
                         self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
                         self.recover_after_peer_drop(on_log).await?;
                         Ok(())
@@ -5547,7 +5542,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         let run_error = crate::net::RunError::from(
                             crate::net_processing::PeerError::InvalidSpentCoins,
                         );
-                        self.record_run_misbehavior(blamed, &run_error);
                         self.drop_connected_peer(blamed, &PeerEnd::Run(run_error), on_log)?;
                         self.recover_after_peer_drop(on_log).await?;
                         Ok(())
@@ -5687,7 +5681,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let run_error = crate::net::RunError::from(
                     crate::net_processing::PeerError::GetUtreexoProof(error),
                 );
-                self.record_run_misbehavior(peer_id, &run_error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                 assert!(!self.connected.contains_key(&peer_id));
                 return self.recover_after_peer_drop(on_log).await;
@@ -6320,7 +6313,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 if !self.connected.contains_key(&peer_id) {
                     return Ok(());
                 }
-                self.record_run_misbehavior(peer_id, &error);
                 let end = PeerEnd::Run(error);
                 if let Some(stop) = end.stop(self.is_single_connect) {
                     end.record_metrics(self.metrics);
@@ -7348,7 +7340,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     crate::net_processing::PeerError::BlockConnect(error),
                 );
                 if self.connected.contains_key(&culprit) {
-                    self.record_run_misbehavior(culprit, &run_error);
                     let end = PeerEnd::Run(run_error);
                     self.drop_connected_peer(culprit, &end, on_log)?;
                     dropped_culprit = true;
@@ -7705,7 +7696,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
         if self.relay.has_peer(peer_id) {
             if let Err(error) = self.receive_relay_part(peer_id, &message) {
-                self.record_run_misbehavior(peer_id, &error);
                 self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                 return self.recover_after_peer_drop(on_log).await;
             }
@@ -7736,7 +7726,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 Err(error) => {
                     let run_error =
                         crate::net::RunError::from(crate::net_processing::PeerError::Inv(error));
-                    self.record_run_misbehavior(peer_id, &run_error);
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                     return self.recover_after_peer_drop(on_log).await;
                 }
@@ -7802,7 +7791,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     let run_error = crate::net::RunError::from(
                         crate::net_processing::PeerError::GetBlockTxn(error),
                     );
-                    self.record_run_misbehavior(peer_id, &run_error);
                     self.drop_connected_peer(peer_id, &PeerEnd::Run(run_error), on_log)?;
                     return self.recover_after_peer_drop(on_log).await;
                 }
@@ -8016,14 +8004,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             )
                         }
                     } else if msg_type == crate::protocol::BLOCKTXN {
-                        let outcome =
-                            self.handle_block_txn_message(peer_id, &mut state, &message, now);
+                        let outcome = self.handle_block_txn_message(peer_id, &message, now);
                         LocalMessageStep::Done(
                             outcome.map(|outcome| (PeerSync::Synced(state), outcome)),
                         )
                     } else if msg_type == crate::protocol::NOTFOUND {
                         let outcome =
-                            self.handle_compact_not_found(peer_id, &mut state, &message, now);
+                            self.handle_block_not_found(peer_id, &mut state, &message, now);
                         LocalMessageStep::Done(
                             outcome.map(|outcome| (PeerSync::Synced(state), outcome)),
                         )
@@ -9341,12 +9328,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         peer_id: crate::peer_manager::PeerId,
         hash: bitcoin_hashes::sha256d::Hash,
         now: std::time::Instant,
-    ) -> Result<PeerMessageOutcome, crate::net::RunError> {
+    ) -> PeerMessageOutcome {
         self.downloader.mark_compact_fallback(hash);
         let _ = self
             .downloader
             .release_in_flight(peer_id, hash, self.synced_connected_height, now);
-        Ok(PeerMessageOutcome::CompactFallback)
+        PeerMessageOutcome::CompactFallback
     }
 
     fn is_high_bandwidth_peer(&self, peer_id: crate::peer_manager::PeerId) -> bool {
@@ -9857,7 +9844,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 PeerMessageOutcome::GetBlockTxn(get_block_txn)
             }
             crate::compact_block::InitOutcome::Fallback(_reason) => {
-                self.fallback_to_witness_block(peer_id, position.hash(), now)?
+                self.fallback_to_witness_block(peer_id, position.hash(), now)
             }
         };
         Ok((state, outcome))
@@ -9866,7 +9853,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     fn handle_block_txn_message(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
-        _state: &mut crate::net_processing::SyncedState,
         message: &crate::transport::Message,
         now: std::time::Instant,
     ) -> Result<PeerMessageOutcome, crate::net::RunError> {
@@ -9885,7 +9871,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .find_in_flight_position(peer_id, position.hash())
                     .is_some()
                 {
-                    return self.fallback_to_witness_block(peer_id, position.hash(), now);
+                    return Ok(self.fallback_to_witness_block(peer_id, position.hash(), now));
                 }
                 return Ok(PeerMessageOutcome::None);
             }
@@ -9925,11 +9911,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 );
                 Ok(PeerMessageOutcome::CompactBlockReady(Box::new(checked)))
             }
-            None => self.fallback_to_witness_block(peer_id, position.hash(), now),
+            None => Ok(self.fallback_to_witness_block(peer_id, position.hash(), now)),
         }
     }
 
-    fn handle_compact_not_found(
+    fn handle_block_not_found(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         state: &mut crate::net_processing::SyncedState,
