@@ -171,6 +171,7 @@ Options:
   --electrum-public-host <host>
       Advertise <host> with the bound Electrum tcp_port and/or ssl_port in
       server.features hosts. Requires --electrum or --electrum-tls.
+      <host> is a host name or IP address without a scheme or port.
       Mutually exclusive with --no-electrum-public-host.
   --no-electrum-public-host
       Clear the configured Electrum public host (overrides config).
@@ -669,7 +670,7 @@ struct Options {
     rpc: Option<RpcOptions>,
     electrum: Option<std::net::SocketAddr>,
     electrum_tls: Option<ElectrumTlsOptions>,
-    electrum_public_host: Option<String>,
+    electrum_public_host: Option<elo::config::ElectrumPublicHost>,
     zmqpubrawblock: Option<std::net::SocketAddr>,
     zmqpubhashblock: Option<std::net::SocketAddr>,
     zmqpubrawtx: Option<std::net::SocketAddr>,
@@ -1324,42 +1325,44 @@ async fn run_opened(
             log(&event).map_err(RunFailure::StartupStdout)?;
         }
     }
-    let mut electrum_runner = match (electrum_listener, electrum_tls_listener) {
-        (None, None) => None,
-        (tcp_bound, tls_bound) => {
-            let tcp_port = tcp_bound.as_ref().map(|bound| {
-                std::num::NonZeroU16::new(bound.address.port())
-                    .expect("bound electrum port is non-zero")
-            });
-            let ssl_port = tls_bound.as_ref().map(|bound| {
-                std::num::NonZeroU16::new(bound.tcp.address.port())
-                    .expect("bound electrum TLS port is non-zero")
-            });
-            if let Some(BoundTcpListener { address, .. }) = &tcp_bound {
+    let electrum_endpoints =
+        elo::electrum::Endpoints::new(electrum_listener, electrum_tls_listener);
+    let mut electrum_runner = match electrum_endpoints {
+        None => None,
+        Some(endpoints) => {
+            if let Some(BoundTcpListener { address, .. }) = endpoints.tcp() {
                 log(&elo::logging::Event::Electrum { address: *address })
                     .map_err(RunFailure::StartupStdout)?;
                 if let Some(event) = electrum_exposed_event(*address) {
                     log(&event).map_err(RunFailure::StartupStdout)?;
                 }
             }
-            if let Some(BoundElectrumTlsListener { tcp, .. }) = &tls_bound {
+            if let Some(BoundElectrumTlsListener { tcp, .. }) = endpoints.tls() {
                 log(&elo::logging::Event::ElectrumTls {
                     address: tcp.address,
                 })
                 .map_err(RunFailure::StartupStdout)?;
             }
+            let bound_port = |address: std::net::SocketAddr| {
+                std::num::NonZeroU16::new(address.port()).expect("bound port is non-zero")
+            };
             let mut server = elo::electrum::Server::new(chain.clone(), clock);
             if let Some(host) = &options.electrum_public_host {
                 server = server.with_advertised_host(elo::electrum::AdvertisedHost {
                     host: host.clone(),
-                    tcp_port,
-                    ssl_port,
+                    ports: endpoints.as_ref().map(
+                        |tcp| bound_port(tcp.address),
+                        |tls| bound_port(tls.tcp.address),
+                    ),
                 });
             }
-            Some(server.into_runner_with_listeners(
-                tcp_bound.map(|bound| bound.listener),
-                tls_bound.map(|bound| (bound.tcp.listener, bound.acceptor)),
-            ))
+            Some(server.into_runner(endpoints.map(
+                |tcp| tcp.listener,
+                |tls| elo::electrum::TlsListener {
+                    listener: tls.tcp.listener,
+                    acceptor: tls.acceptor,
+                },
+            )))
         }
     };
     for bound in &p2p_listeners {
@@ -2458,12 +2461,12 @@ fn parse_electrum_public_host_setting(
                         ),
                     ));
                 };
-                if !elo::config::is_valid_electrum_public_host(text) {
+                let Some(host) = elo::config::ElectrumPublicHost::new(text) else {
                     return Err(ParseError::Setting(
                         elo::config::SettingError::InvalidElectrumPublicHost(text.to_owned()),
                     ));
-                }
-                Ok(ElectrumPublicHostSetting::Host(text.to_owned()))
+                };
+                Ok(ElectrumPublicHostSetting::Host(host))
             }
             Some(ElectrumPublicHostSetting::Host(_)) => {
                 Err(ParseError::DuplicateFlag("--electrum-public-host"))
@@ -11806,6 +11809,9 @@ no-rpc-auth = true
                 key: std::path::PathBuf::from("/tmp/a.key"),
             })
         );
-        assert_eq!(options.electrum_public_host.as_deref(), Some("example.org"));
+        assert_eq!(
+            options.electrum_public_host,
+            elo::config::ElectrumPublicHost::new("example.org")
+        );
     }
 }

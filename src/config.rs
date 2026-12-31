@@ -45,29 +45,28 @@ impl ElectrumSetting {
     }
 }
 
-pub const ELECTRUM_PUBLIC_HOST_BYTES_MAX: usize = 255;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElectrumPublicHost(String);
 
-pub fn is_valid_electrum_public_host(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= ELECTRUM_PUBLIC_HOST_BYTES_MAX
-        && text
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'/')
+impl ElectrumPublicHost {
+    pub fn new(text: &str) -> Option<Self> {
+        let is_address = text.parse::<crate::net::NetAddr>().is_ok();
+        if is_address || crate::net::Name::new(text).is_some() {
+            Some(Self(text.to_owned()))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElectrumPublicHostSetting {
-    Host(String),
+    Host(ElectrumPublicHost),
     Disabled,
-}
-
-impl ElectrumPublicHostSetting {
-    pub fn host(&self) -> Option<&str> {
-        match self {
-            Self::Host(host) => Some(host.as_str()),
-            Self::Disabled => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -811,7 +810,7 @@ impl SettingError {
             ),
             SettingError::InvalidElectrumPublicHost(value) => write!(
                 f,
-                "invalid host '{}' for '{prefix}electrum-public-host' (expected non-empty ASCII host without whitespace or '/')",
+                "invalid host '{}' for '{prefix}electrum-public-host' (expected a host name or IP address without a scheme or port)",
                 style.escape(value)
             ),
             SettingError::ElectrumPublicHostRequiresElectrum => write!(
@@ -2569,16 +2568,16 @@ fn apply_key(
                     });
                 }
             };
-            if !is_valid_electrum_public_host(&text) {
+            let Some(host) = ElectrumPublicHost::new(&text) else {
                 return Err(ConfigErrorKind::Setting(
                     SettingError::InvalidElectrumPublicHost(text),
                 ));
-            }
+            };
             set_negatable(
                 &mut section.electrum_public_host,
                 ELECTRUM_PUBLIC_HOST_KEYS,
                 key,
-                ElectrumPublicHostSetting::Host(text),
+                ElectrumPublicHostSetting::Host(host),
                 line,
             )
         }
@@ -2931,7 +2930,10 @@ pub(crate) mod fuzz {
         if let Some(electrum_public_host) = electrum_public_host {
             assert!(electrum_public_host.line.get() <= line_count);
             if let super::ElectrumPublicHostSetting::Host(host) = &electrum_public_host.value {
-                assert!(super::is_valid_electrum_public_host(host));
+                assert_eq!(
+                    super::ElectrumPublicHost::new(host.as_str()).as_ref(),
+                    Some(host)
+                );
             }
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
@@ -3451,7 +3453,7 @@ pub(crate) mod fuzz {
             match &electrum_public_host.value {
                 super::ElectrumPublicHostSetting::Host(host) => {
                     out.push_str("electrum-public-host = ");
-                    push_escaped_string(out, host);
+                    push_escaped_string(out, host.as_str());
                     out.push('\n');
                 }
                 super::ElectrumPublicHostSetting::Disabled => {
@@ -6639,10 +6641,10 @@ electrum-public-host = 'signet.example.org'
             Some("/etc/elo/electrum.key")
         );
         assert_eq!(
-            main.electrum_public_host
-                .as_ref()
-                .and_then(|s| s.value.host()),
-            Some("example.org")
+            main.electrum_public_host.map(|s| s.value),
+            Some(super::ElectrumPublicHostSetting::Host(
+                super::ElectrumPublicHost::new("example.org").unwrap()
+            ))
         );
 
         let regtest = config.for_network(Network::Regtest);
@@ -6663,11 +6665,10 @@ electrum-public-host = 'signet.example.org'
             Some(ElectrumSetting::Address("0.0.0.0:60602".parse().unwrap()))
         );
         assert_eq!(
-            signet
-                .electrum_public_host
-                .as_ref()
-                .and_then(|s| s.value.host()),
-            Some("signet.example.org")
+            signet.electrum_public_host.map(|s| s.value),
+            Some(super::ElectrumPublicHostSetting::Host(
+                super::ElectrumPublicHost::new("signet.example.org").unwrap()
+            ))
         );
 
         let conflict = parse("electrum-tls = 50002\nno-electrum-tls = true\n").unwrap_err();
@@ -6680,12 +6681,26 @@ electrum-public-host = 'signet.example.org'
             bad_neg.kind,
             ConfigErrorKind::NegationNotTrue("no-electrum-tls")
         );
-        let bad_host = parse("electrum-public-host = 'bad host'\n").unwrap_err();
-        assert_eq!(
-            bad_host.kind,
-            ConfigErrorKind::Setting(SettingError::InvalidElectrumPublicHost(
-                "bad host".to_owned()
-            ))
-        );
+        for host in [
+            "",
+            "bad host",
+            "example.org:50002",
+            "ssl://example.org",
+            "[::1]",
+        ] {
+            let bad_host = parse(&format!("electrum-public-host = '{host}'\n")).unwrap_err();
+            assert_eq!(
+                bad_host.kind,
+                ConfigErrorKind::Setting(SettingError::InvalidElectrumPublicHost(host.to_owned()))
+            );
+        }
+        for host in [
+            "example.org",
+            "electrum.local",
+            "203.0.113.7",
+            "2001:db8::7",
+        ] {
+            assert_eq!(super::ElectrumPublicHost::new(host).unwrap().as_str(), host);
+        }
     }
 }

@@ -256,7 +256,7 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--electrumindex`, `--electrum-tls-cert <path>`, and `--electrum-tls-key <path>`.
 `--no-electrum-tls` clears `electrum-tls` set in configuration (mutually exclusive with `--electrum-tls`).
 `--electrum-tls-cert <path>` and `--electrum-tls-key <path>` load and validate the PEM certificate chain and private key at startup; both require `--electrum-tls`.
-`--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port` and/or `tcp_port` in the Electrum server features `hosts` map and requires `--electrum` or `--electrum-tls`.
+`--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port` and/or `tcp_port` in the Electrum server features `hosts` map and requires `--electrum` or `--electrum-tls`. `<host>` is a host name or an IP address, without a scheme, brackets or a port.
 `--no-electrum-public-host` clears `electrum-public-host` set in configuration (mutually exclusive with `--electrum-public-host`).
 `--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
 `--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and

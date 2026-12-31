@@ -50,6 +50,8 @@ pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::
 
 pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
 
+const TLS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 const PEM_FILE_BYTES_MAX: u64 = 1_048_576;
 
 const TLS_CERT_CHAIN_MAX: usize = 64;
@@ -245,6 +247,8 @@ const _: () = assert!(!WRITE_TIMEOUT.is_zero());
 const _: () = assert!(WRITE_TIMEOUT.subsec_nanos() == 0);
 const _: () = assert!(!TLS_HANDSHAKE_TIMEOUT.is_zero());
 const _: () = assert!(TLS_HANDSHAKE_TIMEOUT.subsec_nanos() == 0);
+const _: () = assert!(!TLS_CLOSE_TIMEOUT.is_zero());
+const _: () = assert!(TLS_CLOSE_TIMEOUT.as_secs() < SHUTDOWN_DRAIN_TIMEOUT.as_secs());
 const _: () = assert!(PEM_FILE_BYTES_MAX >= 1024);
 const _: () = assert!(TLS_CERT_CHAIN_MAX >= 1);
 const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
@@ -494,7 +498,7 @@ fn read_pem_file(flag: &'static str, path: &std::path::Path) -> Result<Vec<u8>, 
             path: path.to_path_buf(),
             source,
         })?;
-    if bytes.len() as u64 > PEM_FILE_BYTES_MAX {
+    if usize_to_u64(bytes.len()) > PEM_FILE_BYTES_MAX {
         return Err(TlsConfigError::FileTooLarge {
             flag,
             path: path.to_path_buf(),
@@ -528,7 +532,6 @@ pub fn load_tls_acceptor(
             path: cert_path.to_path_buf(),
         });
     }
-    assert!(!certs.is_empty());
     assert!(certs.len() <= TLS_CERT_CHAIN_MAX);
 
     let key_bytes = read_pem_file("--electrum-tls-key", key_path)?;
@@ -561,9 +564,68 @@ pub fn load_tls_acceptor(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdvertisedHost {
-    pub host: String,
-    pub tcp_port: Option<std::num::NonZeroU16>,
-    pub ssl_port: Option<std::num::NonZeroU16>,
+    pub host: crate::config::ElectrumPublicHost,
+    pub ports: Endpoints<std::num::NonZeroU16, std::num::NonZeroU16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoints<Tcp, Tls> {
+    Tcp(Tcp),
+    Tls(Tls),
+    Both { tcp: Tcp, tls: Tls },
+}
+
+impl<Tcp, Tls> Endpoints<Tcp, Tls> {
+    pub fn new(tcp: Option<Tcp>, tls: Option<Tls>) -> Option<Self> {
+        match (tcp, tls) {
+            (None, None) => None,
+            (Some(tcp), None) => Some(Self::Tcp(tcp)),
+            (None, Some(tls)) => Some(Self::Tls(tls)),
+            (Some(tcp), Some(tls)) => Some(Self::Both { tcp, tls }),
+        }
+    }
+
+    pub fn tcp(&self) -> Option<&Tcp> {
+        match self {
+            Self::Tcp(tcp) | Self::Both { tcp, .. } => Some(tcp),
+            Self::Tls(_) => None,
+        }
+    }
+
+    pub fn tls(&self) -> Option<&Tls> {
+        match self {
+            Self::Tls(tls) | Self::Both { tls, .. } => Some(tls),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    pub fn as_ref(&self) -> Endpoints<&Tcp, &Tls> {
+        match self {
+            Self::Tcp(tcp) => Endpoints::Tcp(tcp),
+            Self::Tls(tls) => Endpoints::Tls(tls),
+            Self::Both { tcp, tls } => Endpoints::Both { tcp, tls },
+        }
+    }
+
+    pub fn map<TcpNext, TlsNext>(
+        self,
+        map_tcp: impl FnOnce(Tcp) -> TcpNext,
+        map_tls: impl FnOnce(Tls) -> TlsNext,
+    ) -> Endpoints<TcpNext, TlsNext> {
+        match self {
+            Self::Tcp(tcp) => Endpoints::Tcp(map_tcp(tcp)),
+            Self::Tls(tls) => Endpoints::Tls(map_tls(tls)),
+            Self::Both { tcp, tls } => Endpoints::Both {
+                tcp: map_tcp(tcp),
+                tls: map_tls(tls),
+            },
+        }
+    }
+}
+
+pub struct TlsListener {
+    pub listener: tokio::net::TcpListener,
+    pub acceptor: tokio_rustls::TlsAcceptor,
 }
 
 pub fn listen(
@@ -678,8 +740,6 @@ impl Server {
     }
 
     pub fn with_advertised_host(mut self, advertised: AdvertisedHost) -> Self {
-        assert!(!advertised.host.is_empty());
-        assert!(advertised.tcp_port.is_some() || advertised.ssl_port.is_some());
         self.advertised_host = Some(advertised);
         self
     }
@@ -715,16 +775,8 @@ impl Server {
             .insert(key, branch);
     }
 
-    pub fn into_runner(self, listener: tokio::net::TcpListener) -> Runner {
-        Runner::new(self, Some(listener), None)
-    }
-
-    pub fn into_runner_with_listeners(
-        self,
-        tcp_listener: Option<tokio::net::TcpListener>,
-        tls_listener: Option<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)>,
-    ) -> Runner {
-        Runner::new(self, tcp_listener, tls_listener)
+    pub fn into_runner(self, listeners: Endpoints<tokio::net::TcpListener, TlsListener>) -> Runner {
+        Runner::new(self, listeners)
     }
 
     #[cfg(test)]
@@ -735,7 +787,7 @@ impl Server {
     ) {
         let metrics = crate::metrics::Metrics::from_handle(&self.chain);
         let Ok(()) = self
-            .into_runner(listener)
+            .into_runner(Endpoints::Tcp(listener))
             .serve_until_shutdown(shutdown, &metrics, |_| {
                 Ok::<(), std::convert::Infallible>(())
             })
@@ -750,54 +802,91 @@ impl Server {
         metrics: &crate::metrics::Metrics,
         on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.into_runner(listener)
+        self.into_runner(Endpoints::Tcp(listener))
             .serve_until_shutdown(shutdown, metrics, on_log)
             .await
     }
-}
-
-struct TlsListener {
-    listener: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
 }
 
 enum AcceptPoll {
     Pending,
     BackoffDone,
     Error,
-    Accepted(tokio::net::TcpStream),
+    Accepted {
+        stream: tokio::net::TcpStream,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    },
 }
 
-fn poll_listener_accept(
-    listener: &tokio::net::TcpListener,
-    accept_wait: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    context: &mut std::task::Context<'_>,
-) -> AcceptPoll {
-    if let Some(wait) = accept_wait.as_mut() {
-        if wait.as_mut().poll(context).is_ready() {
-            *accept_wait = None;
-            return AcceptPoll::BackoffDone;
+struct AcceptSource {
+    listener: tokio::net::TcpListener,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AcceptSource {
+    fn tcp(listener: tokio::net::TcpListener) -> Self {
+        Self {
+            listener,
+            tls_acceptor: None,
+            backoff: None,
         }
-        return AcceptPoll::Pending;
     }
-    assert!(accept_wait.is_none());
-    match listener.poll_accept(context) {
-        std::task::Poll::Pending => AcceptPoll::Pending,
-        std::task::Poll::Ready(Err(_)) => AcceptPoll::Error,
-        std::task::Poll::Ready(Ok((stream, _peer))) => AcceptPoll::Accepted(stream),
+
+    fn tls(tls: TlsListener) -> Self {
+        Self {
+            listener: tls.listener,
+            tls_acceptor: Some(tls.acceptor),
+            backoff: None,
+        }
+    }
+
+    fn poll_accept(&mut self, context: &mut std::task::Context<'_>) -> AcceptPoll {
+        if let Some(backoff) = self.backoff.as_mut() {
+            if backoff.as_mut().poll(context).is_ready() {
+                self.backoff = None;
+                return AcceptPoll::BackoffDone;
+            }
+            return AcceptPoll::Pending;
+        }
+        assert!(self.backoff.is_none());
+        match self.listener.poll_accept(context) {
+            std::task::Poll::Pending => AcceptPoll::Pending,
+            std::task::Poll::Ready(Err(_)) => {
+                self.backoff = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
+                AcceptPoll::Error
+            }
+            std::task::Poll::Ready(Ok((stream, _peer))) => AcceptPoll::Accepted {
+                stream,
+                tls_acceptor: self.tls_acceptor.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SourceSlot {
+    First,
+    Second,
+}
+
+impl SourceSlot {
+    fn other(self) -> Self {
+        match self {
+            Self::First => Self::Second,
+            Self::Second => Self::First,
+        }
     }
 }
 
 struct ActiveRunner {
     server: Server,
-    tcp_listener: Option<tokio::net::TcpListener>,
-    tls_listener: Option<TlsListener>,
-    next_poll_tls: bool,
+    first_source: AcceptSource,
+    second_source: Option<AcceptSource>,
+    next_slot: SourceSlot,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     active: tokio::task::JoinSet<ConnectionClose>,
-    tcp_accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    tls_accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     accept_failure_throttle: FailureLogThrottle,
     is_saturated: bool,
 }
@@ -854,68 +943,35 @@ impl ActiveRunner {
         Ok(())
     }
 
-    fn poll_one_listener<E>(
+    fn poll_source<E>(
         &mut self,
-        poll_tls: bool,
+        slot: SourceSlot,
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<bool, E> {
-        if poll_tls {
-            let outcome = match self.tls_listener.as_ref() {
-                Some(tls) => {
-                    poll_listener_accept(&tls.listener, &mut self.tls_accept_wait, context)
-                }
-                None => return Ok(false),
-            };
-            match outcome {
-                AcceptPoll::Pending => Ok(false),
-                AcceptPoll::BackoffDone => Ok(true),
-                AcceptPoll::Error => {
-                    record_accept_error(
-                        &mut self.accept_failure_throttle,
-                        metrics,
-                        tokio::time::Instant::now(),
-                        on_log,
-                    )?;
-                    self.tls_accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
-                    Ok(true)
-                }
-                AcceptPoll::Accepted(stream) => {
-                    let acceptor = self
-                        .tls_listener
-                        .as_ref()
-                        .expect("tls listener exists")
-                        .acceptor
-                        .clone();
-                    self.spawn_or_reject(stream, Some(acceptor), metrics, on_log)?;
-                    Ok(true)
-                }
-            }
-        } else {
-            let outcome = match self.tcp_listener.as_ref() {
-                Some(tcp) => poll_listener_accept(tcp, &mut self.tcp_accept_wait, context),
-                None => return Ok(false),
-            };
-            match outcome {
-                AcceptPoll::Pending => Ok(false),
-                AcceptPoll::BackoffDone => Ok(true),
-                AcceptPoll::Error => {
-                    record_accept_error(
-                        &mut self.accept_failure_throttle,
-                        metrics,
-                        tokio::time::Instant::now(),
-                        on_log,
-                    )?;
-                    self.tcp_accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
-                    Ok(true)
-                }
-                AcceptPoll::Accepted(stream) => {
-                    self.spawn_or_reject(stream, None, metrics, on_log)?;
-                    Ok(true)
-                }
-            }
+        let source = match slot {
+            SourceSlot::First => Some(&mut self.first_source),
+            SourceSlot::Second => self.second_source.as_mut(),
+        };
+        let Some(source) = source else {
+            return Ok(false);
+        };
+        match source.poll_accept(context) {
+            AcceptPoll::Pending => return Ok(false),
+            AcceptPoll::BackoffDone => {}
+            AcceptPoll::Error => record_accept_error(
+                &mut self.accept_failure_throttle,
+                metrics,
+                tokio::time::Instant::now(),
+                on_log,
+            )?,
+            AcceptPoll::Accepted {
+                stream,
+                tls_acceptor,
+            } => self.spawn_or_reject(stream, tls_acceptor, metrics, on_log)?,
         }
+        Ok(true)
     }
 
     fn poll_step<E>(
@@ -924,7 +980,6 @@ impl ActiveRunner {
         metrics: &crate::metrics::Metrics,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        assert!(self.tcp_listener.is_some() || self.tls_listener.is_some());
         assert!(self.active.len() <= CONNECTIONS_MAX);
         if self.is_saturated {
             assert_eq!(self.active.len(), CONNECTIONS_MAX);
@@ -937,12 +992,12 @@ impl ActiveRunner {
                 handle_joined(joined, self.active.len(), &mut self.is_saturated, metrics);
                 continue;
             }
-            let first_tls = self.next_poll_tls;
-            self.next_poll_tls = !self.next_poll_tls;
-            if self.poll_one_listener(first_tls, context, metrics, on_log)? {
+            let slot = self.next_slot;
+            self.next_slot = slot.other();
+            if self.poll_source(slot, context, metrics, on_log)? {
                 continue;
             }
-            if self.poll_one_listener(!first_tls, context, metrics, on_log)? {
+            if self.poll_source(slot.other(), context, metrics, on_log)? {
                 continue;
             }
             return Ok(());
@@ -962,25 +1017,22 @@ pub struct Runner {
 }
 
 impl Runner {
-    fn new(
-        server: Server,
-        tcp_listener: Option<tokio::net::TcpListener>,
-        tls_listener: Option<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)>,
-    ) -> Self {
-        assert!(tcp_listener.is_some() || tls_listener.is_some());
+    fn new(server: Server, listeners: Endpoints<tokio::net::TcpListener, TlsListener>) -> Self {
+        let (first_source, second_source) =
+            match listeners.map(AcceptSource::tcp, AcceptSource::tls) {
+                Endpoints::Tcp(source) | Endpoints::Tls(source) => (source, None),
+                Endpoints::Both { tcp, tls } => (tcp, Some(tls)),
+            };
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         Self {
             state: RunnerState::Active(Box::new(ActiveRunner {
                 server,
-                tcp_listener,
-                tls_listener: tls_listener
-                    .map(|(listener, acceptor)| TlsListener { listener, acceptor }),
-                next_poll_tls: false,
+                first_source,
+                second_source,
+                next_slot: SourceSlot::First,
                 shutdown_tx,
                 shutdown_rx,
                 active: tokio::task::JoinSet::new(),
-                tcp_accept_wait: None,
-                tls_accept_wait: None,
                 accept_failure_throttle: FailureLogThrottle::default(),
                 is_saturated: false,
             })),
@@ -1023,8 +1075,8 @@ impl Runner {
             }
             RunnerState::Active(active_runner) => {
                 let ActiveRunner {
-                    tcp_listener,
-                    tls_listener,
+                    first_source,
+                    second_source,
                     shutdown_tx,
                     shutdown_rx,
                     mut active,
@@ -1035,8 +1087,8 @@ impl Runner {
                 if is_saturated {
                     assert_eq!(active.len(), CONNECTIONS_MAX);
                 }
-                drop(tcp_listener);
-                drop(tls_listener);
+                drop(first_source);
+                drop(second_source);
                 let sent = shutdown_tx.send(true);
                 assert!(sent.is_ok());
                 drop(shutdown_rx);
@@ -1186,17 +1238,18 @@ async fn serve_tls_connection(
     if stream.set_nodelay(true).is_err() {
         return ConnectionClose::Failed(ConnectionFailure::Io);
     }
-    race_shutdown(&mut shutdown, async {
-        let mut tls_stream =
-            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Io),
-                Err(_) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
-            };
-        run_connection(&server, &mut tls_stream).await
-    })
-    .await
-    .unwrap_or(ConnectionClose::Clean)
+    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+    let mut tls_stream = match race_shutdown(&mut shutdown, handshake).await {
+        None => return ConnectionClose::Clean,
+        Some(Ok(Ok(tls_stream))) => tls_stream,
+        Some(Ok(Err(_))) => return ConnectionClose::Failed(ConnectionFailure::Io),
+        Some(Err(_)) => return ConnectionClose::Failed(ConnectionFailure::Timeout),
+    };
+    let close = race_shutdown(&mut shutdown, run_connection(&server, &mut tls_stream))
+        .await
+        .unwrap_or(ConnectionClose::Clean);
+    let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, tls_stream.shutdown()).await;
+    close
 }
 
 async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1254,6 +1307,11 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             .reset(tokio::time::Instant::now() + timeout);
                     }
                 }
+            }
+            ConnectionEvent::Read(Err(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                return ConnectionClose::Clean;
             }
             ConnectionEvent::Read(Err(_)) => {
                 return ConnectionClose::Failed(ConnectionFailure::Io);
@@ -2750,22 +2808,20 @@ fn server_features_json(server: &Server) -> Value {
     let genesis_hash = server.chain.network().genesis().hash();
     let hosts = match &server.advertised_host {
         Some(advertised) => {
-            assert!(!advertised.host.is_empty());
-            assert!(advertised.tcp_port.is_some() || advertised.ssl_port.is_some());
             let mut ports = Vec::new();
-            if let Some(ssl_port) = advertised.ssl_port {
-                ports.push((
-                    String::from("ssl_port"),
-                    Value::unsigned(u64::from(ssl_port.get())),
-                ));
+            for (name, port) in [
+                ("ssl_port", advertised.ports.tls()),
+                ("tcp_port", advertised.ports.tcp()),
+            ] {
+                if let Some(port) = port {
+                    ports.push((name.to_owned(), Value::unsigned(u64::from(port.get()))));
+                }
             }
-            if let Some(tcp_port) = advertised.tcp_port {
-                ports.push((
-                    String::from("tcp_port"),
-                    Value::unsigned(u64::from(tcp_port.get())),
-                ));
-            }
-            Value::Object(vec![(advertised.host.clone(), Value::Object(ports))])
+            assert!(!ports.is_empty());
+            Value::Object(vec![(
+                advertised.host.as_str().to_owned(),
+                Value::Object(ports),
+            )])
         }
         None => Value::Object(Vec::new()),
     };
@@ -6507,7 +6563,8 @@ mod tests {
             let metrics = crate::metrics::Metrics::from_handle(&handle);
             let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
             let (listener, bound) = listen(addr).unwrap();
-            let mut runner = Server::new(handle.clone(), test_clock).into_runner(listener);
+            let mut runner =
+                Server::new(handle.clone(), test_clock).into_runner(Endpoints::Tcp(listener));
 
             let mut clients = Vec::with_capacity(CONNECTIONS_MAX + 4);
             for _ in 0..EVENTS_PER_POLL_MAX + 4 {
@@ -7884,15 +7941,14 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let serve_metrics = std::rc::Rc::clone(&metrics);
             let server = Server::new(handle.clone(), test_clock).with_advertised_host(
                 AdvertisedHost {
-                    host: String::from("example.org"),
-                    tcp_port: std::num::NonZeroU16::new(tcp_bound.port()),
-                    ssl_port: std::num::NonZeroU16::new(tls_bound.port()),
+                    host: crate::config::ElectrumPublicHost::new("example.org").unwrap(),
+                    ports: Endpoints::Both {
+                        tcp: std::num::NonZeroU16::new(tcp_bound.port()).unwrap(),
+                        tls: std::num::NonZeroU16::new(tls_bound.port()).unwrap(),
+                    },
                 },
             );
-            let runner = server.into_runner_with_listeners(
-                Some(tcp_listener),
-                Some((tls_listener, acceptor)),
-            );
+            let runner = server.into_runner(Endpoints::Both { tcp: tcp_listener, tls: TlsListener { listener: tls_listener, acceptor } });
             let serve_task = tokio::task::spawn_local(async move {
                 run_and_drain(runner, shutdown_rx, &serve_metrics, |_| {
                     Ok::<(), std::convert::Infallible>(())
@@ -7999,7 +8055,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
             let metrics_task = std::rc::Rc::clone(&metrics);
             let server = Server::new(handle.clone(), test_clock);
-            let runner = server.into_runner_with_listeners(None, Some((tls_listener, acceptor)));
+            let runner = server.into_runner(Endpoints::Tls(TlsListener {
+                listener: tls_listener,
+                acceptor,
+            }));
             let serve_task = tokio::task::spawn_local(async move {
                 run_and_drain(runner, shutdown_rx, &metrics_task, |_| {
                     Ok::<(), std::convert::Infallible>(())
@@ -8015,13 +8074,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .unwrap();
             plaintext_client.flush().await.unwrap();
             let mut reply_bytes = Vec::new();
-            let read_result = tokio::time::timeout(
+            let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 plaintext_client.read_to_end(&mut reply_bytes),
             )
             .await
             .expect("plaintext probe on TLS port timed out");
-            assert!(matches!(read_result, Ok(_) | Err(_)));
             assert!(!reply_bytes.windows(7).any(|window| window == b"jsonrpc"));
             drop(plaintext_client);
             let mut probe = [0u8; 64];
@@ -8076,9 +8134,36 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             let raw_tls = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
             let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-            let _tls_stream = connector.connect(server_name, raw_tls).await.unwrap();
+            let mut tls_stream = connector
+                .connect(server_name.clone(), raw_tls)
+                .await
+                .unwrap();
+
+            let raw_tls = tokio::net::TcpStream::connect(tls_bound).await.unwrap();
+            let mut abrupt_client = connector.connect(server_name, raw_tls).await.unwrap();
+            abrupt_client
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\"}\n")
+                .await
+                .unwrap();
+            abrupt_client.flush().await.unwrap();
+            assert!(abrupt_client.read(&mut probe).await.unwrap() > 0);
+            let (mut abrupt_tcp, _) = abrupt_client.into_inner();
+            abrupt_tcp.shutdown().await.unwrap();
+            for _ in 0..200 {
+                if metrics.text().contains("elo_electrum_connections 1\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 1\n"), "{text}");
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"io\"} 1\n"),
+                "{text}"
+            );
 
             let _ = shutdown_tx.send(true);
+            assert_eq!(tls_stream.read(&mut probe).await.unwrap(), 0);
             tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
                 .await
                 .expect("server shutdown timed out")
@@ -8111,8 +8196,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let saturated_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
             let saturated_task = std::rc::Rc::clone(&saturated_count);
             let server = Server::new(handle.clone(), test_clock);
-            let runner = server
-                .into_runner_with_listeners(Some(tcp_listener), Some((tls_listener, acceptor)));
+            let runner = server.into_runner(Endpoints::Both {
+                tcp: tcp_listener,
+                tls: TlsListener {
+                    listener: tls_listener,
+                    acceptor,
+                },
+            });
             let serve_task = tokio::task::spawn_local(async move {
                 run_and_drain(runner, shutdown_rx, &metrics_task, |event| {
                     if matches!(event, crate::logging::Event::ElectrumSaturated { .. }) {
