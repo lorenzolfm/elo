@@ -2146,6 +2146,54 @@ async fn acquire_block_read_slot(
     .await
 }
 
+#[must_use]
+enum BlockServeRead<T> {
+    Ready(T),
+    Unavailable,
+    Closed,
+}
+
+async fn read_block_for_serve<T: Send + 'static>(
+    config: &BlockServeWorkerConfig,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    blocking_read: impl FnOnce(crate::chain::BlockReadPlan) -> T + Send + 'static,
+) -> BlockServeRead<T> {
+    let Some(read_permit) = acquire_block_read_slot(&config.read_slots, &config.peer_tx).await
+    else {
+        return BlockServeRead::Closed;
+    };
+    let plan = match config.chain.block_read_plan(block_hash).await {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(
+            crate::chain::ReadStoredBlockError::NotFound
+            | crate::chain::ReadStoredBlockError::NoDatadir
+            | crate::chain::ReadStoredBlockError::NotStored
+            | crate::chain::ReadStoredBlockError::Pruned
+            | crate::chain::ReadStoredBlockError::ReadFailed,
+        )) => return BlockServeRead::Unavailable,
+        Err(crate::chain_owner::ChainCallError::Closed) => return BlockServeRead::Closed,
+    };
+    if config.peer_tx.is_closed() {
+        return BlockServeRead::Closed;
+    }
+    #[cfg(test)]
+    let pause_gate = config.read_pause_gate.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let _slot = read_permit;
+        #[cfg(test)]
+        if let Some(gate) = pause_gate {
+            let never_stopped = std::sync::atomic::AtomicBool::new(false);
+            gate.wait_if_paused_for_chain(&never_stopped);
+        }
+        blocking_read(plan)
+    })
+    .await;
+    match read {
+        Ok(value) => BlockServeRead::Ready(value),
+        Err(_) => BlockServeRead::Closed,
+    }
+}
+
 async fn run_block_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<BlockServeJob>,
     config: BlockServeWorkerConfig,
@@ -2162,54 +2210,13 @@ async fn run_block_serve_worker(
                 assert!(!block_requests.is_empty());
                 assert!(block_requests.len() <= GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX);
                 for request in block_requests {
-                    let Some(read_permit) =
-                        acquire_block_read_slot(&config.read_slots, &config.peer_tx).await
-                    else {
-                        return;
-                    };
-                    let plan = match config.chain.block_read_plan(request.hash).await {
-                        Ok(Ok(plan)) => plan,
-                        Ok(Err(
-                            crate::chain::ReadStoredBlockError::NotFound
-                            | crate::chain::ReadStoredBlockError::NoDatadir
-                            | crate::chain::ReadStoredBlockError::NotStored
-                            | crate::chain::ReadStoredBlockError::Pruned
-                            | crate::chain::ReadStoredBlockError::ReadFailed,
-                        )) => {
-                            drop(read_permit);
-                            if config.peer_tx.is_closed() {
-                                return;
-                            }
-                            not_found.push(request.inv_item());
-                            tokio::task::yield_now().await;
-                            continue;
-                        }
-                        Err(crate::chain_owner::ChainCallError::Closed) => return,
-                    };
-                    if config.peer_tx.is_closed() {
-                        return;
-                    }
                     let kind = request.kind;
-                    #[cfg(test)]
-                    let pause_gate = config.read_pause_gate.clone();
-                    let Ok(read) = tokio::task::spawn_blocking(move || {
-                        let _slot = read_permit;
-                        #[cfg(test)]
-                        if let Some(gate) = pause_gate {
-                            let never_stopped = std::sync::atomic::AtomicBool::new(false);
-                            gate.wait_if_paused_for_chain(&never_stopped);
-                        }
+                    let read = read_block_for_serve(&config, request.hash, move |plan| {
                         read_block_outbound_for_peer(plan, kind)
                     })
-                    .await
-                    else {
-                        return;
-                    };
-                    if config.peer_tx.is_closed() {
-                        return;
-                    }
+                    .await;
                     match read {
-                        Some(outbound) => {
+                        BlockServeRead::Ready(Some(outbound)) => {
                             if config
                                 .peer_tx
                                 .send(crate::net::OwnerToConn::Send(outbound))
@@ -2219,9 +2226,10 @@ async fn run_block_serve_worker(
                                 return;
                             }
                         }
-                        None => {
+                        BlockServeRead::Ready(None) | BlockServeRead::Unavailable => {
                             not_found.push(request.inv_item());
                         }
+                        BlockServeRead::Closed => return,
                     }
                     tokio::task::yield_now().await;
                 }
@@ -2241,47 +2249,12 @@ async fn run_block_serve_worker(
                 }
             }
             BlockServeJob::GetBlockTxn { request } => {
-                let Some(read_permit) =
-                    acquire_block_read_slot(&config.read_slots, &config.peer_tx).await
-                else {
-                    return;
-                };
-                let plan = match config.chain.block_read_plan(request.block_hash()).await {
-                    Ok(Ok(plan)) => plan,
-                    Ok(Err(
-                        crate::chain::ReadStoredBlockError::NotFound
-                        | crate::chain::ReadStoredBlockError::NoDatadir
-                        | crate::chain::ReadStoredBlockError::NotStored
-                        | crate::chain::ReadStoredBlockError::Pruned
-                        | crate::chain::ReadStoredBlockError::ReadFailed,
-                    )) => {
-                        continue;
-                    }
-                    Err(crate::chain_owner::ChainCallError::Closed) => return,
-                };
-                if config.peer_tx.is_closed() {
-                    return;
-                }
-                #[cfg(test)]
-                let pause_gate = config.read_pause_gate.clone();
-                let Ok(reply) = tokio::task::spawn_blocking(move || {
-                    let _slot = read_permit;
-                    #[cfg(test)]
-                    if let Some(gate) = pause_gate {
-                        let never_stopped = std::sync::atomic::AtomicBool::new(false);
-                        gate.wait_if_paused_for_chain(&never_stopped);
-                    }
+                let read = read_block_for_serve(&config, request.block_hash(), move |plan| {
                     read_block_txn_for_peer(plan, &request)
                 })
-                .await
-                else {
-                    return;
-                };
-                if config.peer_tx.is_closed() {
-                    return;
-                }
-                match reply {
-                    BlockTxnReadOutcome::Ready(block_txn) => {
+                .await;
+                match read {
+                    BlockServeRead::Ready(BlockTxnReadOutcome::Ready(block_txn)) => {
                         if config
                             .peer_tx
                             .send(crate::net::OwnerToConn::Send(
@@ -2293,8 +2266,9 @@ async fn run_block_serve_worker(
                             return;
                         }
                     }
-                    BlockTxnReadOutcome::Unavailable => {}
-                    BlockTxnReadOutcome::InvalidIndex => {
+                    BlockServeRead::Ready(BlockTxnReadOutcome::Unavailable)
+                    | BlockServeRead::Unavailable => {}
+                    BlockServeRead::Ready(BlockTxnReadOutcome::InvalidIndex) => {
                         let _ = config
                             .inbox_tx
                             .send(crate::net::ConnToOwner::Disconnected {
@@ -2308,6 +2282,7 @@ async fn run_block_serve_worker(
                             .await;
                         return;
                     }
+                    BlockServeRead::Closed => return,
                 }
             }
         }
@@ -4351,14 +4326,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             })
     }
 
-    fn enqueue_block_serve_job(
+    fn reserve_block_serve_slot(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
-        job: BlockServeJob,
-    ) {
-        let Some(session) = self.connected.get_mut(&peer_id) else {
-            return;
-        };
+    ) -> Option<tokio::sync::mpsc::Permit<'_, BlockServeJob>> {
+        let session = self.connected.get_mut(&peer_id)?;
         if session
             .meta
             .block_worker
@@ -4381,12 +4353,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let handle = tokio::spawn(run_block_serve_worker(rx, config));
             BlockServeWorker { tx, handle }
         });
-        match worker.tx.try_send(job) {
-            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                session.meta.block_worker = None;
-            }
-        }
+        worker.tx.try_reserve().ok()
     }
 
     fn handle_filter_serve_error(
@@ -7394,28 +7361,28 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
             }
             assert!(block_requests.len() <= blocks_limit);
-            assert!(not_found.len() <= crate::protocol::INV_COUNT_MAX);
-            if block_requests.is_empty() {
-                if !not_found.is_empty()
-                    && self.connected.contains_key(&peer_id)
-                    && let Err(error) = self.send_to_peer(
-                        peer_id,
-                        crate::net_processing::PeerOutbound::NotFound(
-                            crate::protocol::NotFound::new(not_found),
-                        ),
-                    )
-                {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                    return self.recover_after_peer_drop(on_log).await;
-                }
-            } else {
-                self.enqueue_block_serve_job(
-                    peer_id,
-                    BlockServeJob::GetData {
+            if !block_requests.is_empty() {
+                if let Some(slot) = self.reserve_block_serve_slot(peer_id) {
+                    slot.send(BlockServeJob::GetData {
                         block_requests,
                         not_found,
-                    },
-                );
+                    });
+                    return Ok(());
+                }
+                not_found.extend(block_requests.into_iter().map(BlockRequest::inv_item));
+            }
+            assert!(not_found.len() <= crate::protocol::INV_COUNT_MAX);
+            if !not_found.is_empty()
+                && self.connected.contains_key(&peer_id)
+                && let Err(error) = self.send_to_peer(
+                    peer_id,
+                    crate::net_processing::PeerOutbound::NotFound(crate::protocol::NotFound::new(
+                        not_found,
+                    )),
+                )
+            {
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                return self.recover_after_peer_drop(on_log).await;
             }
             return Ok(());
         }
@@ -7434,7 +7401,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return self.recover_after_peer_drop(on_log).await;
                 }
             };
-            self.enqueue_block_serve_job(peer_id, BlockServeJob::GetBlockTxn { request });
+            if let Some(slot) = self.reserve_block_serve_slot(peer_id) {
+                slot.send(BlockServeJob::GetBlockTxn { request });
+            }
             return Ok(());
         }
 
@@ -24504,7 +24473,7 @@ mod tests {
     }
 
     #[test]
-    fn block_serve_bounds_concurrency_drops_excess_and_exits_on_disconnect() {
+    fn block_serve_bounds_concurrency_rejects_excess_and_exits_on_disconnect() {
         use crate::serialize::Encode;
 
         struct ReleaseOnDrop(crate::block_decode_pool::DecodePauseGate);
@@ -24611,7 +24580,8 @@ mod tests {
             assert_eq!(node.block_read_slots.available_permits(), 0);
 
             let saturated_peer = peer_rxs[0].0;
-            for _ in 0..(super::BLOCK_SERVE_QUEUE_MAX + 3) {
+            let excess_jobs = 3;
+            for _ in 0..(super::BLOCK_SERVE_QUEUE_MAX + excess_jobs) {
                 node.handle_peer_message(
                     saturated_peer,
                     test_message(crate::protocol::GETDATA, &getdata_payload),
@@ -24620,6 +24590,18 @@ mod tests {
                 .await
                 .unwrap();
             }
+            let saturated_rx = peer_rxs[0].1.as_mut().unwrap();
+            for _ in 0..excess_jobs {
+                let Ok(crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::NotFound(not_found),
+                )) = saturated_rx.try_recv()
+                else {
+                    panic!("expected notfound for a rejected getdata");
+                };
+                assert_eq!(not_found.items().len(), 1);
+                assert_eq!(not_found.items()[0].hash, block1_hash);
+            }
+            assert!(saturated_rx.try_recv().is_err());
 
             let waiting_peer_idx = super::BLOCK_SERVE_CONCURRENCY_MAX;
             let waiting_peer_id = peer_rxs[waiting_peer_idx].0;
