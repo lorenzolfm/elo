@@ -328,6 +328,15 @@ pub(crate) enum Outbound {
 }
 
 impl Outbound {
+    pub(crate) fn budgeted_bytes(&self) -> Option<std::num::NonZeroUsize> {
+        let bytes = match self {
+            Outbound::Inv(entries) | Outbound::NotFound(entries) => entries.encoded_size(),
+            Outbound::Tx(bytes) => bytes.len(),
+            Outbound::GetData(_) | Outbound::FeeFilter(_) | Outbound::AncPkgInfo(_) => return None,
+        };
+        std::num::NonZeroUsize::new(bytes)
+    }
+
     pub(crate) fn payload(&self) -> (crate::protocol::MessageType, Vec<u8>) {
         let mut payload = Vec::new();
         let msg_type = match self {
