@@ -32,6 +32,14 @@ pub(crate) const FORBIDDEN_BODY_LENGTH_MAX: usize = 128;
 
 pub(crate) const FORBIDDEN_ALLOWIP_BODY: &str = "forbidden: client IP not allowed\n";
 
+const STATIC_BODY_LENGTH_MAX: usize = 128;
+
+const REQUEST_HEADER_FIELDS_TOO_LARGE_BODY: &str =
+    static_body("request headers too large: request head exceeds maximum size of 8192 bytes\n");
+
+const NOT_IMPLEMENTED_BODY: &str =
+    static_body("not implemented: only Transfer-Encoding: chunked is supported\n");
+
 pub(crate) const PAYLOAD_TOO_LARGE_BODY_LENGTH_MAX: usize = 256;
 
 const PAYLOAD_TOO_LARGE_SIZE_PREFIX: &str =
@@ -101,6 +109,23 @@ const _: () = assert!(
 const _: () = assert!(
     PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.as_bytes()[PAYLOAD_TOO_LARGE_CHUNKS_SUFFIX.len() - 1] == b'\n'
 );
+const _: () = assert!(STATIC_BODY_LENGTH_MAX > 0);
+const _: () = assert!(HEAD_LENGTH_MAX == 8192);
+
+const fn static_body(body: &'static str) -> &'static str {
+    let bytes = body.as_bytes();
+    assert!(bytes.len() > 1);
+    assert!(bytes.len() <= STATIC_BODY_LENGTH_MAX);
+    let text_length = bytes.len() - 1;
+    assert!(bytes[text_length] == b'\n');
+    let mut index = 0;
+    while index < text_length {
+        assert!(bytes[index] >= 0x20);
+        assert!(bytes[index] < 0x7f);
+        index += 1;
+    }
+    body
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowPolicy {
@@ -170,6 +195,69 @@ impl CacheControl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BadRequestReason {
+    InvalidRequestLine,
+    InvalidMethod,
+    InvalidTarget,
+    UnsupportedHttpVersion,
+    InvalidHeader,
+    DuplicateAuthorization,
+    InvalidContentLength,
+    DuplicateContentLength,
+    TransferEncodingRequiresHttp11,
+    DuplicateTransferEncoding,
+    ConflictingFramingHeaders,
+    MalformedChunkedBody,
+}
+
+impl BadRequestReason {
+    const fn body(self) -> &'static str {
+        match self {
+            BadRequestReason::InvalidRequestLine => {
+                const { static_body("bad request: invalid request line\n") }
+            }
+            BadRequestReason::InvalidMethod => {
+                const { static_body("bad request: invalid HTTP method\n") }
+            }
+            BadRequestReason::InvalidTarget => {
+                const { static_body("bad request: invalid request target\n") }
+            }
+            BadRequestReason::UnsupportedHttpVersion => {
+                const { static_body("bad request: unsupported HTTP version; use HTTP/1.0 or HTTP/1.1\n") }
+            }
+            BadRequestReason::InvalidHeader => {
+                const { static_body("bad request: invalid header\n") }
+            }
+            BadRequestReason::DuplicateAuthorization => {
+                const { static_body("bad request: duplicate Authorization header\n") }
+            }
+            BadRequestReason::InvalidContentLength => {
+                const { static_body("bad request: invalid Content-Length header\n") }
+            }
+            BadRequestReason::DuplicateContentLength => {
+                const { static_body("bad request: duplicate Content-Length header\n") }
+            }
+            BadRequestReason::TransferEncodingRequiresHttp11 => {
+                const { static_body("bad request: Transfer-Encoding requires HTTP/1.1\n") }
+            }
+            BadRequestReason::DuplicateTransferEncoding => {
+                const { static_body("bad request: duplicate Transfer-Encoding header\n") }
+            }
+            BadRequestReason::ConflictingFramingHeaders => {
+                const {
+                    static_body(
+                        "bad request: conflicting Content-Length and Transfer-Encoding headers\n",
+                    )
+                }
+            }
+            BadRequestReason::MalformedChunkedBody => {
+                const { static_body("bad request: malformed chunked request body\n") }
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Response {
     Ok {
@@ -182,7 +270,7 @@ pub(crate) enum Response {
         body: Vec<u8>,
     },
     NoContent,
-    BadRequest,
+    BadRequest(BadRequestReason),
     Unauthorized {
         authenticate: &'static str,
     },
@@ -319,7 +407,7 @@ struct ParsedHead<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadParseError {
-    BadRequest,
+    BadRequest(BadRequestReason),
     NotImplemented,
 }
 
@@ -894,7 +982,9 @@ async fn exchange_once_async<'a, E>(
                                 Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
                             }
                         }
-                        Err(BodyError::Malformed) => Response::BadRequest,
+                        Err(BodyError::Malformed) => {
+                            Response::BadRequest(BadRequestReason::MalformedChunkedBody)
+                        }
                         Err(BodyError::TooLarge) => {
                             Response::payload_too_large(payload_too_large_body(body_length_max))
                         }
@@ -908,7 +998,7 @@ async fn exchange_once_async<'a, E>(
                     }
                 }
             },
-            Err(HeadParseError::BadRequest) => Response::BadRequest,
+            Err(HeadParseError::BadRequest(reason)) => Response::BadRequest(reason),
             Err(HeadParseError::NotImplemented) => Response::NotImplemented,
         },
         Err(HeadError::TooLong) => Response::RequestHeaderFieldsTooLarge,
@@ -1179,24 +1269,33 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     let line_end = head
         .array_windows()
         .position(|window| window == b"\r\n")
-        .ok_or(HeadParseError::BadRequest)?;
-    let line = std::str::from_utf8(&head[..line_end]).map_err(|_| HeadParseError::BadRequest)?;
+        .ok_or(HeadParseError::BadRequest(
+            BadRequestReason::InvalidRequestLine,
+        ))?;
+    let line = std::str::from_utf8(&head[..line_end])
+        .map_err(|_| HeadParseError::BadRequest(BadRequestReason::InvalidRequestLine))?;
     let mut parts = line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(HeadParseError::BadRequest);
+        return Err(HeadParseError::BadRequest(
+            BadRequestReason::InvalidRequestLine,
+        ));
     };
     if method.is_empty() || !method.bytes().all(token_byte) {
-        return Err(HeadParseError::BadRequest);
+        return Err(HeadParseError::BadRequest(BadRequestReason::InvalidMethod));
     }
     if target.is_empty() || !target.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(HeadParseError::BadRequest);
+        return Err(HeadParseError::BadRequest(BadRequestReason::InvalidTarget));
     }
     let is_http11 = match version {
         "HTTP/1.1" => true,
         "HTTP/1.0" => false,
-        _ => return Err(HeadParseError::BadRequest),
+        _ => {
+            return Err(HeadParseError::BadRequest(
+                BadRequestReason::UnsupportedHttpVersion,
+            ));
+        }
     };
 
     let mut authorization = None;
@@ -1210,26 +1309,40 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     if let Some(headers_bytes) = head.get(headers_start..headers_end)
         && !headers_bytes.is_empty()
     {
-        let headers_text =
-            std::str::from_utf8(headers_bytes).map_err(|_| HeadParseError::BadRequest)?;
+        let headers_text = std::str::from_utf8(headers_bytes)
+            .map_err(|_| HeadParseError::BadRequest(BadRequestReason::InvalidHeader))?;
         for header_line in headers_text.split("\r\n") {
-            let (name, value) = parse_header(header_line).ok_or(HeadParseError::BadRequest)?;
+            let (name, value) = parse_header(header_line)
+                .ok_or(HeadParseError::BadRequest(BadRequestReason::InvalidHeader))?;
             if name.eq_ignore_ascii_case("authorization") {
                 if authorization.is_some() {
-                    return Err(HeadParseError::BadRequest);
+                    return Err(HeadParseError::BadRequest(
+                        BadRequestReason::DuplicateAuthorization,
+                    ));
                 }
                 authorization = Some(value);
             } else if name.eq_ignore_ascii_case("content-length") {
-                if content_length.is_some()
-                    || value.is_empty()
-                    || !value.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return Err(HeadParseError::BadRequest);
+                if content_length.is_some() {
+                    return Err(HeadParseError::BadRequest(
+                        BadRequestReason::DuplicateContentLength,
+                    ));
+                }
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(HeadParseError::BadRequest(
+                        BadRequestReason::InvalidContentLength,
+                    ));
                 }
                 content_length = Some(value);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                if transfer_encoding.is_some() || !is_http11 {
-                    return Err(HeadParseError::BadRequest);
+                if !is_http11 {
+                    return Err(HeadParseError::BadRequest(
+                        BadRequestReason::TransferEncodingRequiresHttp11,
+                    ));
+                }
+                if transfer_encoding.is_some() {
+                    return Err(HeadParseError::BadRequest(
+                        BadRequestReason::DuplicateTransferEncoding,
+                    ));
                 }
                 transfer_encoding = Some(value);
             } else if name.eq_ignore_ascii_case("connection") {
@@ -1250,7 +1363,11 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     }
 
     let framing = match (content_length, transfer_encoding) {
-        (Some(_), Some(_)) => return Err(HeadParseError::BadRequest),
+        (Some(_), Some(_)) => {
+            return Err(HeadParseError::BadRequest(
+                BadRequestReason::ConflictingFramingHeaders,
+            ));
+        }
         (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => BodyFraming::Chunked,
         (None, Some(_)) => return Err(HeadParseError::NotImplemented),
         (Some(length), None) => BodyFraming::ContentLength(length.parse().unwrap_or(usize::MAX)),
@@ -1362,10 +1479,10 @@ impl Response {
                     b"",
                 );
             }
-            Response::BadRequest => (
+            Response::BadRequest(reason) => (
                 "400 Bad Request",
                 String::from("Content-Type: text/plain\r\n"),
-                b"bad request\n".as_slice(),
+                reason.body().as_bytes(),
             ),
             Response::Unauthorized { authenticate } => {
                 assert!(!authenticate.contains(['\r', '\n']), "{authenticate:?}");
@@ -1397,12 +1514,12 @@ impl Response {
             Response::RequestHeaderFieldsTooLarge => (
                 "431 Request Header Fields Too Large",
                 String::from("Content-Type: text/plain\r\n"),
-                b"request headers too large\n".as_slice(),
+                REQUEST_HEADER_FIELDS_TOO_LARGE_BODY.as_bytes(),
             ),
             Response::NotImplemented => (
                 "501 Not Implemented",
                 String::from("Content-Type: text/plain\r\n"),
-                b"transfer-encoding is not supported\n".as_slice(),
+                NOT_IMPLEMENTED_BODY.as_bytes(),
             ),
             Response::ServiceUnavailable => (
                 "503 Service Unavailable",
@@ -1534,29 +1651,63 @@ mod tests {
 
     #[test]
     fn request_line_is_a_method_a_target_and_http_1() {
+        use super::BadRequestReason::{
+            InvalidMethod, InvalidRequestLine, InvalidTarget, UnsupportedHttpVersion,
+        };
+        use super::HeadParseError::BadRequest;
         for (head, expected) in [
             (
                 &b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
-                Some(("GET", "/metrics")),
+                Ok(("GET", "/metrics")),
             ),
-            (b"GET /metrics HTTP/1.0\r\n\r\n", Some(("GET", "/metrics"))),
-            (b"POST /a?b=c HTTP/1.1\r\n\r\n", Some(("POST", "/a?b=c"))),
-            (b"M-1 * HTTP/1.1\r\n\r\n", Some(("M-1", "*"))),
-            (b"GET /metrics HTTP/2\r\n\r\n", None),
-            (b"GET /metrics http/1.1\r\n\r\n", None),
-            (b"GET /metrics\r\n\r\n", None),
-            (b"GET  /metrics HTTP/1.1\r\n\r\n", None),
-            (b"GET /metrics HTTP/1.1 \r\n\r\n", None),
-            (b" GET /metrics HTTP/1.1\r\n\r\n", None),
-            (b"G(T /metrics HTTP/1.1\r\n\r\n", None),
-            (b"GET /m\x7fetrics HTTP/1.1\r\n\r\n", None),
-            (b"GET /\xc3\xa9 HTTP/1.1\r\n\r\n", None),
-            (b"GET /\xff HTTP/1.1\r\n\r\n", None),
-            (b"\r\n\r\n", None),
+            (b"GET /metrics HTTP/1.0\r\n\r\n", Ok(("GET", "/metrics"))),
+            (b"POST /a?b=c HTTP/1.1\r\n\r\n", Ok(("POST", "/a?b=c"))),
+            (b"M-1 * HTTP/1.1\r\n\r\n", Ok(("M-1", "*"))),
+            (
+                b"GET /metrics HTTP/2\r\n\r\n",
+                Err(BadRequest(UnsupportedHttpVersion)),
+            ),
+            (
+                b"GET /metrics http/1.1\r\n\r\n",
+                Err(BadRequest(UnsupportedHttpVersion)),
+            ),
+            (b"GET /metrics\r\n\r\n", Err(BadRequest(InvalidRequestLine))),
+            (
+                b"GET  /metrics HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidRequestLine)),
+            ),
+            (
+                b"GET /metrics HTTP/1.1 \r\n\r\n",
+                Err(BadRequest(InvalidRequestLine)),
+            ),
+            (
+                b" GET /metrics HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidRequestLine)),
+            ),
+            (
+                b" /metrics HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidMethod)),
+            ),
+            (
+                b"G(T /metrics HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidMethod)),
+            ),
+            (b"GET  HTTP/1.1\r\n\r\n", Err(BadRequest(InvalidTarget))),
+            (
+                b"GET /m\x7fetrics HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidTarget)),
+            ),
+            (
+                b"GET /\xc3\xa9 HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidTarget)),
+            ),
+            (
+                b"GET /\xff HTTP/1.1\r\n\r\n",
+                Err(BadRequest(InvalidRequestLine)),
+            ),
+            (b"\r\n\r\n", Err(BadRequest(InvalidRequestLine))),
         ] {
-            let parsed = super::parse_head(head)
-                .ok()
-                .map(|head| (head.method, head.target));
+            let parsed = super::parse_head(head).map(|head| (head.method, head.target));
             assert_eq!(parsed, expected, "{:?}", String::from_utf8_lossy(head));
         }
     }
@@ -1602,21 +1753,40 @@ mod tests {
             super::parse_head(b"POST / HTTP/1.1\r\nX-Other: 100-continue\r\n\r\n").unwrap();
         assert!(!other_header.expect_continue);
 
-        for bad in [
-            &b"POST / HTTP/1.1\r\nNoColon\r\n\r\n"[..],
-            b"POST / HTTP/1.1\r\n: value\r\n\r\n",
-            b"POST / HTTP/1.1\r\nBad Name: value\r\n\r\n",
-            b"POST / HTTP/1.1\r\nX-Test: a\x01b\r\n\r\n",
-            b"POST / HTTP/1.1\r\nX-Test: a\x7fb\r\n\r\n",
-            b"POST / HTTP/1.1\r\nAuthorization: Basic a\r\nAuthorization: Basic b\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        use super::BadRequestReason::{
+            DuplicateAuthorization, DuplicateContentLength, InvalidContentLength, InvalidHeader,
+        };
+        for (bad, reason) in [
+            (&b"POST / HTTP/1.1\r\nNoColon\r\n\r\n"[..], InvalidHeader),
+            (b"POST / HTTP/1.1\r\n: value\r\n\r\n", InvalidHeader),
+            (b"POST / HTTP/1.1\r\nBad Name: value\r\n\r\n", InvalidHeader),
+            (b"POST / HTTP/1.1\r\nX-Test: a\x01b\r\n\r\n", InvalidHeader),
+            (b"POST / HTTP/1.1\r\nX-Test: a\x7fb\r\n\r\n", InvalidHeader),
+            (b"POST / HTTP/1.1\r\nX-Test: \xff\r\n\r\n", InvalidHeader),
+            (
+                b"POST / HTTP/1.1\r\nAuthorization: Basic a\r\nAuthorization: Basic b\r\n\r\n",
+                DuplicateAuthorization,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                DuplicateContentLength,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
+                InvalidContentLength,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
+                InvalidContentLength,
+            ),
+            (
+                b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+                InvalidContentLength,
+            ),
         ] {
             assert_eq!(
                 super::parse_head(bad),
-                Err(super::HeadParseError::BadRequest),
+                Err(super::HeadParseError::BadRequest(reason)),
                 "{:?}",
                 String::from_utf8_lossy(bad)
             );
@@ -1631,6 +1801,9 @@ mod tests {
 
     #[test]
     fn framing_is_one_content_length_or_one_chunked_coding() {
+        use super::BadRequestReason::{
+            ConflictingFramingHeaders, DuplicateTransferEncoding, TransferEncodingRequiresHttp11,
+        };
         use super::BodyFraming::{Chunked, ContentLength};
         use super::HeadParseError::{BadRequest, NotImplemented};
         for (version, headers, expected) in [
@@ -1645,21 +1818,25 @@ mod tests {
                 Err(NotImplemented),
             ),
             ("1.1", "Transfer-Encoding: \r\n", Err(NotImplemented)),
-            ("1.0", "Transfer-Encoding: chunked\r\n", Err(BadRequest)),
+            (
+                "1.0",
+                "Transfer-Encoding: chunked\r\n",
+                Err(BadRequest(TransferEncodingRequiresHttp11)),
+            ),
             (
                 "1.1",
                 "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
-                Err(BadRequest),
+                Err(BadRequest(DuplicateTransferEncoding)),
             ),
             (
                 "1.1",
                 "Transfer-Encoding: chunked\r\nContent-Length: 7\r\n",
-                Err(BadRequest),
+                Err(BadRequest(ConflictingFramingHeaders)),
             ),
             (
                 "1.1",
                 "Content-Length: 99999999999999999999999\r\nTransfer-Encoding: gzip\r\n",
-                Err(BadRequest),
+                Err(BadRequest(ConflictingFramingHeaders)),
             ),
         ] {
             let head = format!("POST / HTTP/{version}\r\n{headers}\r\n");
@@ -1925,11 +2102,11 @@ mod tests {
                 "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
             ),
             (
-                super::Response::BadRequest,
+                super::Response::BadRequest(super::BadRequestReason::InvalidRequestLine),
                 super::Connection::KeepAlive,
                 false,
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
-                 Content-Length: 12\r\nConnection: close\r\n\r\nbad request\n",
+                 Content-Length: 34\r\nConnection: close\r\n\r\nbad request: invalid request line\n",
             ),
             (
                 super::Response::Unauthorized {
@@ -1966,14 +2143,16 @@ mod tests {
                 super::Connection::KeepAlive,
                 false,
                 "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\n\
-                 Content-Length: 26\r\nConnection: close\r\n\r\nrequest headers too large\n",
+                 Content-Length: 75\r\nConnection: close\r\n\r\n\
+                 request headers too large: request head exceeds maximum size of 8192 bytes\n",
             ),
             (
                 super::Response::NotImplemented,
                 super::Connection::KeepAlive,
                 false,
                 "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\n\
-                 Content-Length: 35\r\nConnection: close\r\n\r\ntransfer-encoding is not supported\n",
+                 Content-Length: 62\r\nConnection: close\r\n\r\n\
+                 not implemented: only Transfer-Encoding: chunked is supported\n",
             ),
             (
                 super::Response::ServiceUnavailable,
@@ -2054,7 +2233,8 @@ mod tests {
         }
 
         let bad_keep_alive = std::panic::catch_unwind(|| {
-            super::Response::BadRequest.bytes(super::Connection::KeepAlive)
+            super::Response::BadRequest(super::BadRequestReason::InvalidRequestLine)
+                .bytes(super::Connection::KeepAlive)
         });
         assert!(bad_keep_alive.is_err());
         let exact_max = format!(
@@ -2141,13 +2321,15 @@ mod tests {
             )
         };
         let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
-                   Content-Length: 12\r\nConnection: close\r\n\r\nbad request\n";
+                   Content-Length: 34\r\nConnection: close\r\n\r\n\
+                   bad request: invalid request line\n";
         let headers_too_large = "HTTP/1.1 431 Request Header Fields Too Large\r\n\
-                                 Content-Type: text/plain\r\nContent-Length: 26\r\n\
-                                 Connection: close\r\n\r\nrequest headers too large\n";
+                                 Content-Type: text/plain\r\nContent-Length: 75\r\n\
+                                 Connection: close\r\n\r\n\
+                                 request headers too large: request head exceeds maximum size of 8192 bytes\n";
         let not_implemented = "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\n\
-                               Content-Length: 35\r\nConnection: close\r\n\r\n\
-                               transfer-encoding is not supported\n";
+                               Content-Length: 62\r\nConnection: close\r\n\r\n\
+                               not implemented: only Transfer-Encoding: chunked is supported\n";
         block_on(async {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             for (sent, expected) in [
@@ -2165,6 +2347,123 @@ mod tests {
             ] {
                 let received = exchange(&listener, sent).await;
                 assert_eq!(received, expected, "{:?}", String::from_utf8_lossy(sent));
+            }
+        });
+    }
+
+    #[test]
+    fn static_body_is_one_bounded_line_of_printable_ascii() {
+        let longest: &str = format!("{}\n", "a".repeat(127)).leak();
+        for body in ["a\n", " ~\n", longest] {
+            assert_eq!(super::static_body(body), body);
+        }
+        let too_long: &str = format!("{}\n", "a".repeat(128)).leak();
+        for body in [
+            "", "\n", "a", "a\r\n", "a\nb\n", "\x1fa\n", "a\x7f\n", "\u{e9}\n", too_long,
+        ] {
+            let checked = std::panic::catch_unwind(|| super::static_body(body));
+            assert!(checked.is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn refused_request_gets_the_reason_and_none_of_its_own_bytes() {
+        let secret = "UNTRUSTED_SENTINEL_12345";
+        let long_head = format!(
+            "GET / HTTP/1.1\r\nX-Secret: {secret}{}\r\n\r\n",
+            "a".repeat(super::HEAD_LENGTH_MAX)
+        );
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            for (sent, expected_status, expected_body) in [
+                (
+                    format!("GET /{secret}\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: invalid request line\n",
+                ),
+                (
+                    format!("G({secret} / HTTP/1.1\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: invalid HTTP method\n",
+                ),
+                (
+                    format!("GET /{secret}\x7f HTTP/1.1\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: invalid request target\n",
+                ),
+                (
+                    format!("GET /{secret} HTTP/2\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: unsupported HTTP version; use HTTP/1.0 or HTTP/1.1\n",
+                ),
+                (
+                    format!("GET / HTTP/1.1\r\n{secret}\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: invalid header\n",
+                ),
+                (
+                    format!(
+                        "POST / HTTP/1.1\r\nAuthorization: Basic {secret}\r\n\
+                         Authorization: Basic other\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "400 Bad Request",
+                    "bad request: duplicate Authorization header\n",
+                ),
+                (
+                    format!("POST / HTTP/1.1\r\nContent-Length: {secret}\r\n\r\n").into_bytes(),
+                    "400 Bad Request",
+                    "bad request: invalid Content-Length header\n",
+                ),
+                (
+                    b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n".to_vec(),
+                    "400 Bad Request",
+                    "bad request: duplicate Content-Length header\n",
+                ),
+                (
+                    b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+                    "400 Bad Request",
+                    "bad request: Transfer-Encoding requires HTTP/1.1\n",
+                ),
+                (
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n"
+                        .to_vec(),
+                    "400 Bad Request",
+                    "bad request: duplicate Transfer-Encoding header\n",
+                ),
+                (
+                    b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n"
+                        .to_vec(),
+                    "400 Bad Request",
+                    "bad request: conflicting Content-Length and Transfer-Encoding headers\n",
+                ),
+                (
+                    format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{secret}\r\n")
+                        .into_bytes(),
+                    "400 Bad Request",
+                    "bad request: malformed chunked request body\n",
+                ),
+                (
+                    long_head.into_bytes(),
+                    "431 Request Header Fields Too Large",
+                    "request headers too large: request head exceeds maximum size of 8192 bytes\n",
+                ),
+                (
+                    format!("POST / HTTP/1.1\r\nTransfer-Encoding: {secret}\r\n\r\n").into_bytes(),
+                    "501 Not Implemented",
+                    "not implemented: only Transfer-Encoding: chunked is supported\n",
+                ),
+            ] {
+                let expected = format!(
+                    "HTTP/1.1 {expected_status}\r\nContent-Type: text/plain\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{expected_body}",
+                    expected_body.len()
+                );
+                let received = exchange(&listener, &sent).await;
+                assert_eq!(received, expected, "{:?}", String::from_utf8_lossy(&sent));
+                assert!(!received.contains(secret), "{received}");
             }
         });
     }
@@ -3877,11 +4176,11 @@ mod tests {
                 ),
                 (
                     "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
-                    super::Response::BadRequest,
+                    super::Response::BadRequest(super::BadRequestReason::MalformedChunkedBody),
                 ),
                 (
                     "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
-                    super::Response::BadRequest,
+                    super::Response::BadRequest(super::BadRequestReason::DuplicateContentLength),
                 ),
                 (
                     "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
