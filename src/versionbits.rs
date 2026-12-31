@@ -244,6 +244,15 @@ mod tests {
     }
 
     #[test]
+    fn a_deployment_starts_by_the_median_time_of_the_last_block_of_a_period() {
+        let chain = Chain(|_| 0);
+        for (start_time, since) in [(3, 4), (4, 8), (7, 8), (8, 12)] {
+            let status = deployment(start_time, 100, 0).status(&chain, 12);
+            assert_eq!((status.state, status.since), (State::Started, since));
+        }
+    }
+
+    #[test]
     fn a_deployment_with_few_signals_fails_at_the_timeout() {
         for chain in [
             Chain(|_| 0x2000_0000),
