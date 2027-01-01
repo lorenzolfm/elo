@@ -640,13 +640,15 @@ fn decode_txid_key(
     Ok(TxidKey::from_bytes(read_array(raw)))
 }
 
-fn encode_data_block(keys: &[TxidKey]) -> Vec<u8> {
+fn encode_data_block_into(keys: &[TxidKey], out: &mut Vec<u8>) {
     assert!(!keys.is_empty());
     assert!(keys.len() <= TXID_DATA_KEYS_MAX);
-    let mut out = Vec::with_capacity(TXID_DATA_HEADER_SIZE + keys.len() * TXID_KEY_BYTES);
+    let encoded_len = TXID_DATA_HEADER_SIZE + keys.len() * TXID_KEY_BYTES;
+    out.clear();
+    out.reserve(encoded_len);
     out.extend_from_slice(&TXID_DATA_MAGIC);
-    TXID_GRID_VERSION.encode(&mut out);
-    usize_to_u32(keys.len()).encode(&mut out);
+    TXID_GRID_VERSION.encode(out);
+    usize_to_u32(keys.len()).encode(out);
     let mut prev: Option<TxidKey> = None;
     for &key in keys {
         if let Some(previous) = prev {
@@ -655,7 +657,13 @@ fn encode_data_block(keys: &[TxidKey]) -> Vec<u8> {
         out.extend_from_slice(key.as_bytes());
         prev = Some(key);
     }
+    assert_eq!(out.len(), encoded_len);
     assert!(out.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
+}
+
+fn encode_data_block(keys: &[TxidKey]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TXID_DATA_HEADER_SIZE + keys.len() * TXID_KEY_BYTES);
+    encode_data_block_into(keys, &mut out);
     out
 }
 
@@ -680,6 +688,7 @@ fn parse_data_block_entries(bytes: &[u8]) -> Result<&[[u8; TXID_KEY_BYTES]], Txi
     Ok(chunks)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_data_block(bytes: &[u8]) -> Result<Vec<TxidKey>, TxidCorruptReason> {
     let chunks = parse_data_block_entries(bytes)?;
     let mut keys = Vec::with_capacity(chunks.len());
@@ -1376,17 +1385,25 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
         assert!(chunk_count <= TXID_INDEX_CHUNKS_MAX);
         let mut chunks = Vec::with_capacity(chunk_count);
         let batch_keys_max = TXID_DATA_KEYS_MAX * crate::grid::WRITE_BATCH_BLOCKS_MAX;
-        let mut encoded_blocks = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
+        let mut encoded_blocks: [Vec<u8>; crate::grid::WRITE_BATCH_BLOCKS_MAX] =
+            std::array::from_fn(|_| Vec::with_capacity(crate::grid::BLOCK_PAYLOAD_MAX));
         for group in keys.chunks(batch_keys_max) {
-            encoded_blocks.clear();
             let slices = group.chunks(TXID_DATA_KEYS_MAX);
-            encoded_blocks.extend(slices.clone().map(encode_data_block));
-            let batch: Vec<(crate::grid::UserBlockKind, &[u8])> = encoded_blocks
-                .iter()
-                .map(|payload| (crate::grid::UserBlockKind::TableData, payload.as_slice()))
-                .collect();
-            let pointers = grid.write_blocks(&batch)?;
-            assert_eq!(pointers.len(), slices.len());
+            let batch_len = slices.len();
+            assert!(batch_len >= 1);
+            assert!(batch_len <= crate::grid::WRITE_BATCH_BLOCKS_MAX);
+            for (slice, payload) in slices.clone().zip(encoded_blocks.iter_mut()) {
+                encode_data_block_into(slice, payload);
+            }
+            let batch: [(crate::grid::UserBlockKind, &[u8]); crate::grid::WRITE_BATCH_BLOCKS_MAX] =
+                std::array::from_fn(|index| {
+                    (
+                        crate::grid::UserBlockKind::TableData,
+                        encoded_blocks[index].as_slice(),
+                    )
+                });
+            let pointers = grid.write_blocks(&batch[..batch_len])?;
+            assert_eq!(pointers.len(), batch_len);
             for (slice, pointer) in slices.zip(pointers) {
                 chunks.push(TxidIndexEntry {
                     first_key: slice[0],
@@ -1462,7 +1479,9 @@ struct TableKeyCursor<'a> {
     chunks: TableCursorChunks<'a>,
     next_chunk: usize,
     pending_payloads: std::collections::VecDeque<Vec<u8>>,
-    buffered: std::vec::IntoIter<TxidKey>,
+    current_block: Vec<u8>,
+    current_entry: usize,
+    current_entry_count: usize,
     remaining_entries: usize,
     min_tx_num: TxNum,
     max_tx_num: TxNum,
@@ -1491,7 +1510,9 @@ impl<'a> TableKeyCursor<'a> {
             pending_payloads: std::collections::VecDeque::with_capacity(
                 crate::grid::GRID_IO_BATCH_BLOCKS_MAX,
             ),
-            buffered: Vec::new().into_iter(),
+            current_block: Vec::new(),
+            current_entry: 0,
+            current_entry_count: 0,
             remaining_entries: u32_to_usize(meta.entry_count.get()),
             min_tx_num: meta.min_key.tx_num(),
             max_tx_num: meta.min_key.tx_num(),
@@ -1503,8 +1524,11 @@ impl<'a> TableKeyCursor<'a> {
         grid: &G,
         scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<TxidKey>, TxidError> {
-        if let Some(key) = self.buffered.next() {
-            return Ok(Some(key));
+        if self.current_entry < self.current_entry_count {
+            let offset = TXID_DATA_HEADER_SIZE + self.current_entry * TXID_KEY_BYTES;
+            let raw = read_array(&self.current_block[offset..offset + TXID_KEY_BYTES]);
+            self.current_entry += 1;
+            return Ok(Some(TxidKey::from_bytes(raw)));
         }
         let chunk_slice = self.chunks.as_slice();
         if self.next_chunk >= chunk_slice.len() {
@@ -1515,13 +1539,19 @@ impl<'a> TableKeyCursor<'a> {
         if self.pending_payloads.is_empty() {
             let batch_end =
                 (self.next_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_slice.len());
-            let mut pointers = Vec::with_capacity(batch_end - self.next_chunk);
-            for chunk in &chunk_slice[self.next_chunk..batch_end] {
-                pointers.push(chunk.pointer);
+            let batch_len = batch_end - self.next_chunk;
+            let mut pointers =
+                [chunk_slice[self.next_chunk].pointer; crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
+            for (slot, chunk) in pointers
+                .iter_mut()
+                .zip(&chunk_slice[self.next_chunk..batch_end])
+            {
+                *slot = chunk.pointer;
             }
+            let batch = &pointers[..batch_len];
             let payloads =
-                grid.read_blocks_into(&pointers, crate::grid::UserBlockKind::TableData, scratch)?;
-            assert_eq!(payloads.len(), pointers.len());
+                grid.read_blocks_into(batch, crate::grid::UserBlockKind::TableData, scratch)?;
+            assert_eq!(payloads.len(), batch.len());
             self.pending_payloads.extend(payloads);
         }
         let chunk = chunk_slice[self.next_chunk];
@@ -1530,41 +1560,57 @@ impl<'a> TableKeyCursor<'a> {
             .pop_front()
             .expect("non-empty batch produces payload");
         self.next_chunk += 1;
-        let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
-        let last = *keys.last().expect("decoded data block is non-empty");
-        if keys[0] != chunk.first_key {
+        let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
+        let entry_count = entries.len();
+        let first = TxidKey::from_bytes(entries[0]);
+        if first != chunk.first_key {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
         let remaining = self
             .remaining_entries
-            .checked_sub(keys.len())
+            .checked_sub(entry_count)
             .ok_or(TxidCorruptReason::DataBlockOrder)?;
         let remaining_chunks = chunk_slice.len() - self.next_chunk;
         assert!(self.pending_payloads.len() <= remaining_chunks);
         if !(remaining_chunks..=remaining_chunks * TXID_DATA_KEYS_MAX).contains(&remaining) {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
-        for key in &keys {
+        let mut prev: Option<TxidKey> = None;
+        let mut min_tx_num = self.min_tx_num;
+        let mut max_tx_num = self.max_tx_num;
+        for &entry in entries {
+            let key = TxidKey::from_bytes(entry);
+            if let Some(previous) = prev
+                && previous >= key
+            {
+                return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
+            }
             let tx_num = key.tx_num();
-            self.min_tx_num = self.min_tx_num.min(tx_num);
-            self.max_tx_num = self.max_tx_num.max(tx_num);
+            min_tx_num = min_tx_num.min(tx_num);
+            max_tx_num = max_tx_num.max(tx_num);
+            prev = Some(key);
         }
+        let last = prev.expect("parsed data block is non-empty");
         if let Some(next) = chunk_slice.get(self.next_chunk) {
             if last >= next.first_key
-                || self.min_tx_num.get() < self.meta.min_tx_num
-                || self.max_tx_num.get() > self.meta.max_tx_num
+                || min_tx_num.get() < self.meta.min_tx_num
+                || max_tx_num.get() > self.meta.max_tx_num
             {
                 return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
             }
         } else if last != self.meta.max_key
-            || self.min_tx_num.get() != self.meta.min_tx_num
-            || self.max_tx_num.get() != self.meta.max_tx_num
+            || min_tx_num.get() != self.meta.min_tx_num
+            || max_tx_num.get() != self.meta.max_tx_num
         {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
+        self.min_tx_num = min_tx_num;
+        self.max_tx_num = max_tx_num;
         self.remaining_entries = remaining;
-        self.buffered = keys.into_iter();
-        Ok(self.buffered.next())
+        self.current_block = raw;
+        self.current_entry = 1;
+        self.current_entry_count = entry_count;
+        Ok(Some(first))
     }
 }
 
@@ -1753,6 +1799,28 @@ fn find_prefix_in_overlapping_table_with_scratch<G: GridBlockReader>(
     Ok(())
 }
 
+fn overlapping_dest_range(
+    dest_tables: &[std::sync::Arc<TxidTableMeta>],
+    min_key: TxidKey,
+    max_key: TxidKey,
+) -> std::ops::Range<usize> {
+    assert!(min_key <= max_key);
+    let dest_start = dest_tables.partition_point(|table| table.max_key.prefix() < min_key.prefix());
+    let mut dest_end = dest_start;
+    while dest_end < dest_tables.len() && dest_tables[dest_end].min_key <= max_key {
+        dest_end += 1;
+    }
+    dest_start..dest_end
+}
+
+fn sum_table_entries(tables: &[std::sync::Arc<TxidTableMeta>]) -> u64 {
+    let mut total = 0u64;
+    for table in tables {
+        total += u64::from(table.entry_count.get());
+    }
+    total
+}
+
 fn compact_manifest_once(
     grid: &mut crate::grid::ExternalGrid,
     storage: &mut dyn crate::storage::Storage,
@@ -1779,26 +1847,41 @@ fn compact_manifest_once(
     let dest_level = source_level + 1;
     assert!(dest_level < TXID_LSM_LEVELS);
 
-    let source_range = if source_level == 0 {
-        0..manifest.levels[0].len()
+    let (source_range, dest_range) = if source_level == 0 {
+        let source_tables = &manifest.levels[0];
+        assert!(!source_tables.is_empty());
+        let mut min_key = source_tables[0].min_key;
+        let mut max_key = source_tables[0].max_key;
+        for meta in &source_tables[1..] {
+            min_key = min_key.min(meta.min_key);
+            max_key = max_key.max(meta.max_key);
+        }
+        let dest_range = overlapping_dest_range(&manifest.levels[dest_level], min_key, max_key);
+        (0..source_tables.len(), dest_range)
     } else {
-        0..1
+        let source_tables = &manifest.levels[source_level];
+        let dest_tables = &manifest.levels[dest_level];
+        assert!(!source_tables.is_empty());
+        let mut best_index = 0usize;
+        let mut best_dest_range = overlapping_dest_range(
+            dest_tables,
+            source_tables[0].min_key,
+            source_tables[0].max_key,
+        );
+        let mut best_overlap_entries = sum_table_entries(&dest_tables[best_dest_range.clone()]);
+        for (index, table) in source_tables.iter().enumerate().skip(1) {
+            let range = overlapping_dest_range(dest_tables, table.min_key, table.max_key);
+            let overlap_entries = sum_table_entries(&dest_tables[range.clone()]);
+            if overlap_entries < best_overlap_entries {
+                best_overlap_entries = overlap_entries;
+                best_index = index;
+                best_dest_range = range;
+            }
+        }
+        (best_index..(best_index + 1), best_dest_range)
     };
-    let mut min_key = manifest.levels[source_level][source_range.start].min_key;
-    let mut max_key = manifest.levels[source_level][source_range.start].max_key;
-    for meta in &manifest.levels[source_level][source_range.clone()] {
-        min_key = min_key.min(meta.min_key);
-        max_key = max_key.max(meta.max_key);
-    }
-
-    let dest_start = manifest.levels[dest_level]
-        .partition_point(|table| table.max_key.prefix() < min_key.prefix());
-    let mut dest_end = dest_start;
-    while dest_end < manifest.levels[dest_level].len()
-        && manifest.levels[dest_level][dest_end].min_key <= max_key
-    {
-        dest_end += 1;
-    }
+    let dest_start = dest_range.start;
+    let dest_end = dest_range.end;
 
     let table_count = source_range.len() + (dest_end - dest_start);
     assert!(table_count >= 1);
@@ -1859,7 +1942,7 @@ fn compact_manifest_once(
     for cursor in &cursors {
         assert_eq!(cursor.next_chunk, cursor.chunks.as_slice().len());
         assert!(cursor.pending_payloads.is_empty());
-        assert_eq!(cursor.buffered.len(), 0);
+        assert_eq!(cursor.current_entry, cursor.current_entry_count);
     }
 
     std::sync::Arc::make_mut(&mut manifest.levels[source_level]).drain(source_range);
@@ -6194,5 +6277,404 @@ mod tests {
             assert_eq!(key.prefix(), target_prefix);
             assert_eq!(key.tx_num().get(), index as u64);
         }
+    }
+
+    #[test]
+    fn txid_lsm_compact_picks_min_overlap_victim_and_breaks_ties_by_lowest_index() {
+        let file = crate::storage::FileId::TxidGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 512);
+        let mut manifest = TxidManifest::empty();
+
+        let make_table = |keys: &[TxidKey],
+                          grid: &mut crate::grid::ExternalGrid,
+                          storage: &mut crate::grid::sim::SimStorage,
+                          next_id: &mut u64| {
+            let id = *next_id;
+            *next_id += 1;
+            let mut writer = grid.as_writer(storage);
+            write_table_to_grid(&mut writer, id, keys).unwrap()
+        };
+
+        let l1_0 = make_table(
+            &[key(100, 1), key(150, 2), key(190, 3)],
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+        let l1_1 = make_table(
+            &[key(300, 4), key(350, 5), key(390, 6)],
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+        let l1_2 = make_table(
+            &[key(500, 7), key(550, 8), key(590, 9)],
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+
+        let l2_heavy_a: Vec<TxidKey> = (0..15).map(|i| key(110 + i, 100 + i)).collect();
+        let l2_heavy_b: Vec<TxidKey> = (0..15).map(|i| key(160 + i, 200 + i)).collect();
+        let l2_light = vec![key(310, 300), key(320, 301)];
+        let l2_medium: Vec<TxidKey> = (0..10).map(|i| key(510 + i, 400 + i)).collect();
+
+        let l2_0 = make_table(
+            &l2_heavy_a,
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+        let l2_1 = make_table(
+            &l2_heavy_b,
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+        let l2_2 = make_table(
+            &l2_light,
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+        let l2_3 = make_table(
+            &l2_medium,
+            &mut grid,
+            &mut storage,
+            &mut manifest.next_table_id,
+        );
+
+        let l1_0_id = l1_0.id;
+        let l1_2_id = l1_2.id;
+        let l2_0_id = l2_0.id;
+        let l2_1_id = l2_1.id;
+        let l2_3_id = l2_3.id;
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).extend([l1_0, l1_1, l1_2]);
+        std::sync::Arc::make_mut(&mut manifest.levels[2]).extend([l2_0, l2_1, l2_2, l2_3]);
+
+        let config = TxidLsmConfig {
+            target_table_keys: 4,
+            l0_compaction_trigger: 4,
+        };
+        let mut release = Vec::new();
+        let compacted = compact_manifest_once(
+            &mut grid,
+            &mut storage,
+            &mut manifest,
+            config,
+            true,
+            &mut release,
+        )
+        .unwrap();
+        assert!(compacted);
+        let remaining_l1_ids: Vec<u64> = manifest.levels[1].iter().map(|t| t.id).collect();
+        assert_eq!(remaining_l1_ids, vec![l1_0_id, l1_2_id]);
+        assert!(manifest.levels[2].iter().any(|t| t.id == l2_0_id));
+        assert!(manifest.levels[2].iter().any(|t| t.id == l2_1_id));
+        assert!(manifest.levels[2].iter().any(|t| t.id == l2_3_id));
+
+        let mut storage_zero = crate::grid::sim::SimStorage::new();
+        let mut grid_zero = crate::grid::ExternalGrid::new_empty(file, 512);
+        let mut manifest_zero = TxidManifest::empty();
+        let z_l1_0 = make_table(
+            &[key(10, 1), key(20, 2), key(30, 3)],
+            &mut grid_zero,
+            &mut storage_zero,
+            &mut manifest_zero.next_table_id,
+        );
+        let z_l1_1 = make_table(
+            &[key(100, 4), key(110, 5), key(120, 6)],
+            &mut grid_zero,
+            &mut storage_zero,
+            &mut manifest_zero.next_table_id,
+        );
+        let z_l2_0 = make_table(
+            &[key(15, 10), key(25, 11)],
+            &mut grid_zero,
+            &mut storage_zero,
+            &mut manifest_zero.next_table_id,
+        );
+        let z_l1_0_id = z_l1_0.id;
+        let z_l2_0_id = z_l2_0.id;
+        let mut expected_zero_release = Vec::new();
+        collect_table_block_addresses(&z_l1_1, &mut expected_zero_release);
+        std::sync::Arc::make_mut(&mut manifest_zero.levels[1]).extend([z_l1_0, z_l1_1]);
+        std::sync::Arc::make_mut(&mut manifest_zero.levels[2]).push(z_l2_0);
+
+        let mut zero_release = Vec::new();
+        let compacted_zero = compact_manifest_once(
+            &mut grid_zero,
+            &mut storage_zero,
+            &mut manifest_zero,
+            TxidLsmConfig {
+                target_table_keys: 2,
+                l0_compaction_trigger: 4,
+            },
+            true,
+            &mut zero_release,
+        )
+        .unwrap();
+        assert!(compacted_zero);
+        assert_eq!(
+            manifest_zero.levels[1]
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![z_l1_0_id]
+        );
+        assert!(manifest_zero.levels[2].iter().any(|t| t.id == z_l2_0_id));
+        assert_eq!(zero_release, expected_zero_release);
+
+        let mut storage_tie = crate::grid::sim::SimStorage::new();
+        let mut grid_tie = crate::grid::ExternalGrid::new_empty(file, 512);
+        let mut manifest_tie = TxidManifest::empty();
+        let t_l1_0 = make_table(
+            &[key(10, 1), key(20, 2), key(30, 3)],
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l1_1 = make_table(
+            &[key(100, 4), key(110, 5), key(120, 6)],
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l1_2 = make_table(
+            &[key(200, 7), key(210, 8), key(220, 9)],
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l2_0 = make_table(
+            &(0..10).map(|i| key(11 + i, 50 + i)).collect::<Vec<_>>(),
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l2_1 = make_table(
+            &[key(101, 100), key(102, 101), key(103, 102), key(104, 103)],
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l2_2 = make_table(
+            &[key(201, 200), key(202, 201), key(203, 202), key(204, 203)],
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie.next_table_id,
+        );
+        let t_l1_0_id = t_l1_0.id;
+        let t_l1_2_id = t_l1_2.id;
+        std::sync::Arc::make_mut(&mut manifest_tie.levels[1]).extend([t_l1_0, t_l1_1, t_l1_2]);
+        std::sync::Arc::make_mut(&mut manifest_tie.levels[2]).extend([t_l2_0, t_l2_1, t_l2_2]);
+
+        let mut tie_release = Vec::new();
+        let compacted_tie = compact_manifest_once(
+            &mut grid_tie,
+            &mut storage_tie,
+            &mut manifest_tie,
+            TxidLsmConfig {
+                target_table_keys: 4,
+                l0_compaction_trigger: 4,
+            },
+            true,
+            &mut tie_release,
+        )
+        .unwrap();
+        assert!(compacted_tie);
+        assert_eq!(
+            manifest_tie.levels[1]
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![t_l1_0_id, t_l1_2_id]
+        );
+    }
+
+    #[test]
+    fn table_key_cursor_zero_copy_validates_corruption_and_boundaries() {
+        let mut fake = FakeGrid::new();
+        let single_keys = vec![key(42, 7)];
+        let single_meta = write_table_to_grid(&mut fake, 1, &single_keys).unwrap();
+        let mut read_scratch = crate::grid::RunScratch::new();
+        let mut cursor = TableKeyCursor::open(&single_meta, &mut Vec::new());
+        assert_eq!(
+            cursor.next_key(&fake, &mut read_scratch),
+            Ok(Some(key(42, 7)))
+        );
+        assert_eq!(cursor.next_key(&fake, &mut read_scratch), Ok(None));
+
+        let mut bad_header_bytes = encode_data_block(&[key(10, 1), key(20, 2)]);
+        bad_header_bytes[0] ^= 0xff;
+        let bad_header_ptr = fake.put(crate::grid::UserBlockKind::TableData, bad_header_bytes);
+        let mut bad_header_meta = clone_table_meta(&single_meta);
+        bad_header_meta.storage = TxidTableStorage::SingleBlock {
+            root: bad_header_ptr,
+        };
+        let mut bad_header_cursor = TableKeyCursor::open(&bad_header_meta, &mut Vec::new());
+        assert_eq!(
+            bad_header_cursor.next_key(&fake, &mut read_scratch),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockHeader))
+        );
+
+        let mut unsorted_bytes = encode_data_block(&[key(10, 1), key(20, 2), key(30, 3)]);
+        unsorted_bytes
+            [TXID_DATA_HEADER_SIZE + TXID_KEY_BYTES..TXID_DATA_HEADER_SIZE + 2 * TXID_KEY_BYTES]
+            .copy_from_slice(key(30, 3).as_bytes());
+        unsorted_bytes[TXID_DATA_HEADER_SIZE + 2 * TXID_KEY_BYTES
+            ..TXID_DATA_HEADER_SIZE + 3 * TXID_KEY_BYTES]
+            .copy_from_slice(key(20, 2).as_bytes());
+        let unsorted_ptr = fake.put(crate::grid::UserBlockKind::TableData, unsorted_bytes);
+        let valid_three_meta =
+            write_table_to_grid(&mut fake, 2, &[key(10, 1), key(20, 2), key(30, 3)]).unwrap();
+        let mut unsorted_meta = clone_table_meta(&valid_three_meta);
+        unsorted_meta.storage = TxidTableStorage::SingleBlock { root: unsorted_ptr };
+        let mut unsorted_cursor = TableKeyCursor::open(&unsorted_meta, &mut Vec::new());
+        assert_eq!(
+            unsorted_cursor.next_key(&fake, &mut read_scratch),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+
+        let mut dup_bytes = encode_data_block(&[key(10, 1), key(20, 2)]);
+        dup_bytes
+            [TXID_DATA_HEADER_SIZE + TXID_KEY_BYTES..TXID_DATA_HEADER_SIZE + 2 * TXID_KEY_BYTES]
+            .copy_from_slice(key(10, 1).as_bytes());
+        let dup_ptr = fake.put(crate::grid::UserBlockKind::TableData, dup_bytes);
+        let valid_two_meta = write_table_to_grid(&mut fake, 3, &[key(10, 1), key(20, 2)]).unwrap();
+        let mut dup_meta = clone_table_meta(&valid_two_meta);
+        dup_meta.storage = TxidTableStorage::SingleBlock { root: dup_ptr };
+        let mut dup_cursor = TableKeyCursor::open(&dup_meta, &mut Vec::new());
+        assert_eq!(
+            dup_cursor.next_key(&fake, &mut read_scratch),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+
+        let mut bad_max_key_meta = clone_table_meta(&valid_two_meta);
+        bad_max_key_meta.max_key = key(25, 2);
+        let mut bad_max_key_cursor = TableKeyCursor::open(&bad_max_key_meta, &mut Vec::new());
+        assert_eq!(
+            bad_max_key_cursor.next_key(&fake, &mut read_scratch),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+
+        let mut bad_first_key_meta = clone_table_meta(&valid_two_meta);
+        bad_first_key_meta.min_key = key(9, 1);
+        let mut bad_first_key_cursor = TableKeyCursor::open(&bad_first_key_meta, &mut Vec::new());
+        assert_eq!(
+            bad_first_key_cursor.next_key(&fake, &mut read_scratch),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+
+        let partial_batch_count = TXID_DATA_KEYS_MAX * 5 + 3;
+        let partial_keys: Vec<TxidKey> = (0..partial_batch_count)
+            .map(|i| key((i as u64) * 3 + 1, i as u64))
+            .collect();
+        let partial_meta = write_table_to_grid(&mut fake, 4, &partial_keys).unwrap();
+        assert_eq!(partial_meta.storage.data_block_count(), 6);
+        let (roundtrip, _) = read_table_keys_and_blocks(&fake, &partial_meta).unwrap();
+        assert_eq!(roundtrip, partial_keys);
+    }
+
+    #[test]
+    fn txid_lsm_l1_min_overlap_compaction_reduces_block_writes_and_measures_runtime() {
+        let file = crate::storage::FileId::TxidGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 4096);
+        let mut manifest = TxidManifest::empty();
+
+        let l1_keys_each = TXID_DATA_KEYS_MAX + 50;
+        let l1_0_keys: Vec<TxidKey> = (0..l1_keys_each)
+            .map(|i| key((i as u64) * 20, i as u64))
+            .collect();
+        let l1_1_keys: Vec<TxidKey> = (0..l1_keys_each)
+            .map(|i| key(1_000_000 + (i as u64) * 2, (l1_keys_each + i) as u64))
+            .collect();
+
+        let mut next_tx_num = (l1_keys_each * 2) as u64;
+        let l1_0 = {
+            let id = manifest.next_table_id;
+            manifest.next_table_id += 1;
+            let mut writer = grid.as_writer(&mut storage);
+            write_table_to_grid(&mut writer, id, &l1_0_keys).unwrap()
+        };
+        let l1_1 = {
+            let id = manifest.next_table_id;
+            manifest.next_table_id += 1;
+            let mut writer = grid.as_writer(&mut storage);
+            write_table_to_grid(&mut writer, id, &l1_1_keys).unwrap()
+        };
+        let l1_0_id = l1_0.id;
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).extend([l1_0, l1_1]);
+
+        let heavy_l2_table_count = 4usize;
+        let heavy_l2_keys_each = TXID_DATA_KEYS_MAX * 2;
+        let mut heavy_l2_blocks = 0u64;
+        for table_idx in 0..heavy_l2_table_count {
+            let base_prefix = (table_idx * heavy_l2_keys_each) as u64 * 2 + 1;
+            let keys: Vec<TxidKey> = (0..heavy_l2_keys_each)
+                .map(|i| {
+                    let tx_num = next_tx_num;
+                    next_tx_num += 1;
+                    key(base_prefix + (i as u64) * 2, tx_num)
+                })
+                .collect();
+            let id = manifest.next_table_id;
+            manifest.next_table_id += 1;
+            let meta = {
+                let mut writer = grid.as_writer(&mut storage);
+                write_table_to_grid(&mut writer, id, &keys).unwrap()
+            };
+            heavy_l2_blocks += u64::from(meta.storage.data_block_count());
+            std::sync::Arc::make_mut(&mut manifest.levels[2]).push(meta);
+        }
+        let light_l2_keys: Vec<TxidKey> = (0..32)
+            .map(|i| {
+                let tx_num = next_tx_num;
+                next_tx_num += 1;
+                key(1_000_001 + (i as u64) * 2, tx_num)
+            })
+            .collect();
+        let light_l2 = {
+            let id = manifest.next_table_id;
+            manifest.next_table_id += 1;
+            let mut writer = grid.as_writer(&mut storage);
+            write_table_to_grid(&mut writer, id, &light_l2_keys).unwrap()
+        };
+        std::sync::Arc::make_mut(&mut manifest.levels[2]).push(light_l2);
+
+        let config = TxidLsmConfig {
+            target_table_keys: l1_keys_each - 10,
+            l0_compaction_trigger: 4,
+        };
+        storage.trace_block_writes();
+        let mut release = Vec::new();
+        let started = std::time::Instant::now();
+        let compacted = compact_manifest_once(
+            &mut grid,
+            &mut storage,
+            &mut manifest,
+            config,
+            true,
+            &mut release,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(compacted);
+        assert_eq!(manifest.levels[1].len(), 1);
+        assert_eq!(manifest.levels[1][0].id, l1_0_id);
+        let blocks_written: usize = storage.block_writes().iter().map(|(_, count)| count).sum();
+        assert!(
+            (blocks_written as u64) < heavy_l2_blocks,
+            "expected min-overlap L1->L2 compaction to write fewer blocks ({blocks_written}) than heavy L2 overlap ({heavy_l2_blocks})"
+        );
+        eprintln!(
+            "txid_lsm_l1_min_overlap_compaction: wall_ms={:.2} blocks_written={} heavy_l2_data_blocks={}",
+            elapsed.as_secs_f64() * 1000.0,
+            blocks_written,
+            heavy_l2_blocks,
+        );
     }
 }
