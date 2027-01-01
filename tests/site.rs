@@ -4825,13 +4825,20 @@ fn check_no_smooth_scroll_behavior(css: &str) -> Result<(), String> {
     assert!(!css.is_empty());
 
     scan_live_css_declarations(css, |_scope, selector_list, name, value| {
-        let keyword = value.split('!').next().unwrap_or("").trim();
-        if css_property_matches(name, "scroll-behavior") && keyword.eq_ignore_ascii_case("smooth") {
-            return Err(format!(
-                "site/styles.css {selector_list} must not set 'scroll-behavior: smooth', got '{value}'"
-            ));
+        if !css_property_matches(name, "scroll-behavior") {
+            return Ok(());
         }
-        Ok(())
+        if !value.is_empty() {
+            let keyword = strip_css_important(value);
+            if !keyword.is_empty()
+                && (keyword.eq_ignore_ascii_case("auto") || is_css_wide_keyword(keyword))
+            {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "site/styles.css {selector_list} scroll-behavior must be 'auto' or a CSS-wide keyword, got '{value}'"
+        ))
     })
 }
 
@@ -4843,24 +4850,27 @@ fn site_css_disallows_smooth_scroll_behavior() {
 
 #[test]
 fn site_css_smooth_scroll_behavior_detects_drift() {
-    let css = manifest_file("site/styles.css");
-    check_no_smooth_scroll_behavior(&css).unwrap();
-
-    for injected in [
-        "\n.live { scroll-behavior: smooth; }\n",
-        "\nhtml { scroll-behavior: smooth; }\n",
-        "\n@media (min-width: 1px) { .live { scroll-behavior: smooth; } }\n",
-        "\n@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live { scroll-behavior: smooth; } }\n",
-        "\n.live { SCROLL-BEHAVIOR: SMOOTH !important; }\n",
-        "\nhtml { scroll-behavior: smooth!important; }\n",
+    for css in [
+        ".live { scroll-behavior: smooth; }",
+        "html { scroll-behavior: smooth; }",
+        "@media (min-width: 1px) { .live { scroll-behavior: smooth; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live { scroll-behavior: smooth; } }",
+        ".live { SCROLL-BEHAVIOR: SMOOTH !important; }",
+        "html { scroll-behavior: smooth!important; }",
+        ".live { --motion: smooth; scroll-behavior: var(--motion); }",
+        "html { scroll-behavior: var(--motion, smooth); }",
+        "html { scroll-behavior: ; }",
+        "html { scroll-behavior: !important; }",
+        "html { scroll-behavior: auto !invalid; }",
     ] {
-        let drifted = format!("{css}{injected}");
         assert!(
-            check_no_smooth_scroll_behavior(&drifted).is_err(),
-            "expected smooth scroll drift detection for '{injected}'"
+            check_no_smooth_scroll_behavior(css).is_err(),
+            "expected scroll-behavior drift detection for '{css}'"
         );
     }
 
-    let auto_css = format!("{css}\n.live {{ scroll-behavior: auto; }}\n");
-    check_no_smooth_scroll_behavior(&auto_css).unwrap();
+    check_no_smooth_scroll_behavior(".live { scroll-behavior: auto; }").unwrap();
+    check_no_smooth_scroll_behavior("html { SCROLL-BEHAVIOR: AUTO !IMPORTANT; }").unwrap();
+    check_no_smooth_scroll_behavior(":root { --motion: smooth; scroll-behavior: initial; }")
+        .unwrap();
 }
