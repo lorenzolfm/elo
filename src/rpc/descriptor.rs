@@ -1,3 +1,4 @@
+use crate::blockfilter::BasicFilter;
 use crate::serialize::Decode;
 
 pub(super) const CONCURRENT_UTXO_SCANS_MAX: usize = 1;
@@ -96,7 +97,7 @@ const SCAN_BLOCKS_ARGS: [super::HelpArg; 6] = [
         aliases: &[],
         arg_type: "numeric",
         requirement: super::Requirement::Optional {
-            default: "chain tip",
+            default: "indexed filter tip",
         },
         description: "Height to stop to scan",
     },
@@ -124,7 +125,7 @@ const GET_DESCRIPTOR_ACTIVITY_ARGS: [super::HelpArg; 3] = [
         aliases: &[],
         arg_type: "json array",
         requirement: super::Requirement::Optional { default: "[]" },
-        description: "The list of blockhashes to examine for activity",
+        description: "Up to 10000 active-chain block hashes. Each block must be available unless its filter rules out all matches.",
     },
     super::HelpArg {
         requirement: super::Requirement::Optional { default: "[]" },
@@ -222,7 +223,7 @@ pub(super) const SCAN_BLOCKS_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "scanblocks",
     synopsis: "scanblocks \"action\" ( [scanobjects,...] start_height stop_height \"filtertype\" options )",
-    description: "Return relevant blockhashes for given descriptors (requires --blockfilterindex). Not available in a batch.",
+    description: "Return candidate block hashes for descriptors (requires --blockfilterindex). For OP_RETURN outputs, use getdescriptoractivity. Not available in a batch.",
     args: &SCAN_BLOCKS_ARGS,
     result: "\
 For action = \"start\":
@@ -247,7 +248,7 @@ pub(super) const GET_DESCRIPTOR_ACTIVITY_HELP: super::HelpEntry = super::HelpEnt
     category: super::HelpCategory::Blockchain,
     name: "getdescriptoractivity",
     synopsis: "getdescriptoractivity ( [\"blockhash\",...] [scanobjects,...] include_mempool )",
-    description: "Get spend and receive activity associated with a set of descriptors for a set of blocks (requires --blockfilterindex).",
+    description: "Get spend and receive activity for descriptors in specified blocks and the mempool. --blockfilterindex is optional.",
     args: &GET_DESCRIPTOR_ACTIVITY_ARGS,
     result: "\
 {
@@ -1267,7 +1268,7 @@ impl super::Server {
         if !self.indexes.blockfilterindex {
             let error = super::RpcError::new(
                 super::RPC_MISC_ERROR,
-                "Index is not enabled for filtertype basic",
+                "Index is not enabled for filtertype basic (start with --blockfilterindex)",
             );
             return super::reply_singleton(reply, async |_| Err(error.into()))
                 .await
@@ -1328,6 +1329,12 @@ impl super::Server {
                                 .map(|entry| entry.script_pubkey)
                                 .collect();
                             assert!(!set.is_empty());
+                            if !set.iter().all(|script| BasicFilter::includes_output_script(script)) {
+                                return Err(super::RpcError::new(
+                                    super::RPC_INVALID_PARAMETER,
+                                    "OP_RETURN and empty scripts are excluded from BIP158 basic block filters; use getdescriptoractivity instead",
+                                ));
+                            }
                             Ok::<_, super::RpcError>(std::sync::Arc::new(set))
                         })
                         .await??;
@@ -1346,10 +1353,21 @@ impl super::Server {
                         };
                         let from_height = start_height.unwrap_or(0);
                         let to_height = stop_height.unwrap_or(tip_height);
-                        if from_height > to_height || to_height > tip_height {
+                        if from_height > to_height {
                             return Err(super::RpcError::new(
                                 super::RPC_INVALID_PARAMETER,
-                                "Invalid start_height or stop_height",
+                                format!(
+                                    "Invalid start_height ({from_height}) > stop_height ({to_height}); indexed filter height is {tip_height}"
+                                ),
+                            )
+                            .into());
+                        }
+                        if to_height > tip_height {
+                            return Err(super::RpcError::new(
+                                super::RPC_INVALID_PARAMETER,
+                                format!(
+                                    "Invalid stop_height ({to_height}) exceeds indexed filter height ({tip_height}) for start_height ({from_height})"
+                                ),
                             )
                             .into());
                         }
@@ -1405,16 +1423,13 @@ impl super::Server {
                             let block_hash = stored.block_hash;
                             let scripts_for_match = std::sync::Arc::clone(&script_set);
                             let matched = super::run_blocking(move || {
-                                let filter = crate::blockfilter::BasicFilter::decode(
-                                    stored.block_hash,
-                                    &stored.bytes,
-                                )
-                                .map_err(|error| {
-                                    super::RpcError::new(
-                                        super::RPC_INTERNAL_ERROR,
-                                        format!("Corrupt block filter: {error}"),
-                                    )
-                                })?;
+                                let filter = BasicFilter::decode(stored.block_hash, &stored.bytes)
+                                    .map_err(|error| {
+                                        super::RpcError::new(
+                                            super::RPC_INTERNAL_ERROR,
+                                            format!("Corrupt block filter: {error}"),
+                                        )
+                                    })?;
                                 let matched = if scripts_for_match.len() == 1 {
                                     let only = scripts_for_match.iter().next().expect("len == 1");
                                     filter.match_script(only)
@@ -1490,12 +1505,6 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [blockhashes_value, scanobjects_value, include_mempool_value] =
             super::take_params(params, &GET_DESCRIPTOR_ACTIVITY_ARGS)?;
-        if !self.indexes.blockfilterindex {
-            return Err(super::RpcError::new(
-                super::RPC_MISC_ERROR,
-                "Index is not enabled for filtertype basic",
-            ));
-        }
         let include_mempool =
             super::optional_bool_param(include_mempool_value.as_ref())?.unwrap_or(true);
 
@@ -1505,7 +1514,10 @@ impl super::Server {
                 if items.len() > BLOCK_ACTIVITY_HASHES_MAX {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_PARAMETER,
-                        "Too many blockhashes requested",
+                        format!(
+                            "Too many blockhashes requested: {} exceeds maximum of {BLOCK_ACTIVITY_HASHES_MAX}",
+                            items.len()
+                        ),
                     ));
                 }
                 let mut hashes = Vec::with_capacity(items.len());
@@ -1535,9 +1547,10 @@ impl super::Server {
         })
         .await??;
 
-        let has_unfiltered_scripts = script_set
-            .iter()
-            .any(|spk| spk.is_empty() || spk[0] == crate::script::OP_RETURN);
+        let use_block_filter = self.indexes.blockfilterindex
+            && script_set
+                .iter()
+                .all(|script| BasicFilter::includes_output_script(script));
 
         let mut activity = Vec::new();
         for hash in block_hashes {
@@ -1560,9 +1573,7 @@ impl super::Server {
             if script_set.is_empty() {
                 continue;
             }
-            let filter_matched = if has_unfiltered_scripts {
-                true
-            } else {
+            if use_block_filter {
                 let stored = self
                     .chain
                     .read_block_filter(height)
@@ -1582,28 +1593,23 @@ impl super::Server {
                         ));
                     }
                     let scripts_for_filter = std::sync::Arc::clone(&script_set);
-                    super::run_blocking(move || {
-                        let filter = crate::blockfilter::BasicFilter::decode(
-                            stored.block_hash,
-                            &stored.bytes,
-                        )
-                        .map_err(|error| {
-                            super::RpcError::new(
-                                super::RPC_INTERNAL_ERROR,
-                                format!("Corrupt block filter: {error}"),
-                            )
-                        })?;
+                    let matched = super::run_blocking(move || {
+                        let filter = BasicFilter::decode(stored.block_hash, &stored.bytes)
+                            .map_err(|error| {
+                                super::RpcError::new(
+                                    super::RPC_INTERNAL_ERROR,
+                                    format!("Corrupt block filter: {error}"),
+                                )
+                            })?;
                         Ok::<_, super::RpcError>(
                             filter.match_any(scripts_for_filter.iter().map(Vec::as_slice)),
                         )
                     })
-                    .await??
-                } else {
-                    true
+                    .await??;
+                    if !matched {
+                        continue;
+                    }
                 }
-            };
-            if !filter_matched {
-                continue;
             }
             let read_slot = self.block_read_slot().await;
             let plan = self
@@ -1724,7 +1730,8 @@ impl super::Server {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        cookie_credentials, encode_base64, field, has_field, ok_json, temp_cookie,
+        basic_auth, cookie_credentials, encode_base64, field, has_field, ok_json, start_server,
+        temp_cookie,
     };
     use crate::chainparams::Network;
 
@@ -2073,6 +2080,102 @@ mod tests {
     }
 
     #[test]
+    fn getdescriptoractivity_checks_the_hash_limit_before_looking_up_blocks() {
+        let (_chain, server, auth) = regtest_server_nursery();
+        let unknown = format!(r#""{}""#, "00".repeat(32));
+        let request = |count| {
+            let hashes = vec![unknown.as_str(); count].join(",");
+            call(
+                &server,
+                &auth,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"getdescriptoractivity","params":[[{hashes}],["raw(51)"],false]}}"#
+                ),
+            )
+        };
+        let at_limit = request(super::BLOCK_ACTIVITY_HASHES_MAX);
+        assert_eq!(
+            field(field(&at_limit, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+        let over_limit = request(super::BLOCK_ACTIVITY_HASHES_MAX + 1);
+        let error = field(&over_limit, "error");
+        assert_eq!(
+            field(error, "code").as_i64(),
+            Some(super::super::RPC_INVALID_PARAMETER)
+        );
+        assert!(
+            field(error, "message")
+                .as_str()
+                .unwrap()
+                .contains("10001 exceeds maximum of 10000")
+        );
+    }
+
+    #[test]
+    fn getdescriptoractivity_includes_mempool_by_default_without_block_filters() {
+        use super::super::mempool::tests::{Rpc, coin, hex, output, spend, txid};
+
+        let rpc = Rpc::new();
+        let payment = output(9_999_000);
+        let script = crate::json::hex_lower(&payment.script_pubkey);
+        let transaction = spend(&[coin(0)], vec![payment]);
+        let id = txid(&transaction);
+        assert_eq!(
+            rpc.result(
+                "sendrawtransaction",
+                &format!(r#"["{}"]"#, hex(&transaction))
+            ),
+            format!(r#""{id}""#)
+        );
+
+        let result = rpc.result(
+            "getdescriptoractivity",
+            &format!(r#"{{"scanobjects":["raw({script})"]}}"#),
+        );
+        let result = crate::json::parse(result.as_bytes()).unwrap();
+        let events = as_array(field(&result, "activity"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(field(&events[0], "type").as_str(), Some("spend"));
+        assert_eq!(field(&events[0], "spend_txid").as_str(), Some(id.as_str()));
+        assert_eq!(field(&events[1], "type").as_str(), Some("receive"));
+        assert_eq!(field(&events[1], "txid").as_str(), Some(id.as_str()));
+        for event in events {
+            assert!(!has_field(event, "blockhash"));
+            assert!(!has_field(event, "height"));
+        }
+        assert_eq!(
+            rpc.result(
+                "getdescriptoractivity",
+                &format!(r#"[[],["raw({script})"],false]"#)
+            ),
+            r#"{"activity":[]}"#
+        );
+    }
+
+    #[test]
+    fn descriptor_help_distinguishes_optional_and_required_filters() {
+        let (_chain, server, auth) = regtest_server_nursery();
+        let activity = call(
+            &server,
+            &auth,
+            r#"{"jsonrpc":"2.0","id":1,"method":"help","params":["getdescriptoractivity"]}"#,
+        );
+        let help = field(&activity, "result").as_str().unwrap();
+        assert!(help.contains("--blockfilterindex is optional"));
+        assert!(help.contains(&super::BLOCK_ACTIVITY_HASHES_MAX.to_string()));
+        let scan = call(
+            &server,
+            &auth,
+            r#"{"jsonrpc":"2.0","id":2,"method":"help","params":["scanblocks"]}"#,
+        );
+        let help = field(&scan, "result").as_str().unwrap();
+        assert!(help.contains("requires --blockfilterindex"));
+        assert!(help.contains("OP_RETURN"));
+        assert!(help.contains("default=indexed filter tip"));
+    }
+
+    #[test]
     fn scanblocks_and_getdescriptoractivity_respect_blockfilterindex_and_return_matches() {
         let spk1 =
             crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK1).unwrap());
@@ -2166,18 +2269,8 @@ mod tests {
         chain.extend(&headers);
         chain.connect_range(1, &chain_blocks);
 
-        let server_off = super::super::Server::start_with_handle(
-            chain.handle.clone(),
-            temp_cookie("scanblocks-off"),
-            std::time::Instant::now(),
-            Vec::new,
-            || false,
-        )
-        .unwrap();
-        let auth_off = format!(
-            "Basic {}",
-            encode_base64(cookie_credentials(&server_off).as_bytes())
-        );
+        let server_off = start_server(&chain, temp_cookie("scanblocks-off")).unwrap();
+        let auth_off = basic_auth(&server_off);
         let err_scan = call(
             &server_off,
             &auth_off,
@@ -2189,6 +2282,11 @@ mod tests {
             field(field(&err_scan, "error"), "code").as_i64(),
             Some(super::super::RPC_MISC_ERROR)
         );
+        let err_scan_msg = field(field(&err_scan, "error"), "message")
+            .as_str()
+            .unwrap();
+        assert!(err_scan_msg.contains("Index is not enabled for filtertype basic"));
+        assert!(err_scan_msg.contains("--blockfilterindex"));
         let err_filtertype = call(
             &server_off,
             &auth_off,
@@ -2200,39 +2298,23 @@ mod tests {
             field(field(&err_filtertype, "error"), "code").as_i64(),
             Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
         );
-        let err_activity = call(
-            &server_off,
-            &auth_off,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"getdescriptoractivity","params":[["{b1_hash_str}"],["wpkh({SAMPLE_PK1})"]]}}"#
-            ),
+        let activity_request = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"getdescriptoractivity","params":[["{b1_hash_str}","{b2_hash_str}"],["wpkh({SAMPLE_PK1})"],false]}}"#
         );
-        assert_eq!(
-            field(field(&err_activity, "error"), "code").as_i64(),
-            Some(super::super::RPC_MISC_ERROR)
-        );
+        let off_activity = call(&server_off, &auth_off, &activity_request);
 
         let indexes = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: false,
             electrumindex: false,
         };
-        let server_unsynced = super::super::Server::start_with_handle(
-            chain.handle.clone(),
-            temp_cookie("scanblocks-unsynced"),
-            std::time::Instant::now(),
-            Vec::new,
-            || false,
-        )
-        .unwrap()
-        .with_indexes(indexes);
-        let auth_unsynced = format!(
-            "Basic {}",
-            encode_base64(cookie_credentials(&server_unsynced).as_bytes())
-        );
+        let server_on = start_server(&chain, temp_cookie("scanblocks-on"))
+            .unwrap()
+            .with_indexes(indexes);
+        let auth_on = basic_auth(&server_on);
         let err_not_ready = call(
-            &server_unsynced,
-            &auth_unsynced,
+            &server_on,
+            &auth_on,
             &format!(
                 r#"{{"jsonrpc":"2.0","id":11,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"]]}}"#
             ),
@@ -2241,6 +2323,9 @@ mod tests {
             field(field(&err_not_ready, "error"), "code").as_i64(),
             Some(super::super::RPC_MISC_ERROR)
         );
+
+        let unsynced_activity = call(&server_on, &auth_on, &activity_request);
+        assert_eq!(unsynced_activity, off_activity);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -2252,20 +2337,6 @@ mod tests {
                 .unwrap();
             runner.run_all_to_height(indexes, 104).await;
         });
-
-        let server_on = super::super::Server::start_with_handle(
-            chain.handle.clone(),
-            temp_cookie("scanblocks-on"),
-            std::time::Instant::now(),
-            Vec::new,
-            || false,
-        )
-        .unwrap()
-        .with_indexes(indexes);
-        let auth_on = format!(
-            "Basic {}",
-            encode_base64(cookie_credentials(&server_on).as_bytes())
-        );
 
         let status_idle = call(
             &server_on,
@@ -2296,13 +2367,8 @@ mod tests {
         assert_eq!(relevant.len(), 1);
         assert_eq!(relevant[0].as_str(), Some(b1_hash_str.as_str()));
 
-        let act_resp = call(
-            &server_on,
-            &auth_on,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":6,"method":"getdescriptoractivity","params":[["{b1_hash_str}","{b2_hash_str}"],["wpkh({SAMPLE_PK1})"],false]}}"#
-            ),
-        );
+        let act_resp = call(&server_on, &auth_on, &activity_request);
+        assert_eq!(act_resp, off_activity);
         let events = as_array(field(field(&act_resp, "result"), "activity"));
         assert_eq!(events.len(), 1);
         assert_eq!(field(&events[0], "type").as_str(), Some("receive"));
@@ -2336,6 +2402,198 @@ mod tests {
         );
         assert_eq!(field(&spend_events[1], "type").as_str(), Some("receive"));
         assert_eq!(field(&spend_events[1], "vout").as_i64(), Some(1));
+
+        let op_return_only = call(
+            &server_on,
+            &auth_on,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":14,"method":"getdescriptoractivity","params":[["{b104_hash_str}"],["raw(6a04deadbeef)"],false]}}"#
+            ),
+        );
+        let op_return_events = as_array(field(field(&op_return_only, "result"), "activity"));
+        assert_eq!(op_return_events.len(), 1);
+        assert_eq!(
+            field(&op_return_events[0], "type").as_str(),
+            Some("receive")
+        );
+        assert_eq!(field(&op_return_events[0], "vout").as_i64(), Some(1));
+
+        let err_scan_op_return = call(
+            &server_on,
+            &auth_on,
+            r#"{"jsonrpc":"2.0","id":15,"method":"scanblocks","params":["start",["raw(6a04deadbeef)"],0,104]}"#,
+        );
+        assert_eq!(
+            field(field(&err_scan_op_return, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_PARAMETER)
+        );
+        let err_scan_op_return_msg = field(field(&err_scan_op_return, "error"), "message")
+            .as_str()
+            .unwrap();
+        assert!(err_scan_op_return_msg.contains("OP_RETURN"));
+        assert!(err_scan_op_return_msg.contains("getdescriptoractivity"));
+
+        let mixed = call(
+            &server_on,
+            &auth_on,
+            r#"{"jsonrpc":"2.0","id":20,"method":"scanblocks","params":["start",["raw(51)","raw(6a)"],104,104]}"#,
+        );
+        assert_eq!(field(&mixed, "error"), field(&err_scan_op_return, "error"));
+
+        let err_scan_empty_raw = call(
+            &server_on,
+            &auth_on,
+            r#"{"jsonrpc":"2.0","id":16,"method":"scanblocks","params":["start",["raw()"],0,104]}"#,
+        );
+        assert_eq!(
+            field(field(&err_scan_empty_raw, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let err_height_order = call(
+            &server_on,
+            &auth_on,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":17,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"],5,2]}}"#
+            ),
+        );
+        assert_eq!(
+            field(field(&err_height_order, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_PARAMETER)
+        );
+        let err_height_order_msg = field(field(&err_height_order, "error"), "message")
+            .as_str()
+            .unwrap();
+        assert!(err_height_order_msg.contains("start_height (5) > stop_height (2)"));
+        assert!(err_height_order_msg.contains("indexed filter height is 104"));
+
+        let err_height_tip = call(
+            &server_on,
+            &auth_on,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":18,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"],0,105]}}"#
+            ),
+        );
+        assert_eq!(
+            field(field(&err_height_tip, "error"), "code").as_i64(),
+            Some(super::super::RPC_INVALID_PARAMETER)
+        );
+        let err_height_tip_msg = field(field(&err_height_tip, "error"), "message")
+            .as_str()
+            .unwrap();
+        assert!(
+            err_height_tip_msg.contains("stop_height (105) exceeds indexed filter height (104)")
+        );
+        assert!(err_height_tip_msg.contains("start_height (0)"));
+
+        let scan_single_tip = call(
+            &server_on,
+            &auth_on,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":19,"method":"scanblocks","params":["start",["wpkh({SAMPLE_PK1})"],104,104]}}"#
+            ),
+        );
+        let scan_single_res = field(&scan_single_tip, "result");
+        assert_eq!(field(scan_single_res, "from_height").as_i64(), Some(104));
+        assert_eq!(field(scan_single_res, "to_height").as_i64(), Some(104));
+        assert_eq!(field(scan_single_res, "completed").as_bool(), Some(true));
+    }
+
+    #[test]
+    fn getdescriptoractivity_pruned_block_respects_blockfilterindex() {
+        let spk1 =
+            crate::descriptor::build_wpkh_script(&super::super::hex_bytes(SAMPLE_PK1).unwrap());
+        let genesis = Network::Regtest.genesis();
+        let total_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 10;
+        let mut chain_blocks = Vec::with_capacity(total_blocks);
+        let b1 = build_coinbase_block(
+            genesis.hash(),
+            1,
+            genesis.time + 1,
+            spk1.clone(),
+            Vec::new(),
+        );
+        let mut prev_header = b1.header;
+        chain_blocks.push(b1);
+        for height in 2..=total_blocks {
+            let block = crate::submission::support::block_on(prev_header, height, 0, 0, Vec::new());
+            prev_header = block.header;
+            chain_blocks.push(block);
+        }
+        let b1_hash_str = crate::chain::hash_display(chain_blocks[0].header.hash()).to_string();
+
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut raw_chain = crate::chain::Chain::open_with_storage(
+            Network::Regtest,
+            Box::new(storage),
+            genesis.time as u64,
+        )
+        .unwrap();
+        raw_chain.set_segment_sectors_max_for_test(1);
+        raw_chain.set_prune_mode_for_test(crate::storage::PruneMode::Manual);
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+        let headers: Vec<_> = chain_blocks.iter().map(|block| block.header).collect();
+        chain.extend(&headers);
+        chain.connect_range(1, &chain_blocks);
+        chain.flush();
+
+        let indexes = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: false,
+            electrumindex: false,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = crate::index::IndexRunner::open_handle(chain.handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, total_blocks).await;
+        });
+
+        let server_off = start_server(&chain, temp_cookie("descriptor-pruned-off")).unwrap();
+        let auth_off = basic_auth(&server_off);
+        let server_on = start_server(&chain, temp_cookie("descriptor-pruned-on"))
+            .unwrap()
+            .with_indexes(indexes);
+        let auth_on = basic_auth(&server_on);
+
+        let prune_reply = call(
+            &server_off,
+            &auth_off,
+            r#"{"jsonrpc":"2.0","id":1,"method":"pruneblockchain","params":[10]}"#,
+        );
+        let pruned_height = field(&prune_reply, "result").as_i64().unwrap();
+        assert!(pruned_height >= 1);
+
+        let request = |descriptor: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getdescriptoractivity","params":[["{b1_hash_str}"],["{descriptor}"],false]}}"#
+            )
+        };
+        let nonmatch = request(&format!("wpkh({SAMPLE_PK2})"));
+        let pruned_skip_on = call(&server_on, &auth_on, &nonmatch);
+        assert!(as_array(field(field(&pruned_skip_on, "result"), "activity")).is_empty());
+
+        let pruned_err_off = call(&server_off, &auth_off, &nonmatch);
+        let matching = request(&format!("wpkh({SAMPLE_PK1})"));
+        assert_eq!(call(&server_on, &auth_on, &matching), pruned_err_off);
+        assert_eq!(
+            call(&server_on, &auth_on, &request("raw(6a)")),
+            pruned_err_off
+        );
+        assert_eq!(
+            field(field(&pruned_err_off, "error"), "code").as_i64(),
+            Some(super::super::RPC_MISC_ERROR)
+        );
+        assert_eq!(
+            field(field(&pruned_err_off, "error"), "message").as_str(),
+            Some("Block not available (pruned data)")
+        );
     }
 
     #[test]

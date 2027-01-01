@@ -340,6 +340,10 @@ impl BasicFilter {
         filter
     }
 
+    pub(crate) fn includes_output_script(script: &[u8]) -> bool {
+        matches!(script, [first, ..] if *first != crate::script::OP_RETURN)
+    }
+
     fn from_scripts<'output, 'spent>(
         block_hash: bitcoin_hashes::sha256d::Hash,
         output_scripts: impl IntoIterator<Item = &'output [u8]>,
@@ -348,9 +352,7 @@ impl BasicFilter {
         let output_scripts = output_scripts.into_iter();
         let mut elements = std::collections::HashSet::with_capacity(output_scripts.size_hint().0);
         for script in output_scripts {
-            if let Some(&first) = script.first()
-                && first != crate::script::OP_RETURN
-            {
+            if Self::includes_output_script(script) {
                 elements.insert(script);
             }
         }
