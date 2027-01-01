@@ -76,9 +76,14 @@ impl From<crate::chain_owner::ChainCallError> for Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
+    Bytes(ByteEncoding),
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteEncoding {
     Binary,
     Hex,
-    Json,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,8 +97,8 @@ impl<'a> Resource<'a> {
     fn parse(target: &'a str) -> Resource<'a> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let (name, format) = match path.rsplit_once('.') {
-            Some((name, "bin")) => (name, Some(Format::Binary)),
-            Some((name, "hex")) => (name, Some(Format::Hex)),
+            Some((name, "bin")) => (name, Some(Format::Bytes(ByteEncoding::Binary))),
+            Some((name, "hex")) => (name, Some(Format::Bytes(ByteEncoding::Hex))),
             Some((name, "json")) => (name, Some(Format::Json)),
             Some((name, "")) => (name, None),
             _ => (path, None),
@@ -210,15 +215,14 @@ fn hex_response(mut hex: String, cache_control: CacheControl) -> Response {
 }
 
 fn binary_or_hex_response<'a>(
-    format: Format,
+    encoding: ByteEncoding,
     bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
     cache_control: CacheControl,
 ) -> Response {
     let bytes = bytes.into();
-    match format {
-        Format::Binary => binary_response(bytes.into_owned(), cache_control),
-        Format::Hex => hex_response(hex_lower(&bytes), cache_control),
-        Format::Json => unreachable!("JSON responses are encoded by the caller"),
+    match encoding {
+        ByteEncoding::Binary => binary_response(bytes.into_owned(), cache_control),
+        ByteEncoding::Hex => hex_response(hex_lower(&bytes), cache_control),
     }
 }
 
@@ -256,8 +260,10 @@ async fn block_hash_by_height(
         .ok_or_else(|| Failure::not_found("Block height out of range"))?;
     let display = crate::chain::hash_display(hash).to_string();
     Ok(match require_format(resource.format)? {
-        Format::Binary => binary_response(hash.as_byte_array().to_vec(), CacheControl::NoStore),
-        Format::Hex => hex_response(display, CacheControl::NoStore),
+        Format::Bytes(ByteEncoding::Binary) => {
+            binary_response(hash.as_byte_array().to_vec(), CacheControl::NoStore)
+        }
+        Format::Bytes(ByteEncoding::Hex) => hex_response(display, CacheControl::NoStore),
         Format::Json => json_response(
             Value::Object(vec![field("blockhash", Value::String(display))]).to_json(),
             CacheControl::NoStore,
@@ -299,9 +305,7 @@ fn encode_headers(headers: Vec<crate::chain::HeaderInfo>, format: Format) -> Res
             .collect()
     };
     match format {
-        Format::Binary | Format::Hex => {
-            binary_or_hex_response(format, raw(), CacheControl::NoStore)
-        }
+        Format::Bytes(encoding) => binary_or_hex_response(encoding, raw(), CacheControl::NoStore),
         Format::Json => json_response(
             Value::Array(
                 headers
@@ -341,8 +345,8 @@ async fn block_part(
                 ))
             })?;
         match require_format(format)? {
-            format @ (Format::Binary | Format::Hex) => Ok(binary_or_hex_response(
-                format,
+            Format::Bytes(encoding) => Ok(binary_or_hex_response(
+                encoding,
                 part,
                 CacheControl::Immutable,
             )),
@@ -365,8 +369,8 @@ async fn block(
     with_block(chain, block_reads, resource.name, move |plan, name| {
         let read_failure = |error| read_failure(error, name);
         match (require_format(format)?, transactions) {
-            (format @ (Format::Binary | Format::Hex), _) => Ok(binary_or_hex_response(
-                format,
+            (Format::Bytes(encoding), _) => Ok(binary_or_hex_response(
+                encoding,
                 plan.read_raw().map_err(read_failure)?,
                 CacheControl::Immutable,
             )),
@@ -512,8 +516,8 @@ async fn transaction(
     let format = require_format(resource.format)?;
     if let Some(raw) = chain.raw_mempool_transaction(txid).await? {
         return match format {
-            Format::Binary => Ok(binary_response(raw, CacheControl::NoStore)),
-            Format::Hex => tokio::task::spawn_blocking(move || {
+            Format::Bytes(ByteEncoding::Binary) => Ok(binary_response(raw, CacheControl::NoStore)),
+            Format::Bytes(ByteEncoding::Hex) => tokio::task::spawn_blocking(move || {
                 hex_response(hex_lower(&raw), CacheControl::NoStore)
             })
             .await
@@ -561,9 +565,7 @@ fn encode_confirmed_transaction(
     assert!(!bytes.is_empty());
     assert_eq!(indexed.transaction.txid(), indexed.stored.txid);
     match format {
-        Format::Binary | Format::Hex => {
-            binary_or_hex_response(format, bytes, CacheControl::NoStore)
-        }
+        Format::Bytes(encoding) => binary_or_hex_response(encoding, bytes, CacheControl::NoStore),
         Format::Json => json_response(
             crate::rpc::rest_transaction_json(
                 &indexed.transaction,
@@ -811,8 +813,8 @@ fn encode_getutxos(
     let chain_height = i32::try_from(batch.chain_height)
         .map_err(|_| Failure::internal("Chain height exceeds i32"))?;
     match format {
-        Format::Binary | Format::Hex => Ok(binary_or_hex_response(
-            format,
+        Format::Bytes(encoding) => Ok(binary_or_hex_response(
+            encoding,
             encode_getutxos_binary(&batch, chain_height),
             CacheControl::NoStore,
         )),
@@ -941,8 +943,8 @@ fn encode_block_filter(
         out
     };
     match format {
-        Format::Binary | Format::Hex => {
-            binary_or_hex_response(format, serialized(), CacheControl::Immutable)
+        Format::Bytes(encoding) => {
+            binary_or_hex_response(encoding, serialized(), CacheControl::Immutable)
         }
         Format::Json => json_response(
             Value::Object(vec![field("filter", Value::String(hex_lower(bytes)))]).to_json(),
@@ -1005,9 +1007,7 @@ fn encode_filter_headers(headers: Vec<bitcoin_hashes::sha256d::Hash>, format: Fo
         out
     };
     match format {
-        Format::Binary | Format::Hex => {
-            binary_or_hex_response(format, raw(), CacheControl::NoStore)
-        }
+        Format::Bytes(encoding) => binary_or_hex_response(encoding, raw(), CacheControl::NoStore),
         Format::Json => json_response(
             Value::Array(
                 headers
@@ -1042,9 +1042,9 @@ async fn spent_txouts(
                 Failure::internal(format!("The outputs that {name} spends are too large"))
             })?;
         match format {
-            Format::Binary | Format::Hex => block
+            Format::Bytes(encoding) => block
                 .into_spent_txouts_binary()
-                .map(|bytes| binary_or_hex_response(format, bytes, CacheControl::Immutable))
+                .map(|bytes| binary_or_hex_response(encoding, bytes, CacheControl::Immutable))
                 .map_err(Failure::internal),
             Format::Json => block
                 .into_spent_txouts_json()
@@ -1305,7 +1305,7 @@ mod tests {
             body: bin_body,
         } = super::encode_getutxos(
             batch.clone(),
-            super::Format::Binary,
+            super::Format::Bytes(super::ByteEncoding::Binary),
             crate::chainparams::Network::Regtest,
         )
         .unwrap()
@@ -1336,7 +1336,7 @@ mod tests {
             body: hex_body,
         } = super::encode_getutxos(
             batch.clone(),
-            super::Format::Hex,
+            super::Format::Bytes(super::ByteEncoding::Hex),
             crate::chainparams::Network::Regtest,
         )
         .unwrap()
@@ -1393,7 +1393,7 @@ mod tests {
         } = super::encode_block_filter(
             crate::protocol::BlockFilterType::Basic,
             filter.clone(),
-            super::Format::Binary,
+            super::Format::Bytes(super::ByteEncoding::Binary),
         )
         else {
             panic!("expected content");
@@ -1409,7 +1409,7 @@ mod tests {
         } = super::encode_block_filter(
             crate::protocol::BlockFilterType::Basic,
             filter.clone(),
-            super::Format::Hex,
+            super::Format::Bytes(super::ByteEncoding::Hex),
         )
         else {
             panic!("expected content");
@@ -1445,7 +1445,10 @@ mod tests {
             content_type,
             cache_control,
             body,
-        } = super::encode_filter_headers(vec![h1, h2], super::Format::Binary)
+        } = super::encode_filter_headers(
+            vec![h1, h2],
+            super::Format::Bytes(super::ByteEncoding::Binary),
+        )
         else {
             panic!("expected content");
         };
@@ -1569,72 +1572,80 @@ mod tests {
 
     #[test]
     fn block_filter_request_validates_in_order_before_acquiring_read_slot() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let raw_hash = "ab".repeat(32);
-            let parsed_hash = crate::rpc::display_hash(&raw_hash).unwrap();
-            let zero_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-            let disabled = crate::index::IndexConfig::default();
-            let enabled = crate::index::IndexConfig {
-                blockfilterindex: true,
-                ..crate::index::IndexConfig::default()
-            };
+        use crate::http::ErrorStatus;
+        use std::task::{Context, Poll, Waker};
 
-            let err =
-                super::block_filter_request(&zero_permits, disabled, "unknown", "not-a-hash", None)
-                    .await
-                    .err()
-                    .unwrap();
-            assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
-            assert_eq!(err.message, "Invalid hash: not-a-hash");
-
-            let err =
-                super::block_filter_request(&zero_permits, disabled, "unknown", &raw_hash, None)
-                    .await
-                    .err()
-                    .unwrap();
-            assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
-            assert_eq!(err.message, "Unknown filtertype unknown (available: basic)");
-
-            let err =
-                super::block_filter_request(&zero_permits, disabled, "basic", &raw_hash, None)
-                    .await
-                    .err()
-                    .unwrap();
-            assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
-            assert_eq!(
-                err.message,
-                "Index is not enabled for filtertype basic (enable --blockfilterindex)"
-            );
-
-            let err = super::block_filter_request(&zero_permits, enabled, "basic", &raw_hash, None)
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(err.status, crate::http::ErrorStatus::NotFound);
-            assert_eq!(err.message, super::FORMATS);
-
-            let one_permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let request = super::block_filter_request(
-                &one_permit,
+        let raw_hash = "ab".repeat(32);
+        let block_reads = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let disabled = crate::index::IndexConfig::default();
+        let enabled = crate::index::IndexConfig {
+            blockfilterindex: true,
+            ..disabled
+        };
+        let mut context = Context::from_waker(Waker::noop());
+        for (indexes, filter_type, hash, status, message) in [
+            (
+                disabled,
+                "unknown",
+                "not-a-hash",
+                ErrorStatus::BadRequest,
+                "Invalid hash: not-a-hash",
+            ),
+            (
+                disabled,
+                "unknown",
+                raw_hash.as_str(),
+                ErrorStatus::BadRequest,
+                "Unknown filtertype unknown (available: basic)",
+            ),
+            (
+                disabled,
+                "basic",
+                raw_hash.as_str(),
+                ErrorStatus::BadRequest,
+                "Index is not enabled for filtertype basic (enable --blockfilterindex)",
+            ),
+            (
                 enabled,
                 "basic",
-                &raw_hash,
-                Some(super::Format::Binary),
-            )
-            .await
-            .ok()
-            .unwrap();
-            assert_eq!(request.hash, parsed_hash);
-            assert_eq!(request.filter_type, crate::protocol::BlockFilterType::Basic);
-            assert_eq!(request.format, super::Format::Binary);
-            assert_eq!(one_permit.available_permits(), 0);
-            drop(request);
-            assert_eq!(one_permit.available_permits(), 1);
-        });
+                raw_hash.as_str(),
+                ErrorStatus::NotFound,
+                super::FORMATS,
+            ),
+        ] {
+            let request = std::pin::pin!(super::block_filter_request(
+                &block_reads,
+                indexes,
+                filter_type,
+                hash,
+                None,
+            ));
+            let Poll::Ready(Err(error)) = request.poll(&mut context) else {
+                panic!("invalid request must fail before waiting for a read slot");
+            };
+            assert_eq!(error.status, status);
+            assert_eq!(error.message, message);
+        }
+
+        let format = super::Format::Bytes(super::ByteEncoding::Binary);
+        let mut request = std::pin::pin!(super::block_filter_request(
+            &block_reads,
+            enabled,
+            "basic",
+            &raw_hash,
+            Some(format),
+        ));
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        block_reads.add_permits(1);
+        let Poll::Ready(Ok(request)) = request.poll(&mut context) else {
+            panic!("valid request must acquire the available read slot");
+        };
+        assert_eq!(request.hash, crate::rpc::display_hash(&raw_hash).unwrap());
+        assert_eq!(request.filter_type, crate::protocol::BlockFilterType::Basic);
+        assert_eq!(request.format, format);
+        assert_eq!(block_reads.available_permits(), 0);
+        drop(request);
+        assert_eq!(block_reads.available_permits(), 1);
     }
 
     #[test]
@@ -1682,7 +1693,7 @@ mod tests {
                 cache_control: bin_cache,
                 body,
             } = super::binary_or_hex_response(
-                super::Format::Binary,
+                super::ByteEncoding::Binary,
                 vec![0x01, 0xab, 0xff],
                 cache_control,
             )
@@ -1698,7 +1709,7 @@ mod tests {
                 cache_control: hex_cache,
                 body,
             } = super::binary_or_hex_response(
-                super::Format::Hex,
+                super::ByteEncoding::Hex,
                 &[0x01u8, 0xab, 0xff][..],
                 cache_control,
             )
