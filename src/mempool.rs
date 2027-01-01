@@ -21,11 +21,23 @@ pub(crate) const BLOCK_TEMPLATE_WEIGHT_MAX: usize =
 pub(crate) const BLOCK_TEMPLATE_SIGOPS_MAX: usize =
     crate::block::SIGOPS_COST_MAX - BLOCK_RESERVED_SIGOPS_COST;
 
+const BLOCK_MIN_FEE_RATE: crate::cluster_linearize::FeeFrac = crate::cluster_linearize::FeeFrac {
+    fee: crate::policy::BLOCK_MIN_TX_FEE_SAT_PER_KVB as i64,
+    size: (crate::policy::VBYTES_PER_KVB * crate::transaction::WITNESS_SCALE_FACTOR as u64) as i32,
+};
+
 const _: () = assert!(FEE_DELTAS_MAX >= 1);
 const _: () = assert!(BLOCK_RESERVED_WEIGHT == 4_000);
 const _: () = assert!(BLOCK_RESERVED_SIGOPS_COST == 400);
 const _: () = assert!(BLOCK_TEMPLATE_WEIGHT_MAX < crate::transaction::BLOCK_WEIGHT_MAX);
 const _: () = assert!(BLOCK_TEMPLATE_SIGOPS_MAX < crate::block::SIGOPS_COST_MAX);
+const _: () = assert!(crate::policy::BLOCK_MIN_TX_FEE_SAT_PER_KVB <= i64::MAX as u64);
+const _: () = assert!(
+    crate::policy::VBYTES_PER_KVB * crate::transaction::WITNESS_SCALE_FACTOR as u64
+        <= i32::MAX as u64
+);
+const _: () = assert!(BLOCK_MIN_FEE_RATE.fee > 0);
+const _: () = assert!(BLOCK_MIN_FEE_RATE.size == 4_000);
 
 const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
@@ -1420,7 +1432,7 @@ impl Mempool {
             let mut builder = self.graph.block_builder()?;
             while let Some(chunk) = builder.current() {
                 assert!(chunk.feerate.size > 0);
-                if chunk.feerate.fee < 0 {
+                if chunk.feerate.lower(BLOCK_MIN_FEE_RATE) {
                     break;
                 }
                 let mut chunk_weight = 0usize;
@@ -3789,6 +3801,45 @@ mod tests {
         let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
         assert_eq!(txids, vec![final_sequence_tx.txid(), final_tx.txid()]);
         assert_eq!(selection.total_fees.satoshis(), 3_000);
+    }
+
+    #[test]
+    fn block_template_enforces_block_min_tx_fee() {
+        let mut pool = pool(10_000_000);
+        let sized = |source, padding_len| {
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: outpoint(source, 0),
+                    script_sig: vec![0; padding_len],
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![ANYONE, 0x87],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+        let empty_tx = sized(txid(1), 0);
+        let base_weight = empty_tx.weight();
+        let exact_padding = (4_000 - base_weight) / crate::transaction::WITNESS_SCALE_FACTOR - 2;
+        let at_min = sized(txid(1), exact_padding);
+        assert_eq!(at_min.weight(), 4_000);
+        let below_min = sized(txid(2), exact_padding + 1);
+        assert_eq!(below_min.weight(), 4_004);
+        let zero_fee = spend(&[(txid(3), 0)], 1, 0);
+
+        add(&mut pool, &at_min, 1);
+        add(&mut pool, &below_min, 1);
+        add(&mut pool, &zero_fee, 0);
+
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(txids, vec![at_min.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 1);
     }
 
     #[test]
