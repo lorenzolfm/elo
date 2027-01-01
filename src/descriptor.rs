@@ -396,13 +396,13 @@ impl DerivedKey {
 
 pub(crate) fn descriptor_checksum(descriptor: &str) -> Result<String, DescriptorError> {
     let mut checksum = 1u64;
-    for (chunk_idx, chunk) in descriptor.as_bytes().chunks(3).enumerate() {
+    for (chunk_index, chunk) in descriptor.as_bytes().chunks(3).enumerate() {
         let mut group = 0u64;
-        for (in_chunk_idx, symbol) in chunk.iter().enumerate() {
+        for (symbol_index, symbol) in chunk.iter().enumerate() {
             let Some(position) = DESCRIPTOR_CHARSET.iter().position(|byte| byte == symbol) else {
                 return Err(DescriptorError::InvalidCharacter {
                     byte: *symbol,
-                    offset: chunk_idx * 3 + in_chunk_idx,
+                    offset: chunk_index * 3 + symbol_index,
                 });
             };
             let pos = u64::try_from(position).expect("descriptor charset length fits in u64");
@@ -489,6 +489,14 @@ fn split_and_verify_checksum(
             }
             let expected = descriptor_checksum(body)?;
             if provided != expected {
+                for (index, byte) in provided.bytes().enumerate() {
+                    if !crate::address::BECH32_CHARSET.contains(&byte) {
+                        return Err(DescriptorError::InvalidCharacter {
+                            byte,
+                            offset: body.len() + 1 + index,
+                        });
+                    }
+                }
                 return Err(DescriptorError::InvalidChecksum {
                     provided: provided.to_owned(),
                     expected,
@@ -849,13 +857,13 @@ fn parse_derivation_step(segment: &str) -> Result<u32, DescriptorError> {
         (segment, false)
     };
     let Some(value) = parse_strict_decimal_u32(digits) else {
-        return Err(DescriptorError::InvalidKey(format!(
-            "Invalid derivation step '{segment}'"
+        return Err(DescriptorError::InvalidKey(String::from(
+            "Invalid derivation step, expected a decimal index with an optional hardened suffix",
         )));
     };
     if value >= BIP32_HARDENED_BIT {
         return Err(DescriptorError::InvalidKey(format!(
-            "Derivation index out of range: '{segment}'"
+            "Derivation index {value} must be less than {BIP32_HARDENED_BIT}"
         )));
     }
     let step = if hardened {
@@ -1415,7 +1423,9 @@ fn parse_multisig_spec(
         )));
     }
     let threshold_raw = parse_strict_decimal_u32(args[0]).ok_or_else(|| {
-        DescriptorError::InvalidSyntax(format!("Invalid multisig threshold '{}'", args[0]))
+        DescriptorError::InvalidSyntax(String::from(
+            "Invalid multisig threshold, expected a positive decimal integer",
+        ))
     })?;
     let threshold_usize = usize::try_from(threshold_raw).expect("u32 fits in usize");
     let key_count = args.len() - 1;
@@ -1482,8 +1492,8 @@ fn parse_wsh_inner(input: &str) -> Result<WshInner, DescriptorError> {
         "sh" | "wsh" | "wpkh" | "tr" | "addr" | "raw" | "combo" => Err(
             DescriptorError::InvalidSyntax(String::from("Invalid sub-expression inside wsh()")),
         ),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside wsh()",
         ))),
     }
 }
@@ -1514,8 +1524,8 @@ fn parse_sh_inner(input: &str) -> Result<ShInner, DescriptorError> {
         "sh" | "tr" | "addr" | "raw" | "combo" => Err(DescriptorError::InvalidSyntax(
             String::from("Invalid sub-expression inside sh()"),
         )),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside sh()",
         ))),
     }
 }
@@ -1528,8 +1538,8 @@ fn parse_tap_leaf(input: &str) -> Result<KeyExpression, DescriptorError> {
         | "combo" => Err(DescriptorError::InvalidSyntax(format!(
             "{name}() is not allowed inside tr()"
         ))),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside tr()",
         ))),
     }
 }
@@ -1676,8 +1686,8 @@ fn parse_top_descriptor(
             inner,
             KeyContext::Legacy,
         )?)),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function",
         ))),
     }
 }
@@ -2715,9 +2725,9 @@ pub(crate) fn expand_scan_objects(
                         "range" => {
                             range = Some(parse_range_value(value)?);
                         }
-                        other => {
-                            return Err(DescriptorError::InvalidSyntax(format!(
-                                "Unexpected key '{other}' in scan object"
+                        _ => {
+                            return Err(DescriptorError::InvalidSyntax(String::from(
+                                "Unexpected scan object field, expected 'desc' or 'range'",
                             )));
                         }
                     }
@@ -3093,7 +3103,7 @@ mod tests {
     }
 
     #[test]
-    fn redacts_invalid_private_keys_and_reports_structured_diagnostics() {
+    fn redacts_private_keys_in_malformed_descriptors() {
         let mistyped_wif = "L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENX";
         let wif_err = Descriptor::parse(&format!("wpkh({mistyped_wif})"), Network::Mainnet, false)
             .unwrap_err();
@@ -3130,20 +3140,85 @@ mod tests {
         assert!(matches!(bare_secret_err, DescriptorError::InvalidSyntax(_)));
         assert!(!bare_secret_err.to_string().contains(mistyped_wif));
 
+        for input in [
+            format!("{mistyped_wif}()"),
+            format!("sh({mistyped_wif}())"),
+            format!("wsh({mistyped_wif}())"),
+            format!("tr({SAMPLE_XONLY},{mistyped_wif}())"),
+            format!("multi({mistyped_wif},{SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("wpkh([11223344/{mistyped_wif}]{SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("wpkh({BIP32_VECTOR1_M_0H_XPUB}/{mistyped_wif})"),
+        ] {
+            let error = Descriptor::parse(&input, Network::Mainnet, false).unwrap_err();
+            assert!(!error.to_string().contains(mistyped_wif));
+            assert!(!format!("{error:?}").contains(mistyped_wif));
+        }
+    }
+
+    #[test]
+    fn distinguishes_disallowed_nested_functions_from_unknown_names() {
+        for (input, reason) in [
+            (
+                String::from("wsh(sh())"),
+                "Invalid sub-expression inside wsh()",
+            ),
+            (
+                String::from("sh(sh())"),
+                "Invalid sub-expression inside sh()",
+            ),
+            (
+                format!("tr({SAMPLE_XONLY},wpkh())"),
+                "wpkh() is not allowed inside tr()",
+            ),
+        ] {
+            let error = Descriptor::parse(&input, Network::Mainnet, false).unwrap_err();
+            assert_eq!(error, DescriptorError::InvalidSyntax(String::from(reason)));
+        }
+    }
+
+    #[test]
+    fn reports_invalid_bytes_without_echoing_malformed_checksums() {
+        for (checksum, byte, index) in [
+            ("a\nabcdef", b'\n', 1),
+            ("aaaaaaa\x1b", 0x1b, 7),
+            ("éaaaaaa", 0xc3, 0),
+        ] {
+            let input = format!("raw(51)#{checksum}");
+            let error = Descriptor::parse(&input, Network::Mainnet, true).unwrap_err();
+            assert_eq!(
+                error,
+                DescriptorError::InvalidCharacter {
+                    byte,
+                    offset: "raw(51)#".len() + index,
+                }
+            );
+            assert!(!error.to_string().contains(checksum));
+        }
+
         let invalid_char_err =
-            Descriptor::parse("wpkh(\n02)", Network::Mainnet, false).unwrap_err();
+            Descriptor::parse("wpkh(02\n)", Network::Mainnet, false).unwrap_err();
         assert_eq!(
             invalid_char_err,
             DescriptorError::InvalidCharacter {
                 byte: b'\n',
-                offset: 5,
+                offset: 7,
             }
         );
         let invalid_char_msg = invalid_char_err.to_string();
         assert!(invalid_char_msg.contains("0x0a"));
-        assert!(invalid_char_msg.contains('5'));
+        assert!(invalid_char_msg.contains('7'));
+    }
 
-        let too_long_input = "a".repeat(DESCRIPTOR_LENGTH_MAX + 1);
+    #[test]
+    fn reports_descriptor_size_and_depth_limits() {
+        let exact_length = format!(
+            "raw({})",
+            "00".repeat((DESCRIPTOR_LENGTH_MAX - "raw()#aaaaaaaa".len()) / 2)
+        );
+        let exact_length = with_checksum(exact_length);
+        assert_eq!(exact_length.len(), DESCRIPTOR_LENGTH_MAX);
+        assert!(Descriptor::parse(&exact_length, Network::Mainnet, true).is_ok());
+        let too_long_input = format!("{exact_length}a");
         let too_long_err = Descriptor::parse(&too_long_input, Network::Mainnet, false).unwrap_err();
         assert_eq!(
             too_long_err,
@@ -3157,9 +3232,18 @@ mod tests {
         assert!(too_long_msg.contains(&DESCRIPTOR_LENGTH_MAX.to_string()));
 
         let mut deep_tree = format!("pk({SAMPLE_XONLY})");
-        for _ in 0..DESCRIPTOR_DEPTH_MAX {
+        for _ in 0..DESCRIPTOR_DEPTH_MAX - 3 {
             deep_tree = format!("{{{deep_tree},pk({SAMPLE_XONLY})}}");
         }
+        assert!(
+            Descriptor::parse(
+                &format!("tr({SAMPLE_XONLY},{deep_tree})"),
+                Network::Mainnet,
+                false
+            )
+            .is_ok()
+        );
+        let deep_tree = format!("{{{deep_tree},pk({SAMPLE_XONLY})}}");
         let deep_err = Descriptor::parse(
             &format!("tr({SAMPLE_XONLY},{deep_tree})"),
             Network::Mainnet,
@@ -3205,13 +3289,18 @@ mod tests {
                 .contains(&DERIVATION_PATH_DEPTH_MAX.to_string())
         );
 
+        let max_raw = format!("raw({})", "00".repeat(crate::script::SCRIPT_SIZE_MAX));
+        assert!(parse_top_descriptor(&max_raw, Network::Mainnet).is_ok());
         let oversized_raw = format!("raw({})", "00".repeat(crate::script::SCRIPT_SIZE_MAX + 1));
         let raw_err = parse_top_descriptor(&oversized_raw, Network::Mainnet).unwrap_err();
         assert!(matches!(raw_err, DescriptorError::InvalidScript(_)));
         let raw_msg = raw_err.to_string();
         assert!(raw_msg.contains(&(crate::script::SCRIPT_SIZE_MAX + 1).to_string()));
         assert!(raw_msg.contains(&crate::script::SCRIPT_SIZE_MAX.to_string()));
+    }
 
+    #[test]
+    fn distinguishes_range_script_and_scan_object_limits() {
         let range_err = DerivationRange::new(0, DESCRIPTOR_RANGE_MAX).unwrap_err();
         assert_eq!(
             range_err,
@@ -3230,6 +3319,7 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(combo_single.expand_range_bounded(None, 4).unwrap().len(), 4);
         let budget_err = combo_single.expand_range_bounded(None, 3).unwrap_err();
         assert_eq!(
             budget_err,
@@ -3242,7 +3332,26 @@ mod tests {
         assert!(budget_msg.contains('4'));
         assert!(budget_msg.contains('3'));
 
+        let ranged = Descriptor::parse(
+            &format!("combo({BIP32_VECTOR1_XPUB}/*)"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap();
+        let range = DerivationRange::new(1, 2).unwrap();
+        assert_eq!(
+            ranged.expand_range_bounded(Some(range), 8).unwrap().len(),
+            8
+        );
+
         let too_many_items = vec![crate::json::Value::Null; DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1];
+        assert!(matches!(
+            expand_scan_objects(
+                &too_many_items[..DESCRIPTOR_SCRIPTS_TOTAL_MAX],
+                Network::Mainnet
+            ),
+            Err(DescriptorError::InvalidSyntax(_))
+        ));
         let scan_objects_err = expand_scan_objects(&too_many_items, Network::Mainnet).unwrap_err();
         assert_eq!(
             scan_objects_err,

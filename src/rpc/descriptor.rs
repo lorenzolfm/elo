@@ -63,38 +63,27 @@ const CREATE_MULTISIG_ARGS: [super::HelpArg; 3] = [
     },
 ];
 
-const SCAN_TX_OUT_SET_ARGS: [super::HelpArg; 2] = [
-    super::HelpArg {
-        name: "action",
-        aliases: &[],
-        arg_type: "string",
-        requirement: super::Requirement::Required,
-        description: "The action to execute: \"start\", \"abort\", or \"status\"",
-    },
-    super::HelpArg {
-        name: "scanobjects",
-        aliases: &[],
-        arg_type: "json array",
-        requirement: super::Requirement::Optional { default: "null" },
-        description: "Array of output descriptors or objects with desc and optional range (end or [begin, end]; ranged descriptors default to 0 to 1000) (required for \"start\")",
-    },
-];
+const SCAN_ACTION: super::HelpArg = super::HelpArg {
+    name: "action",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Required,
+    description: "The action to execute: \"start\" (requires non-empty scanobjects), \"abort\", or \"status\"",
+};
+
+const SCAN_OBJECTS: super::HelpArg = super::HelpArg {
+    name: "scanobjects",
+    aliases: &[],
+    arg_type: "json array",
+    requirement: super::Requirement::Optional { default: "null" },
+    description: "Array of descriptors or objects with desc and optional range. Ranged descriptors accept end or [begin, end] (inclusive, default 0 to 1000).",
+};
+
+const SCAN_TX_OUT_SET_ARGS: [super::HelpArg; 2] = [SCAN_ACTION, SCAN_OBJECTS];
 
 const SCAN_BLOCKS_ARGS: [super::HelpArg; 6] = [
-    super::HelpArg {
-        name: "action",
-        aliases: &[],
-        arg_type: "string",
-        requirement: super::Requirement::Required,
-        description: "The action to execute: \"start\", \"abort\", or \"status\"",
-    },
-    super::HelpArg {
-        name: "scanobjects",
-        aliases: &[],
-        arg_type: "json array",
-        requirement: super::Requirement::Optional { default: "null" },
-        description: "Array of output descriptors or objects with desc and optional range (end or [begin, end]; ranged descriptors default to 0 to 1000) (required for \"start\")",
-    },
+    SCAN_ACTION,
+    SCAN_OBJECTS,
     super::HelpArg {
         name: "start_height",
         aliases: &[],
@@ -138,11 +127,8 @@ const GET_DESCRIPTOR_ACTIVITY_ARGS: [super::HelpArg; 3] = [
         description: "The list of blockhashes to examine for activity",
     },
     super::HelpArg {
-        name: "scanobjects",
-        aliases: &[],
-        arg_type: "json array",
         requirement: super::Requirement::Optional { default: "[]" },
-        description: "Array of output descriptors or objects with desc and optional range (end or [begin, end]; ranged descriptors default to 0 to 1000)",
+        ..SCAN_OBJECTS
     },
     super::HelpArg {
         name: "include_mempool",
@@ -497,9 +483,7 @@ impl MultisigAddressType {
             "bech32" => Ok(Self::Bech32),
             _ => Err(super::RpcError::new(
                 super::RPC_INVALID_ADDRESS_OR_KEY,
-                format!(
-                    "Unknown address type '{value}'; expected \"legacy\", \"p2sh-segwit\", or \"bech32\""
-                ),
+                "Unknown address type, expected \"legacy\", \"p2sh-segwit\", or \"bech32\"",
             )),
         }
     }
@@ -990,29 +974,25 @@ impl super::Server {
             assert!((1..=keys_array.len()).contains(&nrequired));
             let mut pubkeys = Vec::with_capacity(keys_array.len());
             let mut pubkey_hexes = Vec::with_capacity(keys_array.len());
-            for item in keys_array {
+            for (index, item) in keys_array.iter().enumerate() {
                 let hex_str = super::parse_str_param(item)?;
-                let raw = super::hex_bytes(hex_str).ok_or_else(|| {
+                let invalid_key = || {
                     super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
-                        format!("Invalid public key: {hex_str}"),
+                        format!("Invalid public key at keys[{index}]"),
                     )
-                })?;
+                };
+                if !matches!(hex_str.len(), 66 | 130) {
+                    return Err(invalid_key());
+                }
+                let raw = super::hex_bytes(hex_str).ok_or_else(invalid_key)?;
                 if !matches!(
                     (raw.first().copied(), raw.len()),
                     (Some(0x02 | 0x03), 33) | (Some(0x04), 65)
                 ) {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_ADDRESS_OR_KEY,
-                        format!("Invalid public key: {hex_str}"),
-                    ));
+                    return Err(invalid_key());
                 }
-                secp256k1::PublicKey::from_slice(&raw).map_err(|_| {
-                    super::RpcError::new(
-                        super::RPC_INVALID_ADDRESS_OR_KEY,
-                        format!("Invalid public key: {hex_str}"),
-                    )
-                })?;
+                secp256k1::PublicKey::from_slice(&raw).map_err(|_| invalid_key())?;
                 if address_type.requires_compressed() && raw.len() != 33 {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
@@ -2359,7 +2339,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_rpc_diagnostics_key_redaction_multisig_validation_and_scan_help() {
+    fn descriptor_rpc_redacts_keys_and_reports_checksum_mismatches() {
         let (_chain, server, auth) = regtest_server_nursery();
 
         let mistyped_wif = "L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENX";
@@ -2395,7 +2375,11 @@ mod tests {
         let bad_csum_msg = field(bad_csum_err, "message").as_str().unwrap();
         assert!(bad_csum_msg.contains("aaaaaaaa"));
         assert!(bad_csum_msg.contains(&expected_checksum));
+    }
 
+    #[test]
+    fn descriptor_rpc_distinguishes_range_and_script_limits() {
+        let (_chain, server, auth) = regtest_server_nursery();
         let ranged_combo = crate::descriptor::with_checksum(format!("combo({SAMPLE_XPUB}/0/*)"));
         let budget_resp = call(
             &server,
@@ -2429,6 +2413,17 @@ mod tests {
         assert!(range_msg.contains("100001"));
         assert!(range_msg.contains(&crate::descriptor::DESCRIPTOR_RANGE_MAX.to_string()));
 
+        let scan_obj_err =
+            super::descriptor_rpc_error(crate::descriptor::DescriptorError::TooManyScanObjects {
+                count: 250_001,
+                max: crate::descriptor::DESCRIPTOR_SCRIPTS_TOTAL_MAX,
+            });
+        assert_eq!(scan_obj_err.code, super::super::RPC_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn createmultisig_reports_key_count_and_address_type_errors() {
+        let (_chain, server, auth) = regtest_server_nursery();
         let empty_ms = call(
             &server,
             &auth,
@@ -2443,7 +2438,17 @@ mod tests {
         assert!(empty_ms_msg.contains("At least one"));
         assert!(!empty_ms_msg.contains("> 20"));
 
-        let twenty_one_keys = vec![format!(r#""{SAMPLE_PK1}""#); 21].join(",");
+        let max_keys =
+            vec![format!(r#""{SAMPLE_PK1}""#); crate::descriptor::MULTISIG_KEYS_MAX].join(",");
+        let at_limit = call(
+            &server,
+            &auth,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"createmultisig","params":[1,[{max_keys}],"bech32"]}}"#
+            ),
+        );
+        assert!(has_field(&at_limit, "result"));
+        let twenty_one_keys = format!(r#"{max_keys},"{SAMPLE_PK1}""#);
         let too_many_ms = call(
             &server,
             &auth,
@@ -2479,8 +2484,18 @@ mod tests {
         assert!(bad_type_msg.contains("legacy"));
         assert!(bad_type_msg.contains("p2sh-segwit"));
         assert!(bad_type_msg.contains("bech32"));
+    }
 
-        for method in ["scantxoutset", "scanblocks", "getdescriptoractivity"] {
+    #[test]
+    fn scan_help_matches_range_and_argument_defaults() {
+        let (_chain, server, auth) = regtest_server_nursery();
+        let default_range = crate::descriptor::DerivationRange::default_scan();
+        let default_text = format!("{} to {}", default_range.start(), default_range.end());
+        for (method, default) in [
+            ("scantxoutset", "null"),
+            ("scanblocks", "null"),
+            ("getdescriptoractivity", "[]"),
+        ] {
             let help_resp = call(
                 &server,
                 &auth,
@@ -2488,24 +2503,16 @@ mod tests {
             );
             let help_text = field(&help_resp, "result").as_str().unwrap();
             assert!(
-                help_text.contains("0 to 1000"),
+                help_text.contains(&default_text),
                 "{method} help missing default scan range: {help_text}"
             );
-            assert!(
-                help_text.contains("[begin, end]"),
-                "{method} help missing [begin, end] format: {help_text}"
-            );
+            assert!(help_text.contains(&format!(
+                "scanobjects (json array, optional, default={default})"
+            )));
             assert!(
                 help_text.contains("end or [begin, end]"),
                 "{method} help missing end format: {help_text}"
             );
         }
-
-        let scan_obj_err =
-            super::descriptor_rpc_error(crate::descriptor::DescriptorError::TooManyScanObjects {
-                count: 250_001,
-                max: crate::descriptor::DESCRIPTOR_SCRIPTS_TOTAL_MAX,
-            });
-        assert_eq!(scan_obj_err.code, super::super::RPC_INVALID_PARAMETER);
     }
 }

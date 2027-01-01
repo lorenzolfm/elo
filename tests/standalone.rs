@@ -4219,9 +4219,23 @@ fn descriptor_rpc_diagnostics_redact_keys_and_document_scan_ranges() {
     let elo = Elo::start(&datadir, &[]);
 
     let mistyped_wif = "L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENX";
-    let wif_reply = elo.call("getdescriptorinfo", &format!(r#"["wpkh({mistyped_wif})"]"#));
-    assert!(wif_reply.contains("\"code\":-5"), "{wif_reply}");
-    assert!(!wif_reply.contains(mistyped_wif), "{wif_reply}");
+    for (method, params) in [
+        ("getdescriptorinfo", format!(r#"["wpkh({mistyped_wif})"]"#)),
+        (
+            "getdescriptorinfo",
+            format!(r#"["multi({mistyped_wif},abc)"]"#),
+        ),
+        (
+            "scantxoutset",
+            format!(r#"["start",[{{"{mistyped_wif}":"raw(51)"}}]]"#),
+        ),
+        ("createmultisig", format!(r#"[1,["{mistyped_wif}"]]"#)),
+        ("createmultisig", format!(r#"[1,["abc"],"{mistyped_wif}"]"#)),
+    ] {
+        let reply = elo.call(method, &params);
+        assert!(reply.contains("\"code\":-5"), "{reply}");
+        assert!(!reply.contains(mistyped_wif), "{reply}");
+    }
 
     let sample_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     let info_reply = elo.result("getdescriptorinfo", &format!(r#"["wpkh({sample_pk})"]"#));
