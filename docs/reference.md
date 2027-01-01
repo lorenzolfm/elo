@@ -1462,7 +1462,7 @@ elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.6` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). On shutdown and on an idle timeout, elo sends a WebSocket `Close` frame with code `1001`, unless a frame to that client is only partly sent. A port alone or `localhost:<port>` binds
+With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.7` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). On shutdown and on an idle timeout, elo sends a WebSocket `Close` frame with code `1001`, unless a frame to that client is only partly sent. A port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs `electrum`, `electrum_tls`, `electrum_ws`, and/or `electrum_wss` lines for the bound `address`es (with `electrum_exposed` on non-loopback cleartext `--electrum` or `--electrum-ws` binds).
 
 All Electrum listeners require `--electrumindex`, which in turn requires `--txindex`
@@ -1499,14 +1499,14 @@ elo --datadir /path/to/datadir --txindex --electrumindex \
 Keep `--electrum` on loopback when remote wallets connect via `--electrum-tls` (or terminate TLS in
 front of `--electrum` with a reverse proxy). Certificate rotation requires a node restart.
 
-`server.version` negotiates protocol `1.4` through `1.6` and rejects other versions. elo implements
+`server.version` negotiates protocol `1.4` through `1.7` and rejects other versions. elo implements
 these Electrum method families:
 
 | Family | Methods |
 | --- | --- |
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
-| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |
-| `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info` |
+| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.estimatefee`, `blockchain.relayfee` |
+| `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info`, `mempool.recent` |
 
 Setting `--electrum-public-host <host>` makes `server.features` populate `hosts.<host>.ssl_port`
 (when `--electrum-tls` is bound), `hosts.<host>.tcp_port` (when `--electrum` is bound),

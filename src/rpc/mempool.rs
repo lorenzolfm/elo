@@ -680,7 +680,7 @@ fn burns_more_than(transaction: &Transaction, satoshis_max: i64) -> bool {
     })
 }
 
-fn package_error(transactions: &[Transaction]) -> Option<&'static str> {
+pub(crate) fn package_error(transactions: &[Transaction]) -> Option<&'static str> {
     assert!(!transactions.is_empty());
     crate::mempool_accept::check_package(transactions)
         .err()
@@ -955,6 +955,42 @@ fn test_json(
         (String::from("vsize"), count_value(tested.virtual_size)),
         (String::from("fees"), fees),
     ]
+}
+
+pub(crate) fn test_mempool_accept_json(
+    txids: &[Hash],
+    wtxids: &[Hash],
+    package_error: Option<&'static str>,
+    tests: Vec<Result<crate::mempool_accept::Tested, crate::mempool_accept::Reject>>,
+    sat_per_kvb_max: u64,
+) -> crate::json::Value {
+    assert_eq!(txids.len(), wtxids.len());
+    assert!(!txids.is_empty());
+    let mut tests = tests.into_iter();
+    let mut results = Vec::with_capacity(txids.len());
+    for (&txid, &wtxid) in txids.iter().zip(wtxids.iter()) {
+        let mut entries = vec![
+            (String::from("txid"), hash_value(txid)),
+            (String::from("wtxid"), hash_value(wtxid)),
+        ];
+        if let Some(error) = package_error {
+            entries.push((
+                String::from("package-error"),
+                crate::json::Value::String(String::from(error)),
+            ));
+        }
+        if let Some(test) = tests.next() {
+            let fields = test_json(test, wtxid, sat_per_kvb_max);
+            let is_allowed = matches!(fields.first(), Some((_, crate::json::Value::Bool(true))));
+            entries.extend(fields);
+            if !is_allowed {
+                tests = Vec::new().into_iter();
+            }
+        }
+        results.push(crate::json::Value::Object(entries));
+    }
+    assert_eq!(results.len(), txids.len());
+    crate::json::Value::Array(results)
 }
 
 fn mempool_error(error: &crate::mempool::Error) -> super::RpcError {
@@ -1730,31 +1766,13 @@ impl super::Server {
                 .map_err(super::chain_unavailable)?
                 .map_err(fault_error)?,
         };
-        let mut tests = tests.into_iter();
-        let mut results = Vec::with_capacity(txids.len());
-        for (txid, wtxid) in txids.into_iter().zip(wtxids) {
-            let mut entries = vec![
-                (String::from("txid"), hash_value(txid)),
-                (String::from("wtxid"), hash_value(wtxid)),
-            ];
-            if let Some(error) = package_error {
-                entries.push((
-                    String::from("package-error"),
-                    crate::json::Value::String(String::from(error)),
-                ));
-            }
-            if let Some(test) = tests.next() {
-                let fields = test_json(test, wtxid, sat_per_kvb_max);
-                let is_allowed =
-                    matches!(fields.first(), Some((_, crate::json::Value::Bool(true))));
-                entries.extend(fields);
-                if !is_allowed {
-                    tests = Vec::new().into_iter();
-                }
-            }
-            results.push(crate::json::Value::Object(entries));
-        }
-        Ok(crate::json::Value::Array(results))
+        Ok(test_mempool_accept_json(
+            &txids,
+            &wtxids,
+            package_error,
+            tests,
+            sat_per_kvb_max,
+        ))
     }
 }
 

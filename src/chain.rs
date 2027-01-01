@@ -10794,11 +10794,18 @@ pub(crate) struct ConfirmedScriptOutput {
     pub(crate) value_sats: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedOutpointSpend {
+    pub(crate) txid: bitcoin_hashes::sha256d::Hash,
+    pub(crate) height: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConfirmedScriptHashState {
     pub(crate) history: Vec<ConfirmedHistoryTx>,
     pub(crate) outputs: Vec<ConfirmedScriptOutput>,
-    pub(crate) spent_outpoints: std::collections::HashSet<crate::transaction::OutPoint>,
+    pub(crate) spent_outpoints:
+        std::collections::HashMap<crate::transaction::OutPoint, ConfirmedOutpointSpend>,
 }
 
 #[derive(Debug)]
@@ -11163,7 +11170,10 @@ pub(crate) fn resolve_and_verify_electrum_candidates(
             for input in tx.inputs() {
                 if prevouts.script_hashes.get(&input.previous_output) == Some(&target_script_hash) {
                     matched = true;
-                    state.spent_outpoints.insert(input.previous_output);
+                    state.spent_outpoints.insert(
+                        input.previous_output,
+                        ConfirmedOutpointSpend { txid, height },
+                    );
                 }
             }
             block_prevouts = Some(prevouts);
