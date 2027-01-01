@@ -579,17 +579,20 @@ impl super::Server {
         let [nblocks_value, height_value] = super::take_params(params, &GET_NETWORK_HASH_PS_ARGS)?;
         let window = match nblocks_value.filter(|value| !value.is_null()) {
             None => crate::chain::HashRateWindow::Blocks(NETWORK_HASH_PS_NBLOCKS_DEFAULT),
-            Some(value) => parse_hash_rate_window(super::int_param(&value)?),
+            Some(value) => parse_hash_rate_window(super::int_param(&value)?)?,
         };
         let height = match height_value.filter(|value| !value.is_null()) {
             None => crate::chain::HashRateHeight::Tip,
-            Some(value) => parse_hash_rate_height(super::int_param(&value)?),
+            Some(value) => parse_hash_rate_height(super::int_param(&value)?)?,
         };
         let hashps = self
             .chain
             .network_hash_ps(window, height)
             .await
-            .map_err(super::chain_unavailable)?;
+            .map_err(super::chain_unavailable)?
+            .ok_or_else(|| {
+                super::RpcError::new(super::RPC_INVALID_PARAMETER, "Block height out of range")
+            })?;
         Ok(crate::json::Value::float(hashps))
     }
 
@@ -983,20 +986,32 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
     }
 }
 
-fn parse_hash_rate_window(nblocks: i32) -> crate::chain::HashRateWindow {
+fn parse_hash_rate_window(nblocks: i32) -> Result<crate::chain::HashRateWindow, super::RpcError> {
+    if nblocks == -1 {
+        return Ok(crate::chain::HashRateWindow::SinceRetarget);
+    }
     match usize::try_from(nblocks)
         .ok()
         .and_then(std::num::NonZeroUsize::new)
     {
-        Some(blocks) => crate::chain::HashRateWindow::Blocks(blocks),
-        None => crate::chain::HashRateWindow::SinceRetarget,
+        Some(blocks) => Ok(crate::chain::HashRateWindow::Blocks(blocks)),
+        None => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "nblocks must be -1 or a positive integer",
+        )),
     }
 }
 
-fn parse_hash_rate_height(height: i32) -> crate::chain::HashRateHeight {
+fn parse_hash_rate_height(height: i32) -> Result<crate::chain::HashRateHeight, super::RpcError> {
+    if height == -1 {
+        return Ok(crate::chain::HashRateHeight::Tip);
+    }
     match usize::try_from(height) {
-        Ok(height) => crate::chain::HashRateHeight::At(height),
-        Err(_) => crate::chain::HashRateHeight::Tip,
+        Ok(height) => Ok(crate::chain::HashRateHeight::At(height)),
+        Err(_) => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Block height out of range",
+        )),
     }
 }
 
@@ -1583,16 +1598,37 @@ mod tests {
         );
         assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
 
-        let hashps_since_retarget = rpc_result(&server, "getnetworkhashps", "[-1, -1]");
-        assert!(hashps_since_retarget.to_json().parse::<f64>().unwrap() >= 0.0);
-        let hashps_zero = rpc_result(&server, "getnetworkhashps", "[0, 999999]");
-        assert!(hashps_zero.to_json().parse::<f64>().unwrap() >= 0.0);
-
         let blocks = field(&mining_after, "blocks").as_i64().unwrap();
         let next_height = field(field(&mining_after, "next"), "height")
             .as_i64()
             .unwrap();
         assert_eq!(next_height, blocks + 1);
+
+        let hashps_default = rpc_result(&server, "getnetworkhashps", "[]");
+        assert!(hashps_default.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_nulls = rpc_result(&server, "getnetworkhashps", "[null, null]");
+        assert!(hashps_nulls.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_one = rpc_result(&server, "getnetworkhashps", "[1, -1]");
+        assert!(hashps_one.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_since_retarget = rpc_result(&server, "getnetworkhashps", "[-1, -1]");
+        assert!(hashps_since_retarget.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_at_tip = rpc_result(&server, "getnetworkhashps", &format!("[120, {blocks}]"));
+        assert!(hashps_at_tip.to_json().parse::<f64>().unwrap() >= 0.0);
+
+        let (code, _) = rpc_error(&server, "getnetworkhashps", "[0, -1]");
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+        let (code, _) = rpc_error(&server, "getnetworkhashps", "[-2, -1]");
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+        let (code, _) = rpc_error(&server, "getnetworkhashps", "[120, -2]");
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+        let (code, _) = rpc_error(
+            &server,
+            "getnetworkhashps",
+            &format!("[120, {}]", blocks + 1),
+        );
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+        let (code, _) = rpc_error(&server, "getnetworkhashps", "[120, 999999]");
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
     }
 
     #[test]

@@ -9224,7 +9224,7 @@ impl ChainInner {
         let next = self.mining_base(clock);
         assert_eq!(next.height.get(), blocks + 1);
         assert_eq!(next.prev_hash, tip.hash());
-        let network_hash_ps = self.network_hash_ps(window, HashRateHeight::Tip);
+        let network_hash_ps = self.network_hash_ps_at(window, blocks);
         MiningInfo {
             network,
             blocks,
@@ -9235,12 +9235,22 @@ impl ChainInner {
         }
     }
 
-    pub(crate) fn network_hash_ps(&self, window: HashRateWindow, height: HashRateHeight) -> f64 {
+    pub(crate) fn network_hash_ps(
+        &self,
+        window: HashRateWindow,
+        height: HashRateHeight,
+    ) -> Option<f64> {
         let tip_height = self.connected_height();
         let pb_height = match height {
             HashRateHeight::Tip => tip_height,
-            HashRateHeight::At(target) => target.min(tip_height),
+            HashRateHeight::At(target) if target <= tip_height => target,
+            HashRateHeight::At(_) => return None,
         };
+        Some(self.network_hash_ps_at(window, pb_height))
+    }
+
+    fn network_hash_ps_at(&self, window: HashRateWindow, pb_height: usize) -> f64 {
+        assert!(pb_height <= self.connected_height());
         if pb_height == 0 {
             return 0.0;
         }

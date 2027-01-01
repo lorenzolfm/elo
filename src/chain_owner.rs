@@ -542,7 +542,7 @@ enum ChainCommand {
     NetworkHashPs {
         window: crate::chain::HashRateWindow,
         height: crate::chain::HashRateHeight,
-        reply: tokio::sync::oneshot::Sender<f64>,
+        reply: tokio::sync::oneshot::Sender<Option<f64>>,
     },
     BlockTemplate {
         clock: u64,
@@ -2508,7 +2508,7 @@ impl ChainHandle {
         &self,
         window: crate::chain::HashRateWindow,
         height: crate::chain::HashRateHeight,
-    ) -> Result<f64, ChainCallError> {
+    ) -> Result<Option<f64>, ChainCallError> {
         self.call(|reply| ChainCommand::NetworkHashPs {
             window,
             height,
