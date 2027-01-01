@@ -1027,7 +1027,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getchaintxstats ( nblocks "blockhash" )` | Compute statistics about the total number and rate of transactions in the chain. |
 | `Blockchain` | `getdeploymentinfo ( "blockhash" )` | Returns an object containing various state info regarding deployments of consensus changes. |
-| `Blockchain` | `getdescriptoractivity ( ["blockhash",...] [scanobjects,...] include_mempool )` | Get spend and receive activity associated with a set of descriptors for a set of blocks (requires --blockfilterindex). |
+| `Blockchain` | `getdescriptoractivity ( ["blockhash",...] [scanobjects,...] include_mempool )` | Get spend and receive activity for descriptors in specified blocks and the mempool. --blockfilterindex is optional. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
 | `Blockchain` | `getmempoolancestors "txid" ( verbose )` | Returns all in-mempool ancestors of a transaction. |
@@ -1050,7 +1050,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `reconsiderblock "blockhash"` | Removes invalidity status of a block, its ancestors and its descendants, reconsider them for activation. |
 | `Blockchain` | `savemempool` | Dumps the mempool to disk under --datadir. Requires --datadir. |
-| `Blockchain` | `scanblocks "action" ( [scanobjects,...] start_height stop_height "filtertype" options )` | Return relevant blockhashes for given descriptors (requires --blockfilterindex). Not available in a batch. |
+| `Blockchain` | `scanblocks "action" ( [scanobjects,...] start_height stop_height "filtertype" options )` | Return candidate block hashes for descriptors (requires --blockfilterindex). For OP_RETURN outputs, use getdescriptoractivity. Not available in a batch. |
 | `Blockchain` | `scantxoutset "action" ( [scanobjects,...] )` | Scans the unspent transaction output set for entries that match certain output descriptors. Not available in a batch. |
 | `Blockchain` | `verifychain ( checklevel nblocks )` | Verifies blockchain database. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
