@@ -55,6 +55,12 @@ pub const BLOCK_HEADERS_COUNT_MAX: usize = 2_016;
 
 const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
 
+const NOTIFY_BATCH_MAX: usize = 16;
+
+const NOTIFY_DEFERRALS_MAX: usize = 16;
+
+const NOTIFY_CONCURRENCY_MAX: usize = BLOCK_READ_CONCURRENCY_MAX;
+
 const READ_CHUNK_BYTES: usize = 8_192;
 
 const READ_BUFFER_BYTES_MAX: usize = REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES;
@@ -296,6 +302,11 @@ const _: () = {
 const _: () = assert!(BLOCK_HEADERS_COUNT_MAX == 2_016);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX >= 1);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX <= CONNECTIONS_MAX);
+const _: () = assert!(NOTIFY_CONCURRENCY_MAX >= 1);
+const _: () = assert!(NOTIFY_CONCURRENCY_MAX <= BLOCK_READ_CONCURRENCY_MAX);
+const _: () = assert!(NOTIFY_BATCH_MAX >= NOTIFY_CONCURRENCY_MAX);
+const _: () = assert!(NOTIFY_BATCH_MAX <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+const _: () = assert!(NOTIFY_DEFERRALS_MAX > 0);
 const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
 const _: () = assert!(!WRITE_TIMEOUT.is_zero());
@@ -1573,15 +1584,83 @@ impl ElectrumSnapshotState {
     }
 }
 
+#[derive(Debug, Default)]
+struct PendingNotificationQueue {
+    order: std::collections::VecDeque<crate::mempool::ScriptHash>,
+    members: std::collections::BTreeSet<crate::mempool::ScriptHash>,
+}
+
+impl PendingNotificationQueue {
+    fn is_empty(&self) -> bool {
+        assert_eq!(self.order.len(), self.members.len());
+        self.order.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        assert_eq!(self.order.len(), self.members.len());
+        self.order.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, script_hash: &crate::mempool::ScriptHash) -> bool {
+        assert_eq!(self.order.len(), self.members.len());
+        self.members.contains(script_hash)
+    }
+
+    fn enqueue(&mut self, script_hash: crate::mempool::ScriptHash) {
+        assert_eq!(self.order.len(), self.members.len());
+        if self.members.contains(&script_hash) {
+            return;
+        }
+        assert!(self.order.len() < SUBSCRIPTIONS_PER_CONNECTION_MAX);
+        assert!(self.members.insert(script_hash));
+        self.order.push_back(script_hash);
+        assert_eq!(self.order.len(), self.members.len());
+        assert!(self.order.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+    }
+
+    fn remove(&mut self, script_hash: &crate::mempool::ScriptHash) {
+        assert_eq!(self.order.len(), self.members.len());
+        if !self.members.remove(script_hash) {
+            return;
+        }
+        let position = self
+            .order
+            .iter()
+            .position(|queued| queued == script_hash)
+            .expect("pending notification member missing from order");
+        assert_eq!(self.order.remove(position), Some(*script_hash));
+        assert_eq!(self.order.len(), self.members.len());
+    }
+
+    fn pop_batch(&mut self) -> Vec<crate::mempool::ScriptHash> {
+        assert_eq!(self.order.len(), self.members.len());
+        let count = self.order.len().min(NOTIFY_BATCH_MAX);
+        let mut batch = Vec::with_capacity(count);
+        for _ in 0..count {
+            let script_hash = self
+                .order
+                .pop_front()
+                .expect("pending notification queue length matches count");
+            assert!(self.members.remove(&script_hash));
+            batch.push(script_hash);
+        }
+        assert_eq!(self.order.len(), self.members.len());
+        batch
+    }
+}
+
 #[derive(Debug)]
 struct ConnectionState {
     protocol: ProtocolNegotiation,
     header_subscription: Option<(usize, bitcoin_hashes::sha256d::Hash)>,
     last_electrum_state: Option<ElectrumSnapshotState>,
+    pending_electrum_state: Option<ElectrumSnapshotState>,
     script_subscriptions: std::collections::BTreeMap<
         crate::mempool::ScriptHash,
         Option<bitcoin_hashes::sha256::Hash>,
     >,
+    pending_notifications: PendingNotificationQueue,
     dirty_scripts: std::collections::BTreeSet<crate::mempool::ScriptHash>,
     peer_guard: PeerConnectionGuard,
 }
@@ -1592,7 +1671,9 @@ impl ConnectionState {
             protocol: ProtocolNegotiation::default(),
             header_subscription: None,
             last_electrum_state: None,
+            pending_electrum_state: None,
             script_subscriptions: std::collections::BTreeMap::new(),
+            pending_notifications: PendingNotificationQueue::default(),
             dirty_scripts: std::collections::BTreeSet::new(),
             peer_guard,
         }
@@ -1600,6 +1681,21 @@ impl ConnectionState {
 
     fn has_subscriptions(&self) -> bool {
         self.header_subscription.is_some() || !self.script_subscriptions.is_empty()
+    }
+
+    fn has_pending_notifications(&self) -> bool {
+        !self.pending_notifications.is_empty()
+    }
+
+    fn maybe_advance_electrum_state(&mut self) {
+        assert!(self.pending_notifications.len() <= self.script_subscriptions.len());
+        assert!(self.dirty_scripts.len() <= self.script_subscriptions.len());
+        if self.pending_notifications.is_empty()
+            && self.dirty_scripts.is_empty()
+            && let Some(target_state) = self.pending_electrum_state.take()
+        {
+            self.last_electrum_state = Some(target_state);
+        }
     }
 
     fn idle_timeout(&self) -> std::time::Duration {
@@ -1617,6 +1713,7 @@ enum ConnectionEvent {
     SnapshotChanged,
     SnapshotClosed,
     MempoolDelta(Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>),
+    DrainNotifications,
 }
 
 enum LineProcessOutcome {
@@ -1992,11 +2089,17 @@ fn validate_ws_close_payload(payload: &[u8]) -> u16 {
 }
 
 fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    append_ws_frame(&mut frame, opcode, payload);
+    frame
+}
+
+fn append_ws_frame(frame: &mut Vec<u8>, opcode: WsOpcode, payload: &[u8]) {
     assert!(payload.len() <= RESPONSE_BYTES_MAX);
     if opcode.is_control() {
         assert!(payload.len() <= WS_CONTROL_PAYLOAD_BYTES_MAX);
     }
-    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.reserve(10 + payload.len());
     frame.push(0x80 | opcode as u8);
     if payload.len() <= 125 {
         frame.push(payload.len() as u8);
@@ -2008,12 +2111,24 @@ fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
         frame.extend_from_slice(&usize_to_u64(payload.len()).to_be_bytes());
     }
     frame.extend_from_slice(payload);
-    frame
 }
 
 fn encode_ws_close_frame(code: u16) -> [u8; 4] {
     let bytes = code.to_be_bytes();
     [0x80 | WS_OPCODE_CLOSE, 2, bytes[0], bytes[1]]
+}
+
+fn append_framed_message(buffer: &mut Vec<u8>, framing: Framing, message: &str) {
+    assert!(!message.is_empty());
+    assert!(message.len() <= RESPONSE_BYTES_MAX);
+    match framing {
+        Framing::Newline => {
+            buffer.reserve(message.len() + 1);
+            buffer.extend_from_slice(message.as_bytes());
+            buffer.push(b'\n');
+        }
+        Framing::WebSocket => append_ws_frame(buffer, WsOpcode::Text, message.as_bytes()),
+    }
 }
 
 struct MessageStream<'a, S> {
@@ -2033,15 +2148,23 @@ impl<'a, S: AsyncWrite + Unpin> MessageStream<'a, S> {
 
     async fn write_message(&mut self, message: &str) -> Result<(), ConnectionFailure> {
         assert!(!message.is_empty());
-        let bytes = match self.framing {
-            Framing::Newline => {
-                let mut line = Vec::with_capacity(message.len() + 1);
-                line.extend_from_slice(message.as_bytes());
-                line.push(b'\n');
-                line
-            }
-            Framing::WebSocket => encode_ws_frame(WsOpcode::Text, message.as_bytes()),
-        };
+        let mut bytes = Vec::new();
+        append_framed_message(&mut bytes, self.framing, message);
+        self.write_bytes(&bytes).await
+    }
+
+    async fn write_messages(&mut self, messages: &[String]) -> Result<(), ConnectionFailure> {
+        assert!(!messages.is_empty());
+        assert!(messages.len() <= NOTIFY_BATCH_MAX);
+        let estimated_bytes: usize = messages
+            .iter()
+            .map(|message| message.len() + WS_FRAME_HEADER_BYTES_MAX)
+            .sum();
+        let mut bytes = Vec::with_capacity(estimated_bytes);
+        for message in messages {
+            append_framed_message(&mut bytes, self.framing, message);
+        }
+        assert!(!bytes.is_empty());
         self.write_bytes(&bytes).await
     }
 
@@ -2165,6 +2288,7 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let mut idle_deadline = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
+    let mut notification_deferrals = 0;
 
     loop {
         let event = next_connection_event(
@@ -2172,7 +2296,8 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
             &mut chunk,
             &mut snapshot_rx,
             deltas_rx.as_mut(),
-            state.has_subscriptions(),
+            &state,
+            &mut notification_deferrals,
             idle_deadline.as_mut(),
         )
         .await;
@@ -2246,7 +2371,14 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             ConnectionEvent::MempoolDelta(delta) => {
-                if let Err(close) = handle_mempool_delta(server, &mut state, stream, delta).await {
+                if let Err(close) = handle_mempool_delta(&mut state, delta) {
+                    return close;
+                }
+            }
+            ConnectionEvent::DrainNotifications => {
+                if let Err(close) =
+                    drain_pending_notification_batch(server, &mut state, stream).await
+                {
                     return close;
                 }
             }
@@ -2259,18 +2391,24 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
     chunk: &mut [u8],
     snapshot_rx: &mut tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     deltas_rx: Option<&mut tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    has_subscriptions: bool,
+    state: &ConnectionState,
+    notification_deferrals: &mut usize,
     mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> ConnectionEvent {
+    assert!(*notification_deferrals <= NOTIFY_DEFERRALS_MAX);
+    let has_pending_notifications = state.has_pending_notifications();
     let has_deltas = deltas_rx.is_some();
     let mut wait_snapshot = std::pin::pin!(snapshot_rx.changed());
     let mut wait_delta = std::pin::pin!(async move {
         let rx = deltas_rx.expect("wait_delta polled only when deltas_rx is Some");
         rx.recv().await
     });
-    std::future::poll_fn(|context| {
+    let event = std::future::poll_fn(|context| {
         if idle_deadline.as_mut().poll(context).is_ready() {
             return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
+        }
+        if has_pending_notifications && *notification_deferrals == NOTIFY_DEFERRALS_MAX {
+            return std::task::Poll::Ready(ConnectionEvent::DrainNotifications);
         }
         let mut read_buf = tokio::io::ReadBuf::new(chunk);
         if let std::task::Poll::Ready(result) =
@@ -2280,7 +2418,7 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
                 result.map(|()| read_buf.filled().len()),
             ));
         }
-        if has_subscriptions {
+        if state.has_subscriptions() {
             match wait_snapshot.as_mut().poll(context) {
                 std::task::Poll::Ready(Ok(())) => {
                     return std::task::Poll::Ready(ConnectionEvent::SnapshotChanged);
@@ -2294,9 +2432,23 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
         if has_deltas && let std::task::Poll::Ready(result) = wait_delta.as_mut().poll(context) {
             return std::task::Poll::Ready(ConnectionEvent::MempoolDelta(result));
         }
+        if has_pending_notifications {
+            return std::task::Poll::Ready(ConnectionEvent::DrainNotifications);
+        }
         std::task::Poll::Pending
     })
-    .await
+    .await;
+    if has_pending_notifications
+        && !matches!(
+            event,
+            ConnectionEvent::DrainNotifications | ConnectionEvent::IdleTimeout
+        )
+    {
+        *notification_deferrals += 1;
+    } else {
+        *notification_deferrals = 0;
+    }
+    event
 }
 
 async fn process_buffered_lines<S: AsyncWrite + Unpin>(
@@ -2482,132 +2634,198 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
         return Ok(());
     }
     let electrum_state = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
-    if state.last_electrum_state != Some(electrum_state) {
-        let subscribed: Vec<crate::mempool::ScriptHash> =
-            state.script_subscriptions.keys().copied().collect();
-        notify_script_hashes(server, state, stream, &subscribed).await?;
-        if state.dirty_scripts.is_empty() {
-            state.last_electrum_state = Some(electrum_state);
+    let target_state = state.pending_electrum_state.or(state.last_electrum_state);
+    if target_state != Some(electrum_state) {
+        for &script_hash in state.script_subscriptions.keys() {
+            state.pending_notifications.enqueue(script_hash);
         }
+        state.pending_electrum_state = Some(electrum_state);
+        assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
         return Ok(());
     }
     if !state.dirty_scripts.is_empty() {
-        let dirty: Vec<crate::mempool::ScriptHash> = state.dirty_scripts.iter().copied().collect();
-        return notify_script_hashes(server, state, stream, &dirty).await;
+        for &script_hash in &state.dirty_scripts {
+            assert!(state.script_subscriptions.contains_key(&script_hash));
+            state.pending_notifications.enqueue(script_hash);
+        }
+        assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
     }
     Ok(())
 }
 
-async fn handle_mempool_delta<S: AsyncWrite + Unpin>(
-    server: &Server,
+fn handle_mempool_delta(
     state: &mut ConnectionState,
-    stream: &mut MessageStream<'_, S>,
     delta: Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>,
 ) -> Result<(), ConnectionClose> {
     if state.script_subscriptions.is_empty() {
         return Ok(());
     }
-    let targets: Vec<crate::mempool::ScriptHash> = match delta {
-        Ok(crate::mempool::ScriptDelta::Affected(affected)) => affected
-            .iter()
-            .copied()
-            .filter(|hash| state.script_subscriptions.contains_key(hash))
-            .collect(),
+    match delta {
+        Ok(crate::mempool::ScriptDelta::Affected(affected)) => {
+            for &script_hash in affected.iter() {
+                if state.script_subscriptions.contains_key(&script_hash) {
+                    state.pending_notifications.enqueue(script_hash);
+                }
+            }
+        }
         Ok(crate::mempool::ScriptDelta::Reset)
         | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-            state.script_subscriptions.keys().copied().collect()
+            for &script_hash in state.script_subscriptions.keys() {
+                state.pending_notifications.enqueue(script_hash);
+            }
         }
         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
             return Err(ConnectionClose::Clean);
         }
-    };
-    notify_script_hashes(server, state, stream, &targets).await
+    }
+    assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
+    Ok(())
 }
 
-enum StatusFailure {
-    ChainClosed,
-    Transient,
-    Permanent,
+enum NotificationOutcome {
+    Status(Option<bitcoin_hashes::sha256::Hash>),
+    Retry,
+    Skip,
 }
 
 async fn compute_script_hash_status_for_notify(
     server: &Server,
     script_hash: crate::mempool::ScriptHash,
-) -> Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure> {
-    let mempool = server
-        .chain
-        .mempool_script_hash(script_hash)
-        .await
-        .map_err(|_| StatusFailure::ChainClosed)?;
+) -> Result<NotificationOutcome, ConnectionClose> {
     let permit = std::sync::Arc::new(
         std::sync::Arc::clone(&server.read_slots)
             .acquire_owned()
             .await
-            .map_err(|_| StatusFailure::ChainClosed)?,
+            .map_err(|_| ConnectionClose::Clean)?,
     );
+    let mempool = server
+        .chain
+        .mempool_script_hash(script_hash)
+        .await
+        .map_err(|_| ConnectionClose::Clean)?;
     let confirmed = match server
         .chain
         .lookup_script_hash(script_hash, server.candidates_max, permit)
         .await
+        .map_err(|_| ConnectionClose::Clean)?
     {
-        Ok(Ok(confirmed)) => confirmed,
-        Ok(Err(
+        Ok(confirmed) => confirmed,
+        Err(
             crate::chain::ReadIndexError::CommitInFlight
             | crate::chain::ReadIndexError::ElectrumIndexSyncing,
-        )) => {
-            return Err(StatusFailure::Transient);
-        }
-        Ok(Err(_)) => return Err(StatusFailure::Permanent),
-        Err(_) => return Err(StatusFailure::ChainClosed),
+        ) => return Ok(NotificationOutcome::Retry),
+        Err(_) => return Ok(NotificationOutcome::Skip),
     };
     let combined = combine_script_hash_state(confirmed, mempool);
-    Ok(script_hash_status(&combined))
+    Ok(NotificationOutcome::Status(script_hash_status(&combined)))
 }
 
-async fn notify_script_hashes<S: AsyncWrite + Unpin>(
+async fn evaluate_notification_batch<F, Fut>(
+    targets: &[crate::mempool::ScriptHash],
+    mut evaluate: F,
+) -> Result<Vec<(crate::mempool::ScriptHash, NotificationOutcome)>, ConnectionClose>
+where
+    F: FnMut(crate::mempool::ScriptHash) -> Fut,
+    Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
+{
+    assert!(!targets.is_empty());
+    assert!(targets.len() <= NOTIFY_BATCH_MAX);
+    let mut pending = targets.iter().copied().enumerate();
+    let mut results = [const { None }; NOTIFY_BATCH_MAX];
+    let mut lookups = tokio::task::JoinSet::new();
+    for _ in 0..targets.len() {
+        while lookups.len() < NOTIFY_CONCURRENCY_MAX
+            && let Some((index, script_hash)) = pending.next()
+        {
+            let lookup = evaluate(script_hash);
+            lookups.spawn(async move { (index, lookup.await) });
+        }
+        assert!(lookups.len() <= NOTIFY_CONCURRENCY_MAX);
+        let joined = lookups.join_next().await.expect("one lookup per target");
+        let (index, outcome) = match joined {
+            Ok(pair) => pair,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => return Err(ConnectionClose::Clean),
+        };
+        assert!(index < targets.len());
+        assert!(results[index].is_none());
+        results[index] = Some(outcome?);
+    }
+    assert!(lookups.is_empty());
+    Ok(targets
+        .iter()
+        .copied()
+        .zip(results)
+        .map(|(script_hash, outcome)| (script_hash, outcome.expect("every target evaluated")))
+        .collect())
+}
+
+async fn drain_pending_notification_batch<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
     stream: &mut MessageStream<'_, S>,
-    targets: &[crate::mempool::ScriptHash],
 ) -> Result<(), ConnectionClose> {
-    assert!(targets.len() <= server.subscriptions_max);
-    for &script_hash in targets {
-        let status = match compute_script_hash_status_for_notify(server, script_hash).await {
-            Ok(status) => {
-                state.dirty_scripts.remove(&script_hash);
-                status
-            }
-            Err(StatusFailure::ChainClosed) => return Err(ConnectionClose::Clean),
-            Err(StatusFailure::Transient) => {
+    drain_pending_notification_batch_with(state, stream, server.response_bytes_max, |script_hash| {
+        let server = server.clone();
+        async move { compute_script_hash_status_for_notify(&server, script_hash).await }
+    })
+    .await
+}
+
+async fn drain_pending_notification_batch_with<S, F, Fut>(
+    state: &mut ConnectionState,
+    stream: &mut MessageStream<'_, S>,
+    response_bytes_max: usize,
+    evaluate: F,
+) -> Result<(), ConnectionClose>
+where
+    S: AsyncWrite + Unpin,
+    F: FnMut(crate::mempool::ScriptHash) -> Fut,
+    Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
+{
+    let batch = state.pending_notifications.pop_batch();
+    assert!(!batch.is_empty());
+    assert!(batch.len() <= state.script_subscriptions.len());
+    let evaluated = evaluate_notification_batch(&batch, evaluate).await?;
+    let mut notifications = Vec::with_capacity(batch.len());
+    for (script_hash, outcome) in evaluated {
+        let previous = state
+            .script_subscriptions
+            .get_mut(&script_hash)
+            .expect("queued notifications belong to active subscriptions");
+        let status = match outcome {
+            NotificationOutcome::Retry => {
                 state.dirty_scripts.insert(script_hash);
                 continue;
             }
-            Err(StatusFailure::Permanent) => {
+            NotificationOutcome::Skip => {
                 state.dirty_scripts.remove(&script_hash);
                 continue;
             }
+            NotificationOutcome::Status(status) => status,
         };
-        let changed = state
-            .script_subscriptions
-            .get(&script_hash)
-            .is_some_and(|previous| previous != &status);
-        if !changed {
+        state.dirty_scripts.remove(&script_hash);
+        if *previous == status {
             continue;
         }
-        state.script_subscriptions.insert(script_hash, status);
+        *previous = status;
         let status_value = status_to_json(status);
         let notification = encode_notification(
             "blockchain.scripthash.subscribe",
             vec![Value::String(format_script_hash(script_hash)), status_value],
-            server.response_bytes_max,
+            response_bytes_max,
         );
         if let Some(line) = notification {
-            stream
-                .write_message(&line)
-                .await
-                .map_err(ConnectionClose::Failed)?;
+            notifications.push(line);
         }
     }
+    if !notifications.is_empty() {
+        stream
+            .write_messages(&notifications)
+            .await
+            .map_err(ConnectionClose::Failed)?;
+    }
+    state.maybe_advance_electrum_state();
     Ok(())
 }
 
@@ -3794,10 +4012,15 @@ fn handle_scripthash_unsubscribe(
         .peer_guard
         .assert_subscription_count(state.script_subscriptions.len());
     state.dirty_scripts.remove(&script_hash);
+    state.pending_notifications.remove(&script_hash);
     if state.script_subscriptions.is_empty() {
         *deltas_rx = None;
         state.last_electrum_state = None;
-        state.dirty_scripts.clear();
+        state.pending_electrum_state = None;
+        assert!(state.pending_notifications.is_empty());
+        assert!(state.dirty_scripts.is_empty());
+    } else {
+        state.maybe_advance_electrum_state();
     }
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     assert!(encoded.len() <= item_budget);
@@ -4501,9 +4724,11 @@ async fn handle_scripthash_subscribe(
     }
     state.script_subscriptions.insert(script_hash, status);
     state.dirty_scripts.remove(&script_hash);
+    state.pending_notifications.remove(&script_hash);
     if state.last_electrum_state.is_none() {
         state.last_electrum_state = Some(snapshot_before);
     }
+    state.maybe_advance_electrum_state();
     assert!(state.script_subscriptions.len() <= server.subscriptions_max);
     assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     state
@@ -10611,6 +10836,827 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             drop(state_b);
             assert_eq!(tracker.tracked_ip_count(), 0);
             owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl RecordingWriter {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn decode_unmasked_ws_text_frames(bytes: &[u8]) -> Vec<String> {
+        let mut frames = Vec::new();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            assert_eq!(bytes[offset], 0x80 | WS_OPCODE_TEXT);
+            offset += 1;
+            assert!(offset < bytes.len());
+            let length_byte = bytes[offset];
+            assert_eq!(length_byte & 0x80, 0);
+            offset += 1;
+            let payload_len = match length_byte {
+                0..=125 => usize::from(length_byte),
+                126 => {
+                    assert!(offset + 2 <= bytes.len());
+                    let len = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
+                    offset += 2;
+                    usize::from(len)
+                }
+                127 => {
+                    assert!(offset + 8 <= bytes.len());
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&bytes[offset..offset + 8]);
+                    offset += 8;
+                    usize::try_from(u64::from_be_bytes(raw)).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            assert!(offset + payload_len <= bytes.len());
+            let payload = std::str::from_utf8(&bytes[offset..offset + payload_len])
+                .unwrap()
+                .to_owned();
+            offset += payload_len;
+            frames.push(payload);
+        }
+        assert_eq!(offset, bytes.len());
+        frames
+    }
+
+    fn mine_regtest_multi_output_block(
+        prev: crate::block::BlockHeader,
+        height: usize,
+        script_pubkeys: &[Vec<u8>],
+        extra_nonce: u8,
+    ) -> (crate::block::Block, Vec<u8>) {
+        assert!(!script_pubkeys.is_empty());
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&[0x42, extra_nonce]);
+        let outputs = script_pubkeys
+            .iter()
+            .map(|script_pubkey| crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: script_pubkey.clone(),
+            })
+            .collect();
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            outputs,
+            0,
+        )
+        .unwrap();
+        let merkle_root = *coinbase.txid().as_byte_array();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root,
+            time: prev.time + 20,
+            ..prev
+        });
+        let block = crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        };
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        (block, raw)
+    }
+
+    #[test]
+    fn notification_queue_preserves_order_at_capacity_after_lag_removal_and_requeue() {
+        let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+        for index in 0..SUBSCRIPTIONS_PER_CONNECTION_MAX {
+            let script = crate::txindex::script_hash(&index.to_le_bytes());
+            state.script_subscriptions.insert(script, None);
+        }
+        let mut expected: Vec<_> = state.script_subscriptions.keys().copied().collect();
+        handle_mempool_delta(
+            &mut state,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(1)),
+        )
+        .unwrap();
+        handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
+        assert_eq!(
+            state.pending_notifications.len(),
+            SUBSCRIPTIONS_PER_CONNECTION_MAX
+        );
+
+        let removed = expected.remove(NOTIFY_BATCH_MAX - 1);
+        state.pending_notifications.remove(&removed);
+        handle_mempool_delta(
+            &mut state,
+            Ok(crate::mempool::ScriptDelta::Affected([removed].into())),
+        )
+        .unwrap();
+        expected.push(removed);
+        for batch in expected.chunks(NOTIFY_BATCH_MAX) {
+            assert_eq!(state.pending_notifications.pop_batch(), batch);
+        }
+        assert!(state.pending_notifications.is_empty());
+    }
+
+    #[test]
+    fn notification_drain_makes_progress_under_continuous_reads_and_deltas() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let mut snapshots = handle.watch_receiver();
+            let (sender, mut deltas) = tokio::sync::broadcast::channel(1);
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            let script = crate::txindex::script_hash(b"queued");
+            state.script_subscriptions.insert(script, None);
+            handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
+            let (mut reader, mut writer) = tokio::io::duplex(1);
+            let mut idle = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
+            let mut deferrals = 0;
+            for turn in 0..=NOTIFY_DEFERRALS_MAX {
+                if turn.is_multiple_of(2) {
+                    writer.write_all(&[1]).await.unwrap();
+                } else {
+                    sender.send(crate::mempool::ScriptDelta::Reset).unwrap();
+                }
+                let event = next_connection_event(
+                    &mut reader,
+                    &mut [0],
+                    &mut snapshots,
+                    Some(&mut deltas),
+                    &state,
+                    &mut deferrals,
+                    idle.as_mut(),
+                )
+                .await;
+                if turn == NOTIFY_DEFERRALS_MAX {
+                    assert!(matches!(event, ConnectionEvent::DrainNotifications));
+                    assert_eq!(deferrals, 0);
+                } else if turn.is_multiple_of(2) {
+                    assert!(matches!(event, ConnectionEvent::Read(Ok(1))));
+                } else {
+                    assert!(matches!(event, ConnectionEvent::MempoolDelta(Ok(_))));
+                }
+            }
+            assert_eq!(state.pending_notifications.pop_batch(), [script]);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "notification lookup invariant")]
+    fn notification_lookup_panics_reach_the_connection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script = crate::txindex::script_hash(b"panic");
+            evaluate_notification_batch(&[script], |_| async {
+                panic!("notification lookup invariant")
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn notification_batch_coalesces_framed_writes_for_newline_and_websocket() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let scripts: Vec<crate::mempool::ScriptHash> = (0u8..7)
+                .map(|index| crate::txindex::script_hash(&[0xAA, index]))
+                .collect();
+            let statuses: std::collections::BTreeMap<
+                crate::mempool::ScriptHash,
+                Option<bitcoin_hashes::sha256::Hash>,
+            > = scripts
+                .iter()
+                .enumerate()
+                .map(|(index, &script_hash)| {
+                    let status = if index < 5 {
+                        Some(bitcoin_hashes::sha256::Hash::from_byte_array(
+                            [u8::try_from(index).unwrap() + 1; 32],
+                        ))
+                    } else {
+                        None
+                    };
+                    (script_hash, status)
+                })
+                .collect();
+
+            let mut newline_state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            for &script_hash in &scripts {
+                newline_state.script_subscriptions.insert(script_hash, None);
+                newline_state.pending_notifications.enqueue(script_hash);
+            }
+            let mut newline_writer = RecordingWriter::new();
+            let mut newline_stream = MessageStream::new(&mut newline_writer, Framing::Newline);
+            let first_script = scripts[0];
+            tokio::time::pause();
+            drain_pending_notification_batch_with(
+                &mut newline_state,
+                &mut newline_stream,
+                RESPONSE_BYTES_MAX,
+                |script_hash| {
+                    let status = statuses[&script_hash];
+                    async move {
+                        if script_hash == first_script {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                        Ok(NotificationOutcome::Status(status))
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(newline_writer.writes.len(), 1);
+            assert_eq!(newline_writer.flushes, 1);
+            let payload = std::str::from_utf8(&newline_writer.writes[0]).unwrap();
+            let lines: Vec<&str> = payload.lines().collect();
+            assert_eq!(lines.len(), 5);
+            for (index, line) in lines.iter().enumerate() {
+                let parsed = crate::json::parse(line.as_bytes()).unwrap();
+                assert_eq!(
+                    field(&parsed, "method").as_str(),
+                    Some("blockchain.scripthash.subscribe")
+                );
+                let Value::Array(params) = field(&parsed, "params") else {
+                    panic!("expected params array");
+                };
+                assert_eq!(params.len(), 2);
+                assert_eq!(
+                    params[0].as_str(),
+                    Some(format_script_hash(scripts[index]).as_str())
+                );
+                assert_eq!(
+                    params[1].as_str(),
+                    Some(hex_lower(&[u8::try_from(index).unwrap() + 1; 32]).as_str())
+                );
+            }
+
+            for &script_hash in &scripts[5..] {
+                newline_state.pending_notifications.enqueue(script_hash);
+            }
+            let mut noop_writer = RecordingWriter::new();
+            let mut noop_stream = MessageStream::new(&mut noop_writer, Framing::Newline);
+            drain_pending_notification_batch_with(
+                &mut newline_state,
+                &mut noop_stream,
+                RESPONSE_BYTES_MAX,
+                |_script_hash| async { Ok(NotificationOutcome::Status(None)) },
+            )
+            .await
+            .unwrap();
+            assert!(noop_writer.writes.is_empty());
+            assert_eq!(noop_writer.flushes, 0);
+
+            let mut ws_state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            for &script_hash in &scripts[..5] {
+                ws_state.script_subscriptions.insert(script_hash, None);
+                ws_state.pending_notifications.enqueue(script_hash);
+            }
+            let mut ws_writer = RecordingWriter::new();
+            let mut ws_stream = MessageStream::new(&mut ws_writer, Framing::WebSocket);
+            drain_pending_notification_batch_with(
+                &mut ws_state,
+                &mut ws_stream,
+                RESPONSE_BYTES_MAX,
+                |script_hash| {
+                    std::future::ready(Ok(NotificationOutcome::Status(statuses[&script_hash])))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(ws_writer.writes.len(), 1);
+            assert_eq!(ws_writer.flushes, 1);
+            let frames = decode_unmasked_ws_text_frames(&ws_writer.writes[0]);
+            assert_eq!(frames.len(), 5);
+            for (index, frame) in frames.iter().enumerate() {
+                let parsed = crate::json::parse(frame.as_bytes()).unwrap();
+                assert_eq!(
+                    field(&parsed, "method").as_str(),
+                    Some("blockchain.scripthash.subscribe")
+                );
+                let Value::Array(params) = field(&parsed, "params") else {
+                    panic!("expected params array");
+                };
+                assert_eq!(params.len(), 2);
+                assert_eq!(
+                    params[0].as_str(),
+                    Some(format_script_hash(scripts[index]).as_str())
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn notification_queue_retries_transient_errors_defers_snapshot_state_and_removes_unsubscribed()
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state_0 = ElectrumSnapshotState {
+                txpos_height: Some(10),
+                electrum_height: Some(10),
+                best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x10; 32]),
+            };
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let state_1 = ElectrumSnapshotState::from_snapshot(handle.snapshot());
+            let server = Server::new(handle, test_clock);
+
+            let sh0 = crate::txindex::script_hash(b"transient-0");
+            let sh1 = crate::txindex::script_hash(b"transient-1");
+            let sh2 = crate::txindex::script_hash(b"transient-2");
+
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            state.last_electrum_state = Some(state_0);
+            for script_hash in [sh0, sh1, sh2] {
+                state.script_subscriptions.insert(script_hash, None);
+            }
+            let mut writer = RecordingWriter::new();
+            let mut stream = MessageStream::new(&mut writer, Framing::Newline);
+            handle_snapshot_change(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            handle_mempool_delta(
+                &mut state,
+                Ok(crate::mempool::ScriptDelta::Affected(
+                    [sh1, crate::txindex::script_hash(b"unsubscribed")].into(),
+                )),
+            )
+            .unwrap();
+            assert_eq!(state.pending_notifications.len(), 3);
+            assert_eq!(state.pending_electrum_state, Some(state_1));
+            drain_pending_notification_batch_with(
+                &mut state,
+                &mut stream,
+                RESPONSE_BYTES_MAX,
+                move |script_hash| async move {
+                    if script_hash == sh0 {
+                        Ok(NotificationOutcome::Status(Some(
+                            bitcoin_hashes::sha256::Hash::from_byte_array([0x01; 32]),
+                        )))
+                    } else if script_hash == sh1 {
+                        Ok(NotificationOutcome::Retry)
+                    } else {
+                        Ok(NotificationOutcome::Skip)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(state.pending_notifications.is_empty());
+            assert!(state.dirty_scripts.contains(&sh1));
+            assert!(!state.dirty_scripts.contains(&sh0));
+            assert!(!state.dirty_scripts.contains(&sh2));
+            assert_eq!(state.last_electrum_state, Some(state_0));
+            assert_eq!(state.pending_electrum_state, Some(state_1));
+            assert_eq!(stream.stream.writes.len(), 1);
+
+            handle_snapshot_change(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            assert_eq!(state.pending_notifications.len(), 1);
+            assert!(state.pending_notifications.contains(&sh1));
+            drain_pending_notification_batch_with(
+                &mut state,
+                &mut stream,
+                RESPONSE_BYTES_MAX,
+                move |script_hash| async move {
+                    assert_eq!(script_hash, sh1);
+                    Ok(NotificationOutcome::Status(Some(
+                        bitcoin_hashes::sha256::Hash::from_byte_array([0x02; 32]),
+                    )))
+                },
+            )
+            .await
+            .unwrap();
+            assert!(state.pending_notifications.is_empty());
+            assert!(state.dirty_scripts.is_empty());
+            assert_eq!(state.last_electrum_state, Some(state_1));
+            assert_eq!(state.pending_electrum_state, None);
+
+            state.pending_notifications.enqueue(sh0);
+            let close = drain_pending_notification_batch_with(
+                &mut state,
+                &mut stream,
+                RESPONSE_BYTES_MAX,
+                |_script_hash| async { Err(ConnectionClose::Clean) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(close, ConnectionClose::Clean);
+
+            let mut live_state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            let mut deltas_rx = None;
+            let sh_a = crate::txindex::script_hash(b"unsub-a");
+            let sh_b = crate::txindex::script_hash(b"unsub-b");
+            let sh_c = crate::txindex::script_hash(b"unsub-c");
+            for script_hash in [sh_a, sh_b, sh_c] {
+                assert!(
+                    handle_scripthash_subscribe(
+                        &server,
+                        &mut live_state,
+                        &mut deltas_rx,
+                        script_hash,
+                        RequestId::Null,
+                        server.response_bytes_max,
+                    )
+                    .await
+                    .is_ok()
+                );
+            }
+            live_state.last_electrum_state = Some(state_0);
+            handle_snapshot_change(&server, &mut live_state, &mut stream)
+                .await
+                .unwrap();
+            assert!(live_state.pending_notifications.contains(&sh_a));
+            assert!(live_state.pending_notifications.contains(&sh_b));
+            assert!(live_state.pending_notifications.contains(&sh_c));
+
+            assert!(
+                handle_scripthash_unsubscribe(
+                    &mut live_state,
+                    &mut deltas_rx,
+                    sh_a,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert!(!live_state.pending_notifications.contains(&sh_a));
+            assert!(live_state.pending_notifications.contains(&sh_b));
+            assert_eq!(live_state.pending_electrum_state, Some(state_1));
+
+            assert!(
+                handle_scripthash_subscribe(
+                    &server,
+                    &mut live_state,
+                    &mut deltas_rx,
+                    sh_b,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert!(!live_state.pending_notifications.contains(&sh_b));
+            assert!(live_state.pending_notifications.contains(&sh_c));
+
+            assert!(
+                handle_scripthash_unsubscribe(
+                    &mut live_state,
+                    &mut deltas_rx,
+                    sh_c,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert!(live_state.pending_notifications.is_empty());
+            assert_eq!(live_state.last_electrum_state, Some(state_1));
+            assert_eq!(live_state.pending_electrum_state, None);
+
+            assert!(
+                handle_scripthash_unsubscribe(
+                    &mut live_state,
+                    &mut deltas_rx,
+                    sh_b,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert!(live_state.script_subscriptions.is_empty());
+            assert!(live_state.pending_notifications.is_empty());
+            assert!(live_state.last_electrum_state.is_none());
+            assert!(live_state.pending_electrum_state.is_none());
+            assert!(deltas_rx.is_none());
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn ping_receives_reply_before_full_notification_sweep_completes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let indexes = crate::index::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+                electrumindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 0).await;
+
+            let server = Server::new(handle.clone(), test_clock);
+            let (client_stream, mut server_stream) = tokio::io::duplex(256 * 1024);
+            let server_task = {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let mut framed = MessageStream::new(&mut server_stream, Framing::Newline);
+                    run_connection(&server, &mut framed, Vec::new(), PeerConnectionGuard::Excluded)
+                        .await
+                })
+            };
+
+            let (client_read, mut client_write) = tokio::io::split(client_stream);
+            let mut client_reader = tokio::io::BufReader::new(client_read);
+
+            let subscription_count = NOTIFY_BATCH_MAX * 4;
+            let script_pubkeys: Vec<Vec<u8>> = (0..subscription_count)
+                .map(|index| {
+                    let mut script = vec![0x00, 0x14];
+                    let bytes = u16::try_from(index).unwrap().to_be_bytes();
+                    script.extend_from_slice(&bytes);
+                    script.resize(22, 0x55);
+                    script
+                })
+                .collect();
+            let expected_hashes: std::collections::BTreeSet<String> = script_pubkeys
+                .iter()
+                .map(|script| format_script_hash(crate::txindex::script_hash(script)))
+                .collect();
+
+            let mut batch_request = String::from("[");
+            for (index, script) in script_pubkeys.iter().enumerate() {
+                if index > 0 {
+                    batch_request.push(',');
+                }
+                let sh_hex = format_script_hash(crate::txindex::script_hash(script));
+                write!(
+                    batch_request,
+                    r#"{{"jsonrpc":"2.0","id":{index},"method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}}"#
+                ).expect("writing to String is infallible");
+            }
+            batch_request.push_str("]\n");
+            client_write
+                .write_all(batch_request.as_bytes())
+                .await
+                .unwrap();
+            client_write.flush().await.unwrap();
+
+            let mut subscribe_line = String::new();
+            client_reader.read_line(&mut subscribe_line).await.unwrap();
+            let subscribe_reply = crate::json::parse(subscribe_line.trim_end().as_bytes()).unwrap();
+            let Value::Array(ref replies) = subscribe_reply else {
+                panic!("expected subscribe batch reply array");
+            };
+            assert_eq!(replies.len(), subscription_count);
+            assert!(replies.iter().all(|reply| field(reply, "result").is_null()));
+
+            let held_permits = std::sync::Arc::clone(&server.read_slots)
+                .acquire_many_owned(u32::try_from(BLOCK_READ_CONCURRENCY_MAX).unwrap())
+                .await
+                .unwrap();
+
+            let genesis = network.genesis();
+            let (_block, raw_block) =
+                mine_regtest_multi_output_block(genesis, 1, &script_pubkeys, 1);
+            handle
+                .submit_block(raw_block, u64::from(genesis.time) + 600)
+                .await
+                .unwrap()
+                .unwrap();
+            runner.run_all_to_height(indexes, 1).await;
+
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+
+            client_write
+                .write_all(br#"{"jsonrpc":"2.0","id":999,"method":"server.ping","params":[]}"#)
+                .await
+                .unwrap();
+            client_write.write_all(b"\n").await.unwrap();
+            client_write.flush().await.unwrap();
+
+            drop(held_permits);
+            assert!(server.read_slots.available_permits() < BLOCK_READ_CONCURRENCY_MAX);
+
+            let mut ping_seen = false;
+            let mut notifications_before_ping = 0usize;
+            let mut notified_hashes = std::collections::BTreeSet::new();
+            for _ in 0..=subscription_count {
+                let mut line = String::new();
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client_reader.read_line(&mut line),
+                )
+                .await
+                .expect("timed out waiting for ping or notification")
+                .unwrap();
+                assert!(read > 0, "unexpected EOF before all messages arrived");
+                let parsed = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+                if let Value::Object(fields) = &parsed
+                    && find_field(fields, "id").and_then(Value::as_i64) == Some(999)
+                {
+                    assert!(field(&parsed, "result").is_null());
+                    assert!(!ping_seen);
+                    ping_seen = true;
+                } else {
+                    assert_eq!(
+                        field(&parsed, "method").as_str(),
+                        Some("blockchain.scripthash.subscribe")
+                    );
+                    let Value::Array(params) = field(&parsed, "params") else {
+                        panic!("expected notification params array");
+                    };
+                    assert_eq!(params.len(), 2);
+                    assert!(params[1].as_str().is_some());
+                    let hash = params[0].as_str().unwrap().to_owned();
+                    assert!(notified_hashes.insert(hash));
+                    if !ping_seen {
+                        notifications_before_ping += 1;
+                    }
+                }
+            }
+
+            assert!(ping_seen);
+            assert!(
+                notifications_before_ping <= NOTIFY_BATCH_MAX,
+                "ping waited for {notifications_before_ping} notifications out of {subscription_count}"
+            );
+            assert_eq!(notified_hashes, expected_hashes);
+
+            drop(client_write);
+            drop(client_reader);
+            assert_eq!(server_task.await.unwrap(), ConnectionClose::Clean);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn notification_sweep_benchmark_improves_latency_and_bounds_rpc_tail_latency() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            const SUBSCRIPTION_COUNT: usize = 1_024;
+            const INDEX_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+            tokio::time::pause();
+
+            let scripts: Vec<crate::mempool::ScriptHash> = (0..SUBSCRIPTION_COUNT)
+                .map(|index| crate::txindex::script_hash(&index.to_le_bytes()))
+                .collect();
+            let target_snapshot = ElectrumSnapshotState {
+                txpos_height: Some(100),
+                electrum_height: Some(100),
+                best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x77; 32]),
+            };
+
+            let baseline_slots =
+                std::sync::Arc::new(tokio::sync::Semaphore::new(BLOCK_READ_CONCURRENCY_MAX));
+            let mut baseline_writer = RecordingWriter::new();
+            let mut baseline_stream = MessageStream::new(&mut baseline_writer, Framing::Newline);
+            let baseline_start = tokio::time::Instant::now();
+            for &script_hash in &scripts {
+                let _permit = std::sync::Arc::clone(&baseline_slots)
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                tokio::time::sleep(INDEX_DELAY).await;
+                let status = Some(script_hash);
+                let line = encode_notification(
+                    "blockchain.scripthash.subscribe",
+                    vec![
+                        Value::String(format_script_hash(script_hash)),
+                        status_to_json(status),
+                    ],
+                    RESPONSE_BYTES_MAX,
+                )
+                .unwrap();
+                baseline_stream.write_message(&line).await.unwrap();
+            }
+            let baseline_sweep = baseline_start.elapsed();
+            let baseline_rpc_tail = baseline_sweep;
+            let baseline_writes = baseline_writer.writes.len();
+
+            let batched_slots =
+                std::sync::Arc::new(tokio::sync::Semaphore::new(BLOCK_READ_CONCURRENCY_MAX));
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            state.pending_electrum_state = Some(target_snapshot);
+            for &script_hash in &scripts {
+                state.script_subscriptions.insert(script_hash, None);
+                state.pending_notifications.enqueue(script_hash);
+            }
+            let mut batched_writer = RecordingWriter::new();
+            let mut batched_stream = MessageStream::new(&mut batched_writer, Framing::Newline);
+            let batched_start = tokio::time::Instant::now();
+            let mut batched_rpc_tail_max = std::time::Duration::ZERO;
+            for _ in 0..SUBSCRIPTION_COUNT.div_ceil(NOTIFY_BATCH_MAX) {
+                assert!(state.has_pending_notifications());
+                let turn_start = tokio::time::Instant::now();
+                let slots = std::sync::Arc::clone(&batched_slots);
+                drain_pending_notification_batch_with(
+                    &mut state,
+                    &mut batched_stream,
+                    RESPONSE_BYTES_MAX,
+                    move |script_hash| {
+                        let slots = std::sync::Arc::clone(&slots);
+                        async move {
+                            let _permit = slots.acquire_owned().await.unwrap();
+                            tokio::time::sleep(INDEX_DELAY).await;
+                            Ok(NotificationOutcome::Status(Some(script_hash)))
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                let turn_elapsed = turn_start.elapsed();
+                if turn_elapsed > batched_rpc_tail_max {
+                    batched_rpc_tail_max = turn_elapsed;
+                }
+            }
+            assert!(!state.has_pending_notifications());
+            let batched_sweep = batched_start.elapsed();
+            let batched_writes = batched_writer.writes.len();
+
+            assert_eq!(state.last_electrum_state, Some(target_snapshot));
+            assert_eq!(state.pending_electrum_state, None);
+            assert_eq!(baseline_writes, SUBSCRIPTION_COUNT);
+            assert_eq!(batched_writes, SUBSCRIPTION_COUNT.div_ceil(NOTIFY_BATCH_MAX));
+            assert!(
+                batched_sweep * 3 <= baseline_sweep,
+                "expected >=3x sweep speedup: baseline={baseline_sweep:?}, batched={batched_sweep:?}"
+            );
+            assert!(
+                batched_rpc_tail_max * 32 <= baseline_rpc_tail,
+                "expected >=32x RPC tail reduction: baseline={baseline_rpc_tail:?}, batched={batched_rpc_tail_max:?}"
+            );
         });
     }
 }
