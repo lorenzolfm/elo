@@ -520,7 +520,10 @@ async fn transaction(
         };
     }
     if !indexes.txindex {
-        return Err(Failure::not_found(format!("{} not found", resource.name)));
+        return Err(Failure::not_found(format!(
+            "{} not found (enable --txindex to serve confirmed transactions)",
+            resource.name
+        )));
     }
     let read_slot = block_read_slot(block_reads).await;
     chain
@@ -837,10 +840,18 @@ fn encode_getutxos(
     }
 }
 
-fn parse_filter_type(raw: &str) -> Result<crate::protocol::BlockFilterType, Failure> {
-    match raw {
-        "basic" => Ok(crate::protocol::BlockFilterType::Basic),
-        _ => Err(Failure::bad_request(format!("Unknown filtertype {raw}"))),
+fn require_indexed_filter_type(
+    raw: &str,
+    indexes: crate::index::IndexConfig,
+) -> Result<crate::protocol::BlockFilterType, Failure> {
+    match (raw, indexes.blockfilterindex) {
+        ("basic", true) => Ok(crate::protocol::BlockFilterType::Basic),
+        ("basic", false) => Err(Failure::bad_request(
+            "Index is not enabled for filtertype basic (enable --blockfilterindex)",
+        )),
+        _ => Err(Failure::bad_request(format!(
+            "Unknown filtertype {raw} (available: basic)"
+        ))),
     }
 }
 
@@ -855,17 +866,12 @@ async fn block_filter(
         (Some(filtertype), Some(hash), None) => (filtertype, hash),
         _ => {
             return Err(Failure::bad_request(
-                "Invalid URI format. Expected /rest/blockfilter/<filtertype>/<blockhash>",
+                "Invalid URI format. Expected /rest/blockfilter/<filtertype>/<blockhash>.<ext>",
             ));
         }
     };
     let hash = parse_hash(raw_hash)?;
-    let filter_type = parse_filter_type(raw_filtertype)?;
-    if !indexes.blockfilterindex {
-        return Err(Failure::bad_request(format!(
-            "Index is not enabled for filtertype {raw_filtertype}"
-        )));
-    }
+    let filter_type = require_indexed_filter_type(raw_filtertype, indexes)?;
     let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     chain
@@ -934,12 +940,7 @@ async fn block_filter_headers(
             ))
         })?;
     let hash = parse_hash(raw_hash)?;
-    let _filter_type = parse_filter_type(raw_filtertype)?;
-    if !indexes.blockfilterindex {
-        return Err(Failure::bad_request(format!(
-            "Index is not enabled for filtertype {raw_filtertype}"
-        )));
-    }
+    require_indexed_filter_type(raw_filtertype, indexes)?;
     let format = require_format(resource.format)?;
     let read_slot = block_read_slot(block_reads).await;
     let headers = chain
@@ -1479,5 +1480,29 @@ mod tests {
             super::Resource::parse("info.bin.json"),
             "info"
         ));
+    }
+
+    #[test]
+    fn only_basic_with_the_index_enabled_is_available() {
+        let enabled = crate::index::IndexConfig {
+            blockfilterindex: true,
+            ..crate::index::IndexConfig::default()
+        };
+        let disabled = crate::index::IndexConfig::default();
+        assert_eq!(
+            super::require_indexed_filter_type("basic", enabled),
+            Ok(crate::protocol::BlockFilterType::Basic)
+        );
+        let err = super::require_indexed_filter_type("basic", disabled).unwrap_err();
+        assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
+        assert_eq!(
+            err.message,
+            "Index is not enabled for filtertype basic (enable --blockfilterindex)"
+        );
+        for indexes in [enabled, disabled] {
+            let err = super::require_indexed_filter_type("unknown", indexes).unwrap_err();
+            assert_eq!(err.status, crate::http::ErrorStatus::BadRequest);
+            assert_eq!(err.message, "Unknown filtertype unknown (available: basic)");
+        }
     }
 }
