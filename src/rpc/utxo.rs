@@ -251,8 +251,8 @@ pub(super) const GET_CHAIN_STATES_HELP: super::HelpEntry = super::HelpEntry {
       \"target\": \"hex\",           (string) The difficulty target
       \"difficulty\": n,           (numeric) Difficulty of the tip
       \"verificationprogress\": n, (numeric) Progress towards the network tip
-      \"coins_db_cache_bytes\": n, (numeric) Size of the UTXO cache in bytes
-      \"coins_tip_cache_bytes\": n, (numeric) Size of the UTXO tip cache in bytes
+      \"coins_db_cache_bytes\": n, (numeric) Alias for coins_tip_cache_bytes
+      \"coins_tip_cache_bytes\": n, (numeric) Estimated bytes currently held in this chainstate's UTXO nursery
       \"snapshot_blockhash\": \"hex\", (string, optional) Base blockhash of the assumeutxo snapshot
       \"validated\": bool          (boolean) Whether this chainstate has been fully validated from genesis
     }
@@ -982,7 +982,7 @@ fn chain_states_json(info: &crate::chain::ChainStatesInfo) -> crate::json::Value
                 ),
                 (
                     String::from("coins_db_cache_bytes"),
-                    crate::json::Value::unsigned(state.coins_db_cache_bytes),
+                    crate::json::Value::unsigned(state.coins_tip_cache_bytes),
                 ),
                 (
                     String::from("coins_tip_cache_bytes"),
@@ -2237,17 +2237,26 @@ mod tests {
                 field(&chainstates[0], "bestblockhash").as_str(),
                 Some(block_hash_str.as_str())
             );
-            assert!(
-                field(&chainstates[0], "coins_db_cache_bytes")
-                    .as_u64()
-                    .is_some_and(|bytes| bytes > 0)
+            let nursery_bytes =
+                super::super::usize_to_u64(chain.handle.snapshot().forest().nursery_bytes);
+            assert!(nursery_bytes > 0);
+            assert_eq!(
+                field(&chainstates[0], "coins_db_cache_bytes").as_u64(),
+                Some(nursery_bytes)
             );
-            assert!(
-                field(&chainstates[0], "coins_tip_cache_bytes")
-                    .as_u64()
-                    .is_some_and(|bytes| bytes > 0)
+            assert_eq!(
+                field(&chainstates[0], "coins_tip_cache_bytes").as_u64(),
+                Some(nursery_bytes)
             );
             assert!(!has_field(&chainstates[0], "coins_tip_hash"));
+
+            let help = ok_json(
+                call(r#"{"jsonrpc":"2.0","id":1,"method":"help","params":["getchainstates"]}"#).await,
+            );
+            let help = field(&help, "result").as_str().unwrap();
+            assert!(help.contains("\"coins_db_cache_bytes\""));
+            assert!(help.contains("\"coins_tip_cache_bytes\""));
+            assert!(!help.contains("coins_tip_hash"));
 
             let dump_req = format!(
                 r#"{{"jsonrpc":"2.0","id":2,"method":"dumptxoutset","params":["{snapshot_str}","latest"]}}"#

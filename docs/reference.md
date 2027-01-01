@@ -1162,6 +1162,10 @@ blocks other than genesis require `--datadir` and unpruned block data. Fee and U
 also read undo data, where the same 4 MiB undo data limit applies (returning error `-1`, which
 Bitcoin Core does not do).
 
+In `getchainstates`, `coins_tip_cache_bytes` estimates the bytes currently held in each chainstate's
+UTXO nursery. elo also reports this value as `coins_db_cache_bytes` for compatibility. Adding the
+two fields would count the same memory twice. Use `bestblockhash` for the tip hash.
+
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
 `localaddresses` has the addresses from `--externalip` (score `4`), the address of the onion service while Tor
