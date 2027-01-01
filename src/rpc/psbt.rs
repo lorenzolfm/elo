@@ -204,6 +204,46 @@ const DECODE_PSBT_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     description: "The PSBT base64 string",
 }];
 
+const DESCRIPTOR_PROCESS_PSBT_ARGS: [super::HelpArg; 5] = [
+    super::HelpArg {
+        name: "psbt",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The transaction base64 string",
+    },
+    super::HelpArg {
+        name: "descriptors",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: super::Requirement::Required,
+        description: "An array of either strings or objects with desc and range",
+    },
+    super::HelpArg {
+        name: "sighashtype",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "\"DEFAULT\"",
+        },
+        description: "The signature hash type to sign with if not specified by the PSBT. Must be one of \"DEFAULT\", \"ALL\", \"NONE\", \"SINGLE\", \"ALL|ANYONECANPAY\", \"NONE|ANYONECANPAY\", \"SINGLE|ANYONECANPAY\"",
+    },
+    super::HelpArg {
+        name: "bip32derivs",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: super::Requirement::Optional { default: "true" },
+        description: "Include BIP 32 derivation paths for public keys if we know them",
+    },
+    super::HelpArg {
+        name: "finalize",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: super::Requirement::Optional { default: "true" },
+        description: "Also finalize inputs if possible",
+    },
+];
+
 const ANALYZE_PSBT_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     name: "psbt",
     aliases: &[],
@@ -365,6 +405,20 @@ pub(super) const DECODE_PSBT_HELP: super::HelpEntry = super::HelpEntry {
     ...
   ],
   \"fee\": n                       (numeric, optional) The transaction fee paid if all UTXOs slots in the PSBT have been filled
+}",
+};
+
+pub(super) const DESCRIPTOR_PROCESS_PSBT_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Rawtransactions,
+    name: "descriptorprocesspsbt",
+    synopsis: "descriptorprocesspsbt \"psbt\" [\"\",{\"desc\":\"str\",\"range\":n or [n,n]},...] ( \"sighashtype\" bip32derivs finalize )",
+    description: "Update all segwit inputs in a PSBT with information from output descriptors, the UTXO set or the mempool. Then, sign the inputs we are able to with information from the output descriptors.",
+    args: &DESCRIPTOR_PROCESS_PSBT_ARGS,
+    result: "\
+{
+  \"psbt\": \"str\",                 (string) The base64-encoded partially signed transaction
+  \"complete\": true|false,        (boolean) If the transaction has a complete set of signatures
+  \"hex\": \"hex\"                   (string, optional) The hex-encoded network transaction if complete and finalized
 }",
 };
 
@@ -4180,25 +4234,9 @@ impl super::Server {
             }
 
             if complete && extract {
-                let mut final_inputs = Vec::with_capacity(psbt.inputs.len());
-                for (txin, psbt_in) in psbt.unsigned_tx.inputs().iter().zip(&psbt.inputs) {
-                    final_inputs.push(crate::transaction::TxIn {
-                        previous_output: txin.previous_output,
-                        script_sig: psbt_in.final_script_sig.clone().unwrap_or_default(),
-                        sequence: txin.sequence,
-                        witness: psbt_in.final_script_witness.clone().unwrap_or_default(),
-                    });
-                }
-                let final_tx = build_transaction(
-                    psbt.unsigned_tx.version(),
-                    final_inputs,
-                    psbt.unsigned_tx.outputs().to_vec(),
-                    psbt.unsigned_tx.lock_time().to_u32(),
-                )?;
-                let mut raw = Vec::new();
-                final_tx.encode(&mut raw);
+                let hex = extract_final_transaction(&psbt)?;
                 Ok(super::object([
-                    ("hex", crate::json::Value::String(hex_lower(&raw))),
+                    ("hex", crate::json::Value::String(hex)),
                     ("complete", crate::json::Value::Bool(true)),
                 ]))
             } else {
@@ -4207,6 +4245,89 @@ impl super::Server {
                     ("complete", crate::json::Value::Bool(complete)),
                 ]))
             }
+        })
+        .await?
+    }
+
+    pub(super) async fn descriptor_process_psbt(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [
+            psbt_value,
+            descriptors_value,
+            sighashtype_value,
+            bip32derivs_value,
+            finalize_value,
+        ] = super::take_params(params, &DESCRIPTOR_PROCESS_PSBT_ARGS)?;
+
+        let network = self.chain.network();
+        let (mut psbt, descriptor_map, private_keys, hash_type, bip32derivs, finalize) =
+            super::run_blocking(move || {
+                let encoded = super::require_str_param(psbt_value.as_ref(), "psbt")?;
+                let Some(crate::json::Value::Array(items)) = descriptors_value.as_ref() else {
+                    return Err(super::RpcError::new(
+                        super::RPC_TYPE_ERROR,
+                        "JSON value for descriptors is not an array",
+                    ));
+                };
+                let hash_type = parse_sighash_type(sighashtype_value.as_ref())?;
+                let bip32derivs =
+                    super::optional_bool_param(bip32derivs_value.as_ref())?.unwrap_or(true);
+                let finalize = super::optional_bool_param(finalize_value.as_ref())?.unwrap_or(true);
+                let psbt = Psbt::decode_base64_str(encoded)?;
+                let mut map = std::collections::HashMap::new();
+                let mut private_keys = Vec::new();
+                if !items.is_empty() {
+                    let expanded = crate::descriptor::expand_scan_objects_with_keys(items, network)
+                        .map_err(|error| {
+                            super::RpcError::new(super::RPC_INVALID_PARAMETER, error.to_string())
+                        })?;
+                    for entry in expanded {
+                        private_keys.extend(entry.private_keys);
+                        map.entry(entry.script.script_pubkey.clone())
+                            .or_insert(entry.script);
+                    }
+                }
+                Ok::<_, super::RpcError>((
+                    psbt,
+                    map,
+                    private_keys,
+                    hash_type,
+                    bip32derivs,
+                    finalize,
+                ))
+            })
+            .await??;
+
+        self.update_psbt_from_utxos_and_descriptors(&mut psbt, &descriptor_map, bip32derivs)
+            .await?;
+
+        super::run_blocking(move || {
+            if !private_keys.is_empty() && !psbt.inputs.is_empty() {
+                let keys = SigningKeyStore::from_derived_keys(&private_keys);
+                sign_psbt_inputs(&mut psbt, &keys, hash_type)?;
+            }
+
+            if finalize {
+                for (txin, psbt_in) in psbt.unsigned_tx.inputs().iter().zip(&mut psbt.inputs) {
+                    let _ = try_finalize_input(psbt_in, txin.previous_output.vout);
+                }
+            }
+
+            let complete = psbt.inputs.iter().all(PsbtInput::is_final);
+            let mut fields = vec![
+                (
+                    String::from("psbt"),
+                    crate::json::Value::String(psbt.encode_base64()),
+                ),
+                (String::from("complete"), crate::json::Value::Bool(complete)),
+            ];
+            if complete && finalize {
+                let hex = extract_final_transaction(&psbt)?;
+                fields.push((String::from("hex"), crate::json::Value::String(hex)));
+            }
+            Ok(crate::json::Value::Object(fields))
         })
         .await?
     }
@@ -4246,6 +4367,19 @@ impl super::Server {
         })
         .await??;
 
+        self.update_psbt_from_utxos_and_descriptors(&mut psbt, &descriptor_map, true)
+            .await?;
+
+        let encoded = super::run_blocking(move || psbt.encode_base64()).await?;
+        Ok(crate::json::Value::String(encoded))
+    }
+
+    async fn update_psbt_from_utxos_and_descriptors(
+        &self,
+        psbt: &mut Psbt,
+        descriptor_map: &std::collections::HashMap<Vec<u8>, crate::descriptor::ExpandedScript>,
+        include_bip32_derivs: bool,
+    ) -> Result<(), super::RpcError> {
         assert_eq!(psbt.inputs.len(), psbt.unsigned_tx.inputs().len());
         assert!(psbt.inputs.len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
 
@@ -4268,7 +4402,11 @@ impl super::Server {
             if let Some(existing_prevout) = psbt.inputs[input_index].prevout(outpoint.vout)
                 && let Some(expanded) = descriptor_map.get(&existing_prevout.script_pubkey)
             {
-                apply_descriptor_to_input(&mut psbt.inputs[input_index], expanded);
+                apply_descriptor_to_input(
+                    &mut psbt.inputs[input_index],
+                    expanded,
+                    include_bip32_derivs,
+                );
             }
             let Some(non_null) = crate::transaction::NonNullOutPoint::new(outpoint) else {
                 continue;
@@ -4293,7 +4431,11 @@ impl super::Server {
                 continue;
             }
             if let Some(expanded) = descriptor_map.get(&coin_utxo.script_pubkey) {
-                apply_descriptor_to_input(&mut psbt.inputs[input_index], expanded);
+                apply_descriptor_to_input(
+                    &mut psbt.inputs[input_index],
+                    expanded,
+                    include_bip32_derivs,
+                );
             }
 
             let script_kind = classify_psbt_input_script(
@@ -4348,13 +4490,12 @@ impl super::Server {
         if !descriptor_map.is_empty() {
             for (txout, psbt_out) in psbt.unsigned_tx.outputs().iter().zip(&mut psbt.outputs) {
                 if let Some(expanded) = descriptor_map.get(&txout.script_pubkey) {
-                    apply_descriptor_to_output(psbt_out, expanded);
+                    apply_descriptor_to_output(psbt_out, expanded, include_bip32_derivs);
                 }
             }
         }
 
-        let encoded = super::run_blocking(move || psbt.encode_base64()).await?;
-        Ok(crate::json::Value::String(encoded))
+        Ok(())
     }
 
     async fn resolve_non_witness_utxo(
@@ -4556,6 +4697,19 @@ impl SigningHashType {
             self,
             SigningHashType::Single | SigningHashType::SingleAnyoneCanPay
         )
+    }
+
+    fn from_psbt_u32(raw: u32, allow_default: bool) -> Option<Self> {
+        match raw {
+            0x00 if allow_default => Some(Self::Default),
+            0x01 => Some(Self::All),
+            0x02 => Some(Self::None),
+            0x03 => Some(Self::Single),
+            0x81 => Some(Self::AllAnyoneCanPay),
+            0x82 => Some(Self::NoneAnyoneCanPay),
+            0x83 => Some(Self::SingleAnyoneCanPay),
+            _ => None,
+        }
     }
 }
 
@@ -4768,59 +4922,102 @@ struct SigningKey {
 
 struct SigningKeyStore {
     by_hash160: std::collections::HashMap<[u8; 20], SigningKey>,
+    by_xonly: std::collections::HashMap<[u8; 32], secp256k1::Keypair>,
     by_taproot_output_key: std::collections::HashMap<[u8; 32], secp256k1::Keypair>,
     p2sh_p2wpkh_by_hash160: std::collections::HashMap<[u8; 20], Vec<u8>>,
 }
 
 impl SigningKeyStore {
-    fn from_keys(keys: &[super::signmessage::DecodedWifKey]) -> Self {
-        let mut by_hash160 = std::collections::HashMap::with_capacity(keys.len());
-        let mut by_taproot_output_key = std::collections::HashMap::with_capacity(2 * keys.len());
-        let mut p2sh_p2wpkh_by_hash160 = std::collections::HashMap::with_capacity(keys.len());
-
-        for key in keys {
-            let point = secp256k1::PublicKey::from_secret_key(&key.secret_key);
-            let public_key = if key.compressed {
-                point.serialize().to_vec()
-            } else {
-                point.serialize_uncompressed().to_vec()
-            };
-            let key_hash = hash160(&public_key);
-
-            if key.compressed {
-                let mut witness_program = Vec::with_capacity(P2WPKH_SCRIPT_SIZE);
-                witness_program.push(crate::script::OP_0);
-                witness_program.push(20);
-                witness_program.extend_from_slice(&key_hash);
-                p2sh_p2wpkh_by_hash160.insert(hash160(&witness_program), witness_program);
-
-                let keypair = secp256k1::Keypair::from_secret_key(&key.secret_key);
-                let (internal_key, _) = keypair.x_only_public_key();
-                let tweak = crate::script::taproot_key_path_tweak(internal_key.to_byte_array());
-                by_taproot_output_key.insert(internal_key.to_byte_array(), keypair);
-                if let Ok(tweak) = secp256k1::Scalar::from_be_bytes(tweak)
-                    && let Ok(tweaked) = keypair.add_xonly_tweak(&tweak)
-                {
-                    let (output_key, _) = tweaked.x_only_public_key();
-                    by_taproot_output_key.insert(output_key.to_byte_array(), tweaked);
-                }
-            }
-
-            by_hash160.insert(
-                key_hash,
-                SigningKey {
-                    secret_key: key.secret_key,
-                    public_key,
-                    is_compressed: key.compressed,
-                },
-            );
-        }
-
+    fn with_capacity(count: usize) -> Self {
         Self {
-            by_hash160,
-            by_taproot_output_key,
-            p2sh_p2wpkh_by_hash160,
+            by_hash160: std::collections::HashMap::with_capacity(count),
+            by_xonly: std::collections::HashMap::with_capacity(count),
+            by_taproot_output_key: std::collections::HashMap::with_capacity(2 * count),
+            p2sh_p2wpkh_by_hash160: std::collections::HashMap::with_capacity(count),
         }
+    }
+
+    fn insert_key(&mut self, secret_key: secp256k1::SecretKey, compressed: bool) {
+        let point = secp256k1::PublicKey::from_secret_key(&secret_key);
+        let public_key = if compressed {
+            point.serialize().to_vec()
+        } else {
+            point.serialize_uncompressed().to_vec()
+        };
+        let key_hash = hash160(&public_key);
+
+        if compressed {
+            let mut witness_program = Vec::with_capacity(P2WPKH_SCRIPT_SIZE);
+            witness_program.push(crate::script::OP_0);
+            witness_program.push(20);
+            witness_program.extend_from_slice(&key_hash);
+            self.p2sh_p2wpkh_by_hash160
+                .insert(hash160(&witness_program), witness_program);
+
+            let keypair = secp256k1::Keypair::from_secret_key(&secret_key);
+            let (internal_key, _) = keypair.x_only_public_key();
+            let internal_bytes = internal_key.to_byte_array();
+            self.by_xonly.insert(internal_bytes, keypair);
+            let tweak = crate::script::taproot_key_path_tweak(internal_bytes);
+            self.by_taproot_output_key.insert(internal_bytes, keypair);
+            if let Ok(tweak) = secp256k1::Scalar::from_be_bytes(tweak)
+                && let Ok(tweaked) = keypair.add_xonly_tweak(&tweak)
+            {
+                let (output_key, _) = tweaked.x_only_public_key();
+                self.by_taproot_output_key
+                    .insert(output_key.to_byte_array(), tweaked);
+            }
+        }
+
+        self.by_hash160.insert(
+            key_hash,
+            SigningKey {
+                secret_key,
+                public_key,
+                is_compressed: compressed,
+            },
+        );
+    }
+
+    fn from_keys(keys: &[super::signmessage::DecodedWifKey]) -> Self {
+        let mut store = Self::with_capacity(keys.len());
+        for key in keys {
+            store.insert_key(key.secret_key, key.compressed);
+        }
+        store
+    }
+
+    fn from_derived_keys(keys: &[crate::descriptor::DerivedPrivateKey]) -> Self {
+        let mut store = Self::with_capacity(keys.len());
+        for key in keys {
+            store.insert_key(key.secret_key, key.compressed);
+        }
+        store
+    }
+
+    fn taproot_key_path_keypair(
+        &self,
+        output_key: [u8; 32],
+        internal_key: Option<[u8; 32]>,
+        merkle_root: Option<[u8; 32]>,
+    ) -> Option<secp256k1::Keypair> {
+        if let Some(internal) = internal_key
+            && let Some(keypair) = self.by_xonly.get(&internal)
+        {
+            let tweak_bytes = crate::descriptor::taproot_tweak_bytes(internal, merkle_root);
+            if let Ok(tweak) = secp256k1::Scalar::from_be_bytes(tweak_bytes)
+                && let Ok(tweaked) = keypair.add_xonly_tweak(&tweak)
+                && tweaked.x_only_public_key().0.to_byte_array() == output_key
+            {
+                return Some(tweaked);
+            }
+        }
+        if merkle_root.is_none()
+            && let Some(keypair) = self.by_taproot_output_key.get(&output_key)
+        {
+            return Some(*keypair);
+        }
+        None
     }
 }
 
@@ -5316,9 +5513,418 @@ fn merge_tap_bip32_deriv(
     }
 }
 
+fn extract_final_transaction(psbt: &Psbt) -> Result<String, super::RpcError> {
+    assert_eq!(psbt.inputs.len(), psbt.unsigned_tx.inputs().len());
+    let mut final_inputs = Vec::with_capacity(psbt.inputs.len());
+    for (txin, psbt_in) in psbt.unsigned_tx.inputs().iter().zip(&psbt.inputs) {
+        final_inputs.push(crate::transaction::TxIn {
+            previous_output: txin.previous_output,
+            script_sig: psbt_in.final_script_sig.clone().unwrap_or_default(),
+            sequence: txin.sequence,
+            witness: psbt_in.final_script_witness.clone().unwrap_or_default(),
+        });
+    }
+    let final_tx = build_transaction(
+        psbt.unsigned_tx.version(),
+        final_inputs,
+        psbt.unsigned_tx.outputs().to_vec(),
+        psbt.unsigned_tx.lock_time().to_u32(),
+    )?;
+    let mut raw = Vec::new();
+    final_tx.encode(&mut raw);
+    Ok(hex_lower(&raw))
+}
+
+fn resolve_input_sighash(
+    input_sighash: Option<u32>,
+    default_hash_type: SigningHashType,
+    allow_default: bool,
+) -> Option<SigningHashType> {
+    match input_sighash {
+        Some(raw) => SigningHashType::from_psbt_u32(raw, allow_default),
+        None => Some(default_hash_type),
+    }
+}
+
+fn sign_psbt_ecdsa_script(
+    psbt_in: &mut PsbtInput,
+    keys: &SigningKeyStore,
+    spending: crate::transaction::SpendingInput<'_>,
+    version: EcdsaVersion,
+    script: &[u8],
+    hash_type: SigningHashType,
+) {
+    use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+    let Ok(script_code) = crate::script::bounded_script::BoundedScript::new(script) else {
+        return;
+    };
+    let signer = EcdsaSigner {
+        keys,
+        spending,
+        version,
+        script,
+        script_code,
+        hash_type,
+        signatures: Vec::new(),
+    };
+
+    let mut sign_for_key = |key: &SigningKey| {
+        if psbt_in.partial_sigs.len() >= PSBT_MAP_ENTRIES_MAX {
+            return;
+        }
+        let Some(pubkey_bytes) = PubKeyBytes::from_slice(&key.public_key) else {
+            return;
+        };
+        if psbt_in.partial_sigs.contains_key(&pubkey_bytes) {
+            return;
+        }
+        if let Some(sig) = signer.sign(key) {
+            psbt_in.partial_sigs.insert(pubkey_bytes, sig);
+        }
+    };
+
+    match script {
+        [
+            OP_DUP,
+            OP_HASH160,
+            20,
+            hash @ ..,
+            OP_EQUALVERIFY,
+            OP_CHECKSIG,
+        ] if hash.len() == 20 => {
+            if let Some(key) = keys.by_hash160.get(hash) {
+                sign_for_key(key);
+            }
+        }
+        [size, public_key @ .., OP_CHECKSIG]
+            if usize::from(*size) == public_key.len() && is_valid_pubkey_bytes(public_key) =>
+        {
+            if let Some(key) = keys.by_hash160.get(&hash160(public_key))
+                && key.public_key.as_slice() == public_key
+            {
+                sign_for_key(key);
+            }
+        }
+        [body @ .., OP_CHECKMULTISIG] => {
+            let Some((_, public_keys)) = super::multisig(body) else {
+                return;
+            };
+            for public_key in public_keys {
+                if let Some(key) = keys.by_hash160.get(&hash160(public_key))
+                    && key.public_key.as_slice() == public_key
+                {
+                    sign_for_key(key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sign_psbt_taproot_input(
+    psbt_in: &mut PsbtInput,
+    keys: &SigningKeyStore,
+    spending: crate::transaction::SpendingInput<'_>,
+    output_key: [u8; 32],
+    hash_type: SigningHashType,
+    spent_outputs_known: bool,
+) {
+    if !spent_outputs_known && !hash_type.anyone_can_pay() {
+        return;
+    }
+    let hash_type_byte = hash_type.schnorr_byte();
+    let Some(schnorr_hash_type) = crate::script::SchnorrHashType::from_byte(hash_type_byte) else {
+        return;
+    };
+
+    if psbt_in.tap_key_sig.is_none()
+        && let Some(keypair) = keys.taproot_key_path_keypair(
+            output_key,
+            psbt_in.tap_internal_key,
+            psbt_in.tap_merkle_root,
+        )
+        && let Some(digest) = crate::script::schnorr_signature_hash(
+            spending,
+            schnorr_hash_type,
+            crate::script::SchnorrSpend::KeyPath,
+            None,
+        )
+    {
+        let mut signature = keypair
+            .sign_schnorr_no_aux_rand(&digest)
+            .to_byte_array()
+            .to_vec();
+        if hash_type != SigningHashType::Default {
+            signature.push(hash_type_byte);
+        }
+        assert!(is_valid_schnorr_sig(&signature));
+        psbt_in.tap_key_sig = Some(signature);
+    }
+
+    let mut new_script_sigs = Vec::new();
+    for (control_block, (script, leaf_version)) in &psbt_in.tap_leaf_scripts {
+        let TaprootLeafKind::Standard {
+            tapleaf_hash,
+            template,
+        } = classify_taproot_leaf(control_block, script, *leaf_version, output_key)
+        else {
+            continue;
+        };
+        let leaf_keys: Vec<[u8; 32]> = match template {
+            TapscriptTemplate::SingleKey(pk) => vec![pk],
+            TapscriptTemplate::CheckSigVerifyChain(pks) => pks,
+            TapscriptTemplate::CheckSigAddThreshold { keys: pks, .. } => pks,
+        };
+        for xonly in leaf_keys {
+            if psbt_in.tap_script_sigs.contains_key(&(xonly, tapleaf_hash)) {
+                continue;
+            }
+            let Some(keypair) = keys.by_xonly.get(&xonly) else {
+                continue;
+            };
+            let mut output_hash = None;
+            let Some(digest) = crate::script::schnorr_signature_hash(
+                spending,
+                schnorr_hash_type,
+                crate::script::SchnorrSpend::Tapscript {
+                    tapleaf_hash,
+                    codeseparator_position: u32::MAX,
+                    output_hash: &mut output_hash,
+                },
+                None,
+            ) else {
+                continue;
+            };
+            let mut signature = keypair
+                .sign_schnorr_no_aux_rand(&digest)
+                .to_byte_array()
+                .to_vec();
+            if hash_type != SigningHashType::Default {
+                signature.push(hash_type_byte);
+            }
+            assert!(is_valid_schnorr_sig(&signature));
+            new_script_sigs.push(((xonly, tapleaf_hash), signature));
+        }
+    }
+    for (key, sig) in new_script_sigs {
+        if psbt_in.tap_script_sigs.len() >= PSBT_MAP_ENTRIES_MAX {
+            break;
+        }
+        psbt_in.tap_script_sigs.entry(key).or_insert(sig);
+    }
+}
+
+fn sign_psbt_inputs(
+    psbt: &mut Psbt,
+    keys: &SigningKeyStore,
+    default_hash_type: SigningHashType,
+) -> Result<(), super::RpcError> {
+    use crate::script::WitnessProgram;
+    assert_eq!(psbt.inputs.len(), psbt.unsigned_tx.inputs().len());
+    if psbt.inputs.is_empty() {
+        return Ok(());
+    }
+
+    let known: Vec<Option<crate::transaction::SpendableOutput>> = psbt
+        .unsigned_tx
+        .inputs()
+        .iter()
+        .zip(&psbt.inputs)
+        .map(|(txin, psbt_in)| {
+            let prevout = psbt_in.prevout(txin.previous_output.vout)?;
+            let script = crate::transaction::SpendableScript::from_slice(&prevout.script_pubkey)?;
+            Some(crate::transaction::SpendableOutput::new(
+                prevout.value,
+                script,
+            ))
+        })
+        .collect();
+    let spent_outputs_known = known.iter().all(Option::is_some);
+    let unknown_output = crate::transaction::SpendableOutput::new(
+        crate::transaction::Amount::ZERO,
+        crate::transaction::SpendableScript::from_slice(&[]).expect("empty script is spendable"),
+    );
+
+    let checked = check_transaction_to_sign(psbt.unsigned_tx.clone())?;
+    let mut outputs = known
+        .iter()
+        .map(|item| item.as_ref().unwrap_or(&unknown_output));
+    let precomputed = checked
+        .resolve_inputs(|_| outputs.next())
+        .expect("each input has a spent output")
+        .precompute(|output| output);
+    let outputs_count = psbt.unsigned_tx.outputs().len();
+
+    for (index, psbt_in) in psbt.inputs.iter_mut().enumerate() {
+        if psbt_in.is_final() {
+            continue;
+        }
+        let outpoint = psbt.unsigned_tx.inputs()[index].previous_output;
+        let Some(prevout) = psbt_in.prevout(outpoint.vout) else {
+            continue;
+        };
+        let spending = precomputed.spending_input_at(index);
+        let script_pubkey = prevout.script_pubkey.as_slice();
+
+        if let Some(p2sh_hash) = crate::script::p2sh_hash(script_pubkey) {
+            let Some(redeem_script) = psbt_in.redeem_script.clone() else {
+                continue;
+            };
+            if hash160(&redeem_script) != p2sh_hash {
+                continue;
+            }
+            let Some(hash_type) =
+                resolve_input_sighash(psbt_in.sighash_type, default_hash_type, false)
+            else {
+                continue;
+            };
+            if hash_type.signs_single_output() && index >= outputs_count {
+                continue;
+            }
+            match crate::script::witness_program(&redeem_script) {
+                None => {
+                    if psbt_in.non_witness_utxo.is_none() {
+                        continue;
+                    }
+                    sign_psbt_ecdsa_script(
+                        psbt_in,
+                        keys,
+                        spending,
+                        EcdsaVersion::Legacy,
+                        &redeem_script,
+                        hash_type,
+                    );
+                }
+                Some(WitnessProgram::KeyHash(key_hash)) => {
+                    let script_code = crate::script::p2wpkh_script_code(key_hash);
+                    sign_psbt_ecdsa_script(
+                        psbt_in,
+                        keys,
+                        spending,
+                        EcdsaVersion::WitnessV0,
+                        &script_code,
+                        hash_type,
+                    );
+                }
+                Some(WitnessProgram::ScriptHash(script_hash)) => {
+                    let Some(witness_script) = psbt_in.witness_script.clone() else {
+                        continue;
+                    };
+                    if sha256(&witness_script) != script_hash {
+                        continue;
+                    }
+                    sign_psbt_ecdsa_script(
+                        psbt_in,
+                        keys,
+                        spending,
+                        EcdsaVersion::WitnessV0,
+                        &witness_script,
+                        hash_type,
+                    );
+                }
+                Some(
+                    WitnessProgram::Taproot(_)
+                    | WitnessProgram::Upgradable
+                    | WitnessProgram::WrongLength,
+                ) => {}
+            }
+            continue;
+        }
+
+        match crate::script::witness_program(script_pubkey) {
+            None => {
+                if psbt_in.non_witness_utxo.is_none() {
+                    continue;
+                }
+                let Some(hash_type) =
+                    resolve_input_sighash(psbt_in.sighash_type, default_hash_type, false)
+                else {
+                    continue;
+                };
+                if hash_type.signs_single_output() && index >= outputs_count {
+                    continue;
+                }
+                sign_psbt_ecdsa_script(
+                    psbt_in,
+                    keys,
+                    spending,
+                    EcdsaVersion::Legacy,
+                    script_pubkey,
+                    hash_type,
+                );
+            }
+            Some(WitnessProgram::KeyHash(key_hash)) => {
+                let Some(hash_type) =
+                    resolve_input_sighash(psbt_in.sighash_type, default_hash_type, false)
+                else {
+                    continue;
+                };
+                if hash_type.signs_single_output() && index >= outputs_count {
+                    continue;
+                }
+                let script_code = crate::script::p2wpkh_script_code(key_hash);
+                sign_psbt_ecdsa_script(
+                    psbt_in,
+                    keys,
+                    spending,
+                    EcdsaVersion::WitnessV0,
+                    &script_code,
+                    hash_type,
+                );
+            }
+            Some(WitnessProgram::ScriptHash(script_hash)) => {
+                let Some(witness_script) = psbt_in.witness_script.clone() else {
+                    continue;
+                };
+                if sha256(&witness_script) != script_hash {
+                    continue;
+                }
+                let Some(hash_type) =
+                    resolve_input_sighash(psbt_in.sighash_type, default_hash_type, false)
+                else {
+                    continue;
+                };
+                if hash_type.signs_single_output() && index >= outputs_count {
+                    continue;
+                }
+                sign_psbt_ecdsa_script(
+                    psbt_in,
+                    keys,
+                    spending,
+                    EcdsaVersion::WitnessV0,
+                    &witness_script,
+                    hash_type,
+                );
+            }
+            Some(WitnessProgram::Taproot(output_key)) => {
+                let Some(hash_type) =
+                    resolve_input_sighash(psbt_in.sighash_type, default_hash_type, true)
+                else {
+                    continue;
+                };
+                if hash_type.signs_single_output() && index >= outputs_count {
+                    continue;
+                }
+                sign_psbt_taproot_input(
+                    psbt_in,
+                    keys,
+                    spending,
+                    output_key,
+                    hash_type,
+                    spent_outputs_known,
+                );
+            }
+            Some(WitnessProgram::Upgradable | WitnessProgram::WrongLength) => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn apply_descriptor_to_input(
     psbt_in: &mut PsbtInput,
     expanded: &crate::descriptor::ExpandedScript,
+    include_bip32_derivs: bool,
 ) {
     if psbt_in.redeem_script.is_none() {
         psbt_in.redeem_script = expanded.redeem_script.clone();
@@ -5326,15 +5932,17 @@ fn apply_descriptor_to_input(
     if psbt_in.witness_script.is_none() {
         psbt_in.witness_script = expanded.witness_script.clone();
     }
-    for (pk_bytes, origin) in &expanded.bip32_derivations {
-        if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
-            psbt_in
-                .bip32_derivs
-                .entry(key)
-                .or_insert_with(|| KeyOrigin {
-                    fingerprint: origin.fingerprint,
-                    path: origin.path.clone(),
-                });
+    if include_bip32_derivs {
+        for (pk_bytes, origin) in &expanded.bip32_derivations {
+            if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
+                psbt_in
+                    .bip32_derivs
+                    .entry(key)
+                    .or_insert_with(|| KeyOrigin {
+                        fingerprint: origin.fingerprint,
+                        path: origin.path.clone(),
+                    });
+            }
         }
     }
     if psbt_in.tap_internal_key.is_none() {
@@ -5351,14 +5959,17 @@ fn apply_descriptor_to_input(
             .entry(control_block.clone())
             .or_insert_with(|| (script.clone(), *leaf_version));
     }
-    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
-        merge_tap_bip32_deriv(&mut psbt_in.tap_bip32_derivs, *xonly, leaf_hashes, origin);
+    if include_bip32_derivs {
+        for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+            merge_tap_bip32_deriv(&mut psbt_in.tap_bip32_derivs, *xonly, leaf_hashes, origin);
+        }
     }
 }
 
 fn apply_descriptor_to_output(
     psbt_out: &mut PsbtOutput,
     expanded: &crate::descriptor::ExpandedScript,
+    include_bip32_derivs: bool,
 ) {
     if psbt_out.redeem_script.is_none() {
         psbt_out.redeem_script = expanded.redeem_script.clone();
@@ -5366,15 +5977,17 @@ fn apply_descriptor_to_output(
     if psbt_out.witness_script.is_none() {
         psbt_out.witness_script = expanded.witness_script.clone();
     }
-    for (pk_bytes, origin) in &expanded.bip32_derivations {
-        if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
-            psbt_out
-                .bip32_derivs
-                .entry(key)
-                .or_insert_with(|| KeyOrigin {
-                    fingerprint: origin.fingerprint,
-                    path: origin.path.clone(),
-                });
+    if include_bip32_derivs {
+        for (pk_bytes, origin) in &expanded.bip32_derivations {
+            if let Some(key) = PubKeyBytes::from_slice(pk_bytes) {
+                psbt_out
+                    .bip32_derivs
+                    .entry(key)
+                    .or_insert_with(|| KeyOrigin {
+                        fingerprint: origin.fingerprint,
+                        path: origin.path.clone(),
+                    });
+            }
         }
     }
     if psbt_out.tap_internal_key.is_none() {
@@ -5396,8 +6009,10 @@ fn apply_descriptor_to_output(
             psbt_out.tap_tree = Some(mapped);
         }
     }
-    for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
-        merge_tap_bip32_deriv(&mut psbt_out.tap_bip32_derivs, *xonly, leaf_hashes, origin);
+    if include_bip32_derivs {
+        for (xonly, leaf_hashes, origin) in &expanded.tap_bip32_derivations {
+            merge_tap_bip32_deriv(&mut psbt_out.tap_bip32_derivs, *xonly, leaf_hashes, origin);
+        }
     }
 }
 
@@ -8866,6 +9481,393 @@ mod tests {
             json_field(&mixed, "next").and_then(crate::json::Value::as_str),
             Some("updater")
         );
+    }
+
+    #[test]
+    fn descriptorprocesspsbt_signs_and_finalizes_legacy_segwit_taproot_and_ranged_xprv() {
+        let rpc = Rpc::new();
+        let wif0 = SIGNING_WIFS[0];
+        let wif1 = SIGNING_WIFS[1];
+        let pk0 = signing_public_key(wif0);
+        let pk1 = signing_public_key(wif1);
+        let pk0_hex = hex_lower(&pk0);
+        let pk1_hex = hex_lower(&pk1);
+        let xonly0_hex = hex_lower(&pk0[1..33]);
+
+        let p2pkh_spk = p2pkh_script(&pk0);
+        let legacy_funding = make_funding_tx(100_000, p2pkh_spk.clone());
+        let mut legacy_psbt = make_spending_psbt(legacy_funding.txid(), 0, 90_000);
+        legacy_psbt.inputs[0].non_witness_utxo = Some(legacy_funding);
+        let legacy_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(r#"["{}",["pkh({wif0})"]]"#, legacy_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&legacy_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        assert!(json_field(&legacy_res, "psbt").is_some());
+        let legacy_hex = json_field(&legacy_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("legacy hex");
+        verify_extracted_taproot_tx(legacy_hex, 100_000, &p2pkh_spk);
+
+        let p2wpkh_spk = p2wpkh_script(&pk0);
+        let mut wpkh_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa1; 32]),
+            0,
+            40_000,
+        );
+        wpkh_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, p2wpkh_spk.clone()));
+        let wpkh_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(r#"["{}",["wpkh({wif0})"]]"#, wpkh_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&wpkh_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let wpkh_hex = json_field(&wpkh_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("wpkh hex");
+        verify_extracted_taproot_tx(wpkh_hex, 50_000, &p2wpkh_spk);
+
+        let sh_wpkh_spk = p2sh_script(&p2wpkh_spk);
+        let mut sh_wpkh_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa2; 32]),
+            0,
+            40_000,
+        );
+        sh_wpkh_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, sh_wpkh_spk.clone()));
+        let sh_wpkh_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["sh(wpkh({wif0}))"]]"#,
+                    sh_wpkh_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&sh_wpkh_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let sh_wpkh_hex = json_field(&sh_wpkh_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("sh(wpkh) hex");
+        verify_extracted_taproot_tx(sh_wpkh_hex, 50_000, &sh_wpkh_spk);
+
+        let tr_desc = format!("tr({wif0})");
+        let tr_expanded = crate::descriptor::expand_scan_objects(
+            &[crate::json::Value::String(tr_desc.clone())],
+            crate::chainparams::Network::Regtest,
+        )
+        .expect("tr expanded");
+        let tr_spk = tr_expanded[0].script_pubkey.clone();
+        let mut tr_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa3; 32]),
+            0,
+            40_000,
+        );
+        tr_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, tr_spk.clone()));
+        let tr_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(r#"["{}",["{tr_desc}"]]"#, tr_psbt.encode_base64()),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&tr_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let tr_hex = json_field(&tr_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("tr hex");
+        verify_extracted_taproot_tx(tr_hex, 50_000, &tr_spk);
+
+        let tr_script_desc = format!("tr({xonly0_hex},pk({wif1}))");
+        let tr_script_expanded = crate::descriptor::expand_scan_objects(
+            &[crate::json::Value::String(tr_script_desc.clone())],
+            crate::chainparams::Network::Regtest,
+        )
+        .expect("tr script expanded");
+        let tr_script_spk = tr_script_expanded[0].script_pubkey.clone();
+        let mut tr_script_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa4; 32]),
+            0,
+            40_000,
+        );
+        tr_script_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, tr_script_spk.clone()));
+        let tr_script_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["{tr_script_desc}"]]"#,
+                    tr_script_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&tr_script_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let tr_script_hex = json_field(&tr_script_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("tr script hex");
+        verify_extracted_taproot_tx(tr_script_hex, 50_000, &tr_script_spk);
+
+        let xprv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        let ranged_obj = crate::json::Value::Object(vec![
+            (
+                String::from("desc"),
+                crate::json::Value::String(format!("wpkh({xprv}/0/*)")),
+            ),
+            (String::from("range"), crate::json::Value::unsigned(3)),
+        ]);
+        let ranged_expanded = crate::descriptor::expand_scan_objects(
+            &[ranged_obj],
+            crate::chainparams::Network::Regtest,
+        )
+        .expect("ranged expanded");
+        let ranged_spk = ranged_expanded[2].script_pubkey.clone();
+        let mut ranged_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa5; 32]),
+            0,
+            40_000,
+        );
+        ranged_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, ranged_spk.clone()));
+        let ranged_no_derivs = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",[{{"desc":"wpkh({xprv}/0/*)","range":[0,3]}}],"DEFAULT",false,false]"#,
+                    ranged_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&ranged_no_derivs, "complete").and_then(crate::json::Value::as_bool),
+            Some(false)
+        );
+        assert!(json_field(&ranged_no_derivs, "hex").is_none());
+        let decoded_no_derivs = Psbt::decode_base64_str(
+            json_field(&ranged_no_derivs, "psbt")
+                .and_then(crate::json::Value::as_str)
+                .expect("psbt"),
+        )
+        .expect("valid psbt");
+        assert!(decoded_no_derivs.inputs[0].bip32_derivs.is_empty());
+        assert_eq!(decoded_no_derivs.inputs[0].partial_sigs.len(), 1);
+
+        let ranged_final = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",[{{"desc":"wpkh({xprv}/0/*)","range":[0,3]}}],"DEFAULT",true,true]"#,
+                    ranged_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&ranged_final, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let ranged_hex = json_field(&ranged_final, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("ranged hex");
+        verify_extracted_taproot_tx(ranged_hex, 50_000, &ranged_spk);
+
+        let wsh_spk = p2wsh_script(&multisig_2_of_2(&pk0, &pk1));
+        let mut multi_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xa6; 32]),
+            0,
+            40_000,
+        );
+        multi_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, wsh_spk.clone()));
+        let partial_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["wsh(multi(2,{wif0},{pk1_hex}))"]]"#,
+                    multi_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&partial_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(false)
+        );
+        assert!(json_field(&partial_res, "hex").is_none());
+        let partial_psbt_b64 = json_field(&partial_res, "psbt")
+            .and_then(crate::json::Value::as_str)
+            .expect("partial psbt");
+        let partial_psbt = Psbt::decode_base64_str(partial_psbt_b64).expect("valid partial psbt");
+        assert_eq!(partial_psbt.inputs[0].partial_sigs.len(), 1);
+        assert!(partial_psbt.inputs[0].witness_script.is_some());
+
+        let completed_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(r#"["{partial_psbt_b64}",["wsh(multi(2,{pk0_hex},{wif1}))"]]"#),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&completed_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        let completed_hex = json_field(&completed_res, "hex")
+            .and_then(crate::json::Value::as_str)
+            .expect("completed multisig hex");
+        verify_extracted_taproot_tx(completed_hex, 50_000, &wsh_spk);
+    }
+
+    #[test]
+    fn descriptorprocesspsbt_handles_watch_only_sighash_finalized_and_errors() {
+        let rpc = Rpc::new();
+        let wif0 = SIGNING_WIFS[0];
+        let pk0 = signing_public_key(wif0);
+        let pk0_hex = hex_lower(&pk0);
+        let wpkh_spk = p2wpkh_script(&pk0);
+
+        let mut watch_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xb1; 32]),
+            0,
+            40_000,
+        );
+        watch_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, wpkh_spk.clone()));
+        let watch_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["wpkh([11223344/84h/0h/0h]{pk0_hex})"]]"#,
+                    watch_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&watch_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(false)
+        );
+        assert!(json_field(&watch_res, "hex").is_none());
+        let watch_decoded = Psbt::decode_base64_str(
+            json_field(&watch_res, "psbt")
+                .and_then(crate::json::Value::as_str)
+                .expect("watch psbt"),
+        )
+        .expect("valid psbt");
+        assert_eq!(watch_decoded.inputs[0].bip32_derivs.len(), 1);
+        assert!(watch_decoded.inputs[0].partial_sigs.is_empty());
+
+        let mut sighash_psbt = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xb2; 32]),
+            0,
+            40_000,
+        );
+        sighash_psbt.inputs[0].witness_utxo = Some(utxo_output(50_000, wpkh_spk.clone()));
+        sighash_psbt.inputs[0].sighash_type = Some(0x81);
+        let sighash_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["wpkh({wif0})"],"ALL",true,false]"#,
+                    sighash_psbt.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        let sighash_decoded = Psbt::decode_base64_str(
+            json_field(&sighash_res, "psbt")
+                .and_then(crate::json::Value::as_str)
+                .expect("psbt"),
+        )
+        .expect("valid psbt");
+        let sig = sighash_decoded.inputs[0]
+            .partial_sigs
+            .values()
+            .next()
+            .expect("partial sig");
+        assert_eq!(sig.last().copied(), Some(0x81));
+
+        let mut already_final = make_spending_psbt(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xb3; 32]),
+            0,
+            40_000,
+        );
+        let sentinel_sig = vec![0x51];
+        already_final.inputs[0].final_script_sig = Some(sentinel_sig.clone());
+        let final_res = crate::json::parse(
+            rpc.result(
+                "descriptorprocesspsbt",
+                &format!(
+                    r#"["{}",["wpkh({wif0})"],"DEFAULT",true,false]"#,
+                    already_final.encode_base64()
+                ),
+            )
+            .as_bytes(),
+        )
+        .expect("valid json");
+        assert_eq!(
+            json_field(&final_res, "complete").and_then(crate::json::Value::as_bool),
+            Some(true)
+        );
+        assert!(json_field(&final_res, "hex").is_none());
+        let final_decoded = Psbt::decode_base64_str(
+            json_field(&final_res, "psbt")
+                .and_then(crate::json::Value::as_str)
+                .expect("psbt"),
+        )
+        .expect("valid psbt");
+        assert_eq!(final_decoded.inputs[0].final_script_sig, Some(sentinel_sig));
+        assert!(final_decoded.inputs[0].partial_sigs.is_empty());
+
+        let bad_sighash = rpc.error(
+            "descriptorprocesspsbt",
+            &format!(
+                r#"["{}",["wpkh({wif0})"],"BOGUS"]"#,
+                watch_psbt.encode_base64()
+            ),
+        );
+        assert_eq!(bad_sighash.0, super::super::RPC_INVALID_PARAMETER);
+
+        let bad_desc = rpc.error(
+            "descriptorprocesspsbt",
+            &format!(r#"["{}",["notadescriptor"]]"#, watch_psbt.encode_base64()),
+        );
+        assert_eq!(bad_desc.0, super::super::RPC_INVALID_PARAMETER);
+
+        let bad_descriptors_type = rpc.error(
+            "descriptorprocesspsbt",
+            &format!(r#"["{}","wpkh({wif0})"]"#, watch_psbt.encode_base64()),
+        );
+        assert_eq!(bad_descriptors_type.0, super::super::RPC_TYPE_ERROR);
+
+        let help = rpc.result("help", r#"["descriptorprocesspsbt"]"#);
+        assert!(help.contains("descriptorprocesspsbt"));
     }
 
     #[test]

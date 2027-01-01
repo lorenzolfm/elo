@@ -206,6 +206,18 @@ pub(crate) struct KeyOriginInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DerivedPrivateKey {
+    pub(crate) secret_key: secp256k1::SecretKey,
+    pub(crate) compressed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExpandedScriptWithKeys {
+    pub(crate) script: ExpandedScript,
+    pub(crate) private_keys: Vec<DerivedPrivateKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExpandedScript {
     pub(crate) script_pubkey: Vec<u8>,
     pub(crate) descriptor: String,
@@ -280,7 +292,7 @@ enum KeyMaterial {
     PubKey {
         key: secp256k1::PublicKey,
         compressed: bool,
-        from_private: bool,
+        secret_key: Option<secp256k1::SecretKey>,
     },
     XOnlyPubKey {
         key: secp256k1::XOnlyPublicKey,
@@ -985,7 +997,7 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                     material: KeyMaterial::PubKey {
                         key,
                         compressed: true,
-                        from_private: false,
+                        secret_key: None,
                     },
                 });
             }
@@ -1008,7 +1020,7 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                     material: KeyMaterial::PubKey {
                         key,
                         compressed: false,
-                        from_private: false,
+                        secret_key: None,
                     },
                 });
             }
@@ -1112,7 +1124,7 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                 material: KeyMaterial::PubKey {
                     key,
                     compressed,
-                    from_private: true,
+                    secret_key: Some(secret_key),
                 },
             });
         }
@@ -1141,7 +1153,7 @@ impl KeyExpression {
         matches!(
             self.material,
             KeyMaterial::PubKey {
-                from_private: true,
+                secret_key: Some(_),
                 ..
             } | KeyMaterial::ExtendedPriv { .. }
         )
@@ -1233,11 +1245,21 @@ impl KeyExpression {
     fn derive(
         &self,
         index: u32,
-    ) -> Result<(DerivedKey, Option<KeyOriginInfo>, String), DescriptorError> {
+    ) -> Result<
+        (
+            DerivedKey,
+            Option<DerivedPrivateKey>,
+            Option<KeyOriginInfo>,
+            String,
+        ),
+        DescriptorError,
+    > {
         let mut derived_origin = self.origin.clone();
         match &self.material {
             KeyMaterial::PubKey {
-                key, compressed, ..
+                key,
+                compressed,
+                secret_key,
             } => {
                 let (xonly, _) = key.x_only_public_key();
                 let derived = if *compressed {
@@ -1245,12 +1267,16 @@ impl KeyExpression {
                 } else {
                     DerivedKey::Uncompressed(key.serialize_uncompressed(), xonly.to_byte_array())
                 };
+                let derived_priv = secret_key.map(|secret_key| DerivedPrivateKey {
+                    secret_key,
+                    compressed: *compressed,
+                });
                 let hex = crate::json::hex_lower(derived.as_bytes());
                 let canonical = match &derived_origin {
                     Some(origin) => format!("{}{hex}", format_origin(origin)),
                     None => hex,
                 };
-                Ok((derived, derived_origin, canonical))
+                Ok((derived, derived_priv, derived_origin, canonical))
             }
             KeyMaterial::XOnlyPubKey { key } => {
                 let bytes = key.to_byte_array();
@@ -1260,7 +1286,7 @@ impl KeyExpression {
                     Some(origin) => format!("{}{hex}", format_origin(origin)),
                     None => hex,
                 };
-                Ok((derived, derived_origin, canonical))
+                Ok((derived, None, derived_origin, canonical))
             }
             KeyMaterial::ExtendedPub {
                 key,
@@ -1301,7 +1327,7 @@ impl KeyExpression {
                     format_origin(&origin),
                     crate::json::hex_lower(&serialized)
                 );
-                Ok((derived, Some(origin), canonical))
+                Ok((derived, None, Some(origin), canonical))
             }
             KeyMaterial::ExtendedPriv {
                 key,
@@ -1346,12 +1372,16 @@ impl KeyExpression {
                 let serialized = pubkey.serialize();
                 let (xonly, _) = pubkey.x_only_public_key();
                 let derived = DerivedKey::Compressed(serialized, xonly.to_byte_array());
+                let derived_priv = DerivedPrivateKey {
+                    secret_key: child.secret_key,
+                    compressed: true,
+                };
                 let canonical = format!(
                     "{}{}",
                     format_origin(&origin),
                     crate::json::hex_lower(&serialized)
                 );
-                Ok((derived, Some(origin), canonical))
+                Ok((derived, Some(derived_priv), Some(origin), canonical))
             }
         }
     }
@@ -1986,18 +2016,25 @@ fn tap_branch_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
+pub(crate) fn taproot_tweak_bytes(
+    internal_key: [u8; 32],
+    merkle_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let mut engine = bitcoin_hashes::sha256::HashEngine::from_midstate(TAP_TWEAK_TAG);
+    engine.input(&internal_key);
+    if let Some(root) = merkle_root {
+        engine.input(&root);
+    }
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
 pub(crate) fn taproot_tweak_pubkey_with_parity(
     internal_key: [u8; 32],
     merkle_root: Option<[u8; 32]>,
 ) -> Result<([u8; 32], secp256k1::Parity), DescriptorError> {
     let internal = secp256k1::XOnlyPublicKey::from_byte_array(internal_key)
         .map_err(|_| DescriptorError::InvalidKey(String::from("Invalid Taproot internal key")))?;
-    let mut engine = bitcoin_hashes::sha256::HashEngine::from_midstate(TAP_TWEAK_TAG);
-    engine.input(&internal_key);
-    if let Some(root) = merkle_root {
-        engine.input(&root);
-    }
-    let tweak_bytes = bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array();
+    let tweak_bytes = taproot_tweak_bytes(internal_key, merkle_root);
     let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes)
         .map_err(|_| DescriptorError::DerivationFailed)?;
     let (output_key, parity) = internal
@@ -2018,13 +2055,14 @@ struct DerivedScriptInner {
     script: Vec<u8>,
     canonical: String,
     bip32_derivations: Vec<(Vec<u8>, KeyOriginInfo)>,
+    private_keys: Vec<DerivedPrivateKey>,
 }
 
 fn derive_pk_inner(
     key_expr: &KeyExpression,
     index: u32,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
     let script = build_pk_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2034,6 +2072,7 @@ fn derive_pk_inner(
         script,
         canonical: format!("pk({canonical_key})"),
         bip32_derivations: bip32,
+        private_keys: privkey.into_iter().collect(),
     })
 }
 
@@ -2041,7 +2080,7 @@ fn derive_pkh_inner(
     key_expr: &KeyExpression,
     index: u32,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
     let script = build_pkh_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2051,6 +2090,7 @@ fn derive_pkh_inner(
         script,
         canonical: format!("pkh({canonical_key})"),
         bip32_derivations: bip32,
+        private_keys: privkey.into_iter().collect(),
     })
 }
 
@@ -2058,7 +2098,7 @@ fn derive_wpkh_inner(
     key_expr: &KeyExpression,
     index: u32,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
     let script = build_wpkh_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2068,6 +2108,7 @@ fn derive_wpkh_inner(
         script,
         canonical: format!("wpkh({canonical_key})"),
         bip32_derivations: bip32,
+        private_keys: privkey.into_iter().collect(),
     })
 }
 
@@ -2080,9 +2121,13 @@ fn derive_multisig_inner(
     let mut derived_keys = Vec::with_capacity(spec.keys.len());
     let mut canonical_keys = Vec::with_capacity(spec.keys.len());
     let mut bip32 = Vec::new();
+    let mut private_keys = Vec::new();
     for key_expr in &spec.keys {
-        let (key, origin, canonical_key) = key_expr.derive(index)?;
+        let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
         let bytes = key.as_bytes().to_vec();
+        if let Some(privkey) = privkey {
+            private_keys.push(privkey);
+        }
         if let Some(origin) = origin {
             bip32.push((bytes.clone(), origin));
         }
@@ -2106,6 +2151,7 @@ fn derive_multisig_inner(
             canonical_keys.join(",")
         ),
         bip32_derivations: bip32,
+        private_keys,
     })
 }
 
@@ -2129,6 +2175,7 @@ struct DerivedTapTree {
     merkle_root: [u8; 32],
     leaves: Vec<DerivedTapLeaf>,
     tap_bip32: Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)>,
+    private_keys: Vec<DerivedPrivateKey>,
     canonical: String,
 }
 
@@ -2148,7 +2195,7 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
         match frame {
             Frame::Visit { node, depth } => match &tree.nodes[node] {
                 TapTreeNode::Leaf(key_expr) => {
-                    let (key, origin, canonical_key) = key_expr.derive(index)?;
+                    let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
                     let xonly = key.xonly();
                     let script = build_pk_script(&xonly);
                     let leaf_hash = tap_leaf_hash(TAPROOT_LEAF_VERSION, &script);
@@ -2166,6 +2213,7 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
                             merkle_path: Vec::new(),
                         }],
                         tap_bip32,
+                        private_keys: privkey.into_iter().collect(),
                         canonical: format!("pk({canonical_key})"),
                     });
                 }
@@ -2200,10 +2248,12 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
                 let merkle_root = tap_branch_hash(left.merkle_root, right.merkle_root);
                 left.leaves.extend(right.leaves);
                 left.tap_bip32.extend(right.tap_bip32);
+                left.private_keys.extend(right.private_keys);
                 results.push(DerivedTapTree {
                     merkle_root,
                     leaves: left.leaves,
                     tap_bip32: left.tap_bip32,
+                    private_keys: left.private_keys,
                     canonical: format!("{{{},{}}}", left.canonical, right.canonical),
                 });
             }
@@ -2275,93 +2325,91 @@ impl Descriptor {
         })
     }
 
-    pub(crate) fn expand_single(&self, index: u32) -> Result<Vec<ExpandedScript>, DescriptorError> {
+    pub(crate) fn expand_single_with_keys(
+        &self,
+        index: u32,
+    ) -> Result<Vec<ExpandedScriptWithKeys>, DescriptorError> {
         match &self.expr {
             TopDescriptor::Pk(key) => {
                 let inner = derive_pk_inner(key, index)?;
-                Ok(vec![ExpandedScript {
-                    script_pubkey: inner.script,
-                    descriptor: with_checksum(inner.canonical),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: inner.bip32_derivations,
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: inner.script,
+                        descriptor: with_checksum(inner.canonical),
+                        redeem_script: None,
+                        witness_script: None,
+                        bip32_derivations: inner.bip32_derivations,
+                        tap_internal_key: None,
+                        tap_merkle_root: None,
+                        tap_tree: None,
+                        tap_leaf_scripts: Vec::new(),
+                        tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: inner.private_keys,
                 }])
             }
             TopDescriptor::Pkh(key) => {
                 let inner = derive_pkh_inner(key, index)?;
-                Ok(vec![ExpandedScript {
-                    script_pubkey: inner.script,
-                    descriptor: with_checksum(inner.canonical),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: inner.bip32_derivations,
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: inner.script,
+                        descriptor: with_checksum(inner.canonical),
+                        redeem_script: None,
+                        witness_script: None,
+                        bip32_derivations: inner.bip32_derivations,
+                        tap_internal_key: None,
+                        tap_merkle_root: None,
+                        tap_tree: None,
+                        tap_leaf_scripts: Vec::new(),
+                        tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: inner.private_keys,
                 }])
             }
             TopDescriptor::Wpkh(key) => {
                 let inner = derive_wpkh_inner(key, index)?;
-                Ok(vec![ExpandedScript {
-                    script_pubkey: inner.script,
-                    descriptor: with_checksum(inner.canonical),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: inner.bip32_derivations,
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: inner.script,
+                        descriptor: with_checksum(inner.canonical),
+                        redeem_script: None,
+                        witness_script: None,
+                        bip32_derivations: inner.bip32_derivations,
+                        tap_internal_key: None,
+                        tap_merkle_root: None,
+                        tap_tree: None,
+                        tap_leaf_scripts: Vec::new(),
+                        tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: inner.private_keys,
                 }])
             }
             TopDescriptor::Multi(spec) => {
                 let inner = derive_multisig_inner(spec, index)?;
-                Ok(vec![ExpandedScript {
-                    script_pubkey: inner.script,
-                    descriptor: with_checksum(inner.canonical),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: inner.bip32_derivations,
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: inner.script,
+                        descriptor: with_checksum(inner.canonical),
+                        redeem_script: None,
+                        witness_script: None,
+                        bip32_derivations: inner.bip32_derivations,
+                        tap_internal_key: None,
+                        tap_merkle_root: None,
+                        tap_tree: None,
+                        tap_leaf_scripts: Vec::new(),
+                        tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: inner.private_keys,
                 }])
             }
             TopDescriptor::Wsh(child) => {
                 let inner = derive_wsh_inner(child, index)?;
                 let script_pubkey = build_wsh_script(&inner.script);
-                Ok(vec![ExpandedScript {
-                    script_pubkey,
-                    descriptor: with_checksum(format!("wsh({})", inner.canonical)),
-                    redeem_script: None,
-                    witness_script: Some(inner.script),
-                    bip32_derivations: inner.bip32_derivations,
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
-                }])
-            }
-            TopDescriptor::Sh(child) => match child {
-                ShInner::Wsh(grandchild) => {
-                    let inner = derive_wsh_inner(grandchild, index)?;
-                    let redeem_script = build_wsh_script(&inner.script);
-                    let script_pubkey = build_sh_script(&redeem_script);
-                    Ok(vec![ExpandedScript {
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
                         script_pubkey,
-                        descriptor: with_checksum(format!("sh(wsh({}))", inner.canonical)),
-                        redeem_script: Some(redeem_script),
+                        descriptor: with_checksum(format!("wsh({})", inner.canonical)),
+                        redeem_script: None,
                         witness_script: Some(inner.script),
                         bip32_derivations: inner.bip32_derivations,
                         tap_internal_key: None,
@@ -2369,77 +2417,113 @@ impl Descriptor {
                         tap_tree: None,
                         tap_leaf_scripts: Vec::new(),
                         tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: inner.private_keys,
+                }])
+            }
+            TopDescriptor::Sh(child) => match child {
+                ShInner::Wsh(grandchild) => {
+                    let inner = derive_wsh_inner(grandchild, index)?;
+                    let redeem_script = build_wsh_script(&inner.script);
+                    let script_pubkey = build_sh_script(&redeem_script);
+                    Ok(vec![ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey,
+                            descriptor: with_checksum(format!("sh(wsh({}))", inner.canonical)),
+                            redeem_script: Some(redeem_script),
+                            witness_script: Some(inner.script),
+                            bip32_derivations: inner.bip32_derivations,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: inner.private_keys,
                     }])
                 }
                 ShInner::Pk(key) => {
                     let inner = derive_pk_inner(key, index)?;
                     let script_pubkey = build_sh_script(&inner.script);
-                    Ok(vec![ExpandedScript {
-                        script_pubkey,
-                        descriptor: with_checksum(format!("sh({})", inner.canonical)),
-                        redeem_script: Some(inner.script),
-                        witness_script: None,
-                        bip32_derivations: inner.bip32_derivations,
-                        tap_internal_key: None,
-                        tap_merkle_root: None,
-                        tap_tree: None,
-                        tap_leaf_scripts: Vec::new(),
-                        tap_bip32_derivations: Vec::new(),
+                    Ok(vec![ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey,
+                            descriptor: with_checksum(format!("sh({})", inner.canonical)),
+                            redeem_script: Some(inner.script),
+                            witness_script: None,
+                            bip32_derivations: inner.bip32_derivations,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: inner.private_keys,
                     }])
                 }
                 ShInner::Pkh(key) => {
                     let inner = derive_pkh_inner(key, index)?;
                     let script_pubkey = build_sh_script(&inner.script);
-                    Ok(vec![ExpandedScript {
-                        script_pubkey,
-                        descriptor: with_checksum(format!("sh({})", inner.canonical)),
-                        redeem_script: Some(inner.script),
-                        witness_script: None,
-                        bip32_derivations: inner.bip32_derivations,
-                        tap_internal_key: None,
-                        tap_merkle_root: None,
-                        tap_tree: None,
-                        tap_leaf_scripts: Vec::new(),
-                        tap_bip32_derivations: Vec::new(),
+                    Ok(vec![ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey,
+                            descriptor: with_checksum(format!("sh({})", inner.canonical)),
+                            redeem_script: Some(inner.script),
+                            witness_script: None,
+                            bip32_derivations: inner.bip32_derivations,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: inner.private_keys,
                     }])
                 }
                 ShInner::Wpkh(key) => {
                     let inner = derive_wpkh_inner(key, index)?;
                     let script_pubkey = build_sh_script(&inner.script);
-                    Ok(vec![ExpandedScript {
-                        script_pubkey,
-                        descriptor: with_checksum(format!("sh({})", inner.canonical)),
-                        redeem_script: Some(inner.script),
-                        witness_script: None,
-                        bip32_derivations: inner.bip32_derivations,
-                        tap_internal_key: None,
-                        tap_merkle_root: None,
-                        tap_tree: None,
-                        tap_leaf_scripts: Vec::new(),
-                        tap_bip32_derivations: Vec::new(),
+                    Ok(vec![ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey,
+                            descriptor: with_checksum(format!("sh({})", inner.canonical)),
+                            redeem_script: Some(inner.script),
+                            witness_script: None,
+                            bip32_derivations: inner.bip32_derivations,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: inner.private_keys,
                     }])
                 }
                 ShInner::Multi(spec) => {
                     let inner = derive_multisig_inner(spec, index)?;
                     let script_pubkey = build_sh_script(&inner.script);
-                    Ok(vec![ExpandedScript {
-                        script_pubkey,
-                        descriptor: with_checksum(format!("sh({})", inner.canonical)),
-                        redeem_script: Some(inner.script),
-                        witness_script: None,
-                        bip32_derivations: inner.bip32_derivations,
-                        tap_internal_key: None,
-                        tap_merkle_root: None,
-                        tap_tree: None,
-                        tap_leaf_scripts: Vec::new(),
-                        tap_bip32_derivations: Vec::new(),
+                    Ok(vec![ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey,
+                            descriptor: with_checksum(format!("sh({})", inner.canonical)),
+                            redeem_script: Some(inner.script),
+                            witness_script: None,
+                            bip32_derivations: inner.bip32_derivations,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: inner.private_keys,
                     }])
                 }
             },
             TopDescriptor::Tr { internal_key, tree } => {
-                let (key, origin, canonical_key) = internal_key.derive(index)?;
+                let (key, internal_priv, origin, canonical_key) = internal_key.derive(index)?;
                 let internal_xonly = key.xonly();
                 let mut raw_tap_bip32 = Vec::new();
+                let mut private_keys: Vec<DerivedPrivateKey> = internal_priv.into_iter().collect();
                 if let Some(origin) = origin {
                     raw_tap_bip32.push((internal_xonly, Vec::new(), origin));
                 }
@@ -2447,6 +2531,7 @@ impl Descriptor {
                     Some(tree) => {
                         let derived = derive_tap_tree(tree, index)?;
                         raw_tap_bip32.extend(derived.tap_bip32.clone());
+                        private_keys.extend(derived.private_keys.clone());
                         Some(derived)
                     }
                     None => None,
@@ -2488,81 +2573,66 @@ impl Descriptor {
                 let script_pubkey =
                     crate::address::AddressPayload::WitnessV1Taproot(output_key).script_pubkey();
                 assert_eq!(script_pubkey.len(), 34);
-                Ok(vec![ExpandedScript {
-                    script_pubkey,
-                    descriptor: with_checksum(canonical),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: Vec::new(),
-                    tap_internal_key: Some(internal_xonly),
-                    tap_merkle_root: merkle_root,
-                    tap_tree,
-                    tap_leaf_scripts,
-                    tap_bip32_derivations: merge_tap_bip32_derivations(raw_tap_bip32),
+                Ok(vec![ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey,
+                        descriptor: with_checksum(canonical),
+                        redeem_script: None,
+                        witness_script: None,
+                        bip32_derivations: Vec::new(),
+                        tap_internal_key: Some(internal_xonly),
+                        tap_merkle_root: merkle_root,
+                        tap_tree,
+                        tap_leaf_scripts,
+                        tap_bip32_derivations: merge_tap_bip32_derivations(raw_tap_bip32),
+                    },
+                    private_keys,
                 }])
             }
             TopDescriptor::Addr {
                 address,
                 script_pubkey,
-            } => Ok(vec![ExpandedScript {
-                script_pubkey: script_pubkey.clone(),
-                descriptor: with_checksum(format!("addr({address})")),
-                redeem_script: None,
-                witness_script: None,
-                bip32_derivations: Vec::new(),
-                tap_internal_key: None,
-                tap_merkle_root: None,
-                tap_tree: None,
-                tap_leaf_scripts: Vec::new(),
-                tap_bip32_derivations: Vec::new(),
+            } => Ok(vec![ExpandedScriptWithKeys {
+                script: ExpandedScript {
+                    script_pubkey: script_pubkey.clone(),
+                    descriptor: with_checksum(format!("addr({address})")),
+                    redeem_script: None,
+                    witness_script: None,
+                    bip32_derivations: Vec::new(),
+                    tap_internal_key: None,
+                    tap_merkle_root: None,
+                    tap_tree: None,
+                    tap_leaf_scripts: Vec::new(),
+                    tap_bip32_derivations: Vec::new(),
+                },
+                private_keys: Vec::new(),
             }]),
-            TopDescriptor::Raw(bytes) => Ok(vec![ExpandedScript {
-                script_pubkey: bytes.clone(),
-                descriptor: with_checksum(format!("raw({})", crate::json::hex_lower(bytes))),
-                redeem_script: None,
-                witness_script: None,
-                bip32_derivations: Vec::new(),
-                tap_internal_key: None,
-                tap_merkle_root: None,
-                tap_tree: None,
-                tap_leaf_scripts: Vec::new(),
-                tap_bip32_derivations: Vec::new(),
+            TopDescriptor::Raw(bytes) => Ok(vec![ExpandedScriptWithKeys {
+                script: ExpandedScript {
+                    script_pubkey: bytes.clone(),
+                    descriptor: with_checksum(format!("raw({})", crate::json::hex_lower(bytes))),
+                    redeem_script: None,
+                    witness_script: None,
+                    bip32_derivations: Vec::new(),
+                    tap_internal_key: None,
+                    tap_merkle_root: None,
+                    tap_tree: None,
+                    tap_leaf_scripts: Vec::new(),
+                    tap_bip32_derivations: Vec::new(),
+                },
+                private_keys: Vec::new(),
             }]),
             TopDescriptor::Combo(key_expr) => {
-                let (key, origin, canonical_key) = key_expr.derive(index)?;
+                let (key, privkey, origin, canonical_key) = key_expr.derive(index)?;
                 let bip32 = origin
                     .map(|orig| vec![(key.as_bytes().to_vec(), orig)])
                     .unwrap_or_default();
+                let private_keys: Vec<DerivedPrivateKey> = privkey.into_iter().collect();
                 let mut results = Vec::with_capacity(if key.is_compressed() { 4 } else { 2 });
-                results.push(ExpandedScript {
-                    script_pubkey: build_pk_script(key.as_bytes()),
-                    descriptor: with_checksum(format!("pk({canonical_key})")),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: bip32.clone(),
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
-                });
-                results.push(ExpandedScript {
-                    script_pubkey: build_pkh_script(key.as_bytes()),
-                    descriptor: with_checksum(format!("pkh({canonical_key})")),
-                    redeem_script: None,
-                    witness_script: None,
-                    bip32_derivations: bip32.clone(),
-                    tap_internal_key: None,
-                    tap_merkle_root: None,
-                    tap_tree: None,
-                    tap_leaf_scripts: Vec::new(),
-                    tap_bip32_derivations: Vec::new(),
-                });
-                if key.is_compressed() {
-                    let wpkh = build_wpkh_script(key.as_bytes());
-                    results.push(ExpandedScript {
-                        script_pubkey: wpkh.clone(),
-                        descriptor: with_checksum(format!("wpkh({canonical_key})")),
+                results.push(ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: build_pk_script(key.as_bytes()),
+                        descriptor: with_checksum(format!("pk({canonical_key})")),
                         redeem_script: None,
                         witness_script: None,
                         bip32_derivations: bip32.clone(),
@@ -2571,18 +2641,55 @@ impl Descriptor {
                         tap_tree: None,
                         tap_leaf_scripts: Vec::new(),
                         tap_bip32_derivations: Vec::new(),
-                    });
-                    results.push(ExpandedScript {
-                        script_pubkey: build_sh_script(&wpkh),
-                        descriptor: with_checksum(format!("sh(wpkh({canonical_key}))")),
-                        redeem_script: Some(wpkh),
+                    },
+                    private_keys: private_keys.clone(),
+                });
+                results.push(ExpandedScriptWithKeys {
+                    script: ExpandedScript {
+                        script_pubkey: build_pkh_script(key.as_bytes()),
+                        descriptor: with_checksum(format!("pkh({canonical_key})")),
+                        redeem_script: None,
                         witness_script: None,
-                        bip32_derivations: bip32,
+                        bip32_derivations: bip32.clone(),
                         tap_internal_key: None,
                         tap_merkle_root: None,
                         tap_tree: None,
                         tap_leaf_scripts: Vec::new(),
                         tap_bip32_derivations: Vec::new(),
+                    },
+                    private_keys: private_keys.clone(),
+                });
+                if key.is_compressed() {
+                    let wpkh = build_wpkh_script(key.as_bytes());
+                    results.push(ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey: wpkh.clone(),
+                            descriptor: with_checksum(format!("wpkh({canonical_key})")),
+                            redeem_script: None,
+                            witness_script: None,
+                            bip32_derivations: bip32.clone(),
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys: private_keys.clone(),
+                    });
+                    results.push(ExpandedScriptWithKeys {
+                        script: ExpandedScript {
+                            script_pubkey: build_sh_script(&wpkh),
+                            descriptor: with_checksum(format!("sh(wpkh({canonical_key}))")),
+                            redeem_script: Some(wpkh),
+                            witness_script: None,
+                            bip32_derivations: bip32,
+                            tap_internal_key: None,
+                            tap_merkle_root: None,
+                            tap_tree: None,
+                            tap_leaf_scripts: Vec::new(),
+                            tap_bip32_derivations: Vec::new(),
+                        },
+                        private_keys,
                     });
                 }
                 assert!(results.len() <= self.expr.scripts_per_index_max());
@@ -2596,6 +2703,18 @@ impl Descriptor {
         range: Option<DerivationRange>,
         max_scripts: usize,
     ) -> Result<Vec<ExpandedScript>, DescriptorError> {
+        Ok(self
+            .expand_range_bounded_with_keys(range, max_scripts)?
+            .into_iter()
+            .map(|entry| entry.script)
+            .collect())
+    }
+
+    pub(crate) fn expand_range_bounded_with_keys(
+        &self,
+        range: Option<DerivationRange>,
+        max_scripts: usize,
+    ) -> Result<Vec<ExpandedScriptWithKeys>, DescriptorError> {
         assert!(max_scripts <= DESCRIPTOR_SCRIPTS_TOTAL_MAX);
         if self.is_range() {
             let range = range.ok_or_else(|| {
@@ -2614,7 +2733,7 @@ impl Descriptor {
             }
             let mut out = Vec::with_capacity(estimated);
             for index in range.start()..=range.end() {
-                out.extend(self.expand_single(index)?);
+                out.extend(self.expand_single_with_keys(index)?);
             }
             assert!(out.len() <= max_scripts);
             Ok(out)
@@ -2631,7 +2750,7 @@ impl Descriptor {
                     max: max_scripts,
                 });
             }
-            let out = self.expand_single(0)?;
+            let out = self.expand_single_with_keys(0)?;
             assert!(out.len() <= max_scripts);
             Ok(out)
         }
@@ -2699,6 +2818,16 @@ pub(crate) fn expand_scan_objects(
     items: &[crate::json::Value],
     network: crate::chainparams::Network,
 ) -> Result<Vec<ExpandedScript>, DescriptorError> {
+    Ok(expand_scan_objects_with_keys(items, network)?
+        .into_iter()
+        .map(|entry| entry.script)
+        .collect())
+}
+
+pub(crate) fn expand_scan_objects_with_keys(
+    items: &[crate::json::Value],
+    network: crate::chainparams::Network,
+) -> Result<Vec<ExpandedScriptWithKeys>, DescriptorError> {
     if items.len() > DESCRIPTOR_SCRIPTS_TOTAL_MAX {
         return Err(DescriptorError::TooManyScanObjects {
             count: items.len(),
@@ -2759,7 +2888,7 @@ pub(crate) fn expand_scan_objects(
         let remaining = DESCRIPTOR_SCRIPTS_TOTAL_MAX
             .checked_sub(expanded.len())
             .expect("expanded len stays within budget");
-        let scripts = descriptor.expand_range_bounded(range, remaining)?;
+        let scripts = descriptor.expand_range_bounded_with_keys(range, remaining)?;
         expanded.extend(scripts);
         assert!(expanded.len() <= DESCRIPTOR_SCRIPTS_TOTAL_MAX);
     }
@@ -3363,5 +3492,56 @@ mod tests {
         let scan_objects_msg = scan_objects_err.to_string();
         assert!(scan_objects_msg.contains(&(DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1).to_string()));
         assert!(scan_objects_msg.contains(&DESCRIPTOR_SCRIPTS_TOTAL_MAX.to_string()));
+    }
+
+    #[test]
+    fn expand_scan_objects_with_keys_exports_wif_and_ranged_xprv_private_keys() {
+        let wif = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+        let items = vec![
+            crate::json::Value::String(format!("wpkh({wif})")),
+            crate::json::Value::Object(vec![
+                (
+                    String::from("desc"),
+                    crate::json::Value::String(format!("wpkh({BIP32_VECTOR1_XPRV}/0/*)")),
+                ),
+                (String::from("range"), crate::json::Value::unsigned(2)),
+            ]),
+            crate::json::Value::String(format!("wpkh({SAMPLE_PUBKEY_COMPRESSED})")),
+        ];
+
+        let with_keys = expand_scan_objects_with_keys(&items, Network::Regtest).unwrap();
+        let public_only = expand_scan_objects(&items, Network::Regtest).unwrap();
+        assert_eq!(with_keys.len(), 5);
+        assert_eq!(public_only.len(), 5);
+        for (entry, public_entry) in with_keys.iter().zip(&public_only) {
+            assert_eq!(&entry.script, public_entry);
+            assert!(!entry.script.descriptor.contains(wif));
+            assert!(!entry.script.descriptor.contains(BIP32_VECTOR1_XPRV));
+        }
+
+        assert_eq!(with_keys[0].private_keys.len(), 1);
+        assert!(with_keys[0].private_keys[0].compressed);
+        let derived_pk0 =
+            secp256k1::PublicKey::from_secret_key(&with_keys[0].private_keys[0].secret_key)
+                .serialize();
+        assert_eq!(
+            with_keys[0].script.script_pubkey,
+            build_wpkh_script(&derived_pk0)
+        );
+
+        for entry in &with_keys[1..=3] {
+            assert_eq!(entry.private_keys.len(), 1);
+            assert!(entry.private_keys[0].compressed);
+            let derived_pk =
+                secp256k1::PublicKey::from_secret_key(&entry.private_keys[0].secret_key)
+                    .serialize();
+            assert_eq!(entry.script.script_pubkey, build_wpkh_script(&derived_pk));
+        }
+        assert_ne!(
+            with_keys[1].private_keys[0].secret_key,
+            with_keys[2].private_keys[0].secret_key
+        );
+
+        assert!(with_keys[4].private_keys.is_empty());
     }
 }
