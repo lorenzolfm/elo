@@ -231,6 +231,10 @@ pub(crate) fn is_fee_reject(reject: Reject) -> bool {
     )
 }
 
+pub(crate) fn is_single_tx_reconsiderable(reject: Reject) -> bool {
+    is_fee_reject(reject) || reject == Reject::Rule(Rule::MempoolFull)
+}
+
 const TRUC_VIOLATION: &str = "TRUC-violation";
 
 const MISSING_EPHEMERAL_SPENDS: &str = "missing-ephemeral-spends";

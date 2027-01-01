@@ -1560,7 +1560,7 @@ impl TxRelay {
             }
             Err(Error::Reject(reject)) => {
                 self.forget_unaccepted(&received, now);
-                if crate::mempool_accept::is_fee_reject(reject) {
+                if crate::mempool_accept::is_single_tx_reconsiderable(reject) {
                     if self.accept_package_queue.len() < crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX
                         && let Some(child) = self.orphanage.take_1p1c_child(
                             received.txid,
@@ -2575,6 +2575,143 @@ mod tests {
         assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
         assert!(!relay.rejects.contains(&TxHash::Wtxid(parent.wtxid())));
         assert!(!relay.rejects.contains(&TxHash::Wtxid(child.wtxid())));
+    }
+
+    #[test]
+    fn mempool_full_parent_pairs_with_waiting_orphan_child_for_1p1c() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let parent = transaction(hash(10), 0);
+        let child = transaction(parent.txid(), 0);
+        let child_entry = TxEntry::Wtxid(child.wtxid());
+        relay.receive_inv(A, &[child_entry], now);
+        request(&mut relay, now).unwrap();
+        deliver(&mut relay, A, &child, rule(Rule::MissingInputs), now);
+        assert!(relay.orphanage.contains(TxHash::Txid(child.txid())));
+
+        let parent_hash = TxHash::Txid(parent.txid());
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_hash])));
+        relay.receive_transaction(A, parent.clone(), None);
+        finish_accept(&mut relay, &parent, rule(Rule::MempoolFull), now);
+        assert!(!relay.rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+        assert!(!relay.fee_rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+        assert!(relay.orphanage.orphans.is_empty());
+
+        let Some(Job::AcceptPackage {
+            parent: pkg_parent,
+            child: pkg_child,
+            attempts_remaining,
+        }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected 1p1c AcceptPackage job");
+        };
+        assert_eq!(pkg_parent.transaction, parent);
+        assert_eq!(pkg_child.transaction, child);
+        let package_ok = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: Vec::new(),
+            replaced_transactions: Vec::new(),
+            accepted_txids: vec![parent.txid(), child.txid()],
+        };
+        let done = JobDone::PackageAccepted {
+            parent: pkg_parent,
+            child: pkg_child,
+            attempts_remaining,
+            result: Ok(package_ok),
+        };
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
+        assert!(!relay.rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+        assert!(!relay.rejects.contains(&TxHash::Wtxid(child.wtxid())));
+    }
+
+    #[test]
+    fn mempool_full_parent_without_orphan_enters_fee_rejects() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let parent = transaction(hash(11), 0);
+        let parent_wtxid = TxHash::Wtxid(parent.wtxid());
+        relay.receive_inv(A, &[TxEntry::Wtxid(parent.wtxid())], now);
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_wtxid])));
+        deliver(&mut relay, A, &parent, rule(Rule::MempoolFull), now);
+
+        assert!(relay.fee_rejects.contains(&parent_wtxid));
+        assert!(!relay.rejects.contains(&parent_wtxid));
+        assert!(relay.next_job(&conditions(now), |_| true).is_none());
+
+        let child = transaction(parent.txid(), 0);
+        relay.keep_orphan(super::Received::new(A, child, None), now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![TxHash::Txid(parent.txid())]))
+        );
+    }
+
+    #[test]
+    fn package_mempool_full_records_permanent_rejection() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let parent = transaction(hash(12), 0);
+        let first_child = transaction(parent.txid(), 0);
+        let second_child = transaction(parent.txid(), 1);
+        relay.keep_orphan(super::Received::new(A, first_child.clone(), None), now);
+        relay.keep_orphan(super::Received::new(B, second_child.clone(), None), now);
+
+        let parent_hash = TxHash::Txid(parent.txid());
+        assert_eq!(request(&mut relay, now), Some((A, vec![parent_hash])));
+        relay.receive_transaction(A, parent.clone(), None);
+        finish_accept(&mut relay, &parent, rule(Rule::MempoolFull), now);
+
+        let Some(Job::AcceptPackage {
+            parent: pkg_parent,
+            child: pkg_child,
+            attempts_remaining,
+        }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected 1p1c AcceptPackage job");
+        };
+        assert_eq!(pkg_parent.transaction, parent);
+        assert_eq!(pkg_child.transaction, first_child);
+
+        let failed_package = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: vec![
+                crate::mempool_accept::PackageTxResult {
+                    txid: parent.txid(),
+                    wtxid: parent.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Rule(
+                            Rule::MempoolFull,
+                        )),
+                    ),
+                },
+                crate::mempool_accept::PackageTxResult {
+                    txid: first_child.txid(),
+                    wtxid: first_child.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Rule(
+                            Rule::MempoolFull,
+                        )),
+                    ),
+                },
+            ],
+            replaced_transactions: Vec::new(),
+            accepted_txids: Vec::new(),
+        };
+        assert_eq!(
+            relay.finish_job(
+                JobDone::PackageAccepted {
+                    parent: pkg_parent,
+                    child: pkg_child,
+                    attempts_remaining,
+                    result: Ok(failed_package),
+                },
+                now,
+            ),
+            Ok(Vec::new())
+        );
+        assert!(relay.rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+        assert!(!relay.fee_rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+        assert!(relay.rejects.contains(&TxHash::Wtxid(first_child.wtxid())));
+        assert!(relay.accept_package_queue.is_empty());
+        assert!(relay.orphanage.contains(TxHash::Txid(second_child.txid())));
     }
 
     #[test]
