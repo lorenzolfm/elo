@@ -662,7 +662,7 @@ fn encode_data_block_into(keys: &[TxidKey], out: &mut Vec<u8>) {
 }
 
 fn encode_data_block(keys: &[TxidKey]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TXID_DATA_HEADER_SIZE + keys.len() * TXID_KEY_BYTES);
+    let mut out = Vec::new();
     encode_data_block_into(keys, &mut out);
     out
 }
@@ -1385,8 +1385,7 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
         assert!(chunk_count <= TXID_INDEX_CHUNKS_MAX);
         let mut chunks = Vec::with_capacity(chunk_count);
         let batch_keys_max = TXID_DATA_KEYS_MAX * crate::grid::WRITE_BATCH_BLOCKS_MAX;
-        let mut encoded_blocks: [Vec<u8>; crate::grid::WRITE_BATCH_BLOCKS_MAX] =
-            std::array::from_fn(|_| Vec::with_capacity(crate::grid::BLOCK_PAYLOAD_MAX));
+        let mut encoded_blocks = [const { Vec::new() }; crate::grid::WRITE_BATCH_BLOCKS_MAX];
         for group in keys.chunks(batch_keys_max) {
             let slices = group.chunks(TXID_DATA_KEYS_MAX);
             let batch_len = slices.len();
@@ -1478,10 +1477,9 @@ struct TableKeyCursor<'a> {
     meta: &'a TxidTableMeta,
     chunks: TableCursorChunks<'a>,
     next_chunk: usize,
-    pending_payloads: std::collections::VecDeque<Vec<u8>>,
+    pending_payloads: std::vec::IntoIter<Vec<u8>>,
     current_block: Vec<u8>,
-    current_entry: usize,
-    current_entry_count: usize,
+    next_key_offset: usize,
     remaining_entries: usize,
     min_tx_num: TxNum,
     max_tx_num: TxNum,
@@ -1507,12 +1505,9 @@ impl<'a> TableKeyCursor<'a> {
             meta,
             chunks,
             next_chunk: 0,
-            pending_payloads: std::collections::VecDeque::with_capacity(
-                crate::grid::GRID_IO_BATCH_BLOCKS_MAX,
-            ),
+            pending_payloads: Vec::new().into_iter(),
             current_block: Vec::new(),
-            current_entry: 0,
-            current_entry_count: 0,
+            next_key_offset: 0,
             remaining_entries: u32_to_usize(meta.entry_count.get()),
             min_tx_num: meta.min_key.tx_num(),
             max_tx_num: meta.min_key.tx_num(),
@@ -1524,19 +1519,19 @@ impl<'a> TableKeyCursor<'a> {
         grid: &G,
         scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<TxidKey>, TxidError> {
-        if self.current_entry < self.current_entry_count {
-            let offset = TXID_DATA_HEADER_SIZE + self.current_entry * TXID_KEY_BYTES;
-            let raw = read_array(&self.current_block[offset..offset + TXID_KEY_BYTES]);
-            self.current_entry += 1;
-            return Ok(Some(TxidKey::from_bytes(raw)));
+        let unread = &self.current_block[self.next_key_offset..];
+        if let Some(raw) = unread.first_chunk() {
+            self.next_key_offset += TXID_KEY_BYTES;
+            return Ok(Some(TxidKey::from_bytes(*raw)));
         }
+        assert!(unread.is_empty());
         let chunk_slice = self.chunks.as_slice();
         if self.next_chunk >= chunk_slice.len() {
-            assert!(self.pending_payloads.is_empty());
+            assert_eq!(self.pending_payloads.len(), 0);
             assert_eq!(self.remaining_entries, 0);
             return Ok(None);
         }
-        if self.pending_payloads.is_empty() {
+        if self.pending_payloads.len() == 0 {
             let batch_end =
                 (self.next_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_slice.len());
             let batch_len = batch_end - self.next_chunk;
@@ -1552,46 +1547,42 @@ impl<'a> TableKeyCursor<'a> {
             let payloads =
                 grid.read_blocks_into(batch, crate::grid::UserBlockKind::TableData, scratch)?;
             assert_eq!(payloads.len(), batch.len());
-            self.pending_payloads.extend(payloads);
+            self.pending_payloads = payloads.into_iter();
         }
         let chunk = chunk_slice[self.next_chunk];
         let raw = self
             .pending_payloads
-            .pop_front()
+            .as_slice()
+            .first()
             .expect("non-empty batch produces payload");
-        self.next_chunk += 1;
-        let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
-        let entry_count = entries.len();
+        let entries = parse_data_block_entries(raw)?;
         let first = TxidKey::from_bytes(entries[0]);
         if first != chunk.first_key {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
         let remaining = self
             .remaining_entries
-            .checked_sub(entry_count)
+            .checked_sub(entries.len())
             .ok_or(TxidCorruptReason::DataBlockOrder)?;
-        let remaining_chunks = chunk_slice.len() - self.next_chunk;
-        assert!(self.pending_payloads.len() <= remaining_chunks);
+        let next_chunk = self.next_chunk + 1;
+        let remaining_chunks = chunk_slice.len() - next_chunk;
         if !(remaining_chunks..=remaining_chunks * TXID_DATA_KEYS_MAX).contains(&remaining) {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
-        let mut prev: Option<TxidKey> = None;
-        let mut min_tx_num = self.min_tx_num;
-        let mut max_tx_num = self.max_tx_num;
-        for &entry in entries {
+        let mut last = first;
+        let mut min_tx_num = self.min_tx_num.min(first.tx_num());
+        let mut max_tx_num = self.max_tx_num.max(first.tx_num());
+        for &entry in &entries[1..] {
             let key = TxidKey::from_bytes(entry);
-            if let Some(previous) = prev
-                && previous >= key
-            {
+            if last >= key {
                 return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
             }
             let tx_num = key.tx_num();
             min_tx_num = min_tx_num.min(tx_num);
             max_tx_num = max_tx_num.max(tx_num);
-            prev = Some(key);
+            last = key;
         }
-        let last = prev.expect("parsed data block is non-empty");
-        if let Some(next) = chunk_slice.get(self.next_chunk) {
+        if let Some(next) = chunk_slice.get(next_chunk) {
             if last >= next.first_key
                 || min_tx_num.get() < self.meta.min_tx_num
                 || max_tx_num.get() > self.meta.max_tx_num
@@ -1607,9 +1598,10 @@ impl<'a> TableKeyCursor<'a> {
         self.min_tx_num = min_tx_num;
         self.max_tx_num = max_tx_num;
         self.remaining_entries = remaining;
-        self.current_block = raw;
-        self.current_entry = 1;
-        self.current_entry_count = entry_count;
+        self.next_chunk = next_chunk;
+        self.current_block = self.pending_payloads.next().expect("validated payload");
+        self.next_key_offset = TXID_DATA_HEADER_SIZE + TXID_KEY_BYTES;
+        assert!(self.pending_payloads.len() <= remaining_chunks);
         Ok(Some(first))
     }
 }
@@ -1806,19 +1798,37 @@ fn overlapping_dest_range(
 ) -> std::ops::Range<usize> {
     assert!(min_key <= max_key);
     let dest_start = dest_tables.partition_point(|table| table.max_key.prefix() < min_key.prefix());
-    let mut dest_end = dest_start;
-    while dest_end < dest_tables.len() && dest_tables[dest_end].min_key <= max_key {
-        dest_end += 1;
-    }
+    let dest_end = dest_tables.partition_point(|table| table.min_key <= max_key);
+    assert!(dest_start <= dest_end);
     dest_start..dest_end
 }
 
-fn sum_table_entries(tables: &[std::sync::Arc<TxidTableMeta>]) -> u64 {
-    let mut total = 0u64;
-    for table in tables {
-        total += u64::from(table.entry_count.get());
+fn min_overlap_victim(
+    source_tables: &[std::sync::Arc<TxidTableMeta>],
+    dest_tables: &[std::sync::Arc<TxidTableMeta>],
+) -> (usize, std::ops::Range<usize>) {
+    assert!(!source_tables.is_empty());
+    let groups = source_tables.chunk_by(|a, b| a.min_key.prefix() == b.min_key.prefix());
+    let mut best = None;
+    let mut index = 0;
+    for group in groups {
+        let table = &group[0];
+        let range = overlapping_dest_range(dest_tables, table.min_key, table.max_key);
+        if range.is_empty() {
+            return (index, range);
+        }
+        let entries = dest_tables[range.clone()]
+            .iter()
+            .map(|table| u64::from(table.entry_count.get()))
+            .sum::<u64>();
+        if best.as_ref().is_none_or(|(cost, _, _)| entries < *cost) {
+            best = Some((entries, index, range));
+        }
+        index += group.len();
     }
-    total
+    assert_eq!(index, source_tables.len());
+    let (_, index, range) = best.expect("first source table is always a candidate");
+    (index, range)
 }
 
 fn compact_manifest_once(
@@ -1847,8 +1857,9 @@ fn compact_manifest_once(
     let dest_level = source_level + 1;
     assert!(dest_level < TXID_LSM_LEVELS);
 
+    let source_tables = &manifest.levels[source_level];
+    let dest_tables = &manifest.levels[dest_level];
     let (source_range, dest_range) = if source_level == 0 {
-        let source_tables = &manifest.levels[0];
         assert!(!source_tables.is_empty());
         let mut min_key = source_tables[0].min_key;
         let mut max_key = source_tables[0].max_key;
@@ -1856,43 +1867,23 @@ fn compact_manifest_once(
             min_key = min_key.min(meta.min_key);
             max_key = max_key.max(meta.max_key);
         }
-        let dest_range = overlapping_dest_range(&manifest.levels[dest_level], min_key, max_key);
+        let dest_range = overlapping_dest_range(dest_tables, min_key, max_key);
         (0..source_tables.len(), dest_range)
     } else {
-        let source_tables = &manifest.levels[source_level];
-        let dest_tables = &manifest.levels[dest_level];
-        assert!(!source_tables.is_empty());
-        let mut best_index = 0usize;
-        let mut best_dest_range = overlapping_dest_range(
-            dest_tables,
-            source_tables[0].min_key,
-            source_tables[0].max_key,
-        );
-        let mut best_overlap_entries = sum_table_entries(&dest_tables[best_dest_range.clone()]);
-        for (index, table) in source_tables.iter().enumerate().skip(1) {
-            let range = overlapping_dest_range(dest_tables, table.min_key, table.max_key);
-            let overlap_entries = sum_table_entries(&dest_tables[range.clone()]);
-            if overlap_entries < best_overlap_entries {
-                best_overlap_entries = overlap_entries;
-                best_index = index;
-                best_dest_range = range;
-            }
-        }
-        (best_index..(best_index + 1), best_dest_range)
+        let (index, range) = min_overlap_victim(source_tables, dest_tables);
+        (index..index + 1, range)
     };
-    let dest_start = dest_range.start;
-    let dest_end = dest_range.end;
 
-    let table_count = source_range.len() + (dest_end - dest_start);
+    let table_count = source_range.len() + dest_range.len();
     assert!(table_count >= 1);
     let mut read_scratch = crate::grid::RunScratch::new();
     let mut cursors = Vec::with_capacity(table_count);
     let mut heap = std::collections::BinaryHeap::with_capacity(table_count);
     {
         let reader = grid.as_reader(storage);
-        for meta in manifest.levels[source_level][source_range.clone()]
+        for meta in source_tables[source_range.clone()]
             .iter()
-            .chain(manifest.levels[dest_level][dest_start..dest_end].iter())
+            .chain(&dest_tables[dest_range.clone()])
         {
             let mut cursor = TableKeyCursor::open(meta, release_addresses);
             let first_key = cursor
@@ -1941,13 +1932,12 @@ fn compact_manifest_once(
     assert!(!new_dest_tables.is_empty());
     for cursor in &cursors {
         assert_eq!(cursor.next_chunk, cursor.chunks.as_slice().len());
-        assert!(cursor.pending_payloads.is_empty());
-        assert_eq!(cursor.current_entry, cursor.current_entry_count);
+        assert_eq!(cursor.pending_payloads.len(), 0);
+        assert_eq!(cursor.next_key_offset, cursor.current_block.len());
     }
 
     std::sync::Arc::make_mut(&mut manifest.levels[source_level]).drain(source_range);
-    std::sync::Arc::make_mut(&mut manifest.levels[dest_level])
-        .splice(dest_start..dest_end, new_dest_tables);
+    std::sync::Arc::make_mut(&mut manifest.levels[dest_level]).splice(dest_range, new_dest_tables);
     assert!(manifest.levels[dest_level].is_sorted_by(|a, b| a.max_key < b.min_key));
     Ok(true)
 }
@@ -6494,7 +6484,63 @@ mod tests {
     }
 
     #[test]
-    fn table_key_cursor_zero_copy_validates_corruption_and_boundaries() {
+    fn min_overlap_matches_exhaustive_scoring_across_split_prefixes() {
+        let mut grid = FakeGrid::new();
+        let mut id = 0;
+        let mut table = |keys: &[TxidKey]| {
+            id += 1;
+            write_table_to_grid(&mut grid, id, keys).unwrap()
+        };
+        let sources = [
+            table(&[key(1, 4), key(1, 6)]),
+            table(&[key(1, 8), key(1, 10)]),
+            table(&[key(1, 12), key(3, 14)]),
+            table(&[key(4, 16), key(5, 18)]),
+            table(&[key(6, 20), key(8, 22)]),
+            table(&[key(9, 24)]),
+        ];
+        let destinations = [
+            table(&[key(0, 0), key(1, 1), key(1, 2)]),
+            table(&[key(1, 6)]),
+            table(&[key(1, 7), key(2, 9)]),
+            table(&[key(3, 15), key(4, 17)]),
+            table(&[key(5, 19), key(6, 21)]),
+            table(&[key(7, 23)]),
+            table(&[key(10, 25)]),
+        ];
+        for len in 1..=sources.len() {
+            for source in sources.windows(len) {
+                for count in 0..=destinations.len() {
+                    let dest = &destinations[..count];
+                    let (index, range) = min_overlap_victim(source, dest);
+                    let (expected_index, expected_range, _) = source
+                        .iter()
+                        .enumerate()
+                        .map(|(index, table)| {
+                            let mut start = 0;
+                            let mut overlaps = 0;
+                            let mut entries = 0u64;
+                            for other in dest {
+                                if other.max_key.prefix() < table.min_key.prefix() {
+                                    start += 1;
+                                } else if other.min_key <= table.max_key {
+                                    overlaps += 1;
+                                    entries += u64::from(other.entry_count.get());
+                                }
+                            }
+                            (index, start..start + overlaps, entries)
+                        })
+                        .min_by_key(|&(_, _, entries)| entries)
+                        .unwrap();
+                    assert_eq!(index, expected_index);
+                    assert_eq!(range, expected_range);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_key_cursor_validates_corruption_and_boundaries() {
         let mut fake = FakeGrid::new();
         let single_keys = vec![key(42, 7)];
         let single_meta = write_table_to_grid(&mut fake, 1, &single_keys).unwrap();
@@ -6514,10 +6560,12 @@ mod tests {
             root: bad_header_ptr,
         };
         let mut bad_header_cursor = TableKeyCursor::open(&bad_header_meta, &mut Vec::new());
-        assert_eq!(
-            bad_header_cursor.next_key(&fake, &mut read_scratch),
-            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockHeader))
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                bad_header_cursor.next_key(&fake, &mut read_scratch),
+                Err(TxidError::Corrupt(TxidCorruptReason::DataBlockHeader))
+            );
+        }
 
         let mut unsorted_bytes = encode_data_block(&[key(10, 1), key(20, 2), key(30, 3)]);
         unsorted_bytes
