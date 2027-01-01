@@ -1101,8 +1101,233 @@ impl Last<'_> {
     }
 }
 
+pub const DEBUG_CATEGORIES_MAX: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DebugCategory {
+    Addrman = 0,
+    BlockStorage = 1,
+    CmpctBlock = 2,
+    EstimateFee = 3,
+    Http = 4,
+    Mempool = 5,
+    MempoolRej = 6,
+    Net = 7,
+    Proxy = 8,
+    Prune = 9,
+    Rpc = 10,
+    Scan = 11,
+    Tor = 12,
+    Validation = 13,
+    Zmq = 14,
+}
+
+impl DebugCategory {
+    pub const ALL: &[DebugCategory] = &[
+        DebugCategory::Addrman,
+        DebugCategory::BlockStorage,
+        DebugCategory::CmpctBlock,
+        DebugCategory::EstimateFee,
+        DebugCategory::Http,
+        DebugCategory::Mempool,
+        DebugCategory::MempoolRej,
+        DebugCategory::Net,
+        DebugCategory::Proxy,
+        DebugCategory::Prune,
+        DebugCategory::Rpc,
+        DebugCategory::Scan,
+        DebugCategory::Tor,
+        DebugCategory::Validation,
+        DebugCategory::Zmq,
+    ];
+
+    pub const ALL_MASK: u64 = all_debug_categories_mask();
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            DebugCategory::Addrman => "addrman",
+            DebugCategory::BlockStorage => "blockstorage",
+            DebugCategory::CmpctBlock => "cmpctblock",
+            DebugCategory::EstimateFee => "estimatefee",
+            DebugCategory::Http => "http",
+            DebugCategory::Mempool => "mempool",
+            DebugCategory::MempoolRej => "mempoolrej",
+            DebugCategory::Net => "net",
+            DebugCategory::Proxy => "proxy",
+            DebugCategory::Prune => "prune",
+            DebugCategory::Rpc => "rpc",
+            DebugCategory::Scan => "scan",
+            DebugCategory::Tor => "tor",
+            DebugCategory::Validation => "validation",
+            DebugCategory::Zmq => "zmq",
+        }
+    }
+
+    pub const fn bit(self) -> u64 {
+        1_u64 << (self as u8)
+    }
+
+    pub const fn parse(name: &str) -> Option<DebugCategory> {
+        let mut index = 0;
+        while index < DebugCategory::ALL.len() {
+            let category = DebugCategory::ALL[index];
+            if str_eq(category.name(), name) {
+                return Some(category);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
+const fn str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn all_debug_categories_mask() -> u64 {
+    assert!(!DebugCategory::ALL.is_empty());
+    assert!(DebugCategory::ALL.len() <= DEBUG_CATEGORIES_MAX);
+    let mut mask = 0_u64;
+    let mut index = 0;
+    while index < DebugCategory::ALL.len() {
+        let category = DebugCategory::ALL[index];
+        let name = category.name();
+        assert!(!name.is_empty());
+        assert!((category as usize) < DEBUG_CATEGORIES_MAX);
+        let bit = category.bit();
+        assert!(mask & bit == 0);
+        mask |= bit;
+        let mut other = 0;
+        while other < index {
+            assert!(!str_eq(DebugCategory::ALL[other].name(), name));
+            other += 1;
+        }
+        index += 1;
+    }
+    mask
+}
+
+const _: () = assert!(DebugCategory::ALL_MASK != 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CategorySelection {
+    All,
+    None,
+    Category(DebugCategory),
+}
+
+impl CategorySelection {
+    pub fn parse(name: &str) -> Option<CategorySelection> {
+        match name {
+            "all" | "1" => Some(CategorySelection::All),
+            "none" | "0" => Some(CategorySelection::None),
+            _ => DebugCategory::parse(name).map(CategorySelection::Category),
+        }
+    }
+}
+
+struct DebugCategoryMask(std::sync::atomic::AtomicU64);
+
+impl DebugCategoryMask {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    fn is_enabled(&self, category: DebugCategory) -> bool {
+        (self.0.load(std::sync::atomic::Ordering::Relaxed) & category.bit()) != 0
+    }
+
+    fn mask(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire) & DebugCategory::ALL_MASK
+    }
+
+    fn apply_update(&self, include: &[CategorySelection], exclude: &[CategorySelection]) -> u64 {
+        let updated = self.0.try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |current| Some(apply_mask_update(current, include, exclude)),
+        );
+        let previous = updated.expect("try_update closure always returns Some");
+        apply_mask_update(previous, include, exclude)
+    }
+}
+
+fn apply_mask_update(
+    current: u64,
+    include: &[CategorySelection],
+    exclude: &[CategorySelection],
+) -> u64 {
+    let mut next = current & DebugCategory::ALL_MASK;
+    for &selection in include {
+        next = match selection {
+            CategorySelection::All => DebugCategory::ALL_MASK,
+            CategorySelection::None => 0,
+            CategorySelection::Category(category) => next | category.bit(),
+        };
+    }
+    for &selection in exclude {
+        next = match selection {
+            CategorySelection::All => 0,
+            CategorySelection::None => DebugCategory::ALL_MASK,
+            CategorySelection::Category(category) => next & !category.bit(),
+        };
+    }
+    next & DebugCategory::ALL_MASK
+}
+
+static DEBUG_CATEGORIES: DebugCategoryMask = DebugCategoryMask::new();
+
+pub fn debug_category_enabled(category: DebugCategory) -> bool {
+    DEBUG_CATEGORIES.is_enabled(category)
+}
+
+pub fn debug_categories_mask() -> u64 {
+    DEBUG_CATEGORIES.mask()
+}
+
+pub fn update_debug_categories(
+    include: &[CategorySelection],
+    exclude: &[CategorySelection],
+) -> u64 {
+    DEBUG_CATEGORIES.apply_update(include, exclude)
+}
+
+pub fn write_debug(
+    category: DebugCategory,
+    message: &str,
+    out: &mut impl std::io::Write,
+) -> Result<bool, std::io::Error> {
+    if !debug_category_enabled(category) {
+        return Ok(false);
+    }
+    let line = debug_line(category, message);
+    write_line(out, &line)?;
+    Ok(true)
+}
+
+fn debug_line(category: DebugCategory, message: &str) -> String {
+    let mut line = Line::new(Level::Debug, "debug");
+    line.field("category", category.name());
+    line.field("message", message);
+    line.end()
+}
+
 #[derive(Clone, Copy)]
 enum Level {
+    Debug,
     Info,
     Warn,
     Error,
@@ -1111,6 +1336,7 @@ enum Level {
 impl Level {
     fn name(self) -> &'static str {
         match self {
+            Level::Debug => "debug",
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
@@ -2822,5 +3048,81 @@ mod tests {
             },
         });
         assert!(max.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn debug_category_selection_and_mask_updates_follow_order() {
+        assert_eq!(
+            super::CategorySelection::parse("all"),
+            Some(super::CategorySelection::All)
+        );
+        assert_eq!(
+            super::CategorySelection::parse("1"),
+            Some(super::CategorySelection::All)
+        );
+        assert_eq!(
+            super::CategorySelection::parse("none"),
+            Some(super::CategorySelection::None)
+        );
+        assert_eq!(
+            super::CategorySelection::parse("0"),
+            Some(super::CategorySelection::None)
+        );
+        assert_eq!(
+            super::CategorySelection::parse("rpc"),
+            Some(super::CategorySelection::Category(
+                super::DebugCategory::Rpc
+            ))
+        );
+        assert_eq!(super::CategorySelection::parse("unknown_category"), None);
+
+        let mask = super::DebugCategoryMask::new();
+        assert_eq!(mask.mask(), 0);
+        assert!(!mask.is_enabled(super::DebugCategory::Rpc));
+
+        let updated = mask.apply_update(
+            &[
+                super::CategorySelection::Category(super::DebugCategory::Rpc),
+                super::CategorySelection::Category(super::DebugCategory::Net),
+            ],
+            &[],
+        );
+        assert_eq!(
+            updated,
+            super::DebugCategory::Rpc.bit() | super::DebugCategory::Net.bit()
+        );
+        assert!(mask.is_enabled(super::DebugCategory::Rpc));
+        assert!(mask.is_enabled(super::DebugCategory::Net));
+        assert!(!mask.is_enabled(super::DebugCategory::Mempool));
+
+        let updated = mask.apply_update(
+            &[super::CategorySelection::All],
+            &[super::CategorySelection::Category(
+                super::DebugCategory::Net,
+            )],
+        );
+        assert_eq!(
+            updated,
+            super::DebugCategory::ALL_MASK & !super::DebugCategory::Net.bit()
+        );
+        assert!(!mask.is_enabled(super::DebugCategory::Net));
+        assert!(mask.is_enabled(super::DebugCategory::Rpc));
+
+        let updated = mask.apply_update(&[super::CategorySelection::None], &[]);
+        assert_eq!(updated, 0);
+        assert_eq!(mask.mask(), 0);
+
+        let updated = mask.apply_update(&[], &[super::CategorySelection::None]);
+        assert_eq!(updated, super::DebugCategory::ALL_MASK);
+
+        let updated = mask.apply_update(&[], &[super::CategorySelection::All]);
+        assert_eq!(updated, 0);
+
+        let line = super::debug_line(super::DebugCategory::Rpc, "request handled");
+        assert_eq!(
+            line,
+            "level=debug event=debug category=rpc message=\"request handled\"\n"
+        );
+        assert!(line.len() <= super::LINE_LENGTH_MAX);
     }
 }
