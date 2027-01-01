@@ -176,6 +176,10 @@ pub(crate) enum MempoolCommand {
         outpoints: Vec<crate::transaction::OutPoint>,
         reply: Reply<Vec<crate::mempool::SpendingPrevout>>,
     },
+    Contains {
+        txid: Hash,
+        reply: Reply<bool>,
+    },
     Raw {
         txid: Hash,
         reply: Reply<Option<Vec<u8>>>,
@@ -535,6 +539,9 @@ impl MempoolDesk {
             }
             MempoolCommand::SpendingPrevouts { outpoints, reply } => {
                 let _ = reply.send(self.mempool.spending_prevouts(outpoints));
+            }
+            MempoolCommand::Contains { txid, reply } => {
+                let _ = reply.send(self.mempool.get(txid).is_some());
             }
             MempoolCommand::Raw { txid, reply } => {
                 let raw = self.mempool.get(txid).map(|entry| {
