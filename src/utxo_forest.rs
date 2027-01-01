@@ -2720,8 +2720,6 @@ fn split_table_data_trailer(
 struct ValidatedTableDataBlock<T> {
     entries: T,
     entry_count: usize,
-    entries_start: usize,
-    entries_end: usize,
     bounds: Option<(
         crate::transaction::NonNullOutPoint,
         crate::transaction::NonNullOutPoint,
@@ -2731,24 +2729,35 @@ struct ValidatedTableDataBlock<T> {
 fn walk_table_data_block<T>(
     bytes: &[u8],
     init: impl FnOnce(usize) -> T,
-    mut on_entry: impl FnMut(&mut T, crate::transaction::NonNullOutPoint, Option<DecodedCoinRef<'_>>),
+    mut on_entry: impl FnMut(
+        &mut T,
+        crate::transaction::NonNullOutPoint,
+        Option<DecodedCoinRef<'_>>,
+        usize,
+        usize,
+    ),
 ) -> Result<ValidatedTableDataBlock<T>, ForestCorruptReason> {
     let parsed = parse_table_data_header(bytes)?;
+    assert!(parsed.entry_count <= TABLE_DATA_ENTRIES_MAX);
+    let entries_start = TABLE_DATA_HEADER_SIZE;
     let entries_start_slice = parsed.entries_bytes;
+    let entries_end = entries_start + entries_start_slice.len();
+    assert!(entries_end <= bytes.len());
     let mut rest = entries_start_slice;
     let mut entries = init(decoded_entry_capacity(parsed.entry_count, rest.len()));
     let mut first_key: Option<crate::transaction::NonNullOutPoint> = None;
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     for entry_index in 0..parsed.entry_count {
+        let entry_offset = entries_start_slice.len() - rest.len();
         if let TableDataLayout::V2(restarts) = parsed.layout
             && entry_index.is_multiple_of(TABLE_DATA_RESTART_INTERVAL)
         {
             let restart_index = entry_index / TABLE_DATA_RESTART_INTERVAL;
-            let actual_offset = entries_start_slice.len() - rest.len();
-            if actual_offset != restarts.offset(restart_index) {
+            if entry_offset != restarts.offset(restart_index) {
                 return Err(ForestCorruptReason::TableDataHeader);
             }
         }
+        let start = entries_start + entry_offset;
         let outpoint = decode_outpoint(
             &mut rest,
             ForestCorruptReason::TableDataTruncated,
@@ -2775,21 +2784,20 @@ fn walk_table_data_block<T>(
                 ));
             }
         };
-        on_entry(&mut entries, outpoint, coin);
+        let end = entries_end - rest.len();
+        assert!(end > start);
+        assert!(end - start >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        assert!(end - start <= TABLE_ENTRY_ENCODED_SIZE_MAX);
+        on_entry(&mut entries, outpoint, coin, start, end);
     }
     if !rest.is_empty() {
         return Err(ForestCorruptReason::TableDataTrailingBytes);
     }
-    let entries_start = TABLE_DATA_HEADER_SIZE;
-    let entries_end = entries_start + entries_start_slice.len();
-    assert!(entries_end <= bytes.len());
     assert_eq!(parsed.entry_count == 0, first_key.is_none());
     assert_eq!(parsed.entry_count == 0, previous.is_none());
     Ok(ValidatedTableDataBlock {
         entries,
         entry_count: parsed.entry_count,
-        entries_start,
-        entries_end,
         bounds: first_key.zip(previous),
     })
 }
@@ -2797,13 +2805,17 @@ fn walk_table_data_block<T>(
 fn parse_decoded_table_block(
     bytes: &[u8],
 ) -> Result<ValidatedTableDataBlock<Vec<TableEntry>>, ForestCorruptReason> {
-    let block = walk_table_data_block(bytes, Vec::with_capacity, |entries, outpoint, coin| {
-        let value = match coin {
-            Some(coin) => TableValue::Coin(coin.into_owned()),
-            None => TableValue::Tombstone,
-        };
-        entries.push(TableEntry::new(outpoint, value));
-    })?;
+    let block = walk_table_data_block(
+        bytes,
+        Vec::with_capacity,
+        |entries, outpoint, coin, _, _| {
+            let value = match coin {
+                Some(coin) => TableValue::Coin(coin.into_owned()),
+                None => TableValue::Tombstone,
+            };
+            entries.push(TableEntry::new(outpoint, value));
+        },
+    )?;
     assert_eq!(block.entries.len(), block.entry_count);
     Ok(block)
 }
@@ -2813,10 +2825,60 @@ fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorrup
     Ok(parse_decoded_table_block(bytes)?.entries)
 }
 
+fn validate_raw_table_data_block_into(
+    bytes: &[u8],
+    entries_out: &mut Vec<PeekedRawEntry>,
+) -> Result<ValidatedTableDataBlock<()>, ForestCorruptReason> {
+    entries_out.clear();
+    let result = walk_table_data_block(
+        bytes,
+        |cap| {
+            if entries_out.capacity() < cap {
+                let target_cap = entries_out
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(cap)
+                    .min(TABLE_DATA_ENTRIES_MAX);
+                entries_out.reserve_exact(target_cap);
+            }
+            &mut *entries_out
+        },
+        |entries, outpoint, coin, start, end| {
+            let kind = match coin {
+                Some(_) => RawEntryKind::Coin,
+                None => RawEntryKind::Tombstone,
+            };
+            entries.push(PeekedRawEntry {
+                outpoint,
+                kind,
+                start,
+                end,
+            });
+        },
+    );
+    match result {
+        Ok(validated) => {
+            assert_eq!(validated.entries.len(), validated.entry_count);
+            assert!(validated.entries.len() <= TABLE_DATA_ENTRIES_MAX);
+            Ok(ValidatedTableDataBlock {
+                entries: (),
+                entry_count: validated.entry_count,
+                bounds: validated.bounds,
+            })
+        }
+        Err(error) => {
+            entries_out.clear();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(test, fuzzing))]
 fn validate_raw_table_data_block(
     bytes: &[u8],
 ) -> Result<ValidatedTableDataBlock<()>, ForestCorruptReason> {
-    walk_table_data_block(bytes, |_| (), |(), _, _| ())
+    let mut entries = Vec::new();
+    validate_raw_table_data_block_into(bytes, &mut entries)
 }
 
 fn decode_restart_key(
@@ -4569,6 +4631,44 @@ struct VerifiedTableChunk<T> {
     block: ValidatedTableDataBlock<T>,
 }
 
+fn read_verified_raw_single_block_into<G: GridBlockReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    expected_entry_count: usize,
+    expected_bounds: (
+        crate::transaction::NonNullOutPoint,
+        crate::transaction::NonNullOutPoint,
+    ),
+    scratch: &mut crate::grid::RunScratch,
+    payload_out: &mut Vec<u8>,
+    entries_out: &mut Vec<PeekedRawEntry>,
+) -> Result<ValidatedTableDataBlock<()>, ForestError> {
+    let (expected_min_key, expected_max_key) = expected_bounds;
+    entries_out.clear();
+    let result = read_verified_single_block_with(
+        grid,
+        root,
+        expected_entry_count,
+        expected_min_key,
+        expected_max_key,
+        scratch,
+        |payload| validate_raw_table_data_block_into(payload, entries_out),
+    );
+    match result {
+        Ok((payload, validated)) => {
+            assert_eq!(entries_out.len(), expected_entry_count);
+            payload_out.clear();
+            payload_out.extend_from_slice(payload);
+            Ok(validated)
+        }
+        Err(error) => {
+            entries_out.clear();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
 fn read_verified_raw_single_block<G: GridBlockReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
@@ -4577,32 +4677,50 @@ fn read_verified_raw_single_block<G: GridBlockReader>(
     expected_max_key: crate::transaction::NonNullOutPoint,
     scratch: &mut crate::grid::RunScratch,
 ) -> Result<VerifiedTableChunk<()>, ForestError> {
-    let (payload, block) = read_verified_single_block_with(
+    let mut payload = Vec::new();
+    let mut entries = Vec::new();
+    let block = read_verified_raw_single_block_into(
         grid,
         root,
         expected_entry_count,
-        expected_min_key,
-        expected_max_key,
+        (expected_min_key, expected_max_key),
         scratch,
-        validate_raw_table_data_block,
+        &mut payload,
+        &mut entries,
     )?;
-    Ok(VerifiedTableChunk {
-        payload: payload.to_vec(),
-        block,
-    })
+    Ok(VerifiedTableChunk { payload, block })
 }
 
+fn validate_verified_indexed_chunk_payload_into(
+    index: &TableIndex,
+    chunk_index: usize,
+    chunk_payload: &[u8],
+    entries_out: &mut Vec<PeekedRawEntry>,
+) -> Result<ValidatedTableDataBlock<()>, ForestError> {
+    entries_out.clear();
+    let result = verify_indexed_chunk_payload_with(index, chunk_index, chunk_payload, |payload| {
+        validate_raw_table_data_block_into(payload, entries_out)
+    });
+    match result {
+        Ok(validated) => {
+            assert_eq!(entries_out.len(), validated.entry_count);
+            Ok(validated)
+        }
+        Err(error) => {
+            entries_out.clear();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
 fn validate_verified_indexed_chunk_payload(
     index: &TableIndex,
     chunk_index: usize,
     chunk_payload: &[u8],
 ) -> Result<ValidatedTableDataBlock<()>, ForestError> {
-    verify_indexed_chunk_payload_with(
-        index,
-        chunk_index,
-        chunk_payload,
-        validate_raw_table_data_block,
-    )
+    let mut entries = Vec::new();
+    validate_verified_indexed_chunk_payload_into(index, chunk_index, chunk_payload, &mut entries)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7100,7 +7218,7 @@ enum StreamingTableState<'a> {
 struct IndexedTableStream<'a> {
     index: &'a TableIndex,
     next_chunk_index: usize,
-    pending_payloads: std::vec::IntoIter<Vec<u8>>,
+    pending_payloads: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl<'a> StreamingTableState<'a> {
@@ -7123,10 +7241,14 @@ impl<'a> StreamingTableState<'a> {
                 assert!(index.chunks.len() >= 2);
                 assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
                 assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
+                let queue_capacity = index
+                    .chunks
+                    .len()
+                    .min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
                 StreamingTableState::Indexed(IndexedTableStream {
                     index,
                     next_chunk_index: 0,
-                    pending_payloads: Vec::new().into_iter(),
+                    pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
                 })
             }
         }
@@ -7139,6 +7261,7 @@ impl IndexedTableStream<'_> {
         grid: &G,
         read_scratch: &mut crate::grid::RunScratch,
         processed_entries_total: &mut usize,
+        free_bufs: Option<&mut Vec<Vec<u8>>>,
         verify: F,
     ) -> Result<Option<VerifiedTableChunk<T>>, ForestError>
     where
@@ -7156,7 +7279,7 @@ impl IndexedTableStream<'_> {
             assert_eq!(*processed_entries_total, expected_total);
             return Ok(None);
         }
-        if self.pending_payloads.as_slice().is_empty() {
+        if self.pending_payloads.is_empty() {
             let batch_end = (chunk_index + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
             let batch_len = batch_end - chunk_index;
             assert!(batch_len >= 1);
@@ -7169,19 +7292,25 @@ impl IndexedTableStream<'_> {
             {
                 *slot = chunk.pointer;
             }
-            let payloads = grid.read_blocks_into(
-                &pointers[..batch_len],
-                crate::grid::UserBlockKind::TableData,
-                read_scratch,
-            )?;
-            assert_eq!(payloads.len(), batch_len);
-            self.pending_payloads = payloads.into_iter();
+            if let Some(free_bufs) = free_bufs {
+                grid.read_blocks_pooled(
+                    &pointers[..batch_len],
+                    crate::grid::UserBlockKind::TableData,
+                    read_scratch,
+                    free_bufs,
+                    &mut self.pending_payloads,
+                )?;
+            } else {
+                let payloads = grid.read_blocks_into(
+                    &pointers[..batch_len],
+                    crate::grid::UserBlockKind::TableData,
+                    read_scratch,
+                )?;
+                self.pending_payloads.extend(payloads);
+            }
+            assert_eq!(self.pending_payloads.len(), batch_len);
         }
-        let payload = self
-            .pending_payloads
-            .as_slice()
-            .first()
-            .expect("non-empty batch");
+        let payload = self.pending_payloads.front().expect("non-empty batch");
         let block = verify(self.index, chunk_index, payload)?;
         let processed = processed_entries_total
             .checked_add(block.entry_count)
@@ -7198,7 +7327,7 @@ impl IndexedTableStream<'_> {
                 ForestCorruptReason::TableDataCountMismatch,
             ));
         }
-        let payload = self.pending_payloads.next().expect("verified payload");
+        let payload = self.pending_payloads.pop_front().expect("verified payload");
         self.next_chunk_index += 1;
         *processed_entries_total = processed;
         Ok(Some(VerifiedTableChunk { payload, block }))
@@ -7388,6 +7517,7 @@ impl<'a> StreamingTableReader<'a> {
                     grid,
                     read_scratch,
                     &mut self.decoded_entries_total,
+                    None,
                     decode_verified_indexed_chunk_payload,
                 )?
                 else {
@@ -7485,6 +7615,16 @@ struct RawTableEntry<'a> {
     raw_bytes: &'a [u8],
 }
 
+fn recycle_payload_buf(free_bufs: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    buf.clear();
+    if free_bufs.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX {
+        free_bufs.push(buf);
+    }
+}
+
 struct StreamingRawTableReader<'a> {
     state: StreamingTableState<'a>,
     entry_count: usize,
@@ -7495,9 +7635,9 @@ struct StreamingRawTableReader<'a> {
     yielded_bytes: u64,
     max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     active_payload: Vec<u8>,
-    entries_cursor: usize,
-    entries_end: usize,
-    block_remaining_entries: usize,
+    free_payload_bufs: Vec<Vec<u8>>,
+    validated_entries: Vec<PeekedRawEntry>,
+    validated_cursor: usize,
     peeked: Option<PeekedRawEntry>,
 }
 
@@ -7507,6 +7647,10 @@ impl<'a> StreamingRawTableReader<'a> {
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     ) -> StreamingRawTableReader<'a> {
         let state = StreamingTableState::from_source(&table);
+        let free_buf_capacity = match &state {
+            StreamingTableState::SingleBlock { .. } => 0,
+            StreamingTableState::Indexed(_) => crate::grid::GRID_IO_BATCH_BLOCKS_MAX + 1,
+        };
         StreamingRawTableReader {
             state,
             entry_count: table.entry_count,
@@ -7517,9 +7661,9 @@ impl<'a> StreamingRawTableReader<'a> {
             yielded_bytes: 0,
             max_key_limit,
             active_payload: Vec::new(),
-            entries_cursor: 0,
-            entries_end: 0,
-            block_remaining_entries: 0,
+            free_payload_bufs: Vec::with_capacity(free_buf_capacity),
+            validated_entries: Vec::new(),
+            validated_cursor: 0,
             peeked: None,
         }
     }
@@ -7543,51 +7687,20 @@ impl<'a> StreamingRawTableReader<'a> {
         self.yielded_bytes
     }
 
+    fn block_remaining_entries(&self) -> usize {
+        assert!(self.validated_cursor <= self.validated_entries.len());
+        self.validated_entries.len() - self.validated_cursor
+    }
+
     fn next_validated_entry(&mut self) -> PeekedRawEntry {
-        assert!(self.block_remaining_entries >= 1);
-        assert!(self.entries_cursor < self.entries_end);
-        let start = self.entries_cursor;
-        let mut slice = &self.active_payload[start..self.entries_end];
-        let outpoint = decode_outpoint(
-            &mut slice,
-            ForestCorruptReason::TableDataTruncated,
-            ForestCorruptReason::TableDecode(TableError::NullOutPoint),
-        )
-        .expect("validated raw block outpoint");
-        let tag = decode_u8_byte(&mut slice, ForestCorruptReason::TableDataTruncated)
-            .expect("validated raw block tag");
-        let kind = match tag {
-            TABLE_TAG_TOMBSTONE => RawEntryKind::Tombstone,
-            TABLE_TAG_COIN => {
-                let (_, after_fixed) = slice
-                    .split_at_checked(COIN_FIXED_ENCODED_SIZE)
-                    .expect("validated raw coin fixed fields");
-                slice = after_fixed;
-                let script_len = crate::serialize::read_compact_size(&mut slice)
-                    .expect("validated raw coin script length");
-                let (_, after_script) = slice
-                    .split_at_checked(script_len)
-                    .expect("validated raw coin script");
-                slice = after_script;
-                RawEntryKind::Coin
-            }
-            other => unreachable!("validated raw entry tag {other}"),
-        };
-        let end = self.entries_end - slice.len();
-        assert!(end > start);
-        assert!(end - start >= TABLE_ENTRY_ENCODED_SIZE_MIN);
-        assert!(end - start <= TABLE_ENTRY_ENCODED_SIZE_MAX);
-        self.entries_cursor = end;
-        self.block_remaining_entries -= 1;
-        if self.block_remaining_entries == 0 {
-            assert_eq!(self.entries_cursor, self.entries_end);
-        }
-        PeekedRawEntry {
-            outpoint,
-            kind,
-            start,
-            end,
-        }
+        assert!(self.validated_cursor < self.validated_entries.len());
+        let entry = self.validated_entries[self.validated_cursor];
+        assert!(entry.end > entry.start);
+        assert!(entry.end <= self.active_payload.len());
+        assert!(entry.end - entry.start >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        assert!(entry.end - entry.start <= TABLE_ENTRY_ENCODED_SIZE_MAX);
+        self.validated_cursor += 1;
+        entry
     }
 
     fn fill_next_entry<G: GridBlockReader>(
@@ -7597,57 +7710,73 @@ impl<'a> StreamingRawTableReader<'a> {
     ) -> Result<(), ForestError> {
         assert_eq!(
             self.yielded_entries
-                + self.block_remaining_entries
+                + self.block_remaining_entries()
                 + usize::from(self.peeked.is_some()),
             self.validated_entries_total
         );
         if self.peeked.is_some() {
             return Ok(());
         }
-        if self.block_remaining_entries > 0 {
+        if self.block_remaining_entries() > 0 {
             let entry = self.next_validated_entry();
             assert!(entry.outpoint >= self.min_key);
             assert!(entry.outpoint <= self.max_key);
             self.peeked = Some(entry);
             return Ok(());
         }
-        assert_eq!(self.entries_cursor, self.entries_end);
-        let chunk = match &mut self.state {
+        assert_eq!(self.validated_cursor, self.validated_entries.len());
+        match &mut self.state {
             StreamingTableState::SingleBlock { root, loaded } => {
                 if *loaded {
                     assert_eq!(self.validated_entries_total, self.entry_count);
                     return Ok(());
                 }
-                let chunk = read_verified_raw_single_block(
+                let validated = read_verified_raw_single_block_into(
                     grid,
                     *root,
                     self.entry_count,
-                    self.min_key,
-                    self.max_key,
+                    (self.min_key, self.max_key),
                     read_scratch,
+                    &mut self.active_payload,
+                    &mut self.validated_entries,
                 )?;
                 *loaded = true;
-                self.validated_entries_total = chunk.block.entry_count;
+                self.validated_entries_total = validated.entry_count;
                 assert_eq!(self.validated_entries_total, self.entry_count);
-                chunk
             }
             StreamingTableState::Indexed(stream) => {
-                let Some(chunk) = stream.next_chunk(
+                let previous_payload = std::mem::take(&mut self.active_payload);
+                recycle_payload_buf(&mut self.free_payload_bufs, previous_payload);
+                self.validated_entries.clear();
+                self.validated_cursor = 0;
+                let chunk_result = stream.next_chunk(
                     grid,
                     read_scratch,
                     &mut self.validated_entries_total,
-                    validate_verified_indexed_chunk_payload,
-                )?
-                else {
+                    Some(&mut self.free_payload_bufs),
+                    |index, chunk_index, payload| {
+                        validate_verified_indexed_chunk_payload_into(
+                            index,
+                            chunk_index,
+                            payload,
+                            &mut self.validated_entries,
+                        )
+                    },
+                );
+                let Some(chunk) = (match chunk_result {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        self.validated_entries.clear();
+                        self.validated_cursor = 0;
+                        return Err(error);
+                    }
+                }) else {
                     return Ok(());
                 };
-                chunk
+                self.active_payload = chunk.payload;
             }
-        };
-        self.active_payload = chunk.payload;
-        self.entries_cursor = chunk.block.entries_start;
-        self.entries_end = chunk.block.entries_end;
-        self.block_remaining_entries = chunk.block.entry_count;
+        }
+        self.validated_cursor = 0;
         let first = self.next_validated_entry();
         if self.yielded_entries == 0 {
             assert_eq!(first.outpoint, self.min_key);
@@ -7691,7 +7820,7 @@ impl<'a> StreamingRawTableReader<'a> {
             .yielded_bytes
             .saturating_add(usize_to_u64(raw_bytes.len()));
         assert_eq!(
-            self.yielded_entries + self.block_remaining_entries,
+            self.yielded_entries + self.block_remaining_entries(),
             self.validated_entries_total
         );
         Ok(Some(RawTableEntry {
@@ -7709,8 +7838,8 @@ impl<'a> StreamingRawTableReader<'a> {
         self.clear_max_key_limit();
         self.fill_next_entry(grid, read_scratch)?;
         assert!(self.peeked.is_none());
-        assert_eq!(self.block_remaining_entries, 0);
-        assert_eq!(self.entries_cursor, self.entries_end);
+        assert_eq!(self.block_remaining_entries(), 0);
+        assert_eq!(self.validated_cursor, self.validated_entries.len());
         assert_eq!(self.yielded_entries, self.entry_count);
         Ok(())
     }
@@ -20158,6 +20287,22 @@ mod tests {
             self.inner
                 .read_blocks_into(pointers, expected_kind, scratch)
         }
+
+        fn read_blocks_pooled(
+            &self,
+            pointers: &[crate::grid::BlockPointer],
+            expected_kind: crate::grid::UserBlockKind,
+            scratch: &mut crate::grid::RunScratch,
+            free_bufs: &mut Vec<Vec<u8>>,
+            out: &mut std::collections::VecDeque<Vec<u8>>,
+        ) -> Result<(), crate::grid::GridError> {
+            self.read_blocks_calls.set(self.read_blocks_calls.get() + 1);
+            self.max_batch_len
+                .set(self.max_batch_len.get().max(pointers.len()));
+            self.record_kind(expected_kind, pointers.len());
+            self.inner
+                .read_blocks_pooled(pointers, expected_kind, scratch, free_bufs, out)
+        }
     }
 
     #[test]
@@ -23494,6 +23639,246 @@ mod tests {
                     .unwrap();
                 assert_eq!(single_prefetched.get(outpoint), Some(expected.as_ref()));
             }
+        }
+    }
+
+    #[test]
+    fn streaming_raw_table_reader_pools_buffers_and_bounds_retention() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 256);
+
+        let table = make_sorted_table(70_000, 3_000, 220, false);
+        let meta = {
+            let mut writer = grid.as_writer(&mut storage);
+            super::write_table_meta_to_grid(&mut writer, 1, &table).unwrap()
+        };
+        let super::TableMetaStorage::Indexed { index, .. } = &meta.storage else {
+            panic!("expected multi-chunk indexed table");
+        };
+        assert!(index.chunks.len() > crate::grid::GRID_IO_BATCH_BLOCKS_MAX * 2);
+
+        let reader = grid.as_reader(&storage);
+        let prepared = super::prepare_input_table(&meta).unwrap();
+        let mut raw_reader = super::StreamingRawTableReader::new(&prepared, None);
+        let mut scratch = crate::grid::RunScratch::new();
+        let mut seen_ptrs = std::collections::BTreeSet::new();
+        let mut decoded_entries = Vec::with_capacity(table.entries().len());
+        while let Some(raw_entry) = raw_reader.take_raw_entry(&reader, &mut scratch).unwrap() {
+            let mut slice = raw_entry.raw_bytes;
+            let op = super::decode_outpoint(
+                &mut slice,
+                super::ForestCorruptReason::TableDataTruncated,
+                super::ForestCorruptReason::TableDecode(super::TableError::NullOutPoint),
+            )
+            .unwrap();
+            assert_eq!(op, raw_entry.outpoint);
+            let tag =
+                super::decode_u8_byte(&mut slice, super::ForestCorruptReason::TableDataTruncated)
+                    .unwrap();
+            let value = match tag {
+                super::TABLE_TAG_TOMBSTONE => {
+                    assert_eq!(raw_entry.kind, super::RawEntryKind::Tombstone);
+                    super::TableValue::Tombstone
+                }
+                super::TABLE_TAG_COIN => {
+                    assert_eq!(raw_entry.kind, super::RawEntryKind::Coin);
+                    super::TableValue::Coin(super::ForestCoin::decode_coin(&mut slice).unwrap())
+                }
+                other => panic!("unexpected tag {other}"),
+            };
+            assert!(slice.is_empty());
+            decoded_entries.push(super::TableEntry::new(op, value));
+            seen_ptrs.insert(raw_reader.active_payload.as_ptr() as usize);
+            assert!(
+                raw_reader.free_payload_bufs.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX + 1
+            );
+            assert!(raw_reader.validated_entries.capacity() <= super::TABLE_DATA_ENTRIES_MAX);
+        }
+        raw_reader.verify_exhausted(&reader, &mut scratch).unwrap();
+        assert_eq!(decoded_entries.as_slice(), table.entries());
+        assert_eq!(seen_ptrs.len(), crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+        assert!(raw_reader.free_payload_bufs.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX + 1);
+        assert_eq!(
+            raw_reader.free_payload_bufs.len(),
+            crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+        );
+    }
+
+    #[test]
+    fn validate_raw_table_data_block_into_clears_entries_on_error() {
+        let mut valid_entries = Vec::new();
+        for i in 0..20u32 {
+            let value = if i % 2 == 0 {
+                super::TableValue::Tombstone
+            } else {
+                super::TableValue::Coin(make_coin(
+                    i64::from(i + 1),
+                    vec![0xab; 32],
+                    i + 1,
+                    false,
+                    0,
+                ))
+            };
+            valid_entries.push(super::TableEntry::new(make_outpoint(90, i), value));
+        }
+        valid_entries.sort_by_key(super::TableEntry::outpoint);
+        let valid_v2 = super::encode_table_data_block(&valid_entries).unwrap();
+
+        let mut spans = Vec::new();
+        let validated = super::validate_raw_table_data_block_into(&valid_v2, &mut spans).unwrap();
+        assert_eq!(validated.entry_count, valid_entries.len());
+        assert_eq!(spans.len(), valid_entries.len());
+        for (span, entry) in spans.iter().zip(&valid_entries) {
+            assert_eq!(span.outpoint, entry.outpoint());
+            let mut expected_bytes = Vec::new();
+            super::encode_table_entry(entry, &mut expected_bytes);
+            assert_eq!(&valid_v2[span.start..span.end], expected_bytes.as_slice());
+        }
+
+        let mut corrupt_trailing = valid_v2.clone();
+        corrupt_trailing.insert(corrupt_trailing.len() - 6, 0xdd);
+        let err =
+            super::validate_raw_table_data_block_into(&corrupt_trailing, &mut spans).unwrap_err();
+        assert_eq!(
+            err,
+            super::decode_table_data_block(&corrupt_trailing).unwrap_err()
+        );
+        assert!(spans.is_empty());
+
+        let mut corrupt_truncated = valid_v2[..valid_v2.len() - 10].to_vec();
+        corrupt_truncated[4..8].copy_from_slice(&super::GRID_FORMAT_VERSION.to_le_bytes());
+        let err =
+            super::validate_raw_table_data_block_into(&corrupt_truncated, &mut spans).unwrap_err();
+        assert_eq!(
+            err,
+            super::decode_table_data_block(&corrupt_truncated).unwrap_err()
+        );
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn stream_kway_merge_preserves_byte_identical_outputs_with_pooled_readers() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 512);
+
+        let mut entries_a = Vec::new();
+        let mut entries_b = Vec::new();
+        for i in 0..2_400u32 {
+            let op = make_outpoint(80_000 + u64::from(i), 0);
+            if i % 3 == 0 {
+                entries_a.push(super::TableEntry::new(op, super::TableValue::Tombstone));
+                entries_b.push(super::TableEntry::new(
+                    op,
+                    super::TableValue::Coin(make_coin(
+                        i64::from(i + 1),
+                        vec![0x11; 200],
+                        1,
+                        false,
+                        0,
+                    )),
+                ));
+            } else if i % 2 == 0 {
+                entries_a.push(super::TableEntry::new(
+                    op,
+                    super::TableValue::Coin(make_coin(
+                        i64::from(i + 10),
+                        vec![0x22; 200],
+                        2,
+                        false,
+                        0,
+                    )),
+                ));
+            } else {
+                entries_b.push(super::TableEntry::new(
+                    op,
+                    super::TableValue::Coin(make_coin(
+                        i64::from(i + 20),
+                        vec![0x33; 200],
+                        1,
+                        false,
+                        0,
+                    )),
+                ));
+            }
+        }
+        entries_a.sort_by_key(super::TableEntry::outpoint);
+        entries_b.sort_by_key(super::TableEntry::outpoint);
+        let table_a = super::Table::build(entries_a).unwrap();
+        let table_b = super::Table::build(entries_b).unwrap();
+
+        let (meta_a, meta_b) = {
+            let mut writer = grid.as_writer(&mut storage);
+            (
+                super::write_table_meta_to_grid(&mut writer, 1, &table_a).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 2, &table_b).unwrap(),
+            )
+        };
+        assert!(matches!(
+            meta_a.storage,
+            super::TableMetaStorage::Indexed { .. }
+        ));
+        assert!(matches!(
+            meta_b.storage,
+            super::TableMetaStorage::Indexed { .. }
+        ));
+
+        let prepared = [
+            super::prepare_input_table(&meta_a).unwrap(),
+            super::prepare_input_table(&meta_b).unwrap(),
+        ];
+        let max_entries = table_a.entries().len() + table_b.entries().len();
+        let mut readers: Vec<super::StreamingRawTableReader<'_>> = prepared
+            .iter()
+            .map(|table| super::StreamingRawTableReader::new(table, None))
+            .collect();
+        let mut writer = super::StreamingTableWriter::new(512 << 10, 10);
+        let mut read_scratch = crate::grid::RunScratch::new();
+        let emitted = {
+            let mut rw = grid.as_writer(&mut storage);
+            super::stream_kway_merge(
+                &mut rw,
+                &mut readers,
+                max_entries,
+                super::CompactionMode::BottomLevel,
+                &mut writer,
+                &mut read_scratch,
+            )
+            .unwrap();
+            let (emitted, _, _) = writer.finish(&mut rw).unwrap();
+            emitted
+        };
+
+        let mut expected_map = std::collections::BTreeMap::new();
+        for entry in table_b.entries() {
+            expected_map.insert(entry.outpoint(), entry.value.clone());
+        }
+        for entry in table_a.entries() {
+            expected_map.insert(entry.outpoint(), entry.value.clone());
+        }
+        let expected_merged: Vec<super::TableEntry> = expected_map
+            .into_iter()
+            .filter(|(_, value)| !matches!(value, super::TableValue::Tombstone))
+            .map(|(op, value)| super::TableEntry::new(op, value))
+            .collect();
+
+        let reader = grid.as_reader(&storage);
+        let mut actual_entries = Vec::new();
+        for meta in &emitted {
+            actual_entries.extend(
+                super::read_table_from_grid(&reader, meta.root())
+                    .unwrap()
+                    .entries()
+                    .iter()
+                    .cloned(),
+            );
+        }
+        assert_eq!(actual_entries, expected_merged);
+        for raw_reader in &mut readers {
+            raw_reader
+                .verify_exhausted(&reader, &mut read_scratch)
+                .unwrap();
         }
     }
 }
