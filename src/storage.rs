@@ -543,9 +543,12 @@ const SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING: u32 = 1 << 1;
 
 const SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED: u32 = 1 << 2;
 
+const SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_UNDO: u32 = 1 << 3;
+
 const SUPERBLOCK_ASSUMEUTXO_FLAGS_MASK: u32 = SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1
     | SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING
-    | SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED;
+    | SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED
+    | SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_UNDO;
 
 const SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE: usize = 20;
 
@@ -554,13 +557,28 @@ const SUPERBLOCK_ASSUMEUTXO_PENDING_FIXED_SIZE: usize = 136;
 const SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE: usize = SUPERBLOCK_GRID_HEADER_SIZE
     + crate::grid::FREE_SET_POINTERS_MAX * crate::grid::BLOCK_POINTER_SIZE;
 
-const SUPERBLOCK_ASSUMEUTXO_END: usize = SUPERBLOCK_ASSUMEUTXO_OFFSET
-    + SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE
+const SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET: usize = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE
     + SUPERBLOCK_ASSUMEUTXO_PENDING_FIXED_SIZE
     + SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE;
 
+const SUPERBLOCK_ASSUMEUTXO_UNDO_SIZE: usize = 76;
+
+const SUPERBLOCK_ASSUMEUTXO_END: usize = SUPERBLOCK_ASSUMEUTXO_OFFSET
+    + SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET
+    + SUPERBLOCK_ASSUMEUTXO_UNDO_SIZE;
+
+const SNAPSHOT_UNDO_RECORD_HEADER_SIZE: usize = 76;
+
+const SNAPSHOT_UNDO_RECORD_SIZE_MIN: u32 =
+    SNAPSHOT_UNDO_RECORD_HEADER_SIZE as u32 + BLOCK_RAW_SIZE_MIN + UNDO_RAW_SIZE_MIN;
+
+const SNAPSHOT_UNDO_RECORD_SIZE_MAX: u32 = SNAPSHOT_UNDO_RECORD_HEADER_SIZE as u32
+    + crate::transaction::BLOCK_WEIGHT_MAX as u32
+    + UNDO_RAW_SIZE_MAX as u32;
+
 const _: () = assert!(SUPERBLOCK_ASSUMEUTXO_OFFSET == 512);
-const _: () = assert!(SUPERBLOCK_ASSUMEUTXO_END == 3292);
+const _: () = assert!(SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET == 2780);
+const _: () = assert!(SUPERBLOCK_ASSUMEUTXO_END == 3368);
 const _: () = assert!(SUPERBLOCK_ASSUMEUTXO_END <= SECTOR_SIZE);
 
 const _: () = assert!(SUPERBLOCK_TXPOS_OFFSET == 3136);
@@ -1080,6 +1098,7 @@ pub(crate) enum SegmentKind {
     Filter,
     UtreexoProof,
     SwiftSyncRun,
+    SnapshotUndo,
 }
 
 impl SegmentKind {
@@ -1090,6 +1109,7 @@ impl SegmentKind {
             SegmentKind::Filter => "filters",
             SegmentKind::UtreexoProof => "uproofs",
             SegmentKind::SwiftSyncRun => "swiftsync_runs",
+            SegmentKind::SnapshotUndo => "snapshot_undo",
         }
     }
 
@@ -1100,6 +1120,7 @@ impl SegmentKind {
             SegmentKind::Filter => "fltr",
             SegmentKind::UtreexoProof => "uprf",
             SegmentKind::SwiftSyncRun => "run",
+            SegmentKind::SnapshotUndo => "srev",
         }
     }
 
@@ -1114,6 +1135,7 @@ impl SegmentKind {
             SegmentKind::Filter => FileId::FilterSegment(segment),
             SegmentKind::UtreexoProof => FileId::UtreexoProofSegment(segment),
             SegmentKind::SwiftSyncRun => FileId::SwiftSyncRun(segment),
+            SegmentKind::SnapshotUndo => FileId::SnapshotUndoSegment(segment),
         }
     }
 
@@ -1121,7 +1143,8 @@ impl SegmentKind {
         match self {
             SegmentKind::Block => 0,
             SegmentKind::Undo => 1,
-            SegmentKind::Filter => 2,
+            SegmentKind::SnapshotUndo => 2,
+            SegmentKind::Filter => 3,
             SegmentKind::UtreexoProof => panic!("utreexo proof segments are not in PosixStorage"),
             SegmentKind::SwiftSyncRun => {
                 panic!("swiftsync run segments are not in cached_read_segments")
@@ -1156,6 +1179,7 @@ pub enum FileId {
     FilterSegment(u32),
     UtreexoProofSegment(u32),
     SwiftSyncRun(u32),
+    SnapshotUndoSegment(u32),
 }
 
 const LAZY_FILE_COUNT: usize = 8;
@@ -1187,6 +1211,7 @@ impl FileId {
             FileId::FilterSegment(_) => "filter_segment",
             FileId::UtreexoProofSegment(_) => "uproof_segment",
             FileId::SwiftSyncRun(_) => "swiftsync_run",
+            FileId::SnapshotUndoSegment(_) => "snapshot_undo_segment",
         }
     }
 
@@ -1238,6 +1263,7 @@ impl FileId {
             self,
             FileId::BlockSegment(_)
                 | FileId::UndoSegment(_)
+                | FileId::SnapshotUndoSegment(_)
                 | FileId::BlockMeta
                 | FileId::UtxoGrid
                 | FileId::SnapshotUtxoGrid
@@ -1253,6 +1279,7 @@ impl std::fmt::Display for FileId {
             FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
             FileId::UtreexoProofSegment(segment) => (SegmentKind::UtreexoProof, segment),
             FileId::SwiftSyncRun(segment) => (SegmentKind::SwiftSyncRun, segment),
+            FileId::SnapshotUndoSegment(segment) => (SegmentKind::SnapshotUndo, segment),
             other => return f.write_str(other.name()),
         };
         write!(f, "{}/{}", kind.dir_name(), kind.file_name(segment))
@@ -2299,7 +2326,7 @@ impl ReaderSegmentCache {
             SegmentKind::Block => open_segment_in_lru(&self.dir, kind, segment, &self.block),
             SegmentKind::Undo => open_segment_in_lru(&self.dir, kind, segment, &self.undo),
             SegmentKind::Filter => open_segment_in_lru(&self.dir, kind, segment, &self.filter),
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2319,7 +2346,7 @@ impl ReaderSegmentCache {
                 let evicted = lock_segment_lru(&self.filter).invalidate_above(max_segment);
                 drop(evicted);
             }
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2339,7 +2366,7 @@ impl ReaderSegmentCache {
                 let evicted = lock_segment_lru(&self.filter).invalidate_below(min_segment);
                 drop(evicted);
             }
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2351,7 +2378,7 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).len(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).len(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).len(),
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2363,7 +2390,7 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).contains(segment),
             SegmentKind::Undo => lock_segment_lru(&self.undo).contains(segment),
             SegmentKind::Filter => lock_segment_lru(&self.filter).contains(segment),
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2375,7 +2402,7 @@ impl ReaderSegmentCache {
             SegmentKind::Block => lock_segment_lru(&self.block).invalidation_epoch(),
             SegmentKind::Undo => lock_segment_lru(&self.undo).invalidation_epoch(),
             SegmentKind::Filter => lock_segment_lru(&self.filter).invalidation_epoch(),
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         }
@@ -2399,7 +2426,7 @@ impl ReaderSegmentCache {
             SegmentKind::Filter => {
                 lock_segment_lru(&self.filter).insert_if_epoch(segment, handle, observed_epoch)
             }
-            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun => {
+            SegmentKind::UtreexoProof | SegmentKind::SwiftSyncRun | SegmentKind::SnapshotUndo => {
                 panic!("{kind:?} segments are not in ReaderSegmentCache")
             }
         };
@@ -2741,8 +2768,8 @@ struct PosixBlockFiles {
     dir: std::path::PathBuf,
     block_meta: std::sync::Arc<std::fs::File>,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-    segments: std::sync::Mutex<[BlockSegments; 2]>,
-    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
+    segments: std::sync::Mutex<[BlockSegments; 3]>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 4]>>,
 }
 
 enum PosixBlockTarget<'a> {
@@ -2755,7 +2782,7 @@ impl PosixBlockFiles {
         dir: std::path::PathBuf,
         block_meta: std::sync::Arc<std::fs::File>,
         utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-        cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
+        cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 4]>>,
     ) -> PosixBlockFiles {
         PosixBlockFiles {
             dir,
@@ -2770,7 +2797,7 @@ impl PosixBlockFiles {
         self.block_meta.as_ref()
     }
 
-    fn lock_segments(&self) -> std::sync::MutexGuard<'_, [BlockSegments; 2]> {
+    fn lock_segments(&self) -> std::sync::MutexGuard<'_, [BlockSegments; 3]> {
         self.segments
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2836,6 +2863,12 @@ impl PosixBlockFiles {
         }
         let _flushed = self.flush_dirty_segment(kind)?;
         let dir_path = self.dir.join(kind.dir_name());
+        if kind == SegmentKind::SnapshotUndo {
+            std::fs::create_dir_all(&dir_path).map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
+            })?;
+            sync_dir(&self.dir)?;
+        }
         let path = dir_path.join(kind.file_name(segment));
         let opened =
             std::sync::Arc::new(open_segment_file(&path, &dir_path, kind.file_id(segment))?);
@@ -2882,6 +2915,9 @@ impl PosixBlockFiles {
         match file {
             FileId::BlockSegment(segment) => PosixBlockTarget::Segment(SegmentKind::Block, segment),
             FileId::UndoSegment(segment) => PosixBlockTarget::Segment(SegmentKind::Undo, segment),
+            FileId::SnapshotUndoSegment(segment) => {
+                PosixBlockTarget::Segment(SegmentKind::SnapshotUndo, segment)
+            }
             FileId::BlockMeta => PosixBlockTarget::Fixed(self.block_meta.as_ref()),
             FileId::UtxoGrid => PosixBlockTarget::Fixed(&self.utxo_grid.utxo_grid),
             other => panic!("not a block storage file: {other:?}"),
@@ -3754,7 +3790,7 @@ pub(crate) struct PosixStorage {
     reader_segment_cache: std::sync::Arc<ReaderSegmentCache>,
     #[cfg(test)]
     reader_io_scratch: std::sync::Arc<IoScratchPool>,
-    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 4]>>,
     active_swiftsync_run: std::sync::Mutex<Option<(u32, std::sync::Arc<std::fs::File>)>>,
     invalid_blocks: std::sync::Mutex<Option<std::sync::Arc<std::fs::File>>>,
     io_scratch: IoScratch,
@@ -3853,7 +3889,8 @@ impl PosixStorage {
         });
 
         let utxo_grid = std::sync::Arc::new(PosixUtxoGridReader::new(dir.to_path_buf(), utxo_grid));
-        let cached_read_segments = std::sync::Arc::new(std::sync::Mutex::new([None, None, None]));
+        let cached_read_segments =
+            std::sync::Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| None)));
         let block_files = std::sync::Arc::new(PosixBlockFiles::new(
             dir.to_path_buf(),
             std::sync::Arc::new(block_meta),
@@ -3894,7 +3931,7 @@ impl PosixStorage {
         self.index_files.cached_lazy_file(file)
     }
 
-    fn lock_cached_read_segments(&self) -> std::sync::MutexGuard<'_, [Option<CachedSegment>; 3]> {
+    fn lock_cached_read_segments(&self) -> std::sync::MutexGuard<'_, [Option<CachedSegment>; 4]> {
         self.cached_read_segments
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4090,6 +4127,7 @@ impl PosixStorage {
             | FileId::FilterSegment(_)
             | FileId::UtreexoProofSegment(_)
             | FileId::SwiftSyncRun(_)
+            | FileId::SnapshotUndoSegment(_)
             | FileId::InvalidBlocks => {
                 panic!("not a fixed data file: {file:?}")
             }
@@ -4160,6 +4198,9 @@ impl PosixStorage {
                 self.with_segment_read_handle(SegmentKind::Filter, segment, read)
             }
             FileId::SwiftSyncRun(segment) => self.with_swiftsync_run_read_handle(segment, read),
+            FileId::SnapshotUndoSegment(segment) => {
+                self.with_segment_read_handle(SegmentKind::SnapshotUndo, segment, read)
+            }
             FileId::InvalidBlocks => {
                 let Some(handle) = self.open_existing_invalid_blocks()? else {
                     let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
@@ -5629,6 +5670,20 @@ impl Storage for PosixStorage {
             }
             return Ok(());
         }
+        if kind == SegmentKind::SnapshotUndo {
+            self.invalidate_cached_read_segments_above(kind, max_segment);
+            self.block_files
+                .invalidate_segments_above(kind, max_segment);
+            let segment_dir = self.dir.join(kind.dir_name());
+            let removed_any =
+                self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
+                    segment > max_segment
+                })?;
+            if removed_any {
+                sync_dir(&segment_dir)?;
+            }
+            return Ok(());
+        }
         self.invalidate_cached_read_segments_above(kind, max_segment);
         self.reader_segment_cache
             .invalidate_above(kind, max_segment);
@@ -5665,6 +5720,23 @@ impl Storage for PosixStorage {
                 return Ok(());
             }
             self.invalidate_swiftsync_runs_below(min_segment);
+            let segment_dir = self.dir.join(kind.dir_name());
+            let removed_any =
+                self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
+                    segment < min_segment
+                })?;
+            if removed_any {
+                sync_dir(&segment_dir)?;
+            }
+            return Ok(());
+        }
+        if kind == SegmentKind::SnapshotUndo {
+            if min_segment == 0 {
+                return Ok(());
+            }
+            self.invalidate_cached_read_segments_below(kind, min_segment);
+            self.block_files
+                .invalidate_segments_below(kind, min_segment);
             let segment_dir = self.dir.join(kind.dir_name());
             let removed_any =
                 self.remove_matching_segment_files(kind, &segment_dir, true, |segment| {
@@ -6508,11 +6580,140 @@ pub(crate) struct PendingAssumeUtxo {
     pub(crate) bg_utxo: UtxoCheckpoint,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotUndoCursor {
+    pub(crate) base_height: std::num::NonZeroU64,
+    pub(crate) height: std::num::NonZeroU64,
+    pub(crate) active_segment: u32,
+    pub(crate) active_sectors: u32,
+    pub(crate) tip_segment: u32,
+    pub(crate) tip_sector: u32,
+    pub(crate) tip_len: u32,
+    pub(crate) tip_digest: [u8; DIGEST_SIZE],
+    pub(crate) next_out_num: u64,
+}
+
+impl SnapshotUndoCursor {
+    pub(crate) fn empty(
+        base_height: std::num::NonZeroU64,
+        next_out_num: u64,
+    ) -> SnapshotUndoCursor {
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        SnapshotUndoCursor {
+            base_height,
+            height: base_height,
+            active_segment: 0,
+            active_sectors: 0,
+            tip_segment: 0,
+            tip_sector: 0,
+            tip_len: 0,
+            tip_digest: [0; DIGEST_SIZE],
+            next_out_num,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        if self.height < self.base_height
+            || self.next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX
+        {
+            return false;
+        }
+        if self.height == self.base_height {
+            return self.active_segment == 0
+                && self.active_sectors == 0
+                && self.tip_segment == 0
+                && self.tip_sector == 0
+                && self.tip_len == 0
+                && self.tip_digest == [0; DIGEST_SIZE];
+        }
+        if self.tip_len < SNAPSHOT_UNDO_RECORD_SIZE_MIN
+            || self.tip_len > SNAPSHOT_UNDO_RECORD_SIZE_MAX
+        {
+            return false;
+        }
+        let tip_sectors = sectors_for_bytes(self.tip_len);
+        let records = self.height.get() - self.base_height.get();
+        self.tip_segment == self.active_segment
+            && u64::from(self.active_segment) < records
+            && self.next_out_num >= records
+            && (records != 1 || self.tip_sector == 0)
+            && self.active_sectors <= DEFAULT_SEGMENT_SECTORS_MAX.max(tip_sectors)
+            && self.tip_sector.checked_add(tip_sectors) == Some(self.active_sectors)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SnapshotUndoRecord {
+    pub(crate) out_range: crate::swiftsync::BlockOutRange,
+    pub(crate) tx_count: std::num::NonZeroU32,
+    payload: Vec<u8>,
+    undo_offset: usize,
+}
+
+impl SnapshotUndoRecord {
+    pub(crate) fn raw_block(&self) -> &[u8] {
+        &self.payload[SNAPSHOT_UNDO_RECORD_HEADER_SIZE..self.undo_offset]
+    }
+
+    pub(crate) fn raw_undo(&self) -> &[u8] {
+        &self.payload[self.undo_offset..]
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReorgCheckpoint {
+    Standard(UtxoCheckpoint),
+    Snapshot {
+        utxo: UtxoCheckpoint,
+        active_tx_count: std::num::NonZeroU64,
+        undo: SnapshotUndoCursor,
+    },
+}
+
+#[derive(Debug)]
+struct StagedSnapshotUndo {
+    cursor: SnapshotUndoCursor,
+    prev_cursors: Vec<SnapshotUndoCursor>,
+    touched_segments: Vec<u32>,
+    sealed_bytes: SealedSegmentBytes,
+}
+
+impl StagedSnapshotUndo {
+    fn from_storage(
+        storage: &dyn Storage,
+        cursor: SnapshotUndoCursor,
+    ) -> Result<Self, StorageError> {
+        assert!(cursor.is_valid());
+        let sealed_bytes = SealedSegmentBytes::from_storage(
+            storage,
+            SegmentKind::SnapshotUndo,
+            0,
+            cursor.active_segment,
+        )?;
+        assert_eq!(sealed_bytes.end_segment(), cursor.active_segment);
+        Ok(Self {
+            cursor,
+            prev_cursors: Vec::new(),
+            touched_segments: Vec::new(),
+            sealed_bytes,
+        })
+    }
+
+    fn reset_to_cursor(&mut self, cursor: SnapshotUndoCursor) {
+        assert!(cursor.is_valid());
+        self.sealed_bytes.truncate(cursor.active_segment);
+        self.cursor = cursor;
+        self.prev_cursors.clear();
+        self.touched_segments.clear();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotBackedSuperblock {
     pub(crate) active_grid_slot: UtxoGridSlot,
     pub(crate) active_utxo_height: std::num::NonZeroU64,
     pub(crate) active_tx_count: std::num::NonZeroU64,
+    pub(crate) undo: Option<SnapshotUndoCursor>,
     pub(crate) pending: Option<PendingAssumeUtxo>,
 }
 
@@ -7214,44 +7415,76 @@ fn encode_assumeutxo_into(bytes: &mut [u8], assumeutxo: &AssumeUtxoSuperblock) {
     if snapshot.pending.is_some() {
         flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING;
     }
+    if snapshot.undo.is_some() {
+        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_UNDO;
+    }
     bytes[0..4].copy_from_slice(&flags.to_le_bytes());
     bytes[4..12].copy_from_slice(&snapshot.active_utxo_height.get().to_le_bytes());
     bytes[12..20].copy_from_slice(&snapshot.active_tx_count.get().to_le_bytes());
-    let Some(pending) = &snapshot.pending else {
-        return;
-    };
-    assert!(snapshot.active_utxo_height >= pending.snapshot_height);
-    assert!(snapshot.active_tx_count >= pending.snapshot_tx_count);
-    assert!(pending.bg_height <= pending.snapshot_height.get());
-    let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
-    bytes[off..off + 8].copy_from_slice(&pending.snapshot_height.get().to_le_bytes());
-    off += 8;
-    bytes[off..off + 32].copy_from_slice(&pending.snapshot_block_hash);
-    off += 32;
-    bytes[off..off + 32].copy_from_slice(&pending.snapshot_utxo_hash);
-    off += 32;
-    bytes[off..off + 8].copy_from_slice(&pending.snapshot_tx_count.get().to_le_bytes());
-    off += 8;
-    bytes[off..off + 8].copy_from_slice(&pending.bg_height.to_le_bytes());
-    off += 8;
-    bytes[off..off + 32].copy_from_slice(&pending.bg_best_block);
-    off += 32;
-    bytes[off..off + 8].copy_from_slice(&pending.bg_tx_count.get().to_le_bytes());
-    off += 8;
-    bytes[off..off + 8].copy_from_slice(&pending.bg_utxo.coins_count.to_le_bytes());
-    off += 8;
-    assert_eq!(
-        off,
-        SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE + SUPERBLOCK_ASSUMEUTXO_PENDING_FIXED_SIZE
-    );
-    if let Some(grid) = &pending.bg_utxo.grid {
-        encode_superblock_grid_checkpoint(
-            &mut bytes[off..off + SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE],
-            grid,
-            crate::grid::FREE_SET_POINTERS_MAX,
+    if let Some(pending) = &snapshot.pending {
+        assert!(snapshot.active_utxo_height >= pending.snapshot_height);
+        assert!(snapshot.active_tx_count >= pending.snapshot_tx_count);
+        assert!(pending.bg_height <= pending.snapshot_height.get());
+        let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
+        bytes[off..off + 8].copy_from_slice(&pending.snapshot_height.get().to_le_bytes());
+        off += 8;
+        bytes[off..off + 32].copy_from_slice(&pending.snapshot_block_hash);
+        off += 32;
+        bytes[off..off + 32].copy_from_slice(&pending.snapshot_utxo_hash);
+        off += 32;
+        bytes[off..off + 8].copy_from_slice(&pending.snapshot_tx_count.get().to_le_bytes());
+        off += 8;
+        bytes[off..off + 8].copy_from_slice(&pending.bg_height.to_le_bytes());
+        off += 8;
+        bytes[off..off + 32].copy_from_slice(&pending.bg_best_block);
+        off += 32;
+        bytes[off..off + 8].copy_from_slice(&pending.bg_tx_count.get().to_le_bytes());
+        off += 8;
+        bytes[off..off + 8].copy_from_slice(&pending.bg_utxo.coins_count.to_le_bytes());
+        off += 8;
+        assert_eq!(
+            off,
+            SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE + SUPERBLOCK_ASSUMEUTXO_PENDING_FIXED_SIZE
         );
-    } else {
-        assert_eq!(pending.bg_utxo.coins_count, 0);
+        if let Some(grid) = &pending.bg_utxo.grid {
+            encode_superblock_grid_checkpoint(
+                &mut bytes[off..off + SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE],
+                grid,
+                crate::grid::FREE_SET_POINTERS_MAX,
+            );
+        } else {
+            assert_eq!(pending.bg_utxo.coins_count, 0);
+        }
+    }
+    if let Some(undo) = &snapshot.undo {
+        assert!(undo.is_valid());
+        assert_eq!(undo.height, snapshot.active_utxo_height);
+        if let Some(pending) = &snapshot.pending {
+            assert_eq!(undo.base_height, pending.snapshot_height);
+        }
+        let mut off = SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET;
+        bytes[off..off + 8].copy_from_slice(&undo.base_height.get().to_le_bytes());
+        off += 8;
+        bytes[off..off + 8].copy_from_slice(&undo.height.get().to_le_bytes());
+        off += 8;
+        bytes[off..off + 4].copy_from_slice(&undo.active_segment.to_le_bytes());
+        off += 4;
+        bytes[off..off + 4].copy_from_slice(&undo.active_sectors.to_le_bytes());
+        off += 4;
+        bytes[off..off + 4].copy_from_slice(&undo.tip_segment.to_le_bytes());
+        off += 4;
+        bytes[off..off + 4].copy_from_slice(&undo.tip_sector.to_le_bytes());
+        off += 4;
+        bytes[off..off + 4].copy_from_slice(&undo.tip_len.to_le_bytes());
+        off += 4;
+        bytes[off..off + 32].copy_from_slice(&undo.tip_digest);
+        off += 32;
+        bytes[off..off + 8].copy_from_slice(&undo.next_out_num.to_le_bytes());
+        off += 8;
+        assert_eq!(
+            off,
+            SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET + SUPERBLOCK_ASSUMEUTXO_UNDO_SIZE
+        );
     }
 }
 
@@ -7268,6 +7501,7 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
     };
     let has_pending = (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING) != 0;
     let snapshot_backed = (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED) != 0;
+    let has_undo = (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_UNDO) != 0;
     let active_utxo_height_raw = u64::from_le_bytes(read_array(&bytes[4..12]));
     let active_tx_count_raw = u64::from_le_bytes(read_array(&bytes[12..20]));
     if !snapshot_backed {
@@ -7284,86 +7518,138 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
     }
     let active_utxo_height = std::num::NonZeroU64::new(active_utxo_height_raw)?;
     let active_tx_count = std::num::NonZeroU64::new(active_tx_count_raw)?;
-    if !has_pending {
-        if !bytes[SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE..]
+    let pending = if has_pending {
+        let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
+        let snapshot_height =
+            std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
+        off += 8;
+        let snapshot_block_hash = read_array::<32>(&bytes[off..off + 32]);
+        off += 32;
+        let snapshot_utxo_hash = read_array::<32>(&bytes[off..off + 32]);
+        off += 32;
+        let snapshot_tx_count =
+            std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
+        off += 8;
+        let bg_height = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
+        off += 8;
+        let bg_best_block = read_array::<32>(&bytes[off..off + 32]);
+        off += 32;
+        let bg_tx_count =
+            std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
+        off += 8;
+        let bg_coins_count = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
+        off += 8;
+        let bg_grid = decode_superblock_grid_checkpoint(
+            &bytes[off..off + SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE],
+            crate::grid::GRID_BLOCKS_MAX,
+            crate::grid::FREE_SET_POINTERS_MAX,
+        )?;
+        off += SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE;
+        assert_eq!(off, SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET);
+        if active_utxo_height < snapshot_height || active_tx_count < snapshot_tx_count {
+            return None;
+        }
+        if bg_grid.is_none() && bg_coins_count != 0 {
+            return None;
+        }
+        if bg_height > snapshot_height.get() {
+            return None;
+        }
+        if bg_height == 0
+            && (bg_coins_count != 0
+                || bg_grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.user_root.is_some()))
+        {
+            return None;
+        }
+        Some(PendingAssumeUtxo {
+            snapshot_height,
+            snapshot_block_hash,
+            snapshot_utxo_hash,
+            snapshot_tx_count,
+            bg_height,
+            bg_best_block,
+            bg_tx_count,
+            bg_utxo: UtxoCheckpoint {
+                coins_count: bg_coins_count,
+                grid: bg_grid,
+            },
+        })
+    } else {
+        if !bytes[SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE..SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET]
             .iter()
             .all(|&byte| byte == 0)
         {
             return None;
         }
-        return Some(AssumeUtxoSuperblock::SnapshotBacked(Box::new(
-            SnapshotBackedSuperblock {
-                active_grid_slot,
-                active_utxo_height,
-                active_tx_count,
-                pending: None,
-            },
-        )));
-    }
-    let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
-    let snapshot_height =
-        std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
-    off += 8;
-    let snapshot_block_hash = read_array::<32>(&bytes[off..off + 32]);
-    off += 32;
-    let snapshot_utxo_hash = read_array::<32>(&bytes[off..off + 32]);
-    off += 32;
-    let snapshot_tx_count =
-        std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
-    off += 8;
-    let bg_height = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
-    off += 8;
-    let bg_best_block = read_array::<32>(&bytes[off..off + 32]);
-    off += 32;
-    let bg_tx_count =
-        std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
-    off += 8;
-    let bg_coins_count = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
-    off += 8;
-    let bg_grid = decode_superblock_grid_checkpoint(
-        &bytes[off..off + SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE],
-        crate::grid::GRID_BLOCKS_MAX,
-        crate::grid::FREE_SET_POINTERS_MAX,
-    )?;
-    off += SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE;
-    if active_utxo_height < snapshot_height || active_tx_count < snapshot_tx_count {
-        return None;
-    }
-    if bg_grid.is_none() && bg_coins_count != 0 {
-        return None;
-    }
-    if bg_height > snapshot_height.get() {
-        return None;
-    }
-    if bg_height == 0
-        && (bg_coins_count != 0
-            || bg_grid
-                .as_ref()
-                .is_some_and(|grid| grid.user_root.is_some()))
-    {
-        return None;
-    }
-    if !bytes[off..].iter().all(|&byte| byte == 0) {
-        return None;
-    }
+        None
+    };
+    let undo = if has_undo {
+        let mut off = SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET;
+        let base_height =
+            std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
+        off += 8;
+        let height =
+            std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
+        off += 8;
+        let active_segment = u32::from_le_bytes(read_array(&bytes[off..off + 4]));
+        off += 4;
+        let active_sectors = u32::from_le_bytes(read_array(&bytes[off..off + 4]));
+        off += 4;
+        let tip_segment = u32::from_le_bytes(read_array(&bytes[off..off + 4]));
+        off += 4;
+        let tip_sector = u32::from_le_bytes(read_array(&bytes[off..off + 4]));
+        off += 4;
+        let tip_len = u32::from_le_bytes(read_array(&bytes[off..off + 4]));
+        off += 4;
+        let tip_digest = read_array::<32>(&bytes[off..off + 32]);
+        off += 32;
+        let next_out_num = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
+        off += 8;
+        assert_eq!(
+            off,
+            SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET + SUPERBLOCK_ASSUMEUTXO_UNDO_SIZE
+        );
+        let cursor = SnapshotUndoCursor {
+            base_height,
+            height,
+            active_segment,
+            active_sectors,
+            tip_segment,
+            tip_sector,
+            tip_len,
+            tip_digest,
+            next_out_num,
+        };
+        if !cursor.is_valid() || cursor.height != active_utxo_height {
+            return None;
+        }
+        if let Some(pending) = &pending
+            && cursor.base_height != pending.snapshot_height
+        {
+            return None;
+        }
+        if !bytes[off..].iter().all(|&byte| byte == 0) {
+            return None;
+        }
+        Some(cursor)
+    } else {
+        if !bytes[SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET..]
+            .iter()
+            .all(|&byte| byte == 0)
+        {
+            return None;
+        }
+        None
+    };
     Some(AssumeUtxoSuperblock::SnapshotBacked(Box::new(
         SnapshotBackedSuperblock {
             active_grid_slot,
             active_utxo_height,
             active_tx_count,
-            pending: Some(PendingAssumeUtxo {
-                snapshot_height,
-                snapshot_block_hash,
-                snapshot_utxo_hash,
-                snapshot_tx_count,
-                bg_height,
-                bg_best_block,
-                bg_tx_count,
-                bg_utxo: UtxoCheckpoint {
-                    coins_count: bg_coins_count,
-                    grid: bg_grid,
-                },
-            }),
+            undo,
+            pending,
         },
     )))
 }
@@ -7944,6 +8230,13 @@ fn decode_superblock_inner(
                 }
                 if let Some(pending) = &snapshot.pending
                     && pending.snapshot_height.get() >= header_count
+                {
+                    return DecodedSuperblock::Corrupt;
+                }
+                if let Some(undo) = &snapshot.undo
+                    && (undo.base_height.get() >= header_count
+                        || undo.height.get() >= header_count
+                        || utxo_coins_count > undo.next_out_num)
                 {
                     return DecodedSuperblock::Corrupt;
                 }
@@ -9169,7 +9462,7 @@ pub(crate) struct HeaderCommitPlan {
     last_sector_digest: [u8; DIGEST_SIZE],
     new_tip_hash: [u8; 32],
     new_tip_work: crate::pow::Work,
-    new_utxo: Option<UtxoCheckpoint>,
+    checkpoint: Option<ReorgCheckpoint>,
 }
 
 #[derive(Clone, Debug)]
@@ -9186,7 +9479,10 @@ impl SealedSegmentBytes {
         first_segment: u32,
         active_segment: u32,
     ) -> Result<SealedSegmentBytes, StorageError> {
-        assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+        assert!(matches!(
+            kind,
+            SegmentKind::Block | SegmentKind::Undo | SegmentKind::SnapshotUndo
+        ));
         assert!(first_segment <= active_segment);
         assert!(u64::from(active_segment) < HEADER_COUNT_MAX);
         let segment_count = (active_segment - first_segment) as usize;
@@ -10636,6 +10932,7 @@ pub(crate) struct HeaderStore {
     invalid_blocks: Vec<bitcoin_hashes::sha256d::Hash>,
     invalid_blocks_sequence: u64,
     staged: StagedBlocks,
+    staged_snapshot_undo: Option<StagedSnapshotUndo>,
     segment_sectors_max: u32,
     needs_recovery: bool,
     commit_in_flight: bool,
@@ -12330,6 +12627,27 @@ fn load_verified_store_files(
     storage.remove_segments_above(SegmentKind::Block, active.blocks.blk_active_segment)?;
     storage.remove_segments_above(SegmentKind::Undo, active.blocks.undo_active_segment)?;
     storage.remove_segments_above(SegmentKind::SwiftSyncRun, 0)?;
+    if let Some(undo) = active.assumeutxo.snapshot_backed().and_then(|s| s.undo) {
+        if undo.height > undo.base_height {
+            let required_bytes = sector_byte_offset(
+                u64::from(undo.tip_sector) + u64::from(sectors_for_bytes(undo.tip_len)),
+            );
+            let actual_bytes = storage.file_bytes(FileId::SnapshotUndoSegment(undo.tip_segment))?;
+            if actual_bytes < required_bytes {
+                return Err(OpenError::Corrupt(CorruptReason::BlockData));
+            }
+        }
+        truncate_segment_tail_if_ahead(
+            storage,
+            SegmentKind::SnapshotUndo,
+            undo.active_segment,
+            u64::from(undo.active_sectors),
+        )?;
+        storage.remove_segments_above(SegmentKind::SnapshotUndo, undo.active_segment)?;
+    } else {
+        truncate_segment_tail_if_ahead(storage, SegmentKind::SnapshotUndo, 0, 0)?;
+        storage.remove_segments_above(SegmentKind::SnapshotUndo, 0)?;
+    }
     if active.prune.blk_min_segment() > 0 {
         storage.remove_segments_below(SegmentKind::Block, active.prune.blk_min_segment())?;
     }
@@ -12595,6 +12913,12 @@ impl HeaderStore {
             load_invalid_blocks(storage.as_ref(), network)?;
         let staged =
             StagedBlocks::from_storage(storage.as_ref(), superblock.blocks, superblock.prune)?;
+        let staged_snapshot_undo = superblock
+            .assumeutxo
+            .snapshot_backed()
+            .and_then(|snapshot| snapshot.undo)
+            .map(|cursor| StagedSnapshotUndo::from_storage(storage.as_ref(), cursor))
+            .transpose()?;
         let store = HeaderStore {
             storage,
             network,
@@ -12627,6 +12951,7 @@ impl HeaderStore {
             invalid_blocks,
             invalid_blocks_sequence,
             staged,
+            staged_snapshot_undo,
             segment_sectors_max,
             needs_recovery: false,
             commit_in_flight: false,
@@ -13173,6 +13498,7 @@ impl HeaderStore {
         let blk0_bytes = storage.file_bytes(FileId::BlockSegment(0))?;
         let undo0_bytes = storage.file_bytes(FileId::UndoSegment(0))?;
         let fltr0_bytes = storage.file_bytes(FileId::FilterSegment(0))?;
+        let snapshot_undo0_bytes = storage.file_bytes(FileId::SnapshotUndoSegment(0))?;
         if superblock_bytes != 0
             || headers_bytes != 0
             || reorg_bytes != 0
@@ -13191,6 +13517,7 @@ impl HeaderStore {
             || blk0_bytes != 0
             || undo0_bytes != 0
             || fltr0_bytes != 0
+            || snapshot_undo0_bytes != 0
         {
             return Err(OpenError::Corrupt(CorruptReason::Superblock));
         }
@@ -13356,6 +13683,19 @@ impl HeaderStore {
         self.ensure_healthy()?;
         assert!(!self.assumeutxo.is_snapshot_backed());
         assert!(snapshot.active_utxo_height.get() < self.header_count);
+        if let Some(undo) = snapshot.undo {
+            assert!(undo.is_valid());
+            assert_eq!(undo.height, snapshot.active_utxo_height);
+            assert_eq!(undo.height, undo.base_height);
+            assert!(utxo.coins_count <= undo.next_out_num);
+        }
+        truncate_segment_tail_if_ahead(self.storage.as_mut(), SegmentKind::SnapshotUndo, 0, 0)?;
+        self.storage
+            .remove_segments_above(SegmentKind::SnapshotUndo, 0)?;
+        let staged_snapshot_undo = snapshot
+            .undo
+            .map(|cursor| StagedSnapshotUndo::from_storage(self.storage.as_ref(), cursor))
+            .transpose()?;
         let assumeutxo = AssumeUtxoSuperblock::SnapshotBacked(Box::new(snapshot));
         let next_sequence = self.sequence.next()?;
         let superblock = Superblock {
@@ -13374,6 +13714,7 @@ impl HeaderStore {
         self.sequence = next_sequence;
         self.utxo = utxo;
         self.assumeutxo = assumeutxo;
+        self.staged_snapshot_undo = staged_snapshot_undo;
         self.refresh_cached_size_on_disk();
         Ok(())
     }
@@ -13394,6 +13735,15 @@ impl HeaderStore {
             assert!(active_utxo_height >= pending.snapshot_height);
             assert!(active_tx_count >= pending.snapshot_tx_count);
         }
+        if let Some(staged) = &self.staged_snapshot_undo {
+            assert_eq!(staged.cursor.height, active_utxo_height);
+            assert!(staged.cursor.is_valid());
+            assert!(utxo.coins_count <= staged.cursor.next_out_num);
+            for &segment in &staged.touched_segments {
+                self.storage.sync(FileId::SnapshotUndoSegment(segment))?;
+            }
+            next_snapshot.undo = Some(staged.cursor);
+        }
         next_snapshot.active_utxo_height = active_utxo_height;
         next_snapshot.active_tx_count = active_tx_count;
         let next_assumeutxo = AssumeUtxoSuperblock::SnapshotBacked(Box::new(next_snapshot));
@@ -13411,8 +13761,198 @@ impl HeaderStore {
         self.sequence = next_sequence;
         self.utxo = utxo;
         self.assumeutxo = next_assumeutxo;
+        if let Some(staged) = &mut self.staged_snapshot_undo {
+            staged.prev_cursors.clear();
+            staged.touched_segments.clear();
+        }
         self.refresh_cached_size_on_disk();
         Ok(())
+    }
+
+    pub(crate) fn snapshot_committed_undo(&self) -> Option<SnapshotUndoCursor> {
+        self.assumeutxo
+            .snapshot_backed()
+            .and_then(|snapshot| snapshot.undo)
+    }
+
+    pub(crate) fn staged_snapshot_undo(&self) -> Option<SnapshotUndoCursor> {
+        self.staged_snapshot_undo
+            .as_ref()
+            .map(|staged| staged.cursor)
+    }
+
+    pub(crate) fn stage_snapshot_undo(
+        &mut self,
+        records: &[BlockRecord<'_>],
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(!records.is_empty());
+        assert!(self.assumeutxo.is_snapshot_backed());
+        let staged = self
+            .staged_snapshot_undo
+            .as_ref()
+            .expect("snapshot-backed store has staged snapshot undo");
+        const { assert!(usize::BITS <= u64::BITS) };
+        let added = records.len() as u64;
+        let Some(new_height) = staged.cursor.height.get().checked_add(added) else {
+            let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            return Err(StorageError::from_io(
+                FileId::SnapshotUndoSegment(staged.cursor.active_segment),
+                Operation::Write,
+                &io,
+            ));
+        };
+        assert!(new_height < self.header_count);
+        assert!(
+            records
+                .iter()
+                .try_fold(staged.cursor.next_out_num, |acc, record| {
+                    acc.checked_add(u64::from(record.out_count))
+                })
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        );
+        let mut cursor = staged.cursor;
+        let mut writer = SegmentWriter::new(
+            SegmentKind::SnapshotUndo,
+            cursor.active_segment,
+            cursor.active_sectors,
+            self.segment_sectors_max,
+        );
+        let mut prev_cursors = Vec::with_capacity(records.len());
+        for record in records {
+            let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    writer.file_id(),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    writer.file_id(),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            assert!(blk_len >= BLOCK_RAW_SIZE_MIN);
+            assert!(blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
+            assert!(undo_len >= UNDO_RAW_SIZE_MIN);
+            assert!(undo_len as usize <= UNDO_RAW_SIZE_MAX);
+            assert!(record.tx_count >= 1);
+            assert!(record.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+            assert!(record.out_count >= 1);
+            assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+
+            let record_height = cursor
+                .height
+                .checked_add(1)
+                .expect("snapshot undo height fits in NonZeroU64");
+            let payload = encode_snapshot_undo_record(
+                record_height.get(),
+                &cursor,
+                record.raw_block,
+                record.raw_undo,
+                record.tx_count,
+                record.out_count,
+            );
+            let payload_len =
+                u32::try_from(payload.len()).expect("snapshot undo record length fits in u32");
+            assert!(payload_len >= SNAPSHOT_UNDO_RECORD_SIZE_MIN);
+            assert!(payload_len <= SNAPSHOT_UNDO_RECORD_SIZE_MAX);
+            let digest = sha256_bytes(&payload);
+            let start_sector =
+                writer.write_payload(self.storage.as_mut(), &payload, payload_len)?;
+            prev_cursors.push(cursor);
+            let next_out_num = cursor
+                .next_out_num
+                .checked_add(u64::from(record.out_count))
+                .expect("snapshot undo next_out_num fits in u64");
+            cursor = SnapshotUndoCursor {
+                base_height: cursor.base_height,
+                height: record_height,
+                active_segment: writer.active_segment,
+                active_sectors: writer.active_sectors,
+                tip_segment: writer.active_segment,
+                tip_sector: start_sector,
+                tip_len: payload_len,
+                tip_digest: digest,
+                next_out_num,
+            };
+            assert!(cursor.is_valid());
+        }
+        let staged = self
+            .staged_snapshot_undo
+            .as_mut()
+            .expect("snapshot-backed store has staged snapshot undo");
+        staged.sealed_bytes.extend(&writer.sealed_bytes);
+        assert_eq!(staged.sealed_bytes.end_segment(), cursor.active_segment);
+        staged.cursor = cursor;
+        staged.prev_cursors.extend(prev_cursors);
+        for segment in writer.touched_segments {
+            if staged.touched_segments.last() != Some(&segment) {
+                staged.touched_segments.push(segment);
+            }
+        }
+        self.refresh_cached_size_on_disk();
+        Ok(())
+    }
+
+    pub(crate) fn discard_staged_snapshot_undo_to(&mut self, target_height: usize) {
+        let Some(committed) = self.snapshot_committed_undo() else {
+            return;
+        };
+        let Some(staged) = &mut self.staged_snapshot_undo else {
+            return;
+        };
+        let committed_height =
+            usize::try_from(committed.height.get()).expect("committed height fits in usize");
+        let staged_height =
+            usize::try_from(staged.cursor.height.get()).expect("staged height fits in usize");
+        assert!(target_height >= committed_height);
+        assert!(target_height <= staged_height);
+        if target_height == staged_height {
+            return;
+        }
+        let keep = target_height - committed_height;
+        assert!(keep < staged.prev_cursors.len());
+        let restored = staged.prev_cursors[keep];
+        staged.prev_cursors.truncate(keep);
+        staged.sealed_bytes.truncate(restored.active_segment);
+        staged.cursor = restored;
+        assert_eq!(staged.cursor.height.get() as usize, target_height);
+        assert!(staged.cursor.is_valid());
+        if keep == 0 {
+            assert_eq!(staged.cursor, committed);
+            staged.touched_segments.clear();
+        } else {
+            let max_segment = staged.cursor.active_segment;
+            staged
+                .touched_segments
+                .retain(|&segment| segment <= max_segment);
+        }
+        self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
+        self.refresh_cached_size_on_disk();
+    }
+
+    pub(crate) fn read_snapshot_undo(
+        &self,
+        cursor: &mut SnapshotUndoCursor,
+    ) -> Result<SnapshotUndoRecord, ReadBlockError> {
+        assert!(cursor.is_valid());
+        assert!(cursor.height > cursor.base_height);
+        let payload = read_payload_sectors(
+            self.storage.as_ref(),
+            FileId::SnapshotUndoSegment(cursor.tip_segment),
+            cursor.tip_sector,
+            cursor.tip_len,
+        )?;
+        let payload = verify_payload(payload, cursor.tip_digest)?;
+        let (record, previous) =
+            decode_snapshot_undo_record(payload, cursor).ok_or(ReadBlockError::Corrupt)?;
+        *cursor = previous;
+        Ok(record)
     }
 
     pub(crate) fn commit_assumeutxo_background(
@@ -13630,12 +14170,23 @@ impl HeaderStore {
 
     pub(crate) fn size_on_disk(&self) -> u64 {
         self.staged.assert_invariants();
+        let snapshot_bytes = self.staged_snapshot_undo.as_ref().map_or(0, |staged| {
+            assert_eq!(
+                staged.sealed_bytes.end_segment(),
+                staged.cursor.active_segment
+            );
+            let active_bytes = self
+                .storage
+                .file_bytes(FileId::SnapshotUndoSegment(staged.cursor.active_segment))
+                .unwrap_or_else(|_| sector_byte_offset(u64::from(staged.cursor.active_sectors)));
+            staged.sealed_bytes.total().saturating_add(active_bytes)
+        });
         if self.staged_blocks_height() == 0 {
             assert_eq!(self.staged.cursor.blk_active_segment, 0);
             assert_eq!(self.staged.cursor.undo_active_segment, 0);
             assert_eq!(self.staged.blk_sealed_bytes.total(), 0);
             assert_eq!(self.staged.undo_sealed_bytes.total(), 0);
-            return 0;
+            return snapshot_bytes;
         }
         let blk_active = self
             .storage
@@ -13651,6 +14202,7 @@ impl HeaderStore {
             .saturating_add(blk_active)
             .saturating_add(self.staged.undo_sealed_bytes.total())
             .saturating_add(undo_active)
+            .saturating_add(snapshot_bytes)
     }
 
     pub(crate) fn staged_next_out_num(&self) -> u64 {
@@ -13721,7 +14273,7 @@ impl HeaderStore {
         appended: &[crate::block::BlockHeader],
         new_tip_hash: bitcoin_hashes::sha256d::Hash,
         new_tip_work: crate::pow::Work,
-        new_utxo: Option<UtxoCheckpoint>,
+        checkpoint: Option<ReorgCheckpoint>,
     ) -> Result<HeaderCommitPlan, StorageError> {
         self.ensure_healthy()?;
         let old_full_sectors = self.sector_digests.len() as u64;
@@ -13815,7 +14367,7 @@ impl HeaderStore {
             last_sector_digest,
             new_tip_hash: *new_tip_hash.as_byte_array(),
             new_tip_work,
-            new_utxo,
+            checkpoint,
         })
     }
 
@@ -13837,7 +14389,7 @@ impl HeaderStore {
             last_sector_digest,
             new_tip_hash,
             new_tip_work,
-            new_utxo,
+            checkpoint,
         } = plan;
         assert_eq!(network, self.network);
         assert_eq!(expected_sequence, self.sequence);
@@ -13855,14 +14407,48 @@ impl HeaderStore {
 
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
         if blocks_unwind && self.utxo.grid.is_some() {
-            assert!(new_utxo.is_some());
+            assert!(matches!(checkpoint, Some(ReorgCheckpoint::Standard(_))));
         }
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
             self.compute_truncated_blocks(fork_height)?
         } else {
             (self.blocks, self.block_meta_tail.clone())
         };
-        let committed_utxo = new_utxo.unwrap_or_else(|| self.utxo.clone());
+        let mut committed_assumeutxo = self.assumeutxo.clone();
+        let committed_utxo = match checkpoint {
+            Some(ReorgCheckpoint::Snapshot {
+                utxo,
+                active_tx_count,
+                undo,
+            }) => {
+                assert!(!blocks_unwind);
+                let AssumeUtxoSuperblock::SnapshotBacked(snapshot) = &mut committed_assumeutxo
+                else {
+                    panic!("snapshot reorg commit requires snapshot-backed store");
+                };
+                let current = snapshot.undo.expect("snapshot reorg requires undo data");
+                assert_eq!(undo.base_height, current.base_height);
+                assert!(undo.height < current.height);
+                assert_eq!(undo.height.get(), fork_height as u64);
+                assert!(undo.is_valid());
+                assert!(utxo.coins_count <= undo.next_out_num);
+                assert!(active_tx_count < snapshot.active_tx_count);
+                snapshot.active_utxo_height = undo.height;
+                snapshot.active_tx_count = active_tx_count;
+                snapshot.undo = Some(undo);
+                utxo
+            }
+            Some(ReorgCheckpoint::Standard(utxo)) => {
+                assert!(!self.assumeutxo.is_snapshot_backed());
+                utxo
+            }
+            None => {
+                if let Some(snapshot) = self.assumeutxo.snapshot_backed() {
+                    assert!(snapshot.active_utxo_height.get() <= fork_height as u64);
+                }
+                self.utxo.clone()
+            }
+        };
         let new_prune = if new_blocks.height == 0 {
             PruneState::Unpruned
         } else {
@@ -13899,7 +14485,7 @@ impl HeaderStore {
                 electrum: self.electrum.persisted.cursor(),
                 electrum_meta_tail: self.electrum.persisted.meta_tail().to_vec(),
                 prune: new_prune,
-                assumeutxo: self.assumeutxo.clone(),
+                assumeutxo: committed_assumeutxo.clone(),
             }
         };
 
@@ -14023,6 +14609,38 @@ impl HeaderStore {
             self.refresh_cached_size_on_disk();
         } else {
             self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
+        }
+
+        if let Some(undo) = committed_assumeutxo
+            .snapshot_backed()
+            .and_then(|snapshot| snapshot.undo)
+            && Some(undo) != self.snapshot_committed_undo()
+        {
+            let truncate_result = truncate_segment_tail_if_ahead(
+                self.storage.as_mut(),
+                SegmentKind::SnapshotUndo,
+                undo.active_segment,
+                u64::from(undo.active_sectors),
+            )
+            .and_then(|()| {
+                self.storage
+                    .remove_segments_above(SegmentKind::SnapshotUndo, undo.active_segment)
+            });
+            if let Err(error) = truncate_result {
+                self.needs_recovery = true;
+                return Err(error);
+            }
+            self.assumeutxo = committed_assumeutxo;
+            self.staged_snapshot_undo
+                .as_mut()
+                .expect("snapshot reorg requires staged undo")
+                .reset_to_cursor(undo);
+            self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
+            self.refresh_cached_size_on_disk();
+        } else if let Some(staged) = self.staged_snapshot_undo()
+            && (fork_height as u64) < staged.height.get()
+        {
+            self.discard_staged_snapshot_undo_to(fork_height);
         }
 
         self.sequence = next_sequence;
@@ -14487,6 +15105,16 @@ impl HeaderStore {
             self.needs_recovery = true;
             return Err(error);
         }
+        let truncate_snapshot_undo =
+            truncate_segment_tail_if_ahead(self.storage.as_mut(), SegmentKind::SnapshotUndo, 0, 0)
+                .and_then(|()| {
+                    self.storage
+                        .remove_segments_above(SegmentKind::SnapshotUndo, 0)
+                });
+        if let Err(error) = truncate_snapshot_undo {
+            self.needs_recovery = true;
+            return Err(error);
+        }
         self.sequence = next_sequence;
         self.blocks = BlockCursor::EMPTY;
         self.block_meta_sector_digests.clear();
@@ -14495,6 +15123,7 @@ impl HeaderStore {
         self.prune = PruneState::Unpruned;
         self.assumeutxo = AssumeUtxoSuperblock::EMPTY;
         self.staged.reset_empty();
+        self.staged_snapshot_undo = None;
         if had_blocks {
             self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
         }
@@ -17663,7 +18292,10 @@ impl SegmentWriter {
         active_sectors: u32,
         segment_sectors_max: u32,
     ) -> SegmentWriter {
-        assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+        assert!(matches!(
+            kind,
+            SegmentKind::Block | SegmentKind::Undo | SegmentKind::SnapshotUndo
+        ));
         SegmentWriter {
             kind,
             active_segment,
@@ -17705,6 +18337,121 @@ impl SegmentWriter {
             .unwrap_or_else(|| panic!("segment sectors fit in u32"));
         Ok(start_sector)
     }
+}
+
+fn encode_snapshot_undo_record(
+    height: u64,
+    prev_cursor: &SnapshotUndoCursor,
+    raw_block: &[u8],
+    raw_undo: &[u8],
+    tx_count: u32,
+    out_count: u32,
+) -> Vec<u8> {
+    assert!(height > prev_cursor.base_height.get());
+    assert_eq!(height, prev_cursor.height.get() + 1);
+    let blk_len = u32::try_from(raw_block.len()).expect("raw block length fits in u32");
+    let undo_len = u32::try_from(raw_undo.len()).expect("raw undo length fits in u32");
+    let total_len = SNAPSHOT_UNDO_RECORD_HEADER_SIZE + raw_block.len() + raw_undo.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&prev_cursor.tip_segment.to_le_bytes());
+    out.extend_from_slice(&prev_cursor.tip_sector.to_le_bytes());
+    out.extend_from_slice(&prev_cursor.tip_len.to_le_bytes());
+    out.extend_from_slice(&prev_cursor.tip_digest);
+    out.extend_from_slice(&prev_cursor.next_out_num.to_le_bytes());
+    out.extend_from_slice(&out_count.to_le_bytes());
+    out.extend_from_slice(&tx_count.to_le_bytes());
+    out.extend_from_slice(&blk_len.to_le_bytes());
+    out.extend_from_slice(&undo_len.to_le_bytes());
+    assert_eq!(out.len(), SNAPSHOT_UNDO_RECORD_HEADER_SIZE);
+    out.extend_from_slice(raw_block);
+    out.extend_from_slice(raw_undo);
+    assert_eq!(out.len(), total_len);
+    out
+}
+
+fn decode_snapshot_undo_record(
+    payload: Vec<u8>,
+    cursor: &SnapshotUndoCursor,
+) -> Option<(SnapshotUndoRecord, SnapshotUndoCursor)> {
+    if payload.len() < SNAPSHOT_UNDO_RECORD_HEADER_SIZE {
+        return None;
+    }
+    let height = u64::from_le_bytes(read_array(&payload[0..8]));
+    let prev_segment = u32::from_le_bytes(read_array(&payload[8..12]));
+    let prev_sector = u32::from_le_bytes(read_array(&payload[12..16]));
+    let prev_len = u32::from_le_bytes(read_array(&payload[16..20]));
+    let prev_digest = read_array::<32>(&payload[20..52]);
+    let first_out_num = u64::from_le_bytes(read_array(&payload[52..60]));
+    let out_count = u32::from_le_bytes(read_array(&payload[60..64]));
+    let tx_count = u32::from_le_bytes(read_array(&payload[64..68]));
+    let blk_len = u32::from_le_bytes(read_array(&payload[68..72]));
+    let undo_len = u32::from_le_bytes(read_array(&payload[72..76]));
+
+    if height != cursor.height.get() || height <= cursor.base_height.get() {
+        return None;
+    }
+    if blk_len < BLOCK_RAW_SIZE_MIN
+        || blk_len as usize > crate::transaction::BLOCK_WEIGHT_MAX
+        || undo_len < UNDO_RAW_SIZE_MIN
+        || undo_len as usize > UNDO_RAW_SIZE_MAX
+        || tx_count as usize > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX
+    {
+        return None;
+    }
+    let tx_count = std::num::NonZeroU32::new(tx_count)?;
+    let out_range =
+        crate::swiftsync::BlockOutRange::new(first_out_num, std::num::NonZeroU32::new(out_count)?)?;
+    if out_range.end_out_num() != cursor.next_out_num {
+        return None;
+    }
+    let blk_start = SNAPSHOT_UNDO_RECORD_HEADER_SIZE;
+    let blk_end = blk_start.checked_add(blk_len as usize)?;
+    let undo_end = blk_end.checked_add(undo_len as usize)?;
+    if undo_end != payload.len() {
+        return None;
+    }
+    let prev_height = std::num::NonZeroU64::new(height - 1)?;
+    let prev_cursor = if prev_height == cursor.base_height {
+        if prev_segment != 0 || prev_sector != 0 || prev_len != 0 || prev_digest != [0; DIGEST_SIZE]
+        {
+            return None;
+        }
+        SnapshotUndoCursor::empty(cursor.base_height, first_out_num)
+    } else {
+        if !(SNAPSHOT_UNDO_RECORD_SIZE_MIN..=SNAPSHOT_UNDO_RECORD_SIZE_MAX).contains(&prev_len) {
+            return None;
+        }
+        let prev_end_sector = prev_sector.checked_add(sectors_for_bytes(prev_len))?;
+        SnapshotUndoCursor {
+            base_height: cursor.base_height,
+            height: prev_height,
+            active_segment: prev_segment,
+            active_sectors: prev_end_sector,
+            tip_segment: prev_segment,
+            tip_sector: prev_sector,
+            tip_len: prev_len,
+            tip_digest: prev_digest,
+            next_out_num: first_out_num,
+        }
+    };
+    if !prev_cursor.is_valid()
+        || !segment_follows(
+            prev_cursor.active_segment,
+            prev_cursor.active_sectors,
+            cursor.tip_segment,
+            cursor.tip_sector,
+        )
+    {
+        return None;
+    }
+    let record = SnapshotUndoRecord {
+        out_range,
+        tx_count,
+        payload,
+        undo_offset: blk_end,
+    };
+    Some((record, prev_cursor))
 }
 
 fn prepare_stage_blocks(
@@ -17813,7 +18560,10 @@ fn next_segment_slot_with_sealed_bytes(
     needed: u32,
     max_sectors: u32,
 ) -> Result<(u32, u32, Option<u64>), StorageError> {
-    assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+    assert!(matches!(
+        kind,
+        SegmentKind::Block | SegmentKind::Undo | SegmentKind::SnapshotUndo
+    ));
     let (next_segment, next_sectors_used) =
         next_segment_slot(segment, sectors_used, needed, max_sectors);
     if next_segment != segment {
@@ -18304,6 +19054,7 @@ pub(crate) mod test_support {
         FilterSegment(u32),
         UtreexoProofSegment(u32),
         SwiftSyncRun(u32),
+        SnapshotUndoSegment(u32),
     }
 
     impl FileKey {
@@ -18333,6 +19084,9 @@ pub(crate) mod test_support {
                     FileKey::UtreexoProofSegment(segment)
                 }
                 super::FileId::SwiftSyncRun(segment) => FileKey::SwiftSyncRun(segment),
+                super::FileId::SnapshotUndoSegment(segment) => {
+                    FileKey::SnapshotUndoSegment(segment)
+                }
                 super::FileId::Directory | super::FileId::Lock => panic!("not a data file"),
             }
         }
@@ -18464,6 +19218,9 @@ pub(crate) mod test_support {
                             Some(id)
                         }
                         (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id)) => Some(id),
+                        (super::SegmentKind::SnapshotUndo, FileKey::SnapshotUndoSegment(id)) => {
+                            Some(id)
+                        }
                         _ => None,
                     }
                 })
@@ -18671,6 +19428,7 @@ pub(crate) mod test_support {
                     | (super::SegmentKind::Filter, FileKey::FilterSegment(id))
                     | (super::SegmentKind::UtreexoProof, FileKey::UtreexoProofSegment(id))
                     | (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id))
+                    | (super::SegmentKind::SnapshotUndo, FileKey::SnapshotUndoSegment(id))
                         if id > max_segment
                 )
             });
@@ -18683,6 +19441,7 @@ pub(crate) mod test_support {
                     (super::SegmentKind::Block, FileKey::BlockSegment(id))
                     | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
                     | (super::SegmentKind::SwiftSyncRun, FileKey::SwiftSyncRun(id))
+                    | (super::SegmentKind::SnapshotUndo, FileKey::SnapshotUndoSegment(id))
                         if id < min_segment
                 )
             });
@@ -19236,6 +19995,7 @@ pub(crate) mod test_support {
                 super::SegmentKind::Block
                     | super::SegmentKind::Undo
                     | super::SegmentKind::SwiftSyncRun
+                    | super::SegmentKind::SnapshotUndo
             ));
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(super::FileId::Directory, super::Operation::Remove)?;
@@ -23918,6 +24678,52 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn posix_snapshot_undo_rollover_syncs_and_reopens_only_retained_segments() {
+        use super::{
+            FileId::SnapshotUndoSegment, PosixFileGroup, PosixStorage, SegmentKind::SnapshotUndo,
+            Storage,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-snapshot-undo-{}", std::process::id()));
+        {
+            let mut storage = PosixStorage::open(&dir).unwrap();
+            assert!(!dir.join(SnapshotUndo.dir_name()).exists());
+            storage
+                .write_padded_bytes(SnapshotUndoSegment(0), 0, &[11; 100])
+                .unwrap();
+            assert!(storage.block_files.needs_sync(SnapshotUndoSegment(0)));
+            storage
+                .write_padded_bytes(SnapshotUndoSegment(1), 0, &[12; 200])
+                .unwrap();
+            assert!(!storage.block_files.needs_sync(SnapshotUndoSegment(0)));
+            assert!(storage.block_files.needs_sync(SnapshotUndoSegment(1)));
+            storage.sync(SnapshotUndoSegment(1)).unwrap();
+        }
+        {
+            let mut storage = PosixStorage::open(&dir).unwrap();
+            assert_eq!(
+                super::read_payload_sectors(&storage, SnapshotUndoSegment(1), 0, 200).unwrap(),
+                [12; 200]
+            );
+            storage.remove_segments_above(SnapshotUndo, 0).unwrap();
+            assert!(super::read_payload_sectors(&storage, SnapshotUndoSegment(1), 0, 200).is_err());
+            assert_eq!(
+                super::read_payload_sectors(&storage, SnapshotUndoSegment(0), 0, 100).unwrap(),
+                [11; 100]
+            );
+            storage
+                .write_padded_bytes(SnapshotUndoSegment(1), 0, &[13; 300])
+                .unwrap();
+            assert_eq!(
+                super::read_payload_sectors(&storage, SnapshotUndoSegment(1), 0, 300).unwrap(),
+                [13; 300]
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -36287,6 +37093,10 @@ mod tests {
                     active_grid_slot: super::UtxoGridSlot::Snapshot,
                     active_utxo_height: std::num::NonZeroU64::new(10).unwrap(),
                     active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                    undo: Some(super::SnapshotUndoCursor::empty(
+                        std::num::NonZeroU64::new(10).unwrap(),
+                        0,
+                    )),
                     pending: Some(pending_initial.clone()),
                 },
             )
@@ -36399,6 +37209,10 @@ mod tests {
                 active_grid_slot: super::UtxoGridSlot::Snapshot,
                 active_utxo_height: std::num::NonZeroU64::new(10).unwrap(),
                 active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                undo: Some(super::SnapshotUndoCursor::empty(
+                    std::num::NonZeroU64::new(10).unwrap(),
+                    0,
+                )),
                 pending: Some(super::PendingAssumeUtxo {
                     snapshot_height: std::num::NonZeroU64::new(10).unwrap(),
                     snapshot_block_hash: [0x11; 32],
@@ -36787,7 +37601,9 @@ mod tests {
                     super::SegmentKind::Filter => {
                         index_reader.read_filter_payload(seg, 0, 64).unwrap()
                     }
-                    super::SegmentKind::UtreexoProof | super::SegmentKind::SwiftSyncRun => {
+                    super::SegmentKind::UtreexoProof
+                    | super::SegmentKind::SwiftSyncRun
+                    | super::SegmentKind::SnapshotUndo => {
                         unreachable!("test exercises PosixStorage segment kinds only")
                     }
                 }
@@ -38437,5 +39253,349 @@ mod tests {
         assert!(dir_reads <= dir_sectors);
         assert!(data_reads <= data_sectors);
         assert!(data_reads < expected_positions.len() / 10);
+    }
+
+    #[test]
+    fn snapshot_undo_cursor_superblock_roundtrip_and_rejects_illegal_states() {
+        let buf_len = super::SECTOR_SIZE - super::SUPERBLOCK_ASSUMEUTXO_OFFSET;
+
+        let mut undo_without_snapshot = vec![0u8; buf_len];
+        undo_without_snapshot[0..4]
+            .copy_from_slice(&super::SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_UNDO.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&undo_without_snapshot), None);
+
+        let non_empty_cursor = super::SnapshotUndoCursor {
+            base_height: std::num::NonZeroU64::new(10).unwrap(),
+            height: std::num::NonZeroU64::new(12).unwrap(),
+            active_segment: 0,
+            active_sectors: 2,
+            tip_segment: 0,
+            tip_sector: 1,
+            tip_len: super::SNAPSHOT_UNDO_RECORD_SIZE_MIN + 16,
+            tip_digest: [0xab; super::DIGEST_SIZE],
+            next_out_num: 15,
+        };
+        assert!(non_empty_cursor.is_valid());
+        let valid = super::AssumeUtxoSuperblock::SnapshotBacked(Box::new(
+            super::SnapshotBackedSuperblock {
+                active_grid_slot: super::UtxoGridSlot::Snapshot,
+                active_utxo_height: std::num::NonZeroU64::new(12).unwrap(),
+                active_tx_count: std::num::NonZeroU64::new(13).unwrap(),
+                undo: Some(non_empty_cursor),
+                pending: Some(super::PendingAssumeUtxo {
+                    snapshot_height: std::num::NonZeroU64::new(10).unwrap(),
+                    snapshot_block_hash: [0x11; 32],
+                    snapshot_utxo_hash: [0x22; 32],
+                    snapshot_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                    bg_height: 0,
+                    bg_best_block: [0x33; 32],
+                    bg_tx_count: std::num::NonZeroU64::new(1).unwrap(),
+                    bg_utxo: super::UtxoCheckpoint::EMPTY,
+                }),
+            },
+        ));
+        let mut valid_buf = vec![0u8; buf_len];
+        super::encode_assumeutxo_into(&mut valid_buf, &valid);
+        assert_eq!(super::decode_assumeutxo_from(&valid_buf), Some(valid));
+
+        let undo_off = super::SUPERBLOCK_ASSUMEUTXO_UNDO_OFFSET;
+
+        let mut bad_base_zero = valid_buf.clone();
+        bad_base_zero[undo_off..undo_off + 8].copy_from_slice(&0_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&bad_base_zero), None);
+
+        let mut bad_height_mismatch = valid_buf.clone();
+        bad_height_mismatch[undo_off + 8..undo_off + 16].copy_from_slice(&11_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&bad_height_mismatch), None);
+
+        let mut bad_base_mismatch = valid_buf.clone();
+        bad_base_mismatch[undo_off..undo_off + 8].copy_from_slice(&9_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&bad_base_mismatch), None);
+
+        let mut bad_segment = valid_buf.clone();
+        for offset in [16, 24] {
+            bad_segment[undo_off + offset..undo_off + offset + 4]
+                .copy_from_slice(&2_u32.to_le_bytes());
+        }
+        assert_eq!(super::decode_assumeutxo_from(&bad_segment), None);
+
+        let mut bad_zero_tip_len = valid_buf.clone();
+        bad_zero_tip_len[undo_off + 32..undo_off + 36].copy_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&bad_zero_tip_len), None);
+
+        let empty_cursor =
+            super::SnapshotUndoCursor::empty(std::num::NonZeroU64::new(10).unwrap(), 10);
+        let valid_empty = super::AssumeUtxoSuperblock::SnapshotBacked(Box::new(
+            super::SnapshotBackedSuperblock {
+                active_grid_slot: super::UtxoGridSlot::Snapshot,
+                active_utxo_height: std::num::NonZeroU64::new(10).unwrap(),
+                active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                undo: Some(empty_cursor),
+                pending: None,
+            },
+        ));
+        let mut empty_buf = vec![0u8; buf_len];
+        super::encode_assumeutxo_into(&mut empty_buf, &valid_empty);
+        assert_eq!(super::decode_assumeutxo_from(&empty_buf), Some(valid_empty));
+
+        let mut bad_empty_digest = empty_buf;
+        bad_empty_digest[undo_off + 36] = 1;
+        assert_eq!(super::decode_assumeutxo_from(&bad_empty_digest), None);
+    }
+
+    #[test]
+    fn snapshot_undo_stage_commit_read_discard_reorg_and_crash_recovery() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 1)
+                .unwrap();
+
+        let headers = regtest_chain_headers(15);
+        let tip = *headers.last().unwrap();
+        let plan = store
+            .prepare_commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                tip.hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        store.execute_commit(plan).unwrap();
+
+        let base_height = std::num::NonZeroU64::new(10).unwrap();
+        let initial_undo = super::SnapshotUndoCursor::empty(base_height, 10);
+        store
+            .commit_assumeutxo_load(
+                super::UtxoCheckpoint::EMPTY,
+                super::SnapshotBackedSuperblock {
+                    active_grid_slot: super::UtxoGridSlot::Snapshot,
+                    active_utxo_height: base_height,
+                    active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                    undo: Some(initial_undo),
+                    pending: Some(super::PendingAssumeUtxo {
+                        snapshot_height: base_height,
+                        snapshot_block_hash: *headers[10].hash().as_byte_array(),
+                        snapshot_utxo_hash: [0x22; 32],
+                        snapshot_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                        bg_height: 0,
+                        bg_best_block: *headers[0].hash().as_byte_array(),
+                        bg_tx_count: std::num::NonZeroU64::new(1).unwrap(),
+                        bg_utxo: super::UtxoCheckpoint::EMPTY,
+                    }),
+                },
+            )
+            .unwrap();
+
+        let undo_min = super::UNDO_RAW_SIZE_MIN as usize;
+        let blk11 = vec![0x11_u8; super::BLOCK_RAW_SIZE_MIN as usize + 4];
+        let undo11 = vec![0xa1_u8; undo_min];
+        let blk12 = vec![0x12_u8; super::BLOCK_RAW_SIZE_MIN as usize + 16];
+        let undo12 = vec![0xa2_u8; undo_min + 8];
+        let blk13 = vec![0x13_u8; super::BLOCK_RAW_SIZE_MIN as usize + 32];
+        let undo13 = vec![0xa3_u8; undo_min + 16];
+        let records = [
+            super::BlockRecord {
+                raw_block: &blk11,
+                raw_undo: &undo11,
+                tx_count: 1,
+                out_count: 2,
+            },
+            super::BlockRecord {
+                raw_block: &blk12,
+                raw_undo: &undo12,
+                tx_count: 2,
+                out_count: 3,
+            },
+            super::BlockRecord {
+                raw_block: &blk13,
+                raw_undo: &undo13,
+                tx_count: 1,
+                out_count: 1,
+            },
+        ];
+        store.stage_snapshot_undo(&records).unwrap();
+        assert_eq!(store.staged_snapshot_undo().unwrap().height.get(), 13);
+        assert_eq!(store.staged_snapshot_undo().unwrap().next_out_num, 16);
+
+        let sector_bytes = super::SECTOR_SIZE as u64;
+        assert_eq!(store.size_on_disk(), 3 * sector_bytes);
+        assert_eq!(
+            store
+                .cached_size_on_disk()
+                .load(std::sync::atomic::Ordering::Acquire),
+            3 * sector_bytes
+        );
+        let mut target = store.staged_snapshot_undo().unwrap();
+        let chain = [13, 12, 11].map(|height| {
+            assert_eq!(target.height.get(), height);
+            store.read_snapshot_undo(&mut target).unwrap()
+        });
+        assert_eq!(chain[0].raw_block(), blk13);
+        assert_eq!(chain[0].raw_undo(), undo13);
+        assert_eq!(chain[0].out_range.first_out_num(), 15);
+        assert_eq!(chain[0].out_range.out_count().get(), 1);
+        assert_eq!(chain[1].raw_block(), blk12);
+        assert_eq!(chain[1].raw_undo(), undo12);
+        assert_eq!(chain[1].out_range.first_out_num(), 12);
+        assert_eq!(chain[1].out_range.out_count().get(), 3);
+        assert_eq!(chain[2].raw_block(), blk11);
+        assert_eq!(chain[2].raw_undo(), undo11);
+        assert_eq!(chain[2].out_range.first_out_num(), 10);
+        assert_eq!(chain[2].out_range.out_count().get(), 2);
+        assert_eq!(target, initial_undo);
+
+        let undo_tip = store.staged_snapshot_undo().unwrap();
+        for (offset, value) in [
+            (8, 0_u32),
+            (12, u32::MAX),
+            (60, 2),
+            (64, 0),
+            (68, 1),
+            (72, 1),
+        ] {
+            let mut invalid = chain[0].payload.clone();
+            invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(super::decode_snapshot_undo_record(invalid, &undo_tip).is_none());
+        }
+
+        store.discard_staged_snapshot_undo_to(11);
+        assert_eq!(store.size_on_disk(), sector_bytes);
+        assert_eq!(store.staged_snapshot_undo().unwrap().height.get(), 11);
+        assert_eq!(store.staged_snapshot_undo().unwrap().next_out_num, 12);
+
+        let blk12_alt = vec![0x22_u8; super::BLOCK_RAW_SIZE_MIN as usize + 8];
+        let undo12_alt = vec![0xb2_u8; undo_min + 4];
+        let blk13_alt = vec![0x23_u8; super::BLOCK_RAW_SIZE_MIN as usize + 24];
+        let undo13_alt = vec![0xb3_u8; undo_min + 12];
+        store
+            .stage_snapshot_undo(&[
+                super::BlockRecord {
+                    raw_block: &blk12_alt,
+                    raw_undo: &undo12_alt,
+                    tx_count: 3,
+                    out_count: 4,
+                },
+                super::BlockRecord {
+                    raw_block: &blk13_alt,
+                    raw_undo: &undo13_alt,
+                    tx_count: 2,
+                    out_count: 2,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.staged_snapshot_undo().unwrap().height.get(), 13);
+        assert_eq!(store.staged_snapshot_undo().unwrap().next_out_num, 18);
+
+        shared.fail_next(
+            super::FileId::SnapshotUndoSegment(1),
+            super::Operation::Sync,
+        );
+        assert!(
+            store
+                .commit_snapshot_active_utxo(
+                    std::num::NonZeroU64::new(13).unwrap(),
+                    std::num::NonZeroU64::new(17).unwrap(),
+                    super::UtxoCheckpoint::EMPTY,
+                )
+                .is_err()
+        );
+        assert_eq!(store.snapshot_committed_undo(), Some(initial_undo));
+        let failed = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (recovered, _) = super::HeaderStore::open(Box::new(failed), network).unwrap();
+        assert_eq!(recovered.staged_snapshot_undo(), Some(initial_undo));
+        assert_eq!(recovered.size_on_disk(), 0);
+
+        store
+            .commit_snapshot_active_utxo(
+                std::num::NonZeroU64::new(13).unwrap(),
+                std::num::NonZeroU64::new(17).unwrap(),
+                super::UtxoCheckpoint::EMPTY,
+            )
+            .unwrap();
+
+        let blk14_uncommitted = vec![0x44_u8; super::BLOCK_RAW_SIZE_MIN as usize + 10];
+        let undo14_uncommitted = vec![0xd4_u8; undo_min + 2];
+        store
+            .stage_snapshot_undo(&[super::BlockRecord {
+                raw_block: &blk14_uncommitted,
+                raw_undo: &undo14_uncommitted,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+        assert_eq!(store.staged_snapshot_undo().unwrap().height.get(), 14);
+        drop(store);
+
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut reopened, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(rebooted.clone()), network, 1)
+                .unwrap();
+        assert_eq!(reopened.blocks_height(), 0);
+        assert_eq!(reopened.staged_snapshot_undo().unwrap().height.get(), 13);
+        assert_eq!(reopened.staged_snapshot_undo().unwrap().next_out_num, 18);
+
+        assert_eq!(reopened.size_on_disk(), 3 * sector_bytes);
+        let mut cursor_at_11 = reopened.staged_snapshot_undo().unwrap();
+        let reorg_chain = [13, 12].map(|height| {
+            assert_eq!(cursor_at_11.height.get(), height);
+            reopened.read_snapshot_undo(&mut cursor_at_11).unwrap()
+        });
+        assert_eq!(reorg_chain[0].raw_block(), blk13_alt);
+        assert_eq!(reorg_chain[1].raw_block(), blk12_alt);
+        assert_eq!(cursor_at_11.height.get(), 11);
+        assert_eq!(cursor_at_11.next_out_num, 12);
+
+        let below_tip = headers[..15].to_vec();
+        let mut alt_chain = headers[..=11].to_vec();
+        let mut alt_headers = Vec::new();
+        let mut prev = headers[11];
+        for i in 0..5_u8 {
+            let h = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: [0x70 + i; 32],
+                time: prev.time + 2,
+                bits: prev.bits,
+                nonce: 0,
+            });
+            prev = h;
+            alt_headers.push(h);
+            alt_chain.push(h);
+        }
+        let fork_work = work_of_chain(network, &alt_chain);
+        let reorg_plan = reopened
+            .prepare_commit_with_utxo(
+                11,
+                &below_tip,
+                &tip,
+                &alt_headers,
+                prev.hash(),
+                fork_work,
+                Some(super::ReorgCheckpoint::Snapshot {
+                    utxo: super::UtxoCheckpoint::EMPTY,
+                    active_tx_count: std::num::NonZeroU64::new(12).unwrap(),
+                    undo: cursor_at_11,
+                }),
+            )
+            .unwrap();
+        reopened.execute_commit(reorg_plan).unwrap();
+        assert_eq!(reopened.staged_snapshot_undo().unwrap().height.get(), 11);
+        assert_eq!(reopened.staged_snapshot_undo().unwrap().next_out_num, 12);
+        drop(reopened);
+
+        let rebooted2 = super::test_support::SharedSimStorage::new(rebooted.disk().reboot());
+        let (reopened2, _) = super::HeaderStore::open(Box::new(rebooted2), network).unwrap();
+        assert_eq!(reopened2.staged_snapshot_undo().unwrap().height.get(), 11);
+        assert_eq!(reopened2.staged_snapshot_undo().unwrap().next_out_num, 12);
+        assert_eq!(reopened2.size_on_disk(), sector_bytes);
+        let mut after_target = reopened2.staged_snapshot_undo().unwrap();
+        let after_reorg = reopened2.read_snapshot_undo(&mut after_target).unwrap();
+        assert_eq!(after_reorg.raw_block(), blk11);
+        assert_eq!(after_reorg.raw_undo(), undo11);
+        assert_eq!(after_target, initial_undo);
     }
 }
