@@ -3806,30 +3806,11 @@ mod tests {
     #[test]
     fn block_template_enforces_block_min_tx_fee() {
         let mut pool = pool(10_000_000);
-        let sized = |source, padding_len| {
-            crate::transaction::Transaction::new(
-                2,
-                vec![crate::transaction::TxIn {
-                    previous_output: outpoint(source, 0),
-                    script_sig: vec![0; padding_len],
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 1_000,
-                    script_pubkey: vec![ANYONE, 0x87],
-                }],
-                0,
-            )
-            .unwrap()
-        };
-        let empty_tx = sized(txid(1), 0);
-        let base_weight = empty_tx.weight();
-        let exact_padding = (4_000 - base_weight) / crate::transaction::WITNESS_SCALE_FACTOR - 2;
-        let at_min = sized(txid(1), exact_padding);
+        let outputs = [vec![ANYONE, 0x87]];
+        let at_min = transaction(&[outpoint(txid(1), 0)], &outputs, 0, 3_746, 0);
+        let below_min = transaction(&[outpoint(txid(2), 0)], &outputs, 0, 3_747, 0);
         assert_eq!(at_min.weight(), 4_000);
-        let below_min = sized(txid(2), exact_padding + 1);
-        assert_eq!(below_min.weight(), 4_004);
+        assert_eq!(below_min.weight(), 4_001);
         let zero_fee = spend(&[(txid(3), 0)], 1, 0);
 
         add(&mut pool, &at_min, 1);
@@ -3840,6 +3821,33 @@ mod tests {
         let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
         assert_eq!(txids, vec![at_min.txid()]);
         assert_eq!(selection.total_fees.satoshis(), 1);
+    }
+
+    #[test]
+    fn block_template_applies_minimum_to_modified_chunk_fee() {
+        let mut pool = pool(10_000_000);
+        let parent = spend(&[(txid(1), 0)], 1, 0);
+        let child = transaction(
+            &[outpoint(parent.txid(), 0)],
+            &[vec![ANYONE, 0x87]],
+            0,
+            3_495,
+            0,
+        );
+        assert_eq!(parent.weight() + child.weight(), 4_001);
+        add(&mut pool, &parent, 0);
+        add(&mut pool, &child, 1_000);
+
+        pool.prioritise_transaction(child.txid(), -999).unwrap();
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        assert!(selection.transactions.is_empty());
+        assert_eq!(selection.total_fees.satoshis(), 0);
+
+        pool.prioritise_transaction(child.txid(), 1).unwrap();
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(txids, vec![parent.txid(), child.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 1_000);
     }
 
     #[test]

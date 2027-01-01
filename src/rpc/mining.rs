@@ -131,7 +131,7 @@ pub(super) const GET_MINING_INFO_HELP: super::HelpEntry = super::HelpEntry {
   \"target\": \"hex\",                (string) The current target
   \"networkhashps\": n,               (numeric) The network hashes per second
   \"pooledtx\": n,                    (numeric) The size of the mempool
-  \"blockmintxfee\": n,               (numeric) Minimum feerate set in BTC per kvB
+  \"blockmintxfee\": n,               (numeric) Minimum fee rate for transaction packages in block templates, in BTC per kvB
   \"chain\": \"str\",                 (string) Current network name (main, testnet4, signet, regtest)
   \"signet_challenge\": \"hex\",      (string, optional) The block challenge (aka. block script), in hexadecimal (only present if the current network is a signet)
   \"next\": {                         (json object) The next block
