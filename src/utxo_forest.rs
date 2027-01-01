@@ -589,16 +589,7 @@ impl ForestCoin {
     }
 
     fn decode_coin(input: &mut &[u8]) -> Result<ForestCoin, TableError> {
-        let decoded = ForestCoin::decode_coin_ref(input)?;
-        let script_pubkey = crate::transaction::SpendableScript::from_slice(decoded.script_pubkey)
-            .expect("validated spendable script");
-        Ok(ForestCoin::new(
-            decoded.value,
-            script_pubkey,
-            decoded.height,
-            decoded.is_coinbase,
-            decoded.out_num,
-        ))
+        ForestCoin::decode_coin_ref(input).map(DecodedCoinRef::into_owned)
     }
 
     fn skip_coin(input: &mut &[u8]) -> Result<(), TableError> {
@@ -612,6 +603,20 @@ struct DecodedCoinRef<'a> {
     is_coinbase: bool,
     out_num: OutNum,
     script_pubkey: &'a [u8],
+}
+
+impl DecodedCoinRef<'_> {
+    fn into_owned(self) -> ForestCoin {
+        let script_pubkey = crate::transaction::SpendableScript::from_slice(self.script_pubkey)
+            .expect("validated spendable script");
+        ForestCoin::new(
+            self.value,
+            script_pubkey,
+            self.height,
+            self.is_coinbase,
+            self.out_num,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2711,56 +2716,9 @@ fn split_table_data_trailer(
     Ok((entries_bytes, restarts))
 }
 
-fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorruptReason> {
-    let parsed = parse_table_data_header(bytes)?;
-    let entries_start = parsed.entries_bytes;
-    let mut rest = entries_start;
-    let mut entries = Vec::with_capacity(decoded_entry_capacity(parsed.entry_count, rest.len()));
-    let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
-    for entry_index in 0..parsed.entry_count {
-        if let TableDataLayout::V2(restarts) = parsed.layout
-            && entry_index.is_multiple_of(TABLE_DATA_RESTART_INTERVAL)
-        {
-            let restart_index = entry_index / TABLE_DATA_RESTART_INTERVAL;
-            let actual_offset = entries_start.len() - rest.len();
-            if actual_offset != restarts.offset(restart_index) {
-                return Err(ForestCorruptReason::TableDataHeader);
-            }
-        }
-        let outpoint = decode_outpoint(
-            &mut rest,
-            ForestCorruptReason::TableDataTruncated,
-            ForestCorruptReason::TableDecode(TableError::NullOutPoint),
-        )?;
-        if let Some(prev) = previous
-            && outpoint <= prev
-        {
-            return Err(ForestCorruptReason::TableDataUnsorted);
-        }
-        previous = Some(outpoint);
-        let tag = decode_u8_byte(&mut rest, ForestCorruptReason::TableDataTruncated)?;
-        let value = match tag {
-            TABLE_TAG_TOMBSTONE => TableValue::Tombstone,
-            TABLE_TAG_COIN => TableValue::Coin(
-                ForestCoin::decode_coin(&mut rest).map_err(ForestCorruptReason::TableDecode)?,
-            ),
-            other => {
-                return Err(ForestCorruptReason::TableDecode(
-                    TableError::InvalidEntryTag(other),
-                ));
-            }
-        };
-        entries.push(TableEntry::new(outpoint, value));
-    }
-    if !rest.is_empty() {
-        return Err(ForestCorruptReason::TableDataTrailingBytes);
-    }
-    assert_eq!(entries.len(), parsed.entry_count);
-    Ok(entries)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ValidatedRawTableDataBlock {
+struct ValidatedTableDataBlock<T> {
+    entries: T,
     entry_count: usize,
     entries_start: usize,
     entries_end: usize,
@@ -2770,12 +2728,15 @@ struct ValidatedRawTableDataBlock {
     )>,
 }
 
-fn validate_raw_table_data_block(
+fn walk_table_data_block<T>(
     bytes: &[u8],
-) -> Result<ValidatedRawTableDataBlock, ForestCorruptReason> {
+    init: impl FnOnce(usize) -> T,
+    mut on_entry: impl FnMut(&mut T, crate::transaction::NonNullOutPoint, Option<DecodedCoinRef<'_>>),
+) -> Result<ValidatedTableDataBlock<T>, ForestCorruptReason> {
     let parsed = parse_table_data_header(bytes)?;
     let entries_start_slice = parsed.entries_bytes;
     let mut rest = entries_start_slice;
+    let mut entries = init(decoded_entry_capacity(parsed.entry_count, rest.len()));
     let mut first_key: Option<crate::transaction::NonNullOutPoint> = None;
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     for entry_index in 0..parsed.entry_count {
@@ -2803,17 +2764,18 @@ fn validate_raw_table_data_block(
         }
         previous = Some(outpoint);
         let tag = decode_u8_byte(&mut rest, ForestCorruptReason::TableDataTruncated)?;
-        match tag {
-            TABLE_TAG_TOMBSTONE => {}
-            TABLE_TAG_COIN => {
-                ForestCoin::skip_coin(&mut rest).map_err(ForestCorruptReason::TableDecode)?;
-            }
+        let coin = match tag {
+            TABLE_TAG_TOMBSTONE => None,
+            TABLE_TAG_COIN => Some(
+                ForestCoin::decode_coin_ref(&mut rest).map_err(ForestCorruptReason::TableDecode)?,
+            ),
             other => {
                 return Err(ForestCorruptReason::TableDecode(
                     TableError::InvalidEntryTag(other),
                 ));
             }
-        }
+        };
+        on_entry(&mut entries, outpoint, coin);
     }
     if !rest.is_empty() {
         return Err(ForestCorruptReason::TableDataTrailingBytes);
@@ -2823,12 +2785,38 @@ fn validate_raw_table_data_block(
     assert!(entries_end <= bytes.len());
     assert_eq!(parsed.entry_count == 0, first_key.is_none());
     assert_eq!(parsed.entry_count == 0, previous.is_none());
-    Ok(ValidatedRawTableDataBlock {
+    Ok(ValidatedTableDataBlock {
+        entries,
         entry_count: parsed.entry_count,
         entries_start,
         entries_end,
         bounds: first_key.zip(previous),
     })
+}
+
+fn parse_decoded_table_block(
+    bytes: &[u8],
+) -> Result<ValidatedTableDataBlock<Vec<TableEntry>>, ForestCorruptReason> {
+    let block = walk_table_data_block(bytes, Vec::with_capacity, |entries, outpoint, coin| {
+        let value = match coin {
+            Some(coin) => TableValue::Coin(coin.into_owned()),
+            None => TableValue::Tombstone,
+        };
+        entries.push(TableEntry::new(outpoint, value));
+    })?;
+    assert_eq!(block.entries.len(), block.entry_count);
+    Ok(block)
+}
+
+#[cfg(any(test, fuzzing))]
+fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorruptReason> {
+    Ok(parse_decoded_table_block(bytes)?.entries)
+}
+
+fn validate_raw_table_data_block(
+    bytes: &[u8],
+) -> Result<ValidatedTableDataBlock<()>, ForestCorruptReason> {
+    walk_table_data_block(bytes, |_| (), |(), _, _| ())
 }
 
 fn decode_restart_key(
@@ -3418,10 +3406,9 @@ fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
         assert_eq!(payloads.len(), chunk_batch.len());
         for (offset, (chunk, payload)) in chunk_batch.iter().zip(payloads.iter()).enumerate() {
             let chunk_index = batch_idx * crate::grid::GRID_IO_BATCH_BLOCKS_MAX + offset;
-            let chunk_entries =
-                decode_verified_indexed_chunk_payload(&index, chunk_index, payload)?;
+            let block = decode_verified_indexed_chunk_payload(&index, chunk_index, payload)?;
             addresses.push(chunk.pointer.address);
-            entries.extend(chunk_entries);
+            entries.extend(block.entries);
         }
     }
 
@@ -4461,14 +4448,19 @@ enum OwnedTableLookup {
     Miss,
 }
 
-fn read_verified_single_block<G: GridBlockReader>(
+fn read_verified_single_block_with<'a, G, T, F>(
     grid: &G,
     root: crate::grid::BlockPointer,
     expected_entry_count: usize,
     expected_min_key: crate::transaction::NonNullOutPoint,
     expected_max_key: crate::transaction::NonNullOutPoint,
-    scratch: &mut crate::grid::RunScratch,
-) -> Result<Vec<TableEntry>, ForestError> {
+    scratch: &'a mut crate::grid::RunScratch,
+    parse: F,
+) -> Result<(&'a [u8], ValidatedTableDataBlock<T>), ForestError>
+where
+    G: GridBlockReader,
+    F: FnOnce(&[u8]) -> Result<ValidatedTableDataBlock<T>, ForestCorruptReason>,
+{
     assert!(expected_entry_count >= 1);
     assert!(expected_entry_count <= TABLE_DATA_ENTRIES_MAX);
     let valid_expected_bounds = if expected_entry_count == 1 {
@@ -4482,91 +4474,13 @@ fn read_verified_single_block<G: GridBlockReader>(
         ));
     }
     let payload = scratch.read_block(grid, root, crate::grid::UserBlockKind::TableData)?;
-    let entries = decode_table_data_block(payload).map_err(ForestError::Corrupt)?;
-    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+    let parsed = parse(payload).map_err(ForestError::Corrupt)?;
+    let Some((first_key, last_key)) = parsed.bounds else {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     };
-    if entries.len() != expected_entry_count {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataCountMismatch,
-        ));
-    }
-    if first.outpoint() != expected_min_key || last.outpoint() != expected_max_key {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataBoundsMismatch,
-        ));
-    }
-    assert_eq!(entries.len(), expected_entry_count);
-    assert_eq!(first.outpoint(), expected_min_key);
-    assert_eq!(last.outpoint(), expected_max_key);
-    Ok(entries)
-}
-
-fn decode_verified_indexed_chunk_payload(
-    index: &TableIndex,
-    chunk_index: usize,
-    chunk_payload: &[u8],
-) -> Result<Vec<TableEntry>, ForestError> {
-    assert!(index.chunks.len() >= 2);
-    assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
-    assert!(chunk_index < index.chunks.len());
-    let chunk = &index.chunks[chunk_index];
-    let entries = decode_table_data_block(chunk_payload).map_err(ForestError::Corrupt)?;
-    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataBoundsMismatch,
-        ));
-    };
-    if chunk_index == 0 {
-        if first.outpoint() != index.min_key {
-            return Err(ForestError::Corrupt(
-                ForestCorruptReason::TableDataBoundsMismatch,
-            ));
-        }
-    } else {
-        let previous_chunk = &index.chunks[chunk_index - 1];
-        if first.outpoint() <= previous_chunk.last_key {
-            return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
-        }
-    }
-    if last.outpoint() != chunk.last_key {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataBoundsMismatch,
-        ));
-    }
-    Ok(entries)
-}
-
-fn read_verified_raw_single_block<G: GridBlockReader>(
-    grid: &G,
-    root: crate::grid::BlockPointer,
-    expected_entry_count: usize,
-    expected_min_key: crate::transaction::NonNullOutPoint,
-    expected_max_key: crate::transaction::NonNullOutPoint,
-    scratch: &mut crate::grid::RunScratch,
-) -> Result<(Vec<u8>, ValidatedRawTableDataBlock), ForestError> {
-    assert!(expected_entry_count >= 1);
-    assert!(expected_entry_count <= TABLE_DATA_ENTRIES_MAX);
-    let valid_expected_bounds = if expected_entry_count == 1 {
-        expected_min_key == expected_max_key
-    } else {
-        expected_min_key < expected_max_key
-    };
-    if !valid_expected_bounds {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataBoundsMismatch,
-        ));
-    }
-    let payload = scratch.read_block(grid, root, crate::grid::UserBlockKind::TableData)?;
-    let validated = validate_raw_table_data_block(payload).map_err(ForestError::Corrupt)?;
-    let Some((first_key, last_key)) = validated.bounds else {
-        return Err(ForestError::Corrupt(
-            ForestCorruptReason::TableDataBoundsMismatch,
-        ));
-    };
-    if validated.entry_count != expected_entry_count {
+    if parsed.entry_count != expected_entry_count {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataCountMismatch,
         ));
@@ -4576,23 +4490,27 @@ fn read_verified_raw_single_block<G: GridBlockReader>(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     }
-    assert_eq!(validated.entry_count, expected_entry_count);
+    assert_eq!(parsed.entry_count, expected_entry_count);
     assert_eq!(first_key, expected_min_key);
     assert_eq!(last_key, expected_max_key);
-    Ok((payload.to_vec(), validated))
+    Ok((payload, parsed))
 }
 
-fn validate_verified_indexed_chunk_payload(
+fn verify_indexed_chunk_payload_with<T, F>(
     index: &TableIndex,
     chunk_index: usize,
     chunk_payload: &[u8],
-) -> Result<ValidatedRawTableDataBlock, ForestError> {
+    parse: F,
+) -> Result<ValidatedTableDataBlock<T>, ForestError>
+where
+    F: FnOnce(&[u8]) -> Result<ValidatedTableDataBlock<T>, ForestCorruptReason>,
+{
     assert!(index.chunks.len() >= 2);
     assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
     assert!(chunk_index < index.chunks.len());
     let chunk = &index.chunks[chunk_index];
-    let validated = validate_raw_table_data_block(chunk_payload).map_err(ForestError::Corrupt)?;
-    let Some((first_key, last_key)) = validated.bounds else {
+    let parsed = parse(chunk_payload).map_err(ForestError::Corrupt)?;
+    let Some((first_key, last_key)) = parsed.bounds else {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
@@ -4614,7 +4532,77 @@ fn validate_verified_indexed_chunk_payload(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     }
-    Ok(validated)
+    Ok(parsed)
+}
+
+fn read_verified_single_block<G: GridBlockReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    expected_entry_count: usize,
+    expected_min_key: crate::transaction::NonNullOutPoint,
+    expected_max_key: crate::transaction::NonNullOutPoint,
+    scratch: &mut crate::grid::RunScratch,
+) -> Result<Vec<TableEntry>, ForestError> {
+    let (_, block) = read_verified_single_block_with(
+        grid,
+        root,
+        expected_entry_count,
+        expected_min_key,
+        expected_max_key,
+        scratch,
+        parse_decoded_table_block,
+    )?;
+    Ok(block.entries)
+}
+
+fn decode_verified_indexed_chunk_payload(
+    index: &TableIndex,
+    chunk_index: usize,
+    chunk_payload: &[u8],
+) -> Result<ValidatedTableDataBlock<Vec<TableEntry>>, ForestError> {
+    verify_indexed_chunk_payload_with(index, chunk_index, chunk_payload, parse_decoded_table_block)
+}
+
+#[derive(Debug)]
+struct VerifiedTableChunk<T> {
+    payload: Vec<u8>,
+    block: ValidatedTableDataBlock<T>,
+}
+
+fn read_verified_raw_single_block<G: GridBlockReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    expected_entry_count: usize,
+    expected_min_key: crate::transaction::NonNullOutPoint,
+    expected_max_key: crate::transaction::NonNullOutPoint,
+    scratch: &mut crate::grid::RunScratch,
+) -> Result<VerifiedTableChunk<()>, ForestError> {
+    let (payload, block) = read_verified_single_block_with(
+        grid,
+        root,
+        expected_entry_count,
+        expected_min_key,
+        expected_max_key,
+        scratch,
+        validate_raw_table_data_block,
+    )?;
+    Ok(VerifiedTableChunk {
+        payload: payload.to_vec(),
+        block,
+    })
+}
+
+fn validate_verified_indexed_chunk_payload(
+    index: &TableIndex,
+    chunk_index: usize,
+    chunk_payload: &[u8],
+) -> Result<ValidatedTableDataBlock<()>, ForestError> {
+    verify_indexed_chunk_payload_with(
+        index,
+        chunk_index,
+        chunk_payload,
+        validate_raw_table_data_block,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7106,12 +7094,132 @@ enum StreamingTableState<'a> {
         root: crate::grid::BlockPointer,
         loaded: bool,
     },
-    Indexed {
-        index: &'a TableIndex,
-        next_read_chunk: usize,
-        next_decode_chunk: usize,
-        pending_payloads: std::collections::VecDeque<Vec<u8>>,
-    },
+    Indexed(IndexedTableStream<'a>),
+}
+
+struct IndexedTableStream<'a> {
+    index: &'a TableIndex,
+    next_chunk_index: usize,
+    pending_payloads: std::vec::IntoIter<Vec<u8>>,
+}
+
+impl<'a> StreamingTableState<'a> {
+    fn from_source(table: &StreamingTableSource<'a>) -> StreamingTableState<'a> {
+        assert!(table.entry_count >= 1);
+        if table.entry_count == 1 {
+            assert_eq!(table.min_key, table.max_key);
+        } else {
+            assert!(table.min_key < table.max_key);
+        }
+        match table.storage {
+            StreamingTableStorage::SingleBlock { root } => {
+                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
+                StreamingTableState::SingleBlock {
+                    root,
+                    loaded: false,
+                }
+            }
+            StreamingTableStorage::Indexed { index } => {
+                assert!(index.chunks.len() >= 2);
+                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
+                StreamingTableState::Indexed(IndexedTableStream {
+                    index,
+                    next_chunk_index: 0,
+                    pending_payloads: Vec::new().into_iter(),
+                })
+            }
+        }
+    }
+}
+
+impl IndexedTableStream<'_> {
+    fn next_chunk<G, T, F>(
+        &mut self,
+        grid: &G,
+        read_scratch: &mut crate::grid::RunScratch,
+        processed_entries_total: &mut usize,
+        verify: F,
+    ) -> Result<Option<VerifiedTableChunk<T>>, ForestError>
+    where
+        G: GridBlockReader,
+        F: FnOnce(&TableIndex, usize, &[u8]) -> Result<ValidatedTableDataBlock<T>, ForestError>,
+    {
+        let chunk_count = self.index.chunks.len();
+        let chunk_index = self.next_chunk_index;
+        let expected_total = u32_to_usize(self.index.total_entries);
+        assert!(chunk_count >= 2);
+        assert!(chunk_count <= TABLE_INDEX_CHUNKS_MAX);
+        assert!(self.pending_payloads.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+        assert!(chunk_index + self.pending_payloads.len() <= chunk_count);
+        if chunk_index == chunk_count {
+            assert_eq!(*processed_entries_total, expected_total);
+            return Ok(None);
+        }
+        if self.pending_payloads.as_slice().is_empty() {
+            let batch_end = (chunk_index + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
+            let batch_len = batch_end - chunk_index;
+            assert!(batch_len >= 1);
+            assert!(batch_len <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+            let mut pointers =
+                [self.index.chunks[chunk_index].pointer; crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
+            for (slot, chunk) in pointers[..batch_len]
+                .iter_mut()
+                .zip(&self.index.chunks[chunk_index..batch_end])
+            {
+                *slot = chunk.pointer;
+            }
+            let payloads = grid.read_blocks_into(
+                &pointers[..batch_len],
+                crate::grid::UserBlockKind::TableData,
+                read_scratch,
+            )?;
+            assert_eq!(payloads.len(), batch_len);
+            self.pending_payloads = payloads.into_iter();
+        }
+        let payload = self
+            .pending_payloads
+            .as_slice()
+            .first()
+            .expect("non-empty batch");
+        let block = verify(self.index, chunk_index, payload)?;
+        let processed = processed_entries_total
+            .checked_add(block.entry_count)
+            .expect("streamed entry count fits in usize");
+        let remaining_chunks = chunk_count - (chunk_index + 1);
+        let min_final_total = processed
+            .checked_add(remaining_chunks)
+            .expect("minimum final entry count fits in usize");
+        let max_final_total = processed
+            .checked_add(remaining_chunks * TABLE_DATA_ENTRIES_MAX)
+            .expect("maximum final entry count fits in usize");
+        if min_final_total > expected_total || max_final_total < expected_total {
+            return Err(ForestError::Corrupt(
+                ForestCorruptReason::TableDataCountMismatch,
+            ));
+        }
+        let payload = self.pending_payloads.next().expect("verified payload");
+        self.next_chunk_index += 1;
+        *processed_entries_total = processed;
+        Ok(Some(VerifiedTableChunk { payload, block }))
+    }
+}
+
+fn checked_peeked_outpoint(
+    outpoint: Option<crate::transaction::NonNullOutPoint>,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
+    max_key_limit: Option<crate::transaction::NonNullOutPoint>,
+) -> Option<crate::transaction::NonNullOutPoint> {
+    let outpoint = outpoint?;
+    assert!(outpoint >= min_key);
+    assert!(outpoint <= max_key);
+    if let Some(limit) = max_key_limit
+        && outpoint > limit
+    {
+        return None;
+    }
+    Some(outpoint)
 }
 
 struct StreamingTableReader<'a> {
@@ -7133,36 +7241,7 @@ impl<'a> StreamingTableReader<'a> {
         table: StreamingTableSource<'a>,
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     ) -> StreamingTableReader<'a> {
-        assert!(table.entry_count >= 1);
-        if table.entry_count == 1 {
-            assert_eq!(table.min_key, table.max_key);
-        } else {
-            assert!(table.min_key < table.max_key);
-        }
-        let state = match table.storage {
-            StreamingTableStorage::SingleBlock { root } => {
-                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
-                StreamingTableState::SingleBlock {
-                    root,
-                    loaded: false,
-                }
-            }
-            StreamingTableStorage::Indexed { index } => {
-                assert!(index.chunks.len() >= 2);
-                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
-                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
-                let queue_capacity = index
-                    .chunks
-                    .len()
-                    .min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-                StreamingTableState::Indexed {
-                    index,
-                    next_read_chunk: 0,
-                    next_decode_chunk: 0,
-                    pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
-                }
-            }
-        };
+        let state = StreamingTableState::from_source(&table);
         StreamingTableReader {
             state,
             entry_count: table.entry_count,
@@ -7220,9 +7299,7 @@ impl<'a> StreamingTableReader<'a> {
     fn pending_payload_count(&self) -> usize {
         match &self.state {
             StreamingTableState::SingleBlock { .. } => 0,
-            StreamingTableState::Indexed {
-                pending_payloads, ..
-            } => pending_payloads.len(),
+            StreamingTableState::Indexed(stream) => stream.pending_payloads.len(),
         }
     }
 
@@ -7287,115 +7364,51 @@ impl<'a> StreamingTableReader<'a> {
             self.peeked = Some(entry);
             return Ok(());
         }
-        match &mut self.state {
+        let entries = match &mut self.state {
             StreamingTableState::SingleBlock { root, loaded } => {
                 if *loaded {
                     assert_eq!(self.decoded_entries_total, self.entry_count);
                     return Ok(());
                 }
-                let root = *root;
-                *loaded = true;
                 let entries = read_verified_single_block(
                     grid,
-                    root,
+                    *root,
                     self.entry_count,
                     self.min_key,
                     self.max_key,
                     read_scratch,
                 )?;
+                *loaded = true;
                 self.decoded_entries_total = entries.len();
                 assert_eq!(self.decoded_entries_total, self.entry_count);
-                self.current_iter = entries.into_iter();
-                let first = self
-                    .current_iter
-                    .next()
-                    .expect("verified single block is non-empty");
-                assert_eq!(first.outpoint(), self.min_key);
-                assert!(first.outpoint() <= self.max_key);
-                self.peeked = Some(first);
-                Ok(())
+                entries
             }
-            StreamingTableState::Indexed {
-                index,
-                next_read_chunk,
-                next_decode_chunk,
-                pending_payloads,
-            } => {
-                let chunk_count = index.chunks.len();
-                assert!(chunk_count >= 2);
-                assert!(chunk_count <= TABLE_INDEX_CHUNKS_MAX);
-                assert!(*next_decode_chunk <= *next_read_chunk);
-                assert!(*next_read_chunk <= chunk_count);
-                assert_eq!(
-                    *next_decode_chunk + pending_payloads.len(),
-                    *next_read_chunk
-                );
-                if *next_decode_chunk == chunk_count {
-                    assert!(pending_payloads.is_empty());
-                    assert_eq!(self.decoded_entries_total, self.entry_count);
+            StreamingTableState::Indexed(stream) => {
+                let Some(VerifiedTableChunk { block, .. }) = stream.next_chunk(
+                    grid,
+                    read_scratch,
+                    &mut self.decoded_entries_total,
+                    decode_verified_indexed_chunk_payload,
+                )?
+                else {
                     return Ok(());
-                }
-                if pending_payloads.is_empty() {
-                    assert_eq!(*next_read_chunk, *next_decode_chunk);
-                    let batch_end =
-                        (*next_read_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
-                    let batch_len = batch_end - *next_read_chunk;
-                    assert!(batch_len >= 1);
-                    assert!(batch_len <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-                    let mut pointers = [index.chunks[*next_read_chunk].pointer;
-                        crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
-                    for (slot, chunk) in pointers[..batch_len]
-                        .iter_mut()
-                        .zip(&index.chunks[*next_read_chunk..batch_end])
-                    {
-                        *slot = chunk.pointer;
-                    }
-                    let payloads = grid.read_blocks_into(
-                        &pointers[..batch_len],
-                        crate::grid::UserBlockKind::TableData,
-                        read_scratch,
-                    )?;
-                    assert_eq!(payloads.len(), batch_len);
-                    *next_read_chunk = batch_end;
-                    pending_payloads.extend(payloads);
-                }
-                let payload = pending_payloads
-                    .pop_front()
-                    .expect("non-empty batch produces payload");
-                let chunk_index = *next_decode_chunk;
-                *next_decode_chunk += 1;
-                let entries = decode_verified_indexed_chunk_payload(index, chunk_index, &payload)?;
-                self.decoded_entries_total = self
-                    .decoded_entries_total
-                    .checked_add(entries.len())
-                    .expect("decoded entry count fits in usize");
-                let expected_total = u32_to_usize(index.total_entries);
-                assert_eq!(expected_total, self.entry_count);
-                let remaining_chunks = chunk_count - *next_decode_chunk;
-                let min_final_total = self
-                    .decoded_entries_total
-                    .checked_add(remaining_chunks)
-                    .expect("minimum final entry count fits in usize");
-                let max_final_total = self
-                    .decoded_entries_total
-                    .checked_add(remaining_chunks * TABLE_DATA_ENTRIES_MAX)
-                    .expect("maximum final entry count fits in usize");
-                if min_final_total > expected_total || max_final_total < expected_total {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataCountMismatch,
-                    ));
-                }
-                self.current_iter = entries.into_iter();
-                let first = self
-                    .current_iter
-                    .next()
-                    .expect("verified indexed chunk is non-empty");
-                assert!(first.outpoint() >= self.min_key);
-                assert!(first.outpoint() <= self.max_key);
-                self.peeked = Some(first);
-                Ok(())
+                };
+                block.entries
             }
+        };
+        self.current_iter = entries.into_iter();
+        let first = self
+            .current_iter
+            .next()
+            .expect("verified block is non-empty");
+        if self.yielded_entries == 0 {
+            assert_eq!(first.outpoint(), self.min_key);
+        } else {
+            assert!(first.outpoint() >= self.min_key);
         }
+        assert!(first.outpoint() <= self.max_key);
+        self.peeked = Some(first);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -7405,17 +7418,12 @@ impl<'a> StreamingTableReader<'a> {
         read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
         self.fill_next_entry(grid, read_scratch)?;
-        let Some(outpoint) = self.peeked.as_ref().map(TableEntry::outpoint) else {
-            return Ok(None);
-        };
-        assert!(outpoint >= self.min_key);
-        assert!(outpoint <= self.max_key);
-        if let Some(limit) = self.max_key_limit
-            && outpoint > limit
-        {
-            return Ok(None);
-        }
-        Ok(Some(outpoint))
+        Ok(checked_peeked_outpoint(
+            self.peeked.as_ref().map(TableEntry::outpoint),
+            self.min_key,
+            self.max_key,
+            self.max_key_limit,
+        ))
     }
 
     #[cfg(test)]
@@ -7498,36 +7506,7 @@ impl<'a> StreamingRawTableReader<'a> {
         table: StreamingTableSource<'a>,
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     ) -> StreamingRawTableReader<'a> {
-        assert!(table.entry_count >= 1);
-        if table.entry_count == 1 {
-            assert_eq!(table.min_key, table.max_key);
-        } else {
-            assert!(table.min_key < table.max_key);
-        }
-        let state = match table.storage {
-            StreamingTableStorage::SingleBlock { root } => {
-                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
-                StreamingTableState::SingleBlock {
-                    root,
-                    loaded: false,
-                }
-            }
-            StreamingTableStorage::Indexed { index } => {
-                assert!(index.chunks.len() >= 2);
-                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
-                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
-                let queue_capacity = index
-                    .chunks
-                    .len()
-                    .min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-                StreamingTableState::Indexed {
-                    index,
-                    next_read_chunk: 0,
-                    next_decode_chunk: 0,
-                    pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
-                }
-            }
-        };
+        let state = StreamingTableState::from_source(&table);
         StreamingRawTableReader {
             state,
             entry_count: table.entry_count,
@@ -7633,116 +7612,51 @@ impl<'a> StreamingRawTableReader<'a> {
             return Ok(());
         }
         assert_eq!(self.entries_cursor, self.entries_end);
-        match &mut self.state {
+        let chunk = match &mut self.state {
             StreamingTableState::SingleBlock { root, loaded } => {
                 if *loaded {
                     assert_eq!(self.validated_entries_total, self.entry_count);
                     return Ok(());
                 }
-                let root = *root;
-                *loaded = true;
-                let (payload, validated) = read_verified_raw_single_block(
+                let chunk = read_verified_raw_single_block(
                     grid,
-                    root,
+                    *root,
                     self.entry_count,
                     self.min_key,
                     self.max_key,
                     read_scratch,
                 )?;
-                self.validated_entries_total = validated.entry_count;
+                *loaded = true;
+                self.validated_entries_total = chunk.block.entry_count;
                 assert_eq!(self.validated_entries_total, self.entry_count);
-                self.active_payload = payload;
-                self.entries_cursor = validated.entries_start;
-                self.entries_end = validated.entries_end;
-                self.block_remaining_entries = validated.entry_count;
-                let first = self.next_validated_entry();
-                assert_eq!(first.outpoint, self.min_key);
-                assert!(first.outpoint <= self.max_key);
-                self.peeked = Some(first);
-                Ok(())
+                chunk
             }
-            StreamingTableState::Indexed {
-                index,
-                next_read_chunk,
-                next_decode_chunk,
-                pending_payloads,
-            } => {
-                let chunk_count = index.chunks.len();
-                assert!(chunk_count >= 2);
-                assert!(chunk_count <= TABLE_INDEX_CHUNKS_MAX);
-                assert!(*next_decode_chunk <= *next_read_chunk);
-                assert!(*next_read_chunk <= chunk_count);
-                assert_eq!(
-                    *next_decode_chunk + pending_payloads.len(),
-                    *next_read_chunk
-                );
-                if *next_decode_chunk == chunk_count {
-                    assert!(pending_payloads.is_empty());
-                    assert_eq!(self.validated_entries_total, self.entry_count);
+            StreamingTableState::Indexed(stream) => {
+                let Some(chunk) = stream.next_chunk(
+                    grid,
+                    read_scratch,
+                    &mut self.validated_entries_total,
+                    validate_verified_indexed_chunk_payload,
+                )?
+                else {
                     return Ok(());
-                }
-                if pending_payloads.is_empty() {
-                    assert_eq!(*next_read_chunk, *next_decode_chunk);
-                    let batch_end =
-                        (*next_read_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
-                    let batch_len = batch_end - *next_read_chunk;
-                    assert!(batch_len >= 1);
-                    assert!(batch_len <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-                    let mut pointers = [index.chunks[*next_read_chunk].pointer;
-                        crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
-                    for (slot, chunk) in pointers[..batch_len]
-                        .iter_mut()
-                        .zip(&index.chunks[*next_read_chunk..batch_end])
-                    {
-                        *slot = chunk.pointer;
-                    }
-                    let payloads = grid.read_blocks_into(
-                        &pointers[..batch_len],
-                        crate::grid::UserBlockKind::TableData,
-                        read_scratch,
-                    )?;
-                    assert_eq!(payloads.len(), batch_len);
-                    *next_read_chunk = batch_end;
-                    pending_payloads.extend(payloads);
-                }
-                let payload = pending_payloads
-                    .pop_front()
-                    .expect("non-empty batch produces payload");
-                let chunk_index = *next_decode_chunk;
-                *next_decode_chunk += 1;
-                let validated =
-                    validate_verified_indexed_chunk_payload(index, chunk_index, &payload)?;
-                self.validated_entries_total = self
-                    .validated_entries_total
-                    .checked_add(validated.entry_count)
-                    .expect("validated entry count fits in usize");
-                let expected_total = u32_to_usize(index.total_entries);
-                assert_eq!(expected_total, self.entry_count);
-                let remaining_chunks = chunk_count - *next_decode_chunk;
-                let min_final_total = self
-                    .validated_entries_total
-                    .checked_add(remaining_chunks)
-                    .expect("minimum final entry count fits in usize");
-                let max_final_total = self
-                    .validated_entries_total
-                    .checked_add(remaining_chunks * TABLE_DATA_ENTRIES_MAX)
-                    .expect("maximum final entry count fits in usize");
-                if min_final_total > expected_total || max_final_total < expected_total {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataCountMismatch,
-                    ));
-                }
-                self.active_payload = payload;
-                self.entries_cursor = validated.entries_start;
-                self.entries_end = validated.entries_end;
-                self.block_remaining_entries = validated.entry_count;
-                let first = self.next_validated_entry();
-                assert!(first.outpoint >= self.min_key);
-                assert!(first.outpoint <= self.max_key);
-                self.peeked = Some(first);
-                Ok(())
+                };
+                chunk
             }
+        };
+        self.active_payload = chunk.payload;
+        self.entries_cursor = chunk.block.entries_start;
+        self.entries_end = chunk.block.entries_end;
+        self.block_remaining_entries = chunk.block.entry_count;
+        let first = self.next_validated_entry();
+        if self.yielded_entries == 0 {
+            assert_eq!(first.outpoint, self.min_key);
+        } else {
+            assert!(first.outpoint >= self.min_key);
         }
+        assert!(first.outpoint <= self.max_key);
+        self.peeked = Some(first);
+        Ok(())
     }
 
     fn peek_outpoint<G: GridBlockReader>(
@@ -7751,17 +7665,12 @@ impl<'a> StreamingRawTableReader<'a> {
         read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
         self.fill_next_entry(grid, read_scratch)?;
-        let Some(outpoint) = self.peeked.map(|entry| entry.outpoint) else {
-            return Ok(None);
-        };
-        assert!(outpoint >= self.min_key);
-        assert!(outpoint <= self.max_key);
-        if let Some(limit) = self.max_key_limit
-            && outpoint > limit
-        {
-            return Ok(None);
-        }
-        Ok(Some(outpoint))
+        Ok(checked_peeked_outpoint(
+            self.peeked.map(|entry| entry.outpoint),
+            self.min_key,
+            self.max_key,
+            self.max_key_limit,
+        ))
     }
 
     fn take_raw_entry<G: GridBlockReader>(
@@ -22774,6 +22683,56 @@ mod tests {
             super::validate_verified_indexed_chunk_payload(&bad_index, 1, &valid_v2).unwrap_err(),
             super::decode_verified_indexed_chunk_payload(&bad_index, 1, &valid_v2).unwrap_err()
         );
+    }
+
+    #[test]
+    fn streaming_readers_do_not_advance_past_rejected_blocks() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut grid =
+            crate::grid::Grid::open(crate::grid::sim::SimStorage::new(), file, 64).unwrap();
+        let mut scratch = crate::grid::RunScratch::new();
+        for count in [16, 1_500] {
+            let table = make_sorted_table(10_000, count, 220, false);
+            let meta = super::write_table_meta_to_grid(&mut grid, 1, &table).unwrap();
+            assert_eq!(meta.is_indexed(), count == 1_500);
+            let mut wrong_bounds = clone_table_meta(&meta);
+            wrong_bounds.min_key = table.entries()[1].outpoint();
+            if let super::TableMetaStorage::Indexed { index, .. } = &mut wrong_bounds.storage {
+                std::sync::Arc::make_mut(index).min_key = wrong_bounds.min_key;
+            }
+            let mut wrong_count = clone_table_meta(&meta);
+            wrong_count.entry_count =
+                std::num::NonZeroU32::new(meta.data_block_count().max(2)).unwrap();
+            if let super::TableMetaStorage::Indexed { index, .. } = &mut wrong_count.storage {
+                std::sync::Arc::make_mut(index).total_entries = wrong_count.entry_count.get();
+            }
+            for (invalid, reason) in [
+                (
+                    wrong_bounds,
+                    super::ForestCorruptReason::TableDataBoundsMismatch,
+                ),
+                (
+                    wrong_count,
+                    super::ForestCorruptReason::TableDataCountMismatch,
+                ),
+            ] {
+                let prepared = super::prepare_input_table(&invalid).unwrap();
+                let mut decoded = super::StreamingTableReader::new(&prepared, None);
+                let mut raw = super::StreamingRawTableReader::new(&prepared, None);
+                for _ in 0..2 {
+                    assert_eq!(
+                        decoded.peek_outpoint(&grid, &mut scratch),
+                        Err(super::ForestError::Corrupt(reason))
+                    );
+                    assert_eq!(
+                        raw.peek_outpoint(&grid, &mut scratch),
+                        Err(super::ForestError::Corrupt(reason))
+                    );
+                    assert_eq!(decoded.yielded_entries(), 0);
+                    assert_eq!(raw.yielded_entries(), 0);
+                }
+            }
+        }
     }
 
     #[test]
