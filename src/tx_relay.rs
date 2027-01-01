@@ -317,6 +317,32 @@ pub(crate) enum JobDone {
     FoundUnbroadcast(Vec<Announcement>),
 }
 
+impl JobDone {
+    pub(crate) fn accepted_peers(&self) -> [Option<PeerId>; 2] {
+        match self {
+            Self::Accepted(received, Ok(())) => [Some(received.from), None],
+            Self::PackageAccepted {
+                parent,
+                child,
+                result: Ok(package),
+                ..
+            } => {
+                let accepted = package.accepted_txids();
+                assert_ne!(parent.txid, child.txid);
+                assert!(accepted.len() <= 2);
+                let first = accepted.contains(&parent.txid).then_some(parent.from);
+                let second = accepted.contains(&child.txid).then_some(child.from);
+                [first, second.filter(|&peer| Some(peer) != first)]
+            }
+            Self::Accepted(_, Err(_))
+            | Self::PackageAccepted { result: Err(_), .. }
+            | Self::FoundUnknown { .. }
+            | Self::Served { .. }
+            | Self::FoundUnbroadcast(_) => [None, None],
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outbound {
     Inv(crate::protocol::TxEntries),
@@ -3978,6 +4004,44 @@ mod tests {
         assert!(!relay.rejects.contains(&txid_hash));
         assert!(!relay.requested.contains_key(&txid_hash));
         assert_eq!(request(&mut relay, later), Some((B, vec![txid_hash])));
+    }
+
+    #[test]
+    fn eviction_credits_only_peers_whose_transactions_were_accepted() {
+        let parent = transaction(hash(300), 0);
+        let child = transaction(parent.txid(), 0);
+        let received = || Box::new(super::Received::new(A, parent.clone(), None));
+        let single = JobDone::Accepted(received(), Ok(()));
+        assert_eq!(single.accepted_peers(), [Some(A), None]);
+        let known = JobDone::Accepted(received(), Err(Error::Reject(Reject::Rule(Rule::Known))));
+        assert_eq!(known.accepted_peers(), [None, None]);
+        let package = |peer, accepted_txids| JobDone::PackageAccepted {
+            parent: received(),
+            child: Box::new(super::Received::new(peer, child.clone(), None)),
+            attempts_remaining: 1,
+            result: Ok(crate::mempool_accept::PackageResult::Evaluated {
+                tx_results: Vec::new(),
+                replaced_transactions: Vec::new(),
+                accepted_txids,
+            }),
+        };
+        assert_eq!(package(B, vec![]).accepted_peers(), [None, None]);
+        assert_eq!(
+            package(B, vec![parent.txid()]).accepted_peers(),
+            [Some(A), None]
+        );
+        assert_eq!(
+            package(B, vec![child.txid()]).accepted_peers(),
+            [None, Some(B)]
+        );
+        assert_eq!(
+            package(B, vec![parent.txid(), child.txid()]).accepted_peers(),
+            [Some(A), Some(B)]
+        );
+        assert_eq!(
+            package(A, vec![parent.txid(), child.txid()]).accepted_peers(),
+            [Some(A), None]
+        );
     }
 
     #[test]
