@@ -4990,7 +4990,8 @@ struct InputSigner<'a> {
     input: &'a crate::transaction::TxIn,
     prevout: &'a PrevoutInfo,
     hash_type: SigningHashType,
-    spent_outputs_known: bool,
+    all_prevouts_present: bool,
+    first_missing_amount: Option<&'a PrevoutInfo>,
 }
 
 impl InputSigner<'_> {
@@ -5013,18 +5014,33 @@ impl InputSigner<'_> {
         .satisfy()
     }
 
-    fn sign_taproot(&self, output_key: [u8; 32]) -> Option<Vec<u8>> {
-        if !self.spent_outputs_known && !self.hash_type.anyone_can_pay() {
-            return None;
+    fn sign_taproot(&self, output_key: [u8; 32]) -> Result<Option<Vec<u8>>, super::RpcError> {
+        let Some(keypair) = self.keys.by_taproot_output_key.get(&output_key) else {
+            return Ok(None);
+        };
+        if self.prevout.amount.is_none() {
+            return Err(missing_amount_error(self.prevout));
         }
-        let keypair = self.keys.by_taproot_output_key.get(&output_key)?;
+        if !self.hash_type.anyone_can_pay() {
+            if !self.all_prevouts_present {
+                return Ok(None);
+            }
+            if let Some(missing) = self.first_missing_amount {
+                return Err(missing_amount_error(missing));
+            }
+        }
         let hash_type = self.hash_type.schnorr_byte();
-        let digest = crate::script::schnorr_signature_hash(
+        let Some(schnorr_hash_type) = crate::script::SchnorrHashType::from_byte(hash_type) else {
+            return Ok(None);
+        };
+        let Some(digest) = crate::script::schnorr_signature_hash(
             self.spending,
-            crate::script::SchnorrHashType::from_byte(hash_type)?,
+            schnorr_hash_type,
             crate::script::SchnorrSpend::KeyPath,
             None,
-        )?;
+        ) else {
+            return Ok(None);
+        };
         let mut signature = keypair
             .sign_schnorr_no_aux_rand(&digest)
             .to_byte_array()
@@ -5032,7 +5048,7 @@ impl InputSigner<'_> {
         if self.hash_type != SigningHashType::Default {
             signature.push(hash_type);
         }
-        Some(signature)
+        Ok(Some(signature))
     }
 
     fn redeem_script(&self, hash: [u8; 20]) -> Option<&[u8]> {
@@ -5060,51 +5076,68 @@ impl InputSigner<'_> {
             .filter(|script| sha256(script) == hash)
     }
 
-    fn sign(&self) -> Option<InputSignature> {
+    fn sign(&self) -> Result<Option<InputSignature>, super::RpcError> {
         use crate::script::WitnessProgram;
         let outputs_count = self.spending.transaction().outputs().len().get();
         if self.hash_type.signs_single_output() && self.spending.index() >= outputs_count {
-            return None;
+            return Ok(None);
         }
         let script_pubkey = self.prevout.script_pubkey.as_slice();
         let redeem_script = match crate::script::p2sh_hash(script_pubkey) {
-            Some(hash) => Some(self.redeem_script(hash)?),
+            Some(hash) => {
+                let Some(script) = self.redeem_script(hash) else {
+                    return Ok(None);
+                };
+                Some(script)
+            }
             None => None,
         };
         let script = redeem_script.unwrap_or(script_pubkey);
         let (mut pushes, witness) = match crate::script::witness_program(script) {
-            None => (self.satisfy(EcdsaVersion::Legacy, script)?, Vec::new()),
+            None => {
+                let Some(pushes) = self.satisfy(EcdsaVersion::Legacy, script) else {
+                    return Ok(None);
+                };
+                (pushes, Vec::new())
+            }
             Some(WitnessProgram::KeyHash(hash)) => {
                 let script_code = crate::script::p2wpkh_script_code(hash);
-                (
-                    Vec::new(),
-                    self.satisfy(EcdsaVersion::WitnessV0, &script_code)?,
-                )
+                let Some(witness) = self.satisfy(EcdsaVersion::WitnessV0, &script_code) else {
+                    return Ok(None);
+                };
+                (Vec::new(), witness)
             }
             Some(WitnessProgram::ScriptHash(hash)) => {
-                let witness_script = self.witness_script(hash)?;
-                let mut stack = self.satisfy(EcdsaVersion::WitnessV0, witness_script)?;
+                let Some(witness_script) = self.witness_script(hash) else {
+                    return Ok(None);
+                };
+                let Some(mut stack) = self.satisfy(EcdsaVersion::WitnessV0, witness_script) else {
+                    return Ok(None);
+                };
                 stack.push(witness_script.to_vec());
                 (Vec::new(), stack)
             }
             Some(WitnessProgram::Taproot(output_key)) if redeem_script.is_none() => {
-                (Vec::new(), vec![self.sign_taproot(output_key)?])
+                let Some(signature) = self.sign_taproot(output_key)? else {
+                    return Ok(None);
+                };
+                (Vec::new(), vec![signature])
             }
             Some(
                 WitnessProgram::Taproot(_)
                 | WitnessProgram::Upgradable
                 | WitnessProgram::WrongLength,
-            ) => return None,
+            ) => return Ok(None),
         };
         pushes.extend(redeem_script.map(<[u8]>::to_vec));
-        Some(InputSignature {
+        Ok(Some(InputSignature {
             script_sig: encode_script_sig_from_pushes(&pushes),
             witness: if witness.is_empty() {
                 crate::transaction::Witness::default()
             } else {
                 build_witness(&witness)
             },
-        })
+        }))
     }
 }
 
@@ -5193,11 +5226,11 @@ fn sign_transaction_json(
             Some((info, spendable_output(info)?))
         })
         .collect();
-    let spent_outputs_known = known.iter().all(|known| {
-        known
-            .as_ref()
-            .is_some_and(|(info, _)| info.amount.is_some())
-    });
+    let all_prevouts_present = known.iter().all(Option::is_some);
+    let first_missing_amount = known
+        .iter()
+        .flatten()
+        .find_map(|(info, _)| info.amount.is_none().then_some(*info));
     let unknown_output = crate::transaction::SpendableOutput::new(
         crate::transaction::Amount::ZERO,
         crate::transaction::SpendableScript::from_slice(&[]).expect("empty script is spendable"),
@@ -5227,9 +5260,10 @@ fn sign_transaction_json(
             input,
             prevout,
             hash_type,
-            spent_outputs_known,
+            all_prevouts_present,
+            first_missing_amount,
         };
-        if !is_signed && let Some(signature) = signer.sign() {
+        if !is_signed && let Some(signature) = signer.sign()? {
             input.script_sig = signature.script_sig;
             input.witness = signature.witness;
         }
@@ -7685,20 +7719,26 @@ mod tests {
         let xonly: [u8; 32] = public_key[1..].try_into().unwrap();
         let known = prevtx(0, &p2tr_script(xonly), r#","amount":1"#);
         let no_amount = format!("{known},{}", prevtx(1, &p2pkh_script(&public_key), ""));
+        let tx_hex = transaction_hex(2, 1);
         for (hash_type, errors_count) in [("DEFAULT", 2), ("ALL", 2), ("ALL|ANYONECANPAY", 1)] {
-            let signed = sign_with(&rpc, &transaction_hex(2, 1), wif, &known, hash_type);
+            let signed = sign_with(&rpc, &tx_hex, wif, &known, hash_type);
             assert_eq!(
                 signed.matches(r#""error":"#).count(),
                 errors_count,
                 "{signed}"
             );
-            let signed = sign_with(&rpc, &transaction_hex(2, 1), wif, &no_amount, hash_type);
-            assert_eq!(
-                signed.matches(r#""error":"#).count(),
-                errors_count - 1,
-                "{signed}"
-            );
         }
+        for hash_type in ["DEFAULT", "ALL"] {
+            let (code, message) = rpc.error(
+                "signrawtransactionwithkey",
+                &format!(r#"["{tx_hex}",["{wif}"],[{no_amount}],"{hash_type}"]"#),
+            );
+            assert_eq!(code, super::super::RPC_TYPE_ERROR, "{message}");
+            assert!(message.contains("Missing amount"), "{message}");
+        }
+        let signed = sign_with(&rpc, &tx_hex, wif, &no_amount, "ALL|ANYONECANPAY");
+        assert!(signed.contains(r#""complete":true"#), "{signed}");
+        assert_eq!(signed.matches(r#""error":"#).count(), 0, "{signed}");
     }
 
     #[test]
@@ -7766,12 +7806,32 @@ mod tests {
     #[test]
     fn signrawtransactionwithkey_checks_the_previous_outputs() {
         let rpc = Rpc::new();
-        let [wif, ..] = SIGNING_WIFS;
+        let [wif, other_wif, ..] = SIGNING_WIFS;
         let public_key = signing_public_key(wif);
+        let xonly: [u8; 32] = public_key[1..].try_into().unwrap();
         let hex = transaction_hex(1, 1);
         let script = p2pkh_script(&public_key);
         let script_hex = hex_lower(&script);
         let other = hex_lower(&p2wpkh_script(&public_key));
+        let p2tr = p2tr_script(xonly);
+        let p2tr_prevtx = prevtx(0, &p2tr, "");
+        let p2tr_expected = format!(
+            "Missing amount for CTxOut(nValue=21000000.00000000, scriptPubKey={})",
+            &hex_lower(&p2tr)[..30]
+        );
+        for hash_type in ["DEFAULT", "ALL", "ALL|ANYONECANPAY"] {
+            assert_eq!(
+                rpc.error(
+                    "signrawtransactionwithkey",
+                    &format!(r#"["{hex}",["{wif}"],[{p2tr_prevtx}],"{hash_type}"]"#),
+                ),
+                (super::super::RPC_TYPE_ERROR, p2tr_expected.clone()),
+                "{hash_type}"
+            );
+        }
+        let missing_key = sign_with(&rpc, &hex, other_wif, &p2tr_prevtx, "DEFAULT");
+        assert!(missing_key.contains(r#""complete":false"#), "{missing_key}");
+        assert!(missing_key.contains("empty witness"), "{missing_key}");
         let error = |prevtx: &str| {
             rpc.error(
                 "signrawtransactionwithkey",
