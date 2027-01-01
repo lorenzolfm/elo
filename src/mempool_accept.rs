@@ -1645,6 +1645,17 @@ impl crate::mempool::Mempool {
     ) -> Result<(), Error> {
         let txid = transaction.txid();
         let result = self.check_and_add(chain, transaction, now, now);
+        self.record_accept_result(chain, txid, now, result);
+        result
+    }
+
+    fn record_accept_result(
+        &mut self,
+        chain: &crate::chain::ChainInner,
+        txid: crate::mempool::Hash,
+        now: u64,
+        result: Result<(), Error>,
+    ) {
         match result {
             Ok(()) => {
                 if chain.is_current(now) {
@@ -1655,7 +1666,14 @@ impl crate::mempool::Mempool {
             Err(Error::Reject(reject)) => self.count_reject(reject),
             Err(Error::Fault(_)) => self.count_accept_error(),
         }
-        result
+    }
+
+    fn verify_committed(&self, txid: crate::mempool::Hash) -> Result<(), Error> {
+        if self.get(txid).is_none() {
+            return Err(Rule::MempoolFull.into());
+        }
+        assert!(self.get(txid).is_some());
+        Ok(())
     }
 
     fn check_and_add(
@@ -1676,11 +1694,7 @@ impl crate::mempool::Mempool {
             Origin::Single,
         )?;
         changes.commit(now)?;
-        if self.get(txid).is_none() {
-            return Err(Rule::MempoolFull.into());
-        }
-        assert!(self.get(txid).is_some());
-        Ok(())
+        self.verify_committed(txid)
     }
 
     pub(crate) fn import(
@@ -2314,16 +2328,23 @@ impl crate::mempool::Mempool {
         if self.get(txid).is_some() {
             return Ok(Sent::AlreadyInMempool);
         }
-        if let Some(sat_per_kvb_max) = std::num::NonZeroU64::new(sat_per_kvb_max) {
-            let results = self
-                .test_accept(chain, vec![transaction.clone()], now)
-                .map_err(|fault| self.send_fault(fault))?;
-            if let Some(&Ok(tested)) = results.first() {
-                FeeTooHigh::check_base(tested, Some(sat_per_kvb_max))
-                    .map_err(SendError::FeeTooHigh)?;
+        let sat_per_kvb_max = std::num::NonZeroU64::new(sat_per_kvb_max);
+        let committed = match self.change_set() {
+            Ok(mut changes) => {
+                match check_and_stage(&mut changes, chain, transaction, now, now, Origin::Single) {
+                    Ok(tested) => {
+                        FeeTooHigh::check_base(tested, sat_per_kvb_max)
+                            .map_err(SendError::FeeTooHigh)?;
+                        changes.commit(now).map_err(Error::from)
+                    }
+                    Err(error) => Err(error),
+                }
             }
-        }
-        match self.accept(chain, transaction, now) {
+            Err(error) => Err(error.into()),
+        };
+        let result = committed.and_then(|()| self.verify_committed(txid));
+        self.record_accept_result(chain, txid, now, result);
+        match result {
             Ok(()) => {
                 self.mark_unbroadcast(txid);
                 Ok(Sent::Accepted)
@@ -6416,6 +6437,128 @@ mod tests {
             }
             full.assert_consistent();
         }
+    }
+
+    #[test]
+    fn send_validates_and_commits_flushed_coin_in_one_pass() {
+        let genesis = support::NETWORK.genesis();
+        let mut prev = genesis;
+        let headers: Vec<crate::block::BlockHeader> = (1..=10u32)
+            .map(|height| {
+                prev = crate::block::BlockHeader {
+                    prev: prev.hash(),
+                    time: genesis.time + height * 600,
+                    ..prev
+                };
+                prev
+            })
+            .collect();
+        let script = witness_script_hash(&[OP_TRUE]);
+        let make_outpoint = |tag: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array(bytes),
+                vout: 0,
+            }
+        };
+        let make_key = |outpoint| crate::transaction::NonNullOutPoint::new(outpoint).unwrap();
+        let make_forest_coin = |value: i64, out_num: u64| {
+            crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(value).unwrap(),
+                crate::transaction::SpendableScript::new(script.clone()).unwrap(),
+                std::num::NonZeroU32::new(1).unwrap(),
+                false,
+                crate::utxo_forest::OutNum::new(out_num).unwrap(),
+            )
+        };
+        let flushed_coins: Vec<_> = (0..4u32)
+            .map(|index| {
+                (
+                    make_key(make_outpoint(index + 1)),
+                    make_forest_coin(VALUE, u64::from(index)),
+                )
+            })
+            .collect();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::ChainInner::with_forest_coins(
+            support::NETWORK,
+            &headers,
+            storage,
+            flushed_coins,
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut open = pool(100_000_000);
+
+        let accepted_tx = spend(&[make_outpoint(1)], &[VALUE - 2_000]);
+        let accepted_txid = accepted_tx.txid();
+        let locks_before = chain.persistent_lock_count();
+        let prefetches_before = chain.forest_prefetch_calls();
+        let stats_before = *open.watch_stats().borrow();
+        assert_eq!(
+            open.send(&mut chain, accepted_tx, 10_000_000, 0),
+            Ok(super::Sent::Accepted)
+        );
+        assert_eq!(chain.persistent_lock_count(), locks_before + 1);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before + 1);
+        assert!(open.get(accepted_txid).is_some());
+        assert!(
+            open.unbroadcast()
+                .any(|entry| entry.transaction.txid() == accepted_txid)
+        );
+        let stats_after_accept = *open.watch_stats().borrow();
+        assert_eq!(stats_after_accept.accepts, stats_before.accepts + 1);
+        assert_eq!(stats_after_accept.rejects, stats_before.rejects);
+        assert_eq!(stats_after_accept.errors.accept, stats_before.errors.accept);
+
+        let high_fee_tx = spend(&[make_outpoint(2)], &[VALUE - 50_000]);
+        let high_fee_txid = high_fee_tx.txid();
+        let locks_before = chain.persistent_lock_count();
+        let prefetches_before = chain.forest_prefetch_calls();
+        let max_rate = std::num::NonZeroU64::new(10_000).unwrap();
+        assert!(matches!(
+            open.send(&mut chain, high_fee_tx, max_rate.get(), 0),
+            Err(super::SendError::FeeTooHigh(_))
+        ));
+        assert_eq!(chain.persistent_lock_count(), locks_before + 1);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before + 1);
+        assert!(open.get(high_fee_txid).is_none());
+        let stats_after_fee = *open.watch_stats().borrow();
+        assert_eq!(stats_after_fee.accepts, stats_after_accept.accepts);
+        assert_eq!(stats_after_fee.rejects, stats_after_accept.rejects);
+        assert_eq!(
+            stats_after_fee.errors.accept,
+            stats_after_accept.errors.accept
+        );
+        open.assert_consistent();
+
+        let bytes = open.watch_stats().borrow().bytes;
+        let mut full = pool(bytes);
+        let high_pay = spend(&[make_outpoint(3)], &[VALUE - 5_000]);
+        assert_eq!(full.accept(&mut chain, high_pay, 0), Ok(()));
+        let low_pay = spend(&[make_outpoint(4)], &[VALUE - 2_000]);
+        let low_pay_txid = low_pay.txid();
+        let prefetches_before = chain.forest_prefetch_calls();
+        let full_stats_before = *full.watch_stats().borrow();
+        assert_eq!(
+            full.send(&mut chain, low_pay, 10_000_000, 0),
+            Err(super::SendError::Accept(super::Rule::MempoolFull.into()))
+        );
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before + 1);
+        assert!(full.get(low_pay_txid).is_none());
+        let full_stats_after = *full.watch_stats().borrow();
+        let mut expected_rejects = full_stats_before.rejects;
+        expected_rejects.count(super::Reject::Rule(super::Rule::MempoolFull));
+        assert_eq!(full_stats_after.accepts, full_stats_before.accepts);
+        assert_eq!(full_stats_after.rejects, expected_rejects);
+        assert_eq!(
+            full_stats_after.errors.accept,
+            full_stats_before.errors.accept
+        );
+        full.assert_consistent();
     }
 
     #[test]
