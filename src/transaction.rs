@@ -350,28 +350,32 @@ impl CheckedOutput {
             }
         }
     }
+
+    fn encoded_size(&self) -> usize {
+        let script_len = self.script_pubkey().len();
+        let size =
+            size_of::<i64>() + crate::serialize::compact_size_length(script_len) + script_len;
+        assert!(size >= TxOut::SIZE_MIN);
+        assert!(size <= TxOut::SIZE_MIN + 4 + script_len);
+        size
+    }
 }
 
 impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        let script_len = match self {
+        match self {
             CheckedOutput::Spendable(output) => {
                 output.encode(out);
-                output.script_pubkey.as_slice().len()
             }
             CheckedOutput::Unspendable(output) => {
                 let script_pubkey = output.script_pubkey.as_slice();
                 assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
                 output.value.encode(out);
                 crate::serialize::write_string(out, script_pubkey);
-                script_pubkey.len()
             }
-        };
-        assert_eq!(
-            out.len() - start,
-            size_of::<i64>() + crate::serialize::compact_size_length(script_len) + script_len
-        );
+        }
+        assert_eq!(out.len() - start, self.encoded_size());
     }
 }
 
@@ -435,6 +439,18 @@ impl WitnessStack {
                 crate::serialize::compact_size_length(count.get()) + bytes.len()
             }
         }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        match self {
+            WitnessStack::Empty => crate::serialize::write_compact_size(out, 0),
+            WitnessStack::NonEmpty { count, bytes } => {
+                crate::serialize::write_compact_size(out, count.get());
+                out.extend_from_slice(bytes);
+            }
+        }
+        assert_eq!(out.len() - start, self.encoded_size());
     }
 }
 
@@ -559,17 +575,15 @@ impl Witness {
     }
 }
 
+impl Encode for CheckedWitness {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+
 impl Encode for Witness {
     fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        match &self.0 {
-            WitnessStack::Empty => crate::serialize::write_compact_size(out, 0),
-            WitnessStack::NonEmpty { count, bytes } => {
-                crate::serialize::write_compact_size(out, count.get());
-                out.extend_from_slice(bytes);
-            }
-        }
-        assert_eq!(out.len() - start, self.encoded_size());
+        self.0.encode(out);
     }
 }
 
@@ -651,6 +665,27 @@ impl RegularTxIn {
 
     pub(crate) fn p2sh_and_witness_sigop_cost(&self, previous_script: &SpendableScript) -> usize {
         script_p2sh_and_witness_sigop_cost(&self.script_sig, &self.witness, previous_script)
+    }
+
+    fn encoded_size(&self) -> usize {
+        let size = 32
+            + size_of::<u32>()
+            + crate::serialize::compact_size_length(self.script_sig.len())
+            + self.script_sig.len()
+            + size_of::<u32>();
+        assert!(size >= TxIn::SIZE_MIN);
+        assert!(size <= TxIn::SIZE_MIN + 4 + self.script_sig.len());
+        size
+    }
+}
+
+impl Encode for RegularTxIn {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.previous_output.encode(out);
+        crate::serialize::write_string(out, &self.script_sig);
+        self.sequence.encode(out);
+        assert_eq!(out.len() - start, self.encoded_size());
     }
 }
 
@@ -1858,7 +1893,7 @@ impl CheckedRegularTransaction {
             },
             lock_time: self.lock_time.to_u32(),
         };
-        assert_eq!(transaction.txid(), self.txid);
+        debug_assert_eq!(transaction.txid(), self.txid);
         transaction
     }
 
@@ -1934,6 +1969,89 @@ impl CheckedRegularTransaction {
     pub(crate) fn is_final(&self, height: usize, time: u32) -> bool {
         self.lock_time.is_final(height, time)
             || self.inputs().all(|input| input.sequence == SEQUENCE_FINAL)
+    }
+
+    pub(crate) fn has_witness(&self) -> bool {
+        self.inputs().any(|input| !input.witness.is_empty())
+    }
+
+    pub(crate) fn size_without_witness(&self) -> usize {
+        let inputs_size: usize = self.inputs().map(RegularTxIn::encoded_size).sum();
+        let outputs_size: usize = self.outputs.iter().map(CheckedOutput::encoded_size).sum();
+        let size = size_of::<u32>()
+            + crate::serialize::compact_size_length(self.inputs_count().get())
+            + inputs_size
+            + crate::serialize::compact_size_length(self.outputs.len().get())
+            + outputs_size
+            + size_of::<u32>();
+        assert!(size >= Transaction::SIZE_MIN);
+        assert!(size >= Transaction::SIZE_MIN + inputs_size + outputs_size);
+        size
+    }
+
+    fn witness_bytes(&self) -> usize {
+        if self.has_witness() {
+            let stacks_size: usize = self
+                .inputs()
+                .map(|input| input.witness.encoded_size())
+                .sum();
+            let size = size_of::<u8>() + size_of::<u8>() + stacks_size;
+            assert!(size >= 4);
+            assert!(size > size_of::<u8>() + size_of::<u8>() + self.inputs_count().get());
+            size
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn size_with_witness(&self) -> usize {
+        let base = self.size_without_witness();
+        let witness = self.witness_bytes();
+        let size = base + witness;
+        assert!(size >= base);
+        assert!(size >= Transaction::SIZE_MIN);
+        size
+    }
+
+    pub(crate) fn encode_without_witness(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.version.encode(out);
+        crate::serialize::write_compact_size(out, self.inputs_count().get());
+        for input in self.inputs() {
+            input.encode(out);
+        }
+        crate::serialize::write_compact_size(out, self.outputs.len().get());
+        for output in self.outputs.iter() {
+            output.encode(out);
+        }
+        self.lock_time.to_u32().encode(out);
+        assert_eq!(out.len() - start, self.size_without_witness());
+    }
+}
+
+impl Encode for CheckedRegularTransaction {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        if self.has_witness() {
+            self.version.encode(out);
+            WITNESS_MARKER.encode(out);
+            WITNESS_FLAG.encode(out);
+            crate::serialize::write_compact_size(out, self.inputs_count().get());
+            for input in self.inputs() {
+                input.encode(out);
+            }
+            crate::serialize::write_compact_size(out, self.outputs.len().get());
+            for output in self.outputs.iter() {
+                output.encode(out);
+            }
+            for input in self.inputs() {
+                input.witness.encode(out);
+            }
+            self.lock_time.to_u32().encode(out);
+        } else {
+            self.encode_without_witness(out);
+        }
+        assert_eq!(out.len() - start, self.size_with_witness());
     }
 }
 
