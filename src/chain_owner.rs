@@ -150,10 +150,22 @@ pub(crate) enum DumpTxOutSetCallError {
     Dump(crate::utxo::DumpSnapshotError),
 }
 
+impl From<crate::chain::ReadUtxoError> for DumpTxOutSetCallError {
+    fn from(error: crate::chain::ReadUtxoError) -> Self {
+        DumpTxOutSetCallError::ReadUtxo(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum DumpSwiftSyncHintsCallError {
     Scan(crate::chain::HintsScanError),
     Dump(crate::utxo::DumpHintsError),
+}
+
+impl From<crate::chain::ReadUtxoError> for DumpSwiftSyncHintsCallError {
+    fn from(error: crate::chain::ReadUtxoError) -> Self {
+        DumpSwiftSyncHintsCallError::Scan(crate::chain::HintsScanError::ReadUtxo(error))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -829,6 +841,28 @@ enum IndexReadAttempt<T, E> {
     Stale,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UtxoScanAttempt<T, E> {
+    Settled(Result<T, E>),
+    Stale,
+}
+
+struct UtxoScanSlot(std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>);
+
+impl UtxoScanSlot {
+    async fn run<T: Send + 'static, E: Send + 'static>(
+        self,
+        scan: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<Result<T, E>, crate::chain::ReadUtxoError> {
+        tokio::task::spawn_blocking(move || {
+            let _slot = self.0;
+            scan()
+        })
+        .await
+        .map_err(|_| crate::chain::ReadUtxoError::ScanTaskFailed)
+    }
+}
+
 async fn retry_index_read<T, E: From<crate::index::IndexError>, Fut>(
     mut attempt: impl FnMut() -> Fut,
 ) -> Result<Result<T, E>, ChainCallError>
@@ -879,6 +913,123 @@ pub struct ChainHandle {
     prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
 }
 
+struct OwnerThreadParts {
+    mempool: crate::mempool::Mempool,
+    announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+    prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
+    worker: crate::utxo_worker::UtxoWorker,
+    compaction_tx: tokio::sync::watch::Sender<CompactionState>,
+    cmd_rx: tokio::sync::mpsc::Receiver<ChainCommand>,
+}
+
+impl OwnerThreadParts {
+    fn run(self, mut inner: crate::chain::ChainInner) {
+        let desk =
+            crate::mempool_desk::MempoolDesk::new(self.mempool, &mut inner, self.announcements);
+        Owner::new(
+            inner,
+            desk,
+            self.wipes,
+            self.prune_events,
+            self.worker,
+            self.compaction_tx,
+        )
+        .run(self.cmd_rx);
+    }
+}
+
+struct HandleParts {
+    tx: tokio::sync::mpsc::Sender<ChainCommand>,
+    mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+    compaction: tokio::sync::watch::Receiver<CompactionState>,
+    announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
+    mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
+    prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
+}
+
+impl HandleParts {
+    fn finish(
+        self,
+        snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        mempool_load_outcome: crate::mempool_persist::LoadOutcome,
+        fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
+        join: std::thread::JoinHandle<()>,
+    ) -> (ChainOwner, ChainHandle) {
+        let handle = ChainHandle {
+            tx: self.tx.clone(),
+            snapshot,
+            mempool: self.mempool,
+            mempool_load_outcome,
+            fee_estimates_load_outcome,
+            compaction: self.compaction,
+            announcements: self.announcements,
+            mempool_deltas: self.mempool_deltas,
+            mempool_wipes: self.mempool_wipes,
+            prune_events: self.prune_events,
+            peers: Default::default(),
+            indexes: Default::default(),
+            utreexo_bridge: Default::default(),
+            utxo_scans: Default::default(),
+        };
+        (ChainOwner { tx: self.tx, join }, handle)
+    }
+}
+
+fn wire_owner(
+    mempool_bytes: std::num::NonZeroUsize,
+) -> std::io::Result<(OwnerThreadParts, HandleParts)> {
+    let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+    let mempool_rx = mempool.watch_stats();
+    let mempool_deltas = mempool.deltas_sender();
+    let announcements = crate::mempool_desk::announcements();
+    let owner_announcements = announcements.clone();
+    let mempool_wipes = crate::mempool_desk::mempool_wipes();
+    let owner_wipes = mempool_wipes.clone();
+    let (prune_events, _) = tokio::sync::broadcast::channel(PRUNE_EVENTS_CAPACITY);
+    let owner_prune_events = prune_events.clone();
+    let (compaction_tx, compaction_rx) = tokio::sync::watch::channel(CompactionState::Idle);
+    let worker = crate::utxo_worker::UtxoWorker::spawn()?;
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+    let owner_parts = OwnerThreadParts {
+        mempool,
+        announcements: owner_announcements,
+        wipes: owner_wipes,
+        prune_events: owner_prune_events,
+        worker,
+        compaction_tx,
+        cmd_rx,
+    };
+    let handle_parts = HandleParts {
+        tx: cmd_tx,
+        mempool: mempool_rx,
+        compaction: compaction_rx,
+        announcements,
+        mempool_deltas,
+        mempool_wipes,
+        prune_events,
+    };
+    Ok((owner_parts, handle_parts))
+}
+
+fn attach_snapshot(
+    inner: &mut crate::chain::ChainInner,
+) -> tokio::sync::watch::Receiver<crate::chain::ChainSnapshot> {
+    let initial = inner.snapshot();
+    let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
+    inner.attach_snapshot_sender(snapshot_tx);
+    snapshot_rx
+}
+
+fn spawn_chain_thread(
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(String::from(CHAIN_THREAD_NAME))
+        .spawn(run)
+}
+
 #[derive(Debug)]
 pub struct ChainOwner {
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
@@ -905,86 +1056,17 @@ impl ChainOwner {
         mut inner: crate::chain::ChainInner,
         mempool_bytes: std::num::NonZeroUsize,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
-        let initial = inner.snapshot();
-        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
-        inner.attach_snapshot_sender(snapshot_tx);
-        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
-        let mempool_rx = mempool.watch_stats();
-        let mempool_deltas = mempool.deltas_sender();
-        let announcements = crate::mempool_desk::announcements();
-        let owner_announcements = announcements.clone();
-        let mempool_wipes = crate::mempool_desk::mempool_wipes();
-        let owner_wipes = mempool_wipes.clone();
-        let (prune_events, _) = tokio::sync::broadcast::channel(PRUNE_EVENTS_CAPACITY);
-        let owner_prune_events = prune_events.clone();
-        let (compaction_tx, compaction_rx) = tokio::sync::watch::channel(CompactionState::Idle);
-        let worker = crate::utxo_worker::UtxoWorker::spawn().map_err(ChainThreadError::Spawn)?;
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
-        let join = std::thread::Builder::new()
-            .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || {
-                let desk =
-                    crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
-                Owner::new(
-                    inner,
-                    desk,
-                    owner_wipes,
-                    owner_prune_events,
-                    worker,
-                    compaction_tx,
-                )
-                .run(cmd_rx);
-            })
-            .map_err(ChainThreadError::Spawn)?;
-        Ok(Self::with_handle(
-            cmd_tx,
+        let snapshot_rx = attach_snapshot(&mut inner);
+        let (owner_parts, handle_parts) =
+            wire_owner(mempool_bytes).map_err(ChainThreadError::Spawn)?;
+        let join =
+            spawn_chain_thread(move || owner_parts.run(inner)).map_err(ChainThreadError::Spawn)?;
+        Ok(handle_parts.finish(
             snapshot_rx,
-            mempool_rx,
             crate::mempool_persist::LoadOutcome::Missing,
             crate::fee_persist::LoadOutcome::Missing,
-            compaction_rx,
-            announcements,
-            mempool_deltas,
-            mempool_wipes,
-            prune_events,
             join,
         ))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each channel of the handle is a separate argument"
-    )]
-    fn with_handle(
-        tx: tokio::sync::mpsc::Sender<ChainCommand>,
-        snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
-        mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
-        mempool_load_outcome: crate::mempool_persist::LoadOutcome,
-        fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
-        compaction: tokio::sync::watch::Receiver<CompactionState>,
-        announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
-        mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
-        mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
-        prune_events: tokio::sync::broadcast::Sender<crate::chain::PruneEvent>,
-        join: std::thread::JoinHandle<()>,
-    ) -> (Self, ChainHandle) {
-        let handle = ChainHandle {
-            tx: tx.clone(),
-            snapshot,
-            mempool,
-            mempool_load_outcome,
-            fee_estimates_load_outcome,
-            compaction,
-            announcements,
-            mempool_deltas,
-            mempool_wipes,
-            prune_events,
-            peers: Default::default(),
-            indexes: Default::default(),
-            utreexo_bridge: Default::default(),
-            utxo_scans: Default::default(),
-        };
-        (Self { tx, join }, handle)
     }
 
     pub async fn open_with_nursery_bytes(
@@ -1044,84 +1126,49 @@ impl ChainOwner {
         script_pool: crate::script_pool::ScriptPool,
         on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
-        let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
-        let mempool_rx = mempool.watch_stats();
-        let mempool_deltas = mempool.deltas_sender();
-        let announcements = crate::mempool_desk::announcements();
-        let owner_announcements = announcements.clone();
-        let mempool_wipes = crate::mempool_desk::mempool_wipes();
-        let owner_wipes = mempool_wipes.clone();
-        let (prune_events, _) = tokio::sync::broadcast::channel(PRUNE_EVENTS_CAPACITY);
-        let owner_prune_events = prune_events.clone();
-        let (compaction_tx, compaction_rx) = tokio::sync::watch::channel(CompactionState::Idle);
-        let worker = crate::utxo_worker::UtxoWorker::spawn()
+        let (mut owner_parts, handle_parts) = wire_owner(mempool_bytes)
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
-        let join = std::thread::Builder::new()
-            .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || {
-                let opened = open_chain_and_mempool(
-                    network,
-                    &dir,
-                    clock,
-                    nursery_bytes_budget,
-                    script_pool,
-                    &mut mempool,
-                    on_event,
-                );
-                match opened {
-                    Ok((mut inner, mempool_outcome, fee_estimates_outcome)) => {
-                        if let Err(error) = inner.configure_prune_mode(prune_mode) {
-                            let _ = open_tx.send(Err(OpenChainProgressError::Open(
-                                OpenChainError::Open(error),
-                            )));
-                            return;
-                        }
-                        let initial = inner.snapshot();
-                        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
-                        inner.attach_snapshot_sender(snapshot_tx);
-                        if open_tx
-                            .send(Ok((snapshot_rx, mempool_outcome, fee_estimates_outcome)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        let desk = crate::mempool_desk::MempoolDesk::new(
-                            mempool,
-                            &mut inner,
-                            owner_announcements,
-                        );
-                        Owner::new(
-                            inner,
-                            desk,
-                            owner_wipes,
-                            owner_prune_events,
-                            worker,
-                            compaction_tx,
-                        )
-                        .run(cmd_rx);
+        let join = spawn_chain_thread(move || {
+            let opened = open_chain_and_mempool(
+                network,
+                &dir,
+                clock,
+                nursery_bytes_budget,
+                script_pool,
+                &mut owner_parts.mempool,
+                on_event,
+            );
+            match opened {
+                Ok((mut inner, mempool_outcome, fee_estimates_outcome)) => {
+                    if let Err(error) = inner.configure_prune_mode(prune_mode) {
+                        let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                            OpenChainError::Open(error),
+                        )));
+                        return;
                     }
-                    Err(error) => {
-                        let _ = open_tx.send(Err(error));
+                    let snapshot_rx = attach_snapshot(&mut inner);
+                    if open_tx
+                        .send(Ok((snapshot_rx, mempool_outcome, fee_estimates_outcome)))
+                        .is_err()
+                    {
+                        return;
                     }
+                    owner_parts.run(inner);
                 }
-            })
-            .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
+                Err(error) => {
+                    let _ = open_tx.send(Err(error));
+                }
+            }
+        })
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
             Ok(Ok((snapshot, mempool_outcome, fee_estimates_outcome))) => {
-                return Ok(Self::with_handle(
-                    cmd_tx,
+                return Ok(handle_parts.finish(
                     snapshot,
-                    mempool_rx,
                     mempool_outcome,
                     fee_estimates_outcome,
-                    compaction_rx,
-                    announcements,
-                    mempool_deltas,
-                    mempool_wipes,
-                    prune_events,
                     join,
                 ));
             }
@@ -1482,7 +1529,7 @@ impl ChainHandle {
             else {
                 return Ok(IndexReadAttempt::Settled(Ok(None)));
             };
-            self.attempt_filter_read(plan, (), std::convert::identity)
+            self.attempt_filter_read(plan.epoch(), (), move || plan.read())
                 .await
         })
         .await
@@ -1545,15 +1592,8 @@ impl ChainHandle {
                 Ok(Some(plan)) => plan,
                 Ok(None) | Err(_) => return Ok(IndexReadAttempt::Settled(Ok(None))),
             };
-            let epoch = plan.epoch();
-            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
-            if let Err(error) = &result
-                && error.is_corrupt()
-                && self.filter_read_epoch().await? != Some(epoch)
-            {
-                return Ok(IndexReadAttempt::Stale);
-            }
-            Ok(IndexReadAttempt::Settled(result))
+            self.attempt_filter_read(plan.epoch(), read_slot.clone(), move || plan.read())
+                .await
         })
         .await
     }
@@ -1570,17 +1610,45 @@ impl ChainHandle {
             let Some(plan) = self.filter_checkpoints_read_plan(stop_hash).await? else {
                 return Ok(IndexReadAttempt::Settled(Ok(None)));
             };
-            let epoch = plan.epoch();
-            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
-            if let Err(error) = &result
-                && error.is_corrupt()
-                && self.filter_read_epoch().await? != Some(epoch)
-            {
-                return Ok(IndexReadAttempt::Stale);
-            }
-            Ok(IndexReadAttempt::Settled(result))
+            self.attempt_filter_read(plan.epoch(), read_slot.clone(), move || plan.read())
+                .await
         })
         .await
+    }
+
+    async fn retry_utxo_scan<T, E, Fut>(
+        &self,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        mut attempt: impl FnMut(std::sync::Arc<std::sync::atomic::AtomicBool>, UtxoScanSlot) -> Fut,
+    ) -> Result<Result<T, E>, ChainCallError>
+    where
+        E: From<crate::chain::ReadUtxoError>,
+        Fut: std::future::Future<Output = Result<UtxoScanAttempt<T, E>, ChainCallError>>,
+    {
+        let guard = std::sync::Arc::new(std::sync::Arc::clone(&self.utxo_scans).lock_owned().await);
+        let cancel_guard = StopOnDrop(stop);
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            let slot = UtxoScanSlot(std::sync::Arc::clone(&guard));
+            match attempt(std::sync::Arc::clone(&cancel_guard.0), slot).await? {
+                UtxoScanAttempt::Settled(result) => return Ok(result),
+                UtxoScanAttempt::Stale => assert_eq!(std::sync::Arc::strong_count(&guard), 1),
+            }
+        }
+        Ok(Err(E::from(crate::chain::ReadUtxoError::ChangedDuringScan)))
+    }
+
+    async fn settle_forest_scan_error<T, E>(
+        &self,
+        version: Option<crate::utxo_forest::ForestVersion>,
+        error: E,
+    ) -> Result<UtxoScanAttempt<T, E>, ChainCallError> {
+        let current = self
+            .call(|reply| ChainCommand::ForestVersion { reply })
+            .await?;
+        if version == current {
+            return Ok(UtxoScanAttempt::Settled(Err(error)));
+        }
+        Ok(UtxoScanAttempt::Stale)
     }
 
     pub(crate) async fn utxo_stats(
@@ -1588,40 +1656,26 @@ impl ChainHandle {
         hash: crate::utxo::UtxoSetHash,
     ) -> Result<Result<crate::utxo::UtxoSetStats, crate::chain::ReadUtxoError>, ChainCallError>
     {
-        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
-        let slot = std::sync::Arc::new(slot);
-        let stop = StopOnDrop::default();
-        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
-            let scan = self
-                .call(|reply| ChainCommand::UtxoScan {
-                    stop: std::sync::Arc::clone(&stop.0),
-                    reply,
-                })
-                .await?;
-            let scan = match scan {
-                Ok(scan) => scan,
-                Err(error) => return Ok(Err(error)),
-            };
-            let version = scan.version();
-            let slot = std::sync::Arc::clone(&slot);
-            let scanned = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                scan.run(hash)
-            })
-            .await;
-            let error = match scanned {
-                Ok(Ok(stats)) => return Ok(Ok(stats)),
-                Ok(Err(error)) => error,
-                Err(_) => return Ok(Err(crate::chain::ReadUtxoError::ScanTaskFailed)),
-            };
-            let current = self
-                .call(|reply| ChainCommand::ForestVersion { reply })
-                .await?;
-            if version == current {
-                return Ok(Err(error.into()));
-            }
-        }
-        Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
+        self.retry_utxo_scan(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |stop, slot| async move {
+                let scan = match self
+                    .call(|reply| ChainCommand::UtxoScan { stop, reply })
+                    .await?
+                {
+                    Ok(scan) => scan,
+                    Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error))),
+                };
+                let version = scan.version();
+                let error = match slot.run(move || scan.run(hash)).await {
+                    Ok(Ok(stats)) => return Ok(UtxoScanAttempt::Settled(Ok(stats))),
+                    Ok(Err(error)) => error,
+                    Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error))),
+                };
+                self.settle_forest_scan_error(version, error.into()).await
+            },
+        )
+        .await
     }
 
     pub(crate) async fn scan_tx_out_set(
@@ -1632,53 +1686,45 @@ impl ChainHandle {
     ) -> Result<Result<crate::utxo::TxOutSetScanResult, crate::chain::ReadUtxoError>, ChainCallError>
     {
         assert!(!scripts.is_empty());
-        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
-        let slot = std::sync::Arc::new(slot);
-        let cancel_guard = StopOnDrop(std::sync::Arc::clone(&stop));
-        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
-            progress_per_mille.store(0, std::sync::atomic::Ordering::Relaxed);
-            if cancel_guard.0.load(std::sync::atomic::Ordering::Relaxed) {
-                let snapshot = self.snapshot();
-                return Ok(Ok(crate::utxo::TxOutSetScanResult {
-                    outcome: crate::utxo::TxOutSetScanOutcome::Aborted,
-                    txouts: 0,
-                    height: snapshot.block_count(),
-                    best_block: snapshot.best_block_hash(),
-                }));
-            }
-            let scan = self
-                .call(|reply| ChainCommand::UtxoScan {
-                    stop: std::sync::Arc::clone(&cancel_guard.0),
-                    reply,
-                })
-                .await?;
-            let scan = match scan {
-                Ok(scan) => scan,
-                Err(error) => return Ok(Err(error)),
-            };
-            let version = scan.version();
-            let slot = std::sync::Arc::clone(&slot);
+        self.retry_utxo_scan(stop, |stop, slot| {
             let scripts = std::sync::Arc::clone(&scripts);
-            let stop_flag = std::sync::Arc::clone(&cancel_guard.0);
-            let progress = std::sync::Arc::clone(&progress_per_mille);
-            let scanned = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                scan.scan_scripts(&scripts, &stop_flag, &progress)
-            })
-            .await;
-            let error = match scanned {
-                Ok(Ok(result)) => return Ok(Ok(result)),
-                Ok(Err(error)) => error,
-                Err(_) => return Ok(Err(crate::chain::ReadUtxoError::ScanTaskFailed)),
-            };
-            let current = self
-                .call(|reply| ChainCommand::ForestVersion { reply })
-                .await?;
-            if version == current {
-                return Ok(Err(error.into()));
+            let progress_per_mille = std::sync::Arc::clone(&progress_per_mille);
+            async move {
+                progress_per_mille.store(0, std::sync::atomic::Ordering::Relaxed);
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let snapshot = self.snapshot();
+                    return Ok(UtxoScanAttempt::Settled(Ok(
+                        crate::utxo::TxOutSetScanResult {
+                            outcome: crate::utxo::TxOutSetScanOutcome::Aborted,
+                            txouts: 0,
+                            height: snapshot.block_count(),
+                            best_block: snapshot.best_block_hash(),
+                        },
+                    )));
+                }
+                let scan = match self
+                    .call(|reply| ChainCommand::UtxoScan {
+                        stop: std::sync::Arc::clone(&stop),
+                        reply,
+                    })
+                    .await?
+                {
+                    Ok(scan) => scan,
+                    Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error))),
+                };
+                let version = scan.version();
+                let error = match slot
+                    .run(move || scan.scan_scripts(&scripts, &stop, &progress_per_mille))
+                    .await
+                {
+                    Ok(Ok(result)) => return Ok(UtxoScanAttempt::Settled(Ok(result))),
+                    Ok(Err(error)) => error,
+                    Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error))),
+                };
+                self.settle_forest_scan_error(version, error.into()).await
             }
-        }
-        Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
+        })
+        .await
     }
 
     pub(crate) async fn chain_states(
@@ -1693,57 +1739,51 @@ impl ChainHandle {
         &self,
         path: std::path::PathBuf,
     ) -> Result<Result<crate::utxo::DumpTxOutSetInfo, DumpTxOutSetCallError>, ChainCallError> {
-        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
-        let slot = std::sync::Arc::new(slot);
         let network = self.snapshot().network();
-        let stop = StopOnDrop::default();
-        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
-            let scan_result = self
-                .call(|reply| ChainCommand::DumpUtxoScan {
-                    stop: std::sync::Arc::clone(&stop.0),
-                    reply,
-                })
-                .await?;
-            let (scan, nchaintx) = match scan_result {
-                Ok(pair) => pair,
-                Err(error) => return Ok(Err(DumpTxOutSetCallError::ReadUtxo(error))),
-            };
-            let version = scan.version();
-            let slot = std::sync::Arc::clone(&slot);
-            let path_clone = path.clone();
-            let stop_flag = std::sync::Arc::clone(&stop.0);
-            let dumped = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                scan.dump_snapshot(network, nchaintx, &path_clone, &stop_flag)
-            })
-            .await;
-            let error = match dumped {
-                Ok(Ok(info)) => return Ok(Ok(info)),
-                Ok(Err(error)) => error,
-                Err(_) => {
-                    return Ok(Err(DumpTxOutSetCallError::ReadUtxo(
-                        crate::chain::ReadUtxoError::ScanTaskFailed,
-                    )));
+        self.retry_utxo_scan(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |stop, slot| {
+                let path = path.clone();
+                async move {
+                    let (scan, nchaintx) = match self
+                        .call(|reply| ChainCommand::DumpUtxoScan {
+                            stop: std::sync::Arc::clone(&stop),
+                            reply,
+                        })
+                        .await?
+                    {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            return Ok(UtxoScanAttempt::Settled(Err(
+                                DumpTxOutSetCallError::ReadUtxo(error),
+                            )));
+                        }
+                    };
+                    let version = scan.version();
+                    let error = match slot
+                        .run(move || scan.dump_snapshot(network, nchaintx, &path, &stop))
+                        .await
+                    {
+                        Ok(Ok(info)) => return Ok(UtxoScanAttempt::Settled(Ok(info))),
+                        Ok(Err(error)) => error,
+                        Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error.into()))),
+                    };
+                    if matches!(
+                        error,
+                        crate::utxo::DumpSnapshotError::FileExists
+                            | crate::utxo::DumpSnapshotError::Interrupted
+                            | crate::utxo::DumpSnapshotError::Snapshot(_)
+                    ) {
+                        return Ok(UtxoScanAttempt::Settled(Err(DumpTxOutSetCallError::Dump(
+                            error,
+                        ))));
+                    }
+                    self.settle_forest_scan_error(version, DumpTxOutSetCallError::Dump(error))
+                        .await
                 }
-            };
-            if matches!(
-                error,
-                crate::utxo::DumpSnapshotError::FileExists
-                    | crate::utxo::DumpSnapshotError::Interrupted
-                    | crate::utxo::DumpSnapshotError::Snapshot(_)
-            ) {
-                return Ok(Err(DumpTxOutSetCallError::Dump(error)));
-            }
-            let current = self
-                .call(|reply| ChainCommand::ForestVersion { reply })
-                .await?;
-            if version == current {
-                return Ok(Err(DumpTxOutSetCallError::Dump(error)));
-            }
-        }
-        Ok(Err(DumpTxOutSetCallError::ReadUtxo(
-            crate::chain::ReadUtxoError::ChangedDuringScan,
-        )))
+            },
+        )
+        .await
     }
 
     pub(crate) async fn dump_swiftsync_hints(
@@ -1753,58 +1793,54 @@ impl ChainHandle {
         Result<crate::utxo::DumpSwiftSyncHintsInfo, DumpSwiftSyncHintsCallError>,
         ChainCallError,
     > {
-        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
-        let slot = std::sync::Arc::new(slot);
-        let stop = StopOnDrop::default();
-        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
-            let scan_result = self
-                .call(|reply| ChainCommand::HintsScan {
-                    stop: std::sync::Arc::clone(&stop.0),
-                    reply,
-                })
-                .await?;
-            let scan = match scan_result {
-                Ok(scan) => scan,
-                Err(error) => return Ok(Err(DumpSwiftSyncHintsCallError::Scan(error))),
-            };
-            let version = scan.version();
-            let slot = std::sync::Arc::clone(&slot);
-            let path_clone = path.clone();
-            let stop_flag = std::sync::Arc::clone(&stop.0);
-            let dumped = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                scan.dump_to_file(&path_clone, &stop_flag)
-            })
-            .await;
-            let error = match dumped {
-                Ok(Ok(info)) => return Ok(Ok(info)),
-                Ok(Err(error)) => error,
-                Err(_) => {
-                    return Ok(Err(DumpSwiftSyncHintsCallError::Scan(
-                        crate::chain::HintsScanError::ReadUtxo(
-                            crate::chain::ReadUtxoError::ScanTaskFailed,
-                        ),
-                    )));
+        self.retry_utxo_scan(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |stop, slot| {
+                let path = path.clone();
+                async move {
+                    let scan = match self
+                        .call(|reply| ChainCommand::HintsScan {
+                            stop: std::sync::Arc::clone(&stop),
+                            reply,
+                        })
+                        .await?
+                    {
+                        Ok(scan) => scan,
+                        Err(error) => {
+                            return Ok(UtxoScanAttempt::Settled(Err(
+                                DumpSwiftSyncHintsCallError::Scan(error),
+                            )));
+                        }
+                    };
+                    let version = scan.version();
+                    let error = match slot.run(move || scan.dump_to_file(&path, &stop)).await {
+                        Ok(Ok(info)) => return Ok(UtxoScanAttempt::Settled(Ok(info))),
+                        Ok(Err(error)) => error,
+                        Err(error) => return Ok(UtxoScanAttempt::Settled(Err(error.into()))),
+                    };
+                    if matches!(
+                        error,
+                        crate::utxo::DumpHintsError::FileExists
+                            | crate::utxo::DumpHintsError::Interrupted
+                            | crate::utxo::DumpHintsError::Io(_)
+                    ) {
+                        return Ok(UtxoScanAttempt::Settled(Err(
+                            DumpSwiftSyncHintsCallError::Dump(error),
+                        )));
+                    }
+                    let current = self
+                        .call(|reply| ChainCommand::HintsScanVersion { reply })
+                        .await?;
+                    if !version.is_stale(&current) {
+                        return Ok(UtxoScanAttempt::Settled(Err(
+                            DumpSwiftSyncHintsCallError::Dump(error),
+                        )));
+                    }
+                    Ok(UtxoScanAttempt::Stale)
                 }
-            };
-            if matches!(
-                error,
-                crate::utxo::DumpHintsError::FileExists
-                    | crate::utxo::DumpHintsError::Interrupted
-                    | crate::utxo::DumpHintsError::Io(_)
-            ) {
-                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
-            }
-            let current = self
-                .call(|reply| ChainCommand::HintsScanVersion { reply })
-                .await?;
-            if !version.is_stale(&current) {
-                return Ok(Err(DumpSwiftSyncHintsCallError::Dump(error)));
-            }
-        }
-        Ok(Err(DumpSwiftSyncHintsCallError::Scan(
-            crate::chain::HintsScanError::ReadUtxo(crate::chain::ReadUtxoError::ChangedDuringScan),
-        )))
+            },
+        )
+        .await
     }
 
     pub async fn check_swiftsync_empty(
@@ -2122,13 +2158,12 @@ impl ChainHandle {
 
     async fn attempt_filter_read<T: Send + 'static>(
         &self,
-        plan: crate::chain::FilterReadPlan,
+        epoch: crate::storage::FilterReadEpoch,
         read_slot: impl Send + 'static,
-        render: impl FnOnce(crate::index::StoredFilter) -> T + Send + 'static,
-    ) -> Result<IndexReadAttempt<Option<T>, crate::index::IndexError>, ChainCallError> {
-        let epoch = plan.epoch();
-        let result = spawn_index_read(read_slot, move || Ok(plan.read()?.map(render))).await;
-        if let Err(error) = result
+        read: impl FnOnce() -> Result<T, crate::index::IndexError> + Send + 'static,
+    ) -> Result<IndexReadAttempt<T, crate::index::IndexError>, ChainCallError> {
+        let result = spawn_index_read(read_slot, read).await;
+        if let Err(error) = &result
             && error.is_corrupt()
             && self.filter_read_epoch().await? != Some(epoch)
         {
@@ -2148,8 +2183,11 @@ impl ChainHandle {
                 Ok(plan) => plan,
                 Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
             };
+            let render = render.clone();
             let attempt = self
-                .attempt_filter_read(plan, read_slot.clone(), render.clone())
+                .attempt_filter_read(plan.epoch(), read_slot.clone(), move || {
+                    Ok(plan.read()?.map(render))
+                })
                 .await?;
             Ok(match attempt {
                 IndexReadAttempt::Stale => IndexReadAttempt::Stale,
@@ -2190,10 +2228,15 @@ impl ChainHandle {
                 Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
             };
             let epoch = plan.epoch();
-            let result = spawn_index_read(read_slot.clone(), move || plan.read()).await;
-            match result {
-                Ok(Some(headers)) => Ok(IndexReadAttempt::Settled(Ok(headers))),
-                Ok(None) => {
+            match self
+                .attempt_filter_read(epoch, read_slot.clone(), move || plan.read())
+                .await?
+            {
+                IndexReadAttempt::Stale => Ok(IndexReadAttempt::Stale),
+                IndexReadAttempt::Settled(Ok(Some(headers))) => {
+                    Ok(IndexReadAttempt::Settled(Ok(headers)))
+                }
+                IndexReadAttempt::Settled(Ok(None)) => {
                     if self.filter_read_epoch().await? != Some(epoch) {
                         Ok(IndexReadAttempt::Stale)
                     } else {
@@ -2202,15 +2245,9 @@ impl ChainHandle {
                         )))
                     }
                 }
-                Err(error) => {
-                    if error.is_corrupt() && self.filter_read_epoch().await? != Some(epoch) {
-                        Ok(IndexReadAttempt::Stale)
-                    } else {
-                        Ok(IndexReadAttempt::Settled(Err(
-                            crate::chain::ReadIndexError::Index(error),
-                        )))
-                    }
-                }
+                IndexReadAttempt::Settled(Err(error)) => Ok(IndexReadAttempt::Settled(Err(
+                    crate::chain::ReadIndexError::Index(error),
+                ))),
             }
         })
         .await
@@ -5190,6 +5227,41 @@ mod tests {
             let filter_8_b = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
             assert_eq!(filter_8_b.block_hash, fork_blocks[3].header.hash());
             assert_ne!(filter_8_b.block_hash, filter_8_a.block_hash);
+            assert_eq!(
+                handle
+                    .read_filter_headers(8, filter_8_a.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(None)
+            );
+            let headers = handle
+                .read_filter_headers(8, filter_8_b.block_hash, ())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(headers.filter_hashes, [filter_8_b.filter_hash]);
+            assert_eq!(
+                handle
+                    .read_filter_checkpoints(filter_8_a.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(None)
+            );
+            assert_eq!(
+                handle
+                    .read_filter_checkpoints(filter_8_b.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(Some(Vec::new()))
+            );
+            assert_eq!(
+                handle
+                    .read_connected_filter_headers(filter_8_b.block_hash, 1, ())
+                    .await
+                    .unwrap(),
+                Ok(vec![filter_8_b.filter_header])
+            );
             let filter_10 = handle
                 .read_block_filter(10)
                 .await

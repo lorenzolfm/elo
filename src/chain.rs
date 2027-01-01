@@ -20810,6 +20810,73 @@ mod tests {
     }
 
     #[test]
+    fn swiftsync_hints_retry_only_stale_reads_and_never_publish_a_failed_dump() {
+        use crate::chain_owner::DumpSwiftSyncHintsCallError;
+
+        let blocks = scanned_blocks();
+        let (mut chain, gate) = open_scanned_chain(&blocks, true);
+        connect_scanned(&mut chain, &blocks, 1..=2);
+        chain.flush().unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let dir = std::env::temp_dir().join(format!("elo-hints-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("dump.hints");
+        let start = || {
+            let handle = chain.handle.clone();
+            let path = path.clone();
+            tokio::spawn(async move { handle.dump_swiftsync_hints(path).await.unwrap() })
+        };
+        let fail_next = || {
+            gate.fails_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let advance_and_fail = async |height: usize, release: ReleaseUtxoRead| {
+            let block = std::slice::from_ref(&blocks[height - 1]);
+            chain.handle.connect_range(height, block).await;
+            chain.handle.flush().await.unwrap().unwrap();
+            fail_next();
+            release.send(()).unwrap();
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            fail_next();
+            assert!(matches!(
+                start().await.unwrap(),
+                Err(DumpSwiftSyncHintsCallError::Dump(
+                    crate::utxo::DumpHintsError::UtxoStorage(UTXO_READ_ERROR)
+                ))
+            ));
+            assert!(!path.exists());
+
+            let entered = gate.arm();
+            let dump = start();
+            let first = utxo_read_entered(&entered).await;
+            let entered = gate.arm();
+            advance_and_fail(3, first).await;
+            advance_and_fail(4, utxo_read_entered(&entered).await).await;
+            assert!(matches!(
+                dump.await.unwrap(),
+                Err(DumpSwiftSyncHintsCallError::Scan(
+                    super::HintsScanError::ReadUtxo(super::ReadUtxoError::ChangedDuringScan)
+                ))
+            ));
+            assert!(!path.exists());
+
+            let entered = gate.arm();
+            let dump = start();
+            advance_and_fail(5, utxo_read_entered(&entered).await).await;
+            let info = dump.await.unwrap().unwrap();
+            assert_eq!(info.height, 5);
+            assert_eq!(info.block_hash, blocks[4].header.hash());
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), info.bytes_written);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn utxo_stats_run_one_at_a_time_and_stop_when_the_caller_leaves() {
         let blocks = scanned_blocks();
         let (mut chain, gate) = open_scanned_chain(&blocks, true);
