@@ -98,6 +98,90 @@ const WS_CLOSE_UNSUPPORTED_DATA: u16 = 1003;
 const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007;
 const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 
+const WS_CLOSE_REASON_BYTES_MAX: usize = WS_CONTROL_PAYLOAD_BYTES_MAX - 2;
+
+const _: () = assert!(WS_HANDSHAKE_HEAD_BYTES_MAX == 8_192);
+const _: () = assert!(REQUEST_LINE_BYTES_MAX == 1_048_576);
+const _: () = assert!(WS_CONTROL_PAYLOAD_BYTES_MAX == 125);
+const _: () = assert!(IDLE_TIMEOUT_UNSUBSCRIBED.as_secs() == 30);
+const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.as_secs() == 600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WsClose {
+    code: u16,
+    reason: &'static str,
+}
+
+impl WsClose {
+    const fn new(code: u16, reason: &'static str) -> Self {
+        assert!(reason.len() <= WS_CLOSE_REASON_BYTES_MAX);
+        Self { code, reason }
+    }
+
+    const fn echo(code: u16) -> Self {
+        Self { code, reason: "" }
+    }
+}
+
+const WS_CLOSE_GOING_AWAY_SHUTDOWN: WsClose =
+    WsClose::new(WS_CLOSE_GOING_AWAY, "server shutting down");
+const WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED: WsClose = WsClose::new(
+    WS_CLOSE_GOING_AWAY,
+    "idle timeout after 30s without subscriptions",
+);
+const WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED: WsClose = WsClose::new(
+    WS_CLOSE_GOING_AWAY,
+    "idle timeout after 600s with active subscriptions",
+);
+const WS_CLOSE_MESSAGE_TOO_BIG_REASON: WsClose = WsClose::new(
+    WS_CLOSE_MESSAGE_TOO_BIG,
+    "message exceeds maximum length (max 1048576 bytes)",
+);
+const WS_CLOSE_BINARY_UNSUPPORTED: WsClose = WsClose::new(
+    WS_CLOSE_UNSUPPORTED_DATA,
+    "binary frames are not supported; send UTF-8 text frames",
+);
+const WS_CLOSE_INVALID_UTF8_MESSAGE: WsClose = WsClose::new(
+    WS_CLOSE_INVALID_PAYLOAD,
+    "text frame payload is not valid UTF-8",
+);
+const WS_CLOSE_INVALID_UTF8_CLOSE_REASON: WsClose = WsClose::new(
+    WS_CLOSE_INVALID_PAYLOAD,
+    "close frame reason is not valid UTF-8",
+);
+const WS_CLOSE_PROTOCOL_RSV_BITS: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "reserved WebSocket frame bits must be zero",
+);
+const WS_CLOSE_PROTOCOL_UNKNOWN_OPCODE: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "unsupported WebSocket frame opcode",
+);
+const WS_CLOSE_PROTOCOL_UNMASKED: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "client WebSocket frames must be masked",
+);
+const WS_CLOSE_PROTOCOL_CONTROL_FRAME: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "control frames must not be fragmented or exceed 125 bytes",
+);
+const WS_CLOSE_PROTOCOL_LENGTH_ENCODING: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "invalid WebSocket frame payload length encoding",
+);
+const WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "invalid WebSocket close frame payload",
+);
+const WS_CLOSE_PROTOCOL_UNEXPECTED_CONTINUATION: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "unexpected continuation frame without an active fragmented message",
+);
+const WS_CLOSE_PROTOCOL_INTERLEAVED_TEXT: WsClose = WsClose::new(
+    WS_CLOSE_PROTOCOL_ERROR,
+    "new text frame started before previous fragmented message finished",
+);
+
 pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
@@ -2181,35 +2265,81 @@ enum LineProcessOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WsHandshakeError {
     BadRequest,
+    MethodNotAllowed,
+    UpgradeRequired,
     UnsupportedVersion,
     HeadTooLarge,
 }
 
 impl WsHandshakeError {
-    const fn response(self) -> &'static [u8] {
-        match self {
-            Self::BadRequest => {
-                b"HTTP/1.1 400 Bad Request\r\n\
-                  Connection: close\r\n\
-                  Content-Length: 0\r\n\
-                  \r\n"
-            }
-            Self::UnsupportedVersion => {
-                b"HTTP/1.1 426 Upgrade Required\r\n\
-                  Upgrade: websocket\r\n\
-                  Sec-WebSocket-Version: 13\r\n\
-                  Connection: Upgrade, close\r\n\
-                  Content-Length: 0\r\n\
-                  \r\n"
-            }
-            Self::HeadTooLarge => {
-                b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
-                  Connection: close\r\n\
-                  Content-Length: 0\r\n\
-                  \r\n"
-            }
+    fn response(self, omit_body: bool) -> Vec<u8> {
+        let (status, extra_headers, connection, body) = match self {
+            Self::BadRequest => (
+                "400 Bad Request",
+                "",
+                "Connection: close\r\n",
+                "bad request: invalid WebSocket upgrade request\n",
+            ),
+            Self::MethodNotAllowed => (
+                "405 Method Not Allowed",
+                "Allow: GET\r\n",
+                "Connection: close\r\n",
+                "method not allowed: WebSocket upgrade requires GET\n",
+            ),
+            Self::UpgradeRequired => (
+                "426 Upgrade Required",
+                "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+                "Connection: Upgrade, close\r\n",
+                "upgrade required: WebSocket upgrade required (RFC 6455, version 13)\n",
+            ),
+            Self::UnsupportedVersion => (
+                "426 Upgrade Required",
+                "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+                "Connection: Upgrade, close\r\n",
+                "upgrade required: unsupported WebSocket version (version 13 required)\n",
+            ),
+            Self::HeadTooLarge => (
+                "431 Request Header Fields Too Large",
+                "",
+                "Connection: close\r\n",
+                "request header fields too large (max 8192 bytes)\n",
+            ),
+        };
+        let body_len = body.len();
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\n\
+             {extra_headers}\
+             {connection}\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: {body_len}\r\n\
+             \r\n"
+        );
+        if !omit_body {
+            response.push_str(body);
         }
+        response.into_bytes()
     }
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn header_contains_token(value: &str, expected: &str) -> bool {
@@ -2238,7 +2368,8 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
     let target = parts.next().ok_or(WsHandshakeError::BadRequest)?;
     let version = parts.next().ok_or(WsHandshakeError::BadRequest)?;
     if parts.next().is_some()
-        || method != "GET"
+        || method.is_empty()
+        || !method.bytes().all(is_http_token_byte)
         || version != "HTTP/1.1"
         || !target.starts_with('/')
         || target.bytes().any(|byte| !(0x21..0x7f).contains(&byte))
@@ -2246,6 +2377,7 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
         return Err(WsHandshakeError::BadRequest);
     }
 
+    let is_get = method == "GET";
     let mut host_seen = false;
     let mut has_upgrade = false;
     let mut has_connection = false;
@@ -2278,15 +2410,15 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
                 return Err(WsHandshakeError::BadRequest);
             }
             host_seen = true;
-        } else if name.eq_ignore_ascii_case("upgrade") {
+        } else if is_get && name.eq_ignore_ascii_case("upgrade") {
             if header_contains_token(value, "websocket") {
                 has_upgrade = true;
             }
-        } else if name.eq_ignore_ascii_case("connection") {
+        } else if is_get && name.eq_ignore_ascii_case("connection") {
             if header_contains_token(value, "upgrade") {
                 has_connection = true;
             }
-        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+        } else if is_get && name.eq_ignore_ascii_case("sec-websocket-key") {
             if ws_key.is_some() {
                 return Err(WsHandshakeError::BadRequest);
             }
@@ -2295,7 +2427,7 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
                 return Err(WsHandshakeError::BadRequest);
             }
             ws_key = Some(value);
-        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+        } else if is_get && name.eq_ignore_ascii_case("sec-websocket-version") {
             if ws_version.is_some() {
                 return Err(WsHandshakeError::BadRequest);
             }
@@ -2303,15 +2435,24 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
         }
     }
 
+    if !host_seen {
+        return Err(WsHandshakeError::BadRequest);
+    }
+    if !is_get {
+        return Err(WsHandshakeError::MethodNotAllowed);
+    }
     if let Some(ver) = ws_version
         && ver != "13"
     {
         return Err(WsHandshakeError::UnsupportedVersion);
     }
+    if !has_upgrade && ws_key.is_none() && ws_version.is_none() {
+        return Err(WsHandshakeError::UpgradeRequired);
+    }
     let Some(key) = ws_key else {
         return Err(WsHandshakeError::BadRequest);
     };
-    if !host_seen || !has_upgrade || !has_connection || ws_version.is_none() {
+    if !has_upgrade || !has_connection || ws_version.is_none() {
         return Err(WsHandshakeError::BadRequest);
     }
     Ok(compute_ws_accept(key))
@@ -2378,7 +2519,9 @@ async fn perform_ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let (accept, leftover) = match handshake {
         Ok(handshake) => handshake,
         Err(error) => {
-            let _ = write_raw_bytes(stream, error.response()).await;
+            let omit_body = buffer.starts_with(b"HEAD ");
+            let response = error.response(omit_body);
+            let _ = write_raw_bytes(stream, &response).await;
             return Err(ConnectionClose::Clean);
         }
     };
@@ -2425,7 +2568,7 @@ enum WsFrameDecode {
         payload: Vec<u8>,
         consumed: usize,
     },
-    Error(u16),
+    Error(WsClose),
 }
 
 fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecode {
@@ -2440,23 +2583,23 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
     let len7 = b1 & 0x7f;
 
     if rsv != 0 {
-        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
+        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_RSV_BITS);
     }
     let opcode = match b0 & 0x0f {
         WS_OPCODE_CONTINUATION => WsOpcode::Continuation,
         WS_OPCODE_TEXT => WsOpcode::Text,
-        WS_OPCODE_BINARY => return WsFrameDecode::Error(WS_CLOSE_UNSUPPORTED_DATA),
+        WS_OPCODE_BINARY => return WsFrameDecode::Error(WS_CLOSE_BINARY_UNSUPPORTED),
         WS_OPCODE_CLOSE => WsOpcode::Close,
         WS_OPCODE_PING => WsOpcode::Ping,
         WS_OPCODE_PONG => WsOpcode::Pong,
-        _ => return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR),
+        _ => return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_UNKNOWN_OPCODE),
     };
     if !masked {
-        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
+        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_UNMASKED);
     }
     let is_control = opcode.is_control();
     if is_control && (!fin || len7 > WS_CONTROL_PAYLOAD_BYTES_MAX as u8) {
-        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
+        return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_CONTROL_FRAME);
     }
 
     let (payload_len, len_bytes) = match len7 {
@@ -2467,7 +2610,7 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
             }
             let len16 = u16::from_be_bytes([buffer[2], buffer[3]]);
             if len16 < 126 {
-                return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
+                return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_LENGTH_ENCODING);
             }
             (usize::from(len16), 2usize)
         }
@@ -2480,10 +2623,10 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
                 buffer[9],
             ]);
             if (len64 & (1u64 << 63)) != 0 || len64 < 65_536 {
-                return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR);
+                return WsFrameDecode::Error(WS_CLOSE_PROTOCOL_LENGTH_ENCODING);
             }
             if len64 > usize_to_u64(data_payload_bytes_max) {
-                return WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG);
+                return WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG_REASON);
             }
             let payload_len = usize::try_from(len64).expect("bounded payload fits in usize");
             (payload_len, 8usize)
@@ -2497,7 +2640,7 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
         data_payload_bytes_max
     };
     if payload_len > limit {
-        return WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG);
+        return WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG_REASON);
     }
 
     let header_len = 2 + len_bytes + 4;
@@ -2526,22 +2669,22 @@ fn decode_ws_frame(buffer: &[u8], data_payload_bytes_max: usize) -> WsFrameDecod
     }
 }
 
-fn validate_ws_close_payload(payload: &[u8]) -> u16 {
+fn validate_ws_close_payload(payload: &[u8]) -> WsClose {
     if payload.is_empty() {
-        return WS_CLOSE_NORMAL;
+        return WsClose::echo(WS_CLOSE_NORMAL);
     }
     if payload.len() == 1 {
-        return WS_CLOSE_PROTOCOL_ERROR;
+        return WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD;
     }
     let code = u16::from_be_bytes([payload[0], payload[1]]);
     let valid_code = matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999);
     if !valid_code {
-        return WS_CLOSE_PROTOCOL_ERROR;
+        return WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD;
     }
     if std::str::from_utf8(&payload[2..]).is_err() {
-        return WS_CLOSE_INVALID_PAYLOAD;
+        return WS_CLOSE_INVALID_UTF8_CLOSE_REASON;
     }
-    code
+    WsClose::echo(code)
 }
 
 fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
@@ -2569,9 +2712,18 @@ fn append_ws_frame(frame: &mut Vec<u8>, opcode: WsOpcode, payload: &[u8]) {
     frame.extend_from_slice(payload);
 }
 
-fn encode_ws_close_frame(code: u16) -> [u8; 4] {
-    let bytes = code.to_be_bytes();
-    [0x80 | WS_OPCODE_CLOSE, 2, bytes[0], bytes[1]]
+fn encode_ws_close_frame(close: WsClose) -> Vec<u8> {
+    let reason_bytes = close.reason.as_bytes();
+    assert!(std::str::from_utf8(reason_bytes).is_ok());
+    let payload_len = 2 + reason_bytes.len();
+    assert!(payload_len <= WS_CONTROL_PAYLOAD_BYTES_MAX);
+    let mut frame = Vec::with_capacity(2 + payload_len);
+    frame.push(0x80 | WS_OPCODE_CLOSE);
+    frame.push(payload_len as u8);
+    frame.extend_from_slice(&close.code.to_be_bytes());
+    frame.extend_from_slice(reason_bytes);
+    assert_eq!(frame.len(), 2 + payload_len);
+    frame
 }
 
 fn append_framed_message(buffer: &mut Vec<u8>, framing: Framing, message: &str) {
@@ -2632,12 +2784,13 @@ impl<'a, S: AsyncWrite + Unpin> MessageStream<'a, S> {
         Ok(())
     }
 
-    async fn send_going_away(&mut self) {
+    async fn send_going_away(&mut self, close: WsClose) {
+        assert_eq!(close.code, WS_CLOSE_GOING_AWAY);
         match self.framing {
             Framing::Newline => {}
             Framing::WebSocket => {
                 if !self.is_mid_write {
-                    let frame = encode_ws_close_frame(WS_CLOSE_GOING_AWAY);
+                    let frame = encode_ws_close_frame(close);
                     let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.write_bytes(&frame)).await;
                 }
             }
@@ -2710,7 +2863,7 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
     {
         Some(close) => close,
         None => {
-            stream.send_going_away().await;
+            stream.send_going_away(WS_CLOSE_GOING_AWAY_SHUTDOWN).await;
             ConnectionClose::Clean
         }
     }
@@ -2761,7 +2914,12 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match event {
             ConnectionEvent::SnapshotClosed => return ConnectionClose::Clean,
             ConnectionEvent::IdleTimeout => {
-                stream.send_going_away().await;
+                let close = if state.has_subscriptions() {
+                    WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED
+                } else {
+                    WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED
+                };
+                stream.send_going_away(close).await;
                 return ConnectionClose::Failed(ConnectionFailure::Timeout);
             }
             ConnectionEvent::Read(Ok(0)) => return ConnectionClose::Clean,
@@ -2986,7 +3144,7 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
         let data_budget = REQUEST_LINE_BYTES_MAX - fragment_len;
         let (opcode, fin, payload) = match decode_ws_frame(buffer, data_budget) {
             WsFrameDecode::Incomplete => break,
-            WsFrameDecode::Error(code) => return close_ws(stream, code).await,
+            WsFrameDecode::Error(close) => return close_ws(stream, close).await,
             WsFrameDecode::Frame {
                 opcode,
                 fin,
@@ -3012,13 +3170,13 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
             }
             WsOpcode::Text => {
                 if fragment.is_some() {
-                    return close_ws(stream, WS_CLOSE_PROTOCOL_ERROR).await;
+                    return close_ws(stream, WS_CLOSE_PROTOCOL_INTERLEAVED_TEXT).await;
                 }
                 payload
             }
             WsOpcode::Continuation => {
                 let Some(mut assembled) = fragment.take() else {
-                    return close_ws(stream, WS_CLOSE_PROTOCOL_ERROR).await;
+                    return close_ws(stream, WS_CLOSE_PROTOCOL_UNEXPECTED_CONTINUATION).await;
                 };
                 assembled.extend_from_slice(&payload);
                 assembled
@@ -3030,7 +3188,7 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
             continue;
         }
         if std::str::from_utf8(&message).is_err() {
-            return close_ws(stream, WS_CLOSE_INVALID_PAYLOAD).await;
+            return close_ws(stream, WS_CLOSE_INVALID_UTF8_MESSAGE).await;
         }
         if message.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
@@ -3051,10 +3209,11 @@ async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
 
 async fn close_ws<S: AsyncWrite + Unpin>(
     stream: &mut MessageStream<'_, S>,
-    code: u16,
+    close: WsClose,
 ) -> LineProcessOutcome {
     assert_eq!(stream.framing, Framing::WebSocket);
-    let close = match stream.write_bytes(&encode_ws_close_frame(code)).await {
+    let frame = encode_ws_close_frame(close);
+    let close = match stream.write_bytes(&frame).await {
         Ok(()) => ConnectionClose::Clean,
         Err(failure) => ConnectionClose::Failed(failure),
     };
@@ -6251,7 +6410,11 @@ pub mod fuzz {
             entries.push((fee, vsize));
         }
         let _ = build_fee_histogram(&entries);
-        let _ = parse_ws_handshake_head(data);
+        if let Err(error) = parse_ws_handshake_head(data) {
+            let full = error.response(false);
+            let head_only = error.response(true);
+            assert!(full.len() > head_only.len());
+        }
         let mut ws_offset = 0usize;
         for _ in 0..FUZZ_LINES_MAX {
             match decode_ws_frame(&data[ws_offset..], REQUEST_LINE_BYTES_MAX) {
@@ -6264,15 +6427,21 @@ pub mod fuzz {
                     assert!(consumed > 0);
                     assert!(ws_offset + consumed <= data.len());
                     if opcode == WsOpcode::Close {
-                        let code = validate_ws_close_payload(&payload);
-                        let _ = encode_ws_close_frame(code);
+                        let close = validate_ws_close_payload(&payload);
+                        let encoded = encode_ws_close_frame(close);
+                        assert!(encoded.len() <= 2 + WS_CONTROL_PAYLOAD_BYTES_MAX);
                     } else if payload.len() <= RESPONSE_BYTES_MAX {
                         let encoded = encode_ws_frame(opcode, &payload);
                         assert!(encoded.len() >= payload.len() + 2);
                     }
                     ws_offset += consumed;
                 }
-                WsFrameDecode::Incomplete | WsFrameDecode::Error(_) => break,
+                WsFrameDecode::Error(close) => {
+                    let encoded = encode_ws_close_frame(close);
+                    assert!(encoded.len() <= 2 + WS_CONTROL_PAYLOAD_BYTES_MAX);
+                    break;
+                }
+                WsFrameDecode::Incomplete => break,
             }
         }
     }
@@ -11053,16 +11222,103 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             Err(WsHandshakeError::UnsupportedVersion)
         );
 
-        for bad in [
+        for plain_get in [
+            b"GET / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nAccept: text/plain"
+                .as_slice(),
+        ] {
+            assert_eq!(
+                parse_ws_handshake_head(plain_get),
+                Err(WsHandshakeError::UpgradeRequired)
+            );
+        }
+
+        for non_get in [
             b"POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
+            b"POST / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"HEAD / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"PUT / HTTP/1.1\r\nHost: localhost".as_slice(),
+        ] {
+            assert_eq!(
+                parse_ws_handshake_head(non_get),
+                Err(WsHandshakeError::MethodNotAllowed)
+            );
+        }
+
+        for bad in [
             b"GET / HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
+            b"POST / HTTP/1.1".as_slice(),
+            b"G@T / HTTP/1.1\r\nHost: localhost".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-base64!!\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2hvcnQ=\r\nSec-WebSocket-Version: 13".as_slice(),
         ] {
             assert_eq!(parse_ws_handshake_head(bad), Err(WsHandshakeError::BadRequest));
+        }
+
+        for (error, status, required_headers, body_substring) in [
+            (
+                WsHandshakeError::BadRequest,
+                "HTTP/1.1 400 Bad Request\r\n",
+                vec!["Connection: close\r\n"],
+                "bad request",
+            ),
+            (
+                WsHandshakeError::MethodNotAllowed,
+                "HTTP/1.1 405 Method Not Allowed\r\n",
+                vec!["Allow: GET\r\n", "Connection: close\r\n"],
+                "GET",
+            ),
+            (
+                WsHandshakeError::UpgradeRequired,
+                "HTTP/1.1 426 Upgrade Required\r\n",
+                vec![
+                    "Upgrade: websocket\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "Connection: Upgrade, close\r\n",
+                ],
+                "WebSocket",
+            ),
+            (
+                WsHandshakeError::UnsupportedVersion,
+                "HTTP/1.1 426 Upgrade Required\r\n",
+                vec![
+                    "Upgrade: websocket\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "Connection: Upgrade, close\r\n",
+                ],
+                "version 13",
+            ),
+            (
+                WsHandshakeError::HeadTooLarge,
+                "HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                vec!["Connection: close\r\n"],
+                "8192",
+            ),
+        ] {
+            let full = String::from_utf8(error.response(false)).unwrap();
+            let (head, body) = full.split_once("\r\n\r\n").unwrap();
+            assert!(full.starts_with(status), "{full}");
+            for header in &required_headers {
+                assert!(full.contains(header), "missing {header:?} in {full}");
+            }
+            assert!(
+                full.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+                "{full}"
+            );
+            assert!(
+                full.contains(&format!("Content-Length: {}\r\n", body.len())),
+                "{full}"
+            );
+            assert!(!body.is_empty());
+            assert!(body.contains(body_substring), "{body}");
+
+            let head_only = String::from_utf8(error.response(true)).unwrap();
+            let (head_no_body, empty_body) = head_only.split_once("\r\n\r\n").unwrap();
+            assert_eq!(head_no_body, head);
+            assert!(empty_body.is_empty());
         }
     }
 
@@ -11090,82 +11346,110 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
         assert_eq!(
             decode_ws_frame(&[0x81, 0x05, b'h', b'e', b'l', b'l', b'o'], 1024),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_UNMASKED)
         );
         assert_eq!(
             decode_ws_frame(&[0xc1, 0x80, 0, 0, 0, 0], 1024),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_RSV_BITS)
         );
         assert_eq!(
             decode_ws_frame(
                 &ws_build_client_frame(true, WS_OPCODE_BINARY, mask, b"hi"),
                 1024
             ),
-            WsFrameDecode::Error(WS_CLOSE_UNSUPPORTED_DATA)
+            WsFrameDecode::Error(WS_CLOSE_BINARY_UNSUPPORTED)
         );
         assert_eq!(
             decode_ws_frame(&ws_build_client_frame(true, 0x3, mask, b""), 1024),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_UNKNOWN_OPCODE)
         );
         assert_eq!(
             decode_ws_frame(
                 &ws_build_client_frame(false, WS_OPCODE_PING, mask, b"p"),
                 1024
             ),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_CONTROL_FRAME)
         );
         assert_eq!(
             decode_ws_frame(
                 &ws_build_client_frame(true, WS_OPCODE_PING, mask, &[b'p'; 126]),
                 1024
             ),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_CONTROL_FRAME)
         );
         assert_eq!(
             decode_ws_frame(&[0x81, 0x80 | 126, 0x00, 100, 0, 0, 0, 0], 1024),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_LENGTH_ENCODING)
         );
         assert_eq!(
             decode_ws_frame(
                 &[0x81, 0x80 | 127, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0, 0, 0, 0],
                 1024
             ),
-            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_ERROR)
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_LENGTH_ENCODING)
         );
         assert_eq!(
             decode_ws_frame(
                 &ws_build_client_frame(true, WS_OPCODE_TEXT, mask, &[b'x'; 200]),
                 128
             ),
-            WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG)
+            WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG_REASON)
         );
 
-        assert_eq!(validate_ws_close_payload(&[]), WS_CLOSE_NORMAL);
-        assert_eq!(validate_ws_close_payload(&[0x03]), WS_CLOSE_PROTOCOL_ERROR);
+        assert_eq!(
+            validate_ws_close_payload(&[]),
+            WsClose::echo(WS_CLOSE_NORMAL)
+        );
+        assert_eq!(
+            validate_ws_close_payload(&[0x03]),
+            WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD
+        );
         assert_eq!(
             validate_ws_close_payload(&1000u16.to_be_bytes()),
-            WS_CLOSE_NORMAL
+            WsClose::echo(WS_CLOSE_NORMAL)
+        );
+        let mut client_close_with_reason = 3000u16.to_be_bytes().to_vec();
+        client_close_with_reason.extend_from_slice(b"client goodbye");
+        assert_eq!(
+            validate_ws_close_payload(&client_close_with_reason),
+            WsClose::echo(3000)
         );
         assert_eq!(
             validate_ws_close_payload(&1005u16.to_be_bytes()),
-            WS_CLOSE_PROTOCOL_ERROR
+            WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD
         );
         assert_eq!(
             validate_ws_close_payload(&1006u16.to_be_bytes()),
-            WS_CLOSE_PROTOCOL_ERROR
+            WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD
         );
         assert_eq!(
             validate_ws_close_payload(&1015u16.to_be_bytes()),
-            WS_CLOSE_PROTOCOL_ERROR
+            WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD
         );
         assert_eq!(
             validate_ws_close_payload(&999u16.to_be_bytes()),
-            WS_CLOSE_PROTOCOL_ERROR
+            WS_CLOSE_PROTOCOL_CLOSE_PAYLOAD
         );
         assert_eq!(
             validate_ws_close_payload(&[0x03, 0xe8, 0xff, 0xfe]),
-            WS_CLOSE_INVALID_PAYLOAD
+            WS_CLOSE_INVALID_UTF8_CLOSE_REASON
         );
+
+        let echo_close = encode_ws_close_frame(WsClose::echo(WS_CLOSE_NORMAL));
+        assert_eq!(echo_close, vec![0x88, 0x02, 0x03, 0xe8]);
+        let reason_close = encode_ws_close_frame(WS_CLOSE_MESSAGE_TOO_BIG_REASON);
+        assert_eq!(reason_close[0], 0x80 | WS_OPCODE_CLOSE);
+        assert_eq!(
+            usize::from(reason_close[1]),
+            2 + WS_CLOSE_MESSAGE_TOO_BIG_REASON.reason.len()
+        );
+        assert!(usize::from(reason_close[1]) <= WS_CONTROL_PAYLOAD_BYTES_MAX);
+        assert_eq!(&reason_close[2..4], &WS_CLOSE_MESSAGE_TOO_BIG.to_be_bytes());
+        assert_eq!(
+            std::str::from_utf8(&reason_close[4..]).unwrap(),
+            WS_CLOSE_MESSAGE_TOO_BIG_REASON.reason
+        );
+        assert!(WS_CLOSE_MESSAGE_TOO_BIG_REASON.reason.contains("1048576"));
 
         let encoded = encode_ws_frame(WsOpcode::Text, b"hello");
         assert_eq!(encoded, b"\x81\x05hello");
@@ -11536,14 +11820,88 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .unwrap();
             });
 
-            let mut bad_req = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
-            bad_req
+            let mut plain_get = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
+            plain_get
                 .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
                 .unwrap();
             let mut reply = Vec::new();
+            plain_get.read_to_end(&mut reply).await.unwrap();
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
+            assert!(refusal.starts_with("HTTP/1.1 426 Upgrade Required\r\n"), "{refusal}");
+            assert!(refusal.contains("\r\nUpgrade: websocket\r\n"), "{refusal}");
+            assert!(refusal.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{refusal}");
+            assert!(refusal.contains("\r\nConnection: Upgrade, close\r\n"), "{refusal}");
+            assert!(
+                refusal.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+                "{refusal}"
+            );
+            assert!(!body.is_empty());
+
+            let mut post_req = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
+            post_req
+                .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            reply.clear();
+            post_req.read_to_end(&mut reply).await.unwrap();
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
+            assert!(
+                refusal.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("\r\nAllow: GET\r\n"), "{refusal}");
+            assert!(
+                refusal.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+                "{refusal}"
+            );
+            assert!(!body.is_empty());
+
+            let mut head_req = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
+            head_req
+                .write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            reply.clear();
+            head_req.read_to_end(&mut reply).await.unwrap();
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
+            assert!(
+                refusal.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("\r\nAllow: GET\r\n"), "{refusal}");
+            assert!(body.is_empty(), "{refusal}");
+
+            let mut bad_req = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
+            bad_req
+                .write_all(b"GET / HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            reply.clear();
             bad_req.read_to_end(&mut reply).await.unwrap();
-            assert!(reply.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
+            assert!(refusal.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{refusal}");
+            assert!(
+                refusal.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+                "{refusal}"
+            );
+            assert!(!body.is_empty());
 
             let mut bad_ver = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
             bad_ver
@@ -11554,30 +11912,46 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             bad_ver.read_to_end(&mut reply).await.unwrap();
             assert!(reply.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
             let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
             assert!(refusal.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{refusal}");
             assert!(refusal.contains("\r\nUpgrade: websocket\r\n"), "{refusal}");
             assert!(refusal.contains("\r\nConnection: Upgrade, close\r\n"), "{refusal}");
+            assert!(!body.is_empty());
 
             let mut big_hdr = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
             let oversized = vec![b'A'; WS_HANDSHAKE_HEAD_BYTES_MAX + 64];
             let _ = big_hdr.write_all(&oversized).await;
             reply.clear();
             big_hdr.read_to_end(&mut reply).await.unwrap();
-            assert!(reply.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+            let refusal = std::str::from_utf8(&reply).unwrap();
+            let (_, body) = refusal.split_once("\r\n\r\n").unwrap();
+            assert!(
+                refusal.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+                "{refusal}"
+            );
+            assert!(body.contains("8192"), "{body}");
 
             let mask = [0xaa, 0xbb, 0xcc, 0xdd];
-            for (frame, expected_code) in [
+            for (frame, expected_close) in [
                 (
                     vec![0x81, 0x04, b't', b'e', b's', b't'],
-                    WS_CLOSE_PROTOCOL_ERROR,
+                    WS_CLOSE_PROTOCOL_UNMASKED,
                 ),
                 (
                     ws_build_client_frame(true, WS_OPCODE_BINARY, mask, b"bin"),
-                    WS_CLOSE_UNSUPPORTED_DATA,
+                    WS_CLOSE_BINARY_UNSUPPORTED,
                 ),
                 (
                     ws_build_client_frame(true, WS_OPCODE_TEXT, mask, &[0xff, 0xfe]),
-                    WS_CLOSE_INVALID_PAYLOAD,
+                    WS_CLOSE_INVALID_UTF8_MESSAGE,
                 ),
                 (
                     ws_build_client_frame(
@@ -11586,11 +11960,11 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                         mask,
                         &vec![b'a'; REQUEST_LINE_BYTES_MAX + 1],
                     ),
-                    WS_CLOSE_MESSAGE_TOO_BIG,
+                    WS_CLOSE_MESSAGE_TOO_BIG_REASON,
                 ),
                 (
                     ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"{}"),
-                    WS_CLOSE_PROTOCOL_ERROR,
+                    WS_CLOSE_PROTOCOL_UNEXPECTED_CONTINUATION,
                 ),
                 (
                     [
@@ -11598,7 +11972,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                         ws_build_client_frame(true, WS_OPCODE_TEXT, mask, b"}"),
                     ]
                     .concat(),
-                    WS_CLOSE_PROTOCOL_ERROR,
+                    WS_CLOSE_PROTOCOL_INTERLEAVED_TEXT,
                 ),
                 (
                     [
@@ -11606,7 +11980,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                         ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"\""),
                     ]
                     .concat(),
-                    WS_CLOSE_INVALID_PAYLOAD,
+                    WS_CLOSE_INVALID_UTF8_MESSAGE,
                 ),
                 (
                     [
@@ -11619,7 +11993,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                         ws_build_client_frame(true, WS_OPCODE_CONTINUATION, mask, b"a"),
                     ]
                     .concat(),
-                    WS_CLOSE_MESSAGE_TOO_BIG,
+                    WS_CLOSE_MESSAGE_TOO_BIG_REASON,
                 ),
             ] {
                 let mut client = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
@@ -11627,7 +12001,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 let _ = client.write_all(&frame).await;
                 let (fin, opcode, masked, close_payload) = ws_read_server_frame(&mut client).await;
                 assert!(fin && opcode == WS_OPCODE_CLOSE && !masked);
-                assert_eq!(close_payload, expected_code.to_be_bytes());
+                assert!(close_payload.len() <= WS_CONTROL_PAYLOAD_BYTES_MAX);
+                assert_eq!(&close_payload[..2], &expected_close.code.to_be_bytes());
+                assert_eq!(
+                    std::str::from_utf8(&close_payload[2..]).unwrap(),
+                    expected_close.reason
+                );
             }
 
             for _ in 0..50 {
@@ -11716,7 +12095,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let (owner, handle) = spawn_tls_test_chain_owner();
             let server = Server::new(handle.clone(), test_clock);
             let mask = [0x01, 0x02, 0x03, 0x04];
-            let going_away = encode_ws_close_frame(1001);
+            let shutdown_close = encode_ws_close_frame(WS_CLOSE_GOING_AWAY_SHUTDOWN);
+            let idle_unsubscribed_close =
+                encode_ws_close_frame(WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED);
+            let idle_subscribed_close = encode_ws_close_frame(WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED);
+            assert_ne!(shutdown_close, idle_unsubscribed_close);
+            assert_ne!(shutdown_close, idle_subscribed_close);
+            assert_ne!(idle_unsubscribed_close, idle_subscribed_close);
 
             let (mut client, shutdown_tx, task) = spawn_ws_stream(&server, DUPLEX_BYTES);
             ws_client_handshake(&mut client, KEY).await;
@@ -11729,7 +12114,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             shutdown_tx.send(true).unwrap();
             let mut received = Vec::new();
             client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, going_away);
+            assert_eq!(received, shutdown_close);
             assert_eq!(task.await.unwrap(), ConnectionClose::Clean);
 
             let batch = format!("[{}]", [r#"{"id":1,"method":"server.ping"}"#; 64].join(","));
@@ -11759,9 +12144,28 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             ws_client_handshake(&mut client, KEY).await;
             received.clear();
             client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, going_away);
+            assert_eq!(received, idle_unsubscribed_close);
             assert_eq!(
                 task.await.unwrap(),
+                ConnectionClose::Failed(ConnectionFailure::Timeout)
+            );
+
+            let (mut sub_client, _sub_shutdown_tx, sub_task) =
+                spawn_ws_stream(&server, DUPLEX_BYTES);
+            ws_client_handshake(&mut sub_client, KEY).await;
+            let sub_req =
+                br#"{"jsonrpc":"2.0","id":1,"method":"blockchain.headers.subscribe","params":[]}"#;
+            sub_client
+                .write_all(&ws_build_client_frame(true, WS_OPCODE_TEXT, mask, sub_req))
+                .await
+                .unwrap();
+            let (fin, opcode, masked, _) = ws_read_server_frame(&mut sub_client).await;
+            assert!(fin && opcode == WS_OPCODE_TEXT && !masked);
+            received.clear();
+            sub_client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, idle_subscribed_close);
+            assert_eq!(
+                sub_task.await.unwrap(),
                 ConnectionClose::Failed(ConnectionFailure::Timeout)
             );
             tokio::time::resume();
@@ -11809,7 +12213,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             assert!(fin && opcode == WS_OPCODE_TEXT && !masked);
             let reply = crate::json::parse(&payload).unwrap();
             assert_eq!(field(&reply, "id").as_u64(), Some(7));
-            assert_eq!(served, encode_ws_close_frame(WS_CLOSE_NORMAL));
+            assert_eq!(served, encode_ws_close_frame(WsClose::echo(WS_CLOSE_NORMAL)));
             owner.shutdown_without_flush().await.unwrap();
         });
     }
