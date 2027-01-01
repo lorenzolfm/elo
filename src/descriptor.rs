@@ -66,19 +66,21 @@ const _: () = assert!(TAPROOT_LEAF_VERSION & 1 == 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DescriptorError {
-    TooLong,
+    TooLong { len: usize, max: usize },
     Empty,
-    InvalidCharacter,
+    InvalidCharacter { byte: u8, offset: usize },
     MissingChecksum,
     InvalidChecksumLength,
-    InvalidChecksum,
+    InvalidChecksum { provided: String, expected: String },
     InvalidSyntax(String),
-    NestingTooDeep,
+    NestingTooDeep { max: usize },
     InvalidKey(String),
     InvalidAddress(String),
     InvalidScript(String),
     InvalidRange(String),
-    RangeTooLarge,
+    RangeTooLarge { span: u64, max: u32 },
+    ScriptBudgetExceeded { requested: usize, max: usize },
+    TooManyScanObjects { count: usize, max: usize },
     HardenedDerivationWithPubkey,
     DerivationFailed,
     NoAddress,
@@ -87,23 +89,46 @@ pub(crate) enum DescriptorError {
 impl std::fmt::Display for DescriptorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLong => write!(f, "Descriptor exceeds maximum length"),
+            Self::TooLong { len, max } => {
+                write!(f, "Descriptor length {len} exceeds maximum of {max} bytes")
+            }
             Self::Empty => write!(f, "Descriptor is empty"),
-            Self::InvalidCharacter => write!(f, "Invalid character in descriptor"),
+            Self::InvalidCharacter { byte, offset } => {
+                write!(
+                    f,
+                    "Invalid character byte 0x{byte:02x} in descriptor at byte offset {offset}"
+                )
+            }
             Self::MissingChecksum => write!(f, "Missing checksum"),
             Self::InvalidChecksumLength => {
                 write!(f, "Expected 8 character checksum")
             }
-            Self::InvalidChecksum => {
-                write!(f, "Provided checksum does not match computed checksum")
+            Self::InvalidChecksum { provided, expected } => {
+                write!(
+                    f,
+                    "Provided checksum '{provided}' does not match computed checksum '{expected}'"
+                )
             }
             Self::InvalidSyntax(message) => write!(f, "{message}"),
-            Self::NestingTooDeep => write!(f, "Descriptor nesting depth exceeds limit"),
+            Self::NestingTooDeep { max } => {
+                write!(f, "Descriptor nesting depth exceeds maximum of {max}")
+            }
             Self::InvalidKey(message) => write!(f, "{message}"),
             Self::InvalidAddress(message) => write!(f, "{message}"),
             Self::InvalidScript(message) => write!(f, "{message}"),
             Self::InvalidRange(message) => write!(f, "{message}"),
-            Self::RangeTooLarge => write!(f, "Range is too large"),
+            Self::RangeTooLarge { span, max } => {
+                write!(f, "Range span {span} exceeds maximum of {max}")
+            }
+            Self::ScriptBudgetExceeded { requested, max } => {
+                write!(
+                    f,
+                    "Descriptor expansion requires {requested} scripts, exceeding limit of {max}"
+                )
+            }
+            Self::TooManyScanObjects { count, max } => {
+                write!(f, "Scan object count {count} exceeds maximum of {max}")
+            }
             Self::HardenedDerivationWithPubkey => {
                 write!(f, "Cannot derive hardened child from extended public key")
             }
@@ -135,7 +160,10 @@ impl DerivationRange {
         }
         let span = u64::from(end) - u64::from(start) + 1;
         if span > u64::from(DESCRIPTOR_RANGE_MAX) {
-            return Err(DescriptorError::RangeTooLarge);
+            return Err(DescriptorError::RangeTooLarge {
+                span,
+                max: DESCRIPTOR_RANGE_MAX,
+            });
         }
         let range = Self { start, end };
         assert!(range.count() >= 1);
@@ -368,11 +396,14 @@ impl DerivedKey {
 
 pub(crate) fn descriptor_checksum(descriptor: &str) -> Result<String, DescriptorError> {
     let mut checksum = 1u64;
-    for chunk in descriptor.as_bytes().chunks(3) {
+    for (chunk_index, chunk) in descriptor.as_bytes().chunks(3).enumerate() {
         let mut group = 0u64;
-        for symbol in chunk {
+        for (symbol_index, symbol) in chunk.iter().enumerate() {
             let Some(position) = DESCRIPTOR_CHARSET.iter().position(|byte| byte == symbol) else {
-                return Err(DescriptorError::InvalidCharacter);
+                return Err(DescriptorError::InvalidCharacter {
+                    byte: *symbol,
+                    offset: chunk_index * 3 + symbol_index,
+                });
             };
             let pos = u64::try_from(position).expect("descriptor charset length fits in u64");
             checksum = checksum_step(checksum, pos % 32);
@@ -430,7 +461,10 @@ fn split_and_verify_checksum(
         return Err(DescriptorError::Empty);
     }
     if input.len() > DESCRIPTOR_LENGTH_MAX {
-        return Err(DescriptorError::TooLong);
+        return Err(DescriptorError::TooLong {
+            len: input.len(),
+            max: DESCRIPTOR_LENGTH_MAX,
+        });
     }
     match input.split_once('#') {
         None => {
@@ -455,7 +489,18 @@ fn split_and_verify_checksum(
             }
             let expected = descriptor_checksum(body)?;
             if provided != expected {
-                return Err(DescriptorError::InvalidChecksum);
+                for (index, byte) in provided.bytes().enumerate() {
+                    if !crate::address::BECH32_CHARSET.contains(&byte) {
+                        return Err(DescriptorError::InvalidCharacter {
+                            byte,
+                            offset: body.len() + 1 + index,
+                        });
+                    }
+                }
+                return Err(DescriptorError::InvalidChecksum {
+                    provided: provided.to_owned(),
+                    expected,
+                });
             }
             assert_eq!(expected.len(), DESCRIPTOR_CHECKSUM_LENGTH);
             Ok((body, expected, true))
@@ -812,13 +857,13 @@ fn parse_derivation_step(segment: &str) -> Result<u32, DescriptorError> {
         (segment, false)
     };
     let Some(value) = parse_strict_decimal_u32(digits) else {
-        return Err(DescriptorError::InvalidKey(format!(
-            "Invalid derivation step '{segment}'"
+        return Err(DescriptorError::InvalidKey(String::from(
+            "Invalid derivation step, expected a decimal index with an optional hardened suffix",
         )));
     };
     if value >= BIP32_HARDENED_BIT {
         return Err(DescriptorError::InvalidKey(format!(
-            "Derivation index out of range: '{segment}'"
+            "Derivation index {value} must be less than {BIP32_HARDENED_BIT}"
         )));
     }
     let step = if hardened {
@@ -847,8 +892,8 @@ fn parse_key_origin(text: &str) -> Result<KeyOriginInfo, DescriptorError> {
     let mut path = Vec::new();
     for segment in parts {
         if path.len() >= DERIVATION_PATH_DEPTH_MAX {
-            return Err(DescriptorError::InvalidKey(String::from(
-                "Key origin derivation path is too deep",
+            return Err(DescriptorError::InvalidKey(format!(
+                "Key origin derivation path exceeds maximum depth of {DERIVATION_PATH_DEPTH_MAX}"
             )));
         }
         path.push(parse_derivation_step(segment)?);
@@ -984,8 +1029,8 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                 while let Some(segment) = segments.next() {
                     let is_last = segments.peek().is_none();
                     if path.len() >= DERIVATION_PATH_DEPTH_MAX {
-                        return Err(DescriptorError::InvalidKey(String::from(
-                            "Derivation path is too deep",
+                        return Err(DescriptorError::InvalidKey(format!(
+                            "Derivation path exceeds maximum depth of {DERIVATION_PATH_DEPTH_MAX}"
                         )));
                     }
                     if is_last && matches!(segment, "*" | "*'" | "*h" | "*H") {
@@ -1073,8 +1118,8 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
         }
     }
 
-    Err(DescriptorError::InvalidKey(format!(
-        "Key '{text}' is not valid"
+    Err(DescriptorError::InvalidKey(String::from(
+        "Key is not valid",
     )))
 }
 
@@ -1350,13 +1395,13 @@ fn split_top_level_args(input: &str) -> Result<Vec<&str>, DescriptorError> {
 
 fn parse_func(input: &str) -> Result<(&str, &str), DescriptorError> {
     let Some((name, rest)) = input.split_once('(') else {
-        return Err(DescriptorError::InvalidSyntax(format!(
-            "'{input}' is not a valid descriptor function"
+        return Err(DescriptorError::InvalidSyntax(String::from(
+            "Invalid descriptor function syntax: expected 'name(...)'",
         )));
     };
     let Some(inner) = rest.strip_suffix(')') else {
-        return Err(DescriptorError::InvalidSyntax(format!(
-            "Missing closing ')' in '{input}'"
+        return Err(DescriptorError::InvalidSyntax(String::from(
+            "Missing closing ')' in descriptor function",
         )));
     };
     Ok((name, inner))
@@ -1378,7 +1423,9 @@ fn parse_multisig_spec(
         )));
     }
     let threshold_raw = parse_strict_decimal_u32(args[0]).ok_or_else(|| {
-        DescriptorError::InvalidSyntax(format!("Invalid multisig threshold '{}'", args[0]))
+        DescriptorError::InvalidSyntax(String::from(
+            "Invalid multisig threshold, expected a positive decimal integer",
+        ))
     })?;
     let threshold_usize = usize::try_from(threshold_raw).expect("u32 fits in usize");
     let key_count = args.len() - 1;
@@ -1445,8 +1492,8 @@ fn parse_wsh_inner(input: &str) -> Result<WshInner, DescriptorError> {
         "sh" | "wsh" | "wpkh" | "tr" | "addr" | "raw" | "combo" => Err(
             DescriptorError::InvalidSyntax(String::from("Invalid sub-expression inside wsh()")),
         ),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside wsh()",
         ))),
     }
 }
@@ -1477,8 +1524,8 @@ fn parse_sh_inner(input: &str) -> Result<ShInner, DescriptorError> {
         "sh" | "tr" | "addr" | "raw" | "combo" => Err(DescriptorError::InvalidSyntax(
             String::from("Invalid sub-expression inside sh()"),
         )),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside sh()",
         ))),
     }
 }
@@ -1491,8 +1538,8 @@ fn parse_tap_leaf(input: &str) -> Result<KeyExpression, DescriptorError> {
         | "combo" => Err(DescriptorError::InvalidSyntax(format!(
             "{name}() is not allowed inside tr()"
         ))),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function inside tr()",
         ))),
     }
 }
@@ -1514,7 +1561,9 @@ fn parse_tap_tree(input: &str) -> Result<TapTree, DescriptorError> {
         match frame {
             Frame::Parse { text, depth } => {
                 if depth >= DESCRIPTOR_DEPTH_MAX {
-                    return Err(DescriptorError::NestingTooDeep);
+                    return Err(DescriptorError::NestingTooDeep {
+                        max: DESCRIPTOR_DEPTH_MAX,
+                    });
                 }
                 if let Some(rest) = text.strip_prefix('{') {
                     let Some(inner) = rest.strip_suffix('}') else {
@@ -1539,7 +1588,9 @@ fn parse_tap_tree(input: &str) -> Result<TapTree, DescriptorError> {
                     });
                 } else {
                     if depth + 1 >= DESCRIPTOR_DEPTH_MAX {
-                        return Err(DescriptorError::NestingTooDeep);
+                        return Err(DescriptorError::NestingTooDeep {
+                            max: DESCRIPTOR_DEPTH_MAX,
+                        });
                     }
                     let key = parse_tap_leaf(text)?;
                     let index = nodes.len();
@@ -1623,8 +1674,10 @@ fn parse_top_descriptor(
                 DescriptorError::InvalidScript(String::from("Invalid hex in raw()"))
             })?;
             if bytes.len() > crate::script::SCRIPT_SIZE_MAX {
-                return Err(DescriptorError::InvalidScript(String::from(
-                    "Raw script exceeds maximum script size",
+                return Err(DescriptorError::InvalidScript(format!(
+                    "Raw script length {} exceeds maximum script size of {} bytes",
+                    bytes.len(),
+                    crate::script::SCRIPT_SIZE_MAX
                 )));
             }
             Ok(TopDescriptor::Raw(bytes))
@@ -1633,8 +1686,8 @@ fn parse_top_descriptor(
             inner,
             KeyContext::Legacy,
         )?)),
-        _ => Err(DescriptorError::InvalidSyntax(format!(
-            "Unknown descriptor function '{name}'"
+        _ => Err(DescriptorError::InvalidSyntax(String::from(
+            "Unknown descriptor function",
         ))),
     }
 }
@@ -2117,9 +2170,12 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
                     });
                 }
                 TapTreeNode::Branch { left, right } => {
-                    let next_depth = depth
-                        .checked_add(1)
-                        .ok_or(DescriptorError::NestingTooDeep)?;
+                    let next_depth =
+                        depth
+                            .checked_add(1)
+                            .ok_or(DescriptorError::NestingTooDeep {
+                                max: DESCRIPTOR_DEPTH_MAX,
+                            })?;
                     assert!(usize::from(next_depth) < DESCRIPTOR_DEPTH_MAX);
                     stack.push(Frame::Combine);
                     stack.push(Frame::Visit {
@@ -2551,7 +2607,10 @@ impl Descriptor {
                 .count()
                 .saturating_mul(self.expr.scripts_per_index_max());
             if estimated > max_scripts {
-                return Err(DescriptorError::RangeTooLarge);
+                return Err(DescriptorError::ScriptBudgetExceeded {
+                    requested: estimated,
+                    max: max_scripts,
+                });
             }
             let mut out = Vec::with_capacity(estimated);
             for index in range.start()..=range.end() {
@@ -2565,8 +2624,12 @@ impl Descriptor {
                     "Range should not be specified for an un-ranged descriptor",
                 )));
             }
-            if self.expr.scripts_per_index_max() > max_scripts {
-                return Err(DescriptorError::RangeTooLarge);
+            let requested = self.expr.scripts_per_index_max();
+            if requested > max_scripts {
+                return Err(DescriptorError::ScriptBudgetExceeded {
+                    requested,
+                    max: max_scripts,
+                });
             }
             let out = self.expand_single(0)?;
             assert!(out.len() <= max_scripts);
@@ -2637,7 +2700,10 @@ pub(crate) fn expand_scan_objects(
     network: crate::chainparams::Network,
 ) -> Result<Vec<ExpandedScript>, DescriptorError> {
     if items.len() > DESCRIPTOR_SCRIPTS_TOTAL_MAX {
-        return Err(DescriptorError::RangeTooLarge);
+        return Err(DescriptorError::TooManyScanObjects {
+            count: items.len(),
+            max: DESCRIPTOR_SCRIPTS_TOTAL_MAX,
+        });
     }
     let mut expanded = Vec::new();
     for item in items {
@@ -2659,9 +2725,9 @@ pub(crate) fn expand_scan_objects(
                         "range" => {
                             range = Some(parse_range_value(value)?);
                         }
-                        other => {
-                            return Err(DescriptorError::InvalidSyntax(format!(
-                                "Unexpected key '{other}' in scan object"
+                        _ => {
+                            return Err(DescriptorError::InvalidSyntax(String::from(
+                                "Unexpected scan object field, expected 'desc' or 'range'",
                             )));
                         }
                     }
@@ -2977,7 +3043,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             combo_xpub.expand_range(Some(DerivationRange::new(0, 99_999).unwrap())),
-            Err(DescriptorError::RangeTooLarge)
+            Err(DescriptorError::ScriptBudgetExceeded {
+                requested: 400_000,
+                max: DESCRIPTOR_SCRIPTS_TOTAL_MAX,
+            })
         );
     }
 
@@ -3009,14 +3078,20 @@ mod tests {
             ),
             Err(DescriptorError::MissingChecksum)
         );
+        let body = format!("wpkh({SAMPLE_PUBKEY_COMPRESSED})");
+        let expected_checksum = descriptor_checksum(&body).unwrap();
+        let bad_checksum_err =
+            Descriptor::parse(&format!("{body}#aaaaaaaa"), Network::Mainnet, false).unwrap_err();
         assert_eq!(
-            Descriptor::parse(
-                &format!("wpkh({SAMPLE_PUBKEY_COMPRESSED})#aaaaaaaa"),
-                Network::Mainnet,
-                false
-            ),
-            Err(DescriptorError::InvalidChecksum)
+            bad_checksum_err,
+            DescriptorError::InvalidChecksum {
+                provided: String::from("aaaaaaaa"),
+                expected: expected_checksum.clone(),
+            }
         );
+        let checksum_msg = bad_checksum_err.to_string();
+        assert!(checksum_msg.contains("aaaaaaaa"));
+        assert!(checksum_msg.contains(&expected_checksum));
         assert!(matches!(
             Descriptor::parse(
                 &format!("wpkh({SAMPLE_PUBKEY_UNCOMPRESSED})"),
@@ -3025,5 +3100,268 @@ mod tests {
             ),
             Err(DescriptorError::InvalidKey(_))
         ));
+    }
+
+    #[test]
+    fn redacts_private_keys_in_malformed_descriptors() {
+        let mistyped_wif = "L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENX";
+        let wif_err = Descriptor::parse(&format!("wpkh({mistyped_wif})"), Network::Mainnet, false)
+            .unwrap_err();
+        assert!(matches!(wif_err, DescriptorError::InvalidKey(_)));
+        assert!(!wif_err.to_string().contains(mistyped_wif));
+
+        let mistyped_xprv = format!("{}X", &BIP32_VECTOR1_XPRV[..BIP32_VECTOR1_XPRV.len() - 1]);
+        let xprv_err = Descriptor::parse(
+            &format!("wpkh({mistyped_xprv}/0/*)"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(xprv_err, DescriptorError::InvalidKey(_)));
+        assert!(!xprv_err.to_string().contains(&mistyped_xprv));
+
+        let mistyped_tprv = "tprv8ZgxMBicQKsPd7Uf69XL1XwhmjHopUGep8GuEiJDZmbQz6o58LninorQAfcKZWARbtRtfnLcJ5MQ2AtHcQJCCRUcMRvmDUjyEmOBWwx811X";
+        let tprv_err = Descriptor::parse(
+            &format!("wpkh({mistyped_tprv}/0/*)"),
+            Network::Testnet4,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(tprv_err, DescriptorError::InvalidKey(_)));
+        assert!(!tprv_err.to_string().contains(mistyped_tprv));
+
+        let unclosed_err =
+            Descriptor::parse(&format!("wpkh({mistyped_wif}"), Network::Mainnet, false)
+                .unwrap_err();
+        assert!(matches!(unclosed_err, DescriptorError::InvalidSyntax(_)));
+        assert!(!unclosed_err.to_string().contains(mistyped_wif));
+
+        let bare_secret_err = Descriptor::parse(mistyped_wif, Network::Mainnet, false).unwrap_err();
+        assert!(matches!(bare_secret_err, DescriptorError::InvalidSyntax(_)));
+        assert!(!bare_secret_err.to_string().contains(mistyped_wif));
+
+        for input in [
+            format!("{mistyped_wif}()"),
+            format!("sh({mistyped_wif}())"),
+            format!("wsh({mistyped_wif}())"),
+            format!("tr({SAMPLE_XONLY},{mistyped_wif}())"),
+            format!("multi({mistyped_wif},{SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("wpkh([11223344/{mistyped_wif}]{SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("wpkh({BIP32_VECTOR1_M_0H_XPUB}/{mistyped_wif})"),
+        ] {
+            let error = Descriptor::parse(&input, Network::Mainnet, false).unwrap_err();
+            assert!(!error.to_string().contains(mistyped_wif));
+            assert!(!format!("{error:?}").contains(mistyped_wif));
+        }
+    }
+
+    #[test]
+    fn distinguishes_disallowed_nested_functions_from_unknown_names() {
+        for (input, reason) in [
+            (
+                String::from("wsh(sh())"),
+                "Invalid sub-expression inside wsh()",
+            ),
+            (
+                String::from("sh(sh())"),
+                "Invalid sub-expression inside sh()",
+            ),
+            (
+                format!("tr({SAMPLE_XONLY},wpkh())"),
+                "wpkh() is not allowed inside tr()",
+            ),
+        ] {
+            let error = Descriptor::parse(&input, Network::Mainnet, false).unwrap_err();
+            assert_eq!(error, DescriptorError::InvalidSyntax(String::from(reason)));
+        }
+    }
+
+    #[test]
+    fn reports_invalid_bytes_without_echoing_malformed_checksums() {
+        for (checksum, byte, index) in [
+            ("a\nabcdef", b'\n', 1),
+            ("aaaaaaa\x1b", 0x1b, 7),
+            ("éaaaaaa", 0xc3, 0),
+        ] {
+            let input = format!("raw(51)#{checksum}");
+            let error = Descriptor::parse(&input, Network::Mainnet, true).unwrap_err();
+            assert_eq!(
+                error,
+                DescriptorError::InvalidCharacter {
+                    byte,
+                    offset: "raw(51)#".len() + index,
+                }
+            );
+            assert!(!error.to_string().contains(checksum));
+        }
+
+        let invalid_char_err =
+            Descriptor::parse("wpkh(02\n)", Network::Mainnet, false).unwrap_err();
+        assert_eq!(
+            invalid_char_err,
+            DescriptorError::InvalidCharacter {
+                byte: b'\n',
+                offset: 7,
+            }
+        );
+        let invalid_char_msg = invalid_char_err.to_string();
+        assert!(invalid_char_msg.contains("0x0a"));
+        assert!(invalid_char_msg.contains('7'));
+    }
+
+    #[test]
+    fn reports_descriptor_size_and_depth_limits() {
+        let exact_length = format!(
+            "raw({})",
+            "00".repeat((DESCRIPTOR_LENGTH_MAX - "raw()#aaaaaaaa".len()) / 2)
+        );
+        let exact_length = with_checksum(exact_length);
+        assert_eq!(exact_length.len(), DESCRIPTOR_LENGTH_MAX);
+        assert!(Descriptor::parse(&exact_length, Network::Mainnet, true).is_ok());
+        let too_long_input = format!("{exact_length}a");
+        let too_long_err = Descriptor::parse(&too_long_input, Network::Mainnet, false).unwrap_err();
+        assert_eq!(
+            too_long_err,
+            DescriptorError::TooLong {
+                len: DESCRIPTOR_LENGTH_MAX + 1,
+                max: DESCRIPTOR_LENGTH_MAX,
+            }
+        );
+        let too_long_msg = too_long_err.to_string();
+        assert!(too_long_msg.contains(&(DESCRIPTOR_LENGTH_MAX + 1).to_string()));
+        assert!(too_long_msg.contains(&DESCRIPTOR_LENGTH_MAX.to_string()));
+
+        let mut deep_tree = format!("pk({SAMPLE_XONLY})");
+        for _ in 0..DESCRIPTOR_DEPTH_MAX - 3 {
+            deep_tree = format!("{{{deep_tree},pk({SAMPLE_XONLY})}}");
+        }
+        assert!(
+            Descriptor::parse(
+                &format!("tr({SAMPLE_XONLY},{deep_tree})"),
+                Network::Mainnet,
+                false
+            )
+            .is_ok()
+        );
+        let deep_tree = format!("{{{deep_tree},pk({SAMPLE_XONLY})}}");
+        let deep_err = Descriptor::parse(
+            &format!("tr({SAMPLE_XONLY},{deep_tree})"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            deep_err,
+            DescriptorError::NestingTooDeep {
+                max: DESCRIPTOR_DEPTH_MAX,
+            }
+        );
+        assert!(
+            deep_err
+                .to_string()
+                .contains(&DESCRIPTOR_DEPTH_MAX.to_string())
+        );
+
+        let deep_path = "/0".repeat(DERIVATION_PATH_DEPTH_MAX + 1);
+        let deep_origin_err = Descriptor::parse(
+            &format!("wpkh([11223344{deep_path}]{SAMPLE_PUBKEY_COMPRESSED})"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(deep_origin_err, DescriptorError::InvalidKey(_)));
+        assert!(
+            deep_origin_err
+                .to_string()
+                .contains(&DERIVATION_PATH_DEPTH_MAX.to_string())
+        );
+
+        let deep_xpub_err = Descriptor::parse(
+            &format!("wpkh({BIP32_VECTOR1_M_0H_XPUB}{deep_path})"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(deep_xpub_err, DescriptorError::InvalidKey(_)));
+        assert!(
+            deep_xpub_err
+                .to_string()
+                .contains(&DERIVATION_PATH_DEPTH_MAX.to_string())
+        );
+
+        let max_raw = format!("raw({})", "00".repeat(crate::script::SCRIPT_SIZE_MAX));
+        assert!(parse_top_descriptor(&max_raw, Network::Mainnet).is_ok());
+        let oversized_raw = format!("raw({})", "00".repeat(crate::script::SCRIPT_SIZE_MAX + 1));
+        let raw_err = parse_top_descriptor(&oversized_raw, Network::Mainnet).unwrap_err();
+        assert!(matches!(raw_err, DescriptorError::InvalidScript(_)));
+        let raw_msg = raw_err.to_string();
+        assert!(raw_msg.contains(&(crate::script::SCRIPT_SIZE_MAX + 1).to_string()));
+        assert!(raw_msg.contains(&crate::script::SCRIPT_SIZE_MAX.to_string()));
+    }
+
+    #[test]
+    fn distinguishes_range_script_and_scan_object_limits() {
+        let range_err = DerivationRange::new(0, DESCRIPTOR_RANGE_MAX).unwrap_err();
+        assert_eq!(
+            range_err,
+            DescriptorError::RangeTooLarge {
+                span: u64::from(DESCRIPTOR_RANGE_MAX) + 1,
+                max: DESCRIPTOR_RANGE_MAX,
+            }
+        );
+        let range_msg = range_err.to_string();
+        assert!(range_msg.contains(&(u64::from(DESCRIPTOR_RANGE_MAX) + 1).to_string()));
+        assert!(range_msg.contains(&DESCRIPTOR_RANGE_MAX.to_string()));
+
+        let combo_single = Descriptor::parse(
+            &format!("combo({SAMPLE_PUBKEY_COMPRESSED})"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap();
+        assert_eq!(combo_single.expand_range_bounded(None, 4).unwrap().len(), 4);
+        let budget_err = combo_single.expand_range_bounded(None, 3).unwrap_err();
+        assert_eq!(
+            budget_err,
+            DescriptorError::ScriptBudgetExceeded {
+                requested: 4,
+                max: 3,
+            }
+        );
+        let budget_msg = budget_err.to_string();
+        assert!(budget_msg.contains('4'));
+        assert!(budget_msg.contains('3'));
+
+        let ranged = Descriptor::parse(
+            &format!("combo({BIP32_VECTOR1_XPUB}/*)"),
+            Network::Mainnet,
+            false,
+        )
+        .unwrap();
+        let range = DerivationRange::new(1, 2).unwrap();
+        assert_eq!(
+            ranged.expand_range_bounded(Some(range), 8).unwrap().len(),
+            8
+        );
+
+        let too_many_items = vec![crate::json::Value::Null; DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1];
+        assert!(matches!(
+            expand_scan_objects(
+                &too_many_items[..DESCRIPTOR_SCRIPTS_TOTAL_MAX],
+                Network::Mainnet
+            ),
+            Err(DescriptorError::InvalidSyntax(_))
+        ));
+        let scan_objects_err = expand_scan_objects(&too_many_items, Network::Mainnet).unwrap_err();
+        assert_eq!(
+            scan_objects_err,
+            DescriptorError::TooManyScanObjects {
+                count: DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1,
+                max: DESCRIPTOR_SCRIPTS_TOTAL_MAX,
+            }
+        );
+        let scan_objects_msg = scan_objects_err.to_string();
+        assert!(scan_objects_msg.contains(&(DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1).to_string()));
+        assert!(scan_objects_msg.contains(&DESCRIPTOR_SCRIPTS_TOTAL_MAX.to_string()));
     }
 }
