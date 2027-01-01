@@ -319,6 +319,10 @@ pub const EXTERNALIP_MAX: usize = 16;
 
 const _: () = assert!(EXTERNALIP_MAX == 16);
 
+pub const INCLUDECONF_MAX: usize = 16;
+
+const _: () = assert!(INCLUDECONF_MAX == 16);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalIpAddr {
     addr: crate::net::NetAddr,
@@ -428,6 +432,7 @@ impl P2pBindAddr {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Section {
+    pub includeconf: Option<Spanned<Vec<String>>>,
     pub datadir: Option<Spanned<String>>,
     pub blockfilterindex: Option<Spanned<bool>>,
     pub txindex: Option<Spanned<bool>>,
@@ -525,6 +530,257 @@ impl Section {
                 line,
                 value: ConfigErrorKind::Setting(SettingError::SignetOnly(key)),
             }),
+        }
+    }
+
+    fn merge_defaults(&mut self, defaults: Self) {
+        let Self {
+            includeconf,
+            datadir,
+            blockfilterindex,
+            txindex,
+            electrumindex,
+            utreexobridge,
+            utreexoproofsfrom,
+            serve_bspent,
+            nursery_bytes,
+            prune,
+            mempool_bytes,
+            metrics,
+            rpc,
+            rpc_cookie,
+            rpc_auth,
+            rpc_allowip,
+            rpc_whitelist,
+            rpc_whitelist_default,
+            rest,
+            electrum,
+            electrum_tls,
+            electrum_tls_cert,
+            electrum_tls_key,
+            electrum_ws,
+            electrum_wss,
+            electrum_wss_cert,
+            electrum_wss_key,
+            electrum_public_host,
+            electrum_max_connections_per_ip,
+            electrum_max_subscriptions_per_ip,
+            electrum_limit_exclude,
+            zmqpubrawblock,
+            zmqpubhashblock,
+            zmqpubrawtx,
+            zmqpubhashtx,
+            zmqpubsequence,
+            zmqpubrawblockhwm,
+            zmqpubhashblockhwm,
+            zmqpubrawtxhwm,
+            zmqpubhashtxhwm,
+            zmqpubsequencehwm,
+            v1,
+            blocksonly,
+            listen,
+            listenonion,
+            torcontrol,
+            torpassword,
+            externalip,
+            bind,
+            whitelist,
+            whitebind,
+            port,
+            maxconnections,
+            maxuploadtarget,
+            script_threads,
+            asmap,
+            proxy,
+            onion,
+            onlynet,
+            peers,
+            signet,
+            signet_seed_nodes,
+        } = defaults;
+        assert!(includeconf.is_none());
+        if self.datadir.is_none() {
+            self.datadir = datadir;
+        }
+        if self.blockfilterindex.is_none() {
+            self.blockfilterindex = blockfilterindex;
+        }
+        if self.txindex.is_none() {
+            self.txindex = txindex;
+        }
+        if self.electrumindex.is_none() {
+            self.electrumindex = electrumindex;
+        }
+        if self.utreexobridge.is_none() {
+            self.utreexobridge = utreexobridge;
+        }
+        if self.utreexoproofsfrom.is_none() {
+            self.utreexoproofsfrom = utreexoproofsfrom;
+        }
+        if self.serve_bspent.is_none() {
+            self.serve_bspent = serve_bspent;
+        }
+        if self.nursery_bytes.is_none() {
+            self.nursery_bytes = nursery_bytes;
+        }
+        if self.prune.is_none() {
+            self.prune = prune;
+        }
+        if self.mempool_bytes.is_none() {
+            self.mempool_bytes = mempool_bytes;
+        }
+        if self.metrics.is_none() {
+            self.metrics = metrics;
+        }
+        if self.rpc.is_none() {
+            self.rpc = rpc;
+        }
+        if self.rpc_cookie.is_none() {
+            self.rpc_cookie = rpc_cookie;
+        }
+        if self.rpc_auth.is_none() {
+            self.rpc_auth = rpc_auth;
+        }
+        if self.rpc_allowip.is_none() {
+            self.rpc_allowip = rpc_allowip;
+        }
+        if self.rpc_whitelist.is_none() {
+            self.rpc_whitelist = rpc_whitelist;
+        }
+        if self.rpc_whitelist_default.is_none() {
+            self.rpc_whitelist_default = rpc_whitelist_default;
+        }
+        if self.rest.is_none() {
+            self.rest = rest;
+        }
+        if self.electrum.is_none() {
+            self.electrum = electrum;
+        }
+        if self.electrum_tls.is_none() {
+            self.electrum_tls = electrum_tls;
+        }
+        if self.electrum_tls_cert.is_none() {
+            self.electrum_tls_cert = electrum_tls_cert;
+        }
+        if self.electrum_tls_key.is_none() {
+            self.electrum_tls_key = electrum_tls_key;
+        }
+        if self.electrum_ws.is_none() {
+            self.electrum_ws = electrum_ws;
+        }
+        if self.electrum_wss.is_none() {
+            self.electrum_wss = electrum_wss;
+        }
+        if self.electrum_wss_cert.is_none() {
+            self.electrum_wss_cert = electrum_wss_cert;
+        }
+        if self.electrum_wss_key.is_none() {
+            self.electrum_wss_key = electrum_wss_key;
+        }
+        if self.electrum_public_host.is_none() {
+            self.electrum_public_host = electrum_public_host;
+        }
+        if self.electrum_max_connections_per_ip.is_none() {
+            self.electrum_max_connections_per_ip = electrum_max_connections_per_ip;
+        }
+        if self.electrum_max_subscriptions_per_ip.is_none() {
+            self.electrum_max_subscriptions_per_ip = electrum_max_subscriptions_per_ip;
+        }
+        if self.electrum_limit_exclude.is_none() {
+            self.electrum_limit_exclude = electrum_limit_exclude;
+        }
+        if self.zmqpubrawblock.is_none() {
+            self.zmqpubrawblock = zmqpubrawblock;
+        }
+        if self.zmqpubhashblock.is_none() {
+            self.zmqpubhashblock = zmqpubhashblock;
+        }
+        if self.zmqpubrawtx.is_none() {
+            self.zmqpubrawtx = zmqpubrawtx;
+        }
+        if self.zmqpubhashtx.is_none() {
+            self.zmqpubhashtx = zmqpubhashtx;
+        }
+        if self.zmqpubsequence.is_none() {
+            self.zmqpubsequence = zmqpubsequence;
+        }
+        if self.zmqpubrawblockhwm.is_none() {
+            self.zmqpubrawblockhwm = zmqpubrawblockhwm;
+        }
+        if self.zmqpubhashblockhwm.is_none() {
+            self.zmqpubhashblockhwm = zmqpubhashblockhwm;
+        }
+        if self.zmqpubrawtxhwm.is_none() {
+            self.zmqpubrawtxhwm = zmqpubrawtxhwm;
+        }
+        if self.zmqpubhashtxhwm.is_none() {
+            self.zmqpubhashtxhwm = zmqpubhashtxhwm;
+        }
+        if self.zmqpubsequencehwm.is_none() {
+            self.zmqpubsequencehwm = zmqpubsequencehwm;
+        }
+        if self.v1.is_none() {
+            self.v1 = v1;
+        }
+        if self.blocksonly.is_none() {
+            self.blocksonly = blocksonly;
+        }
+        if self.listen.is_none() {
+            self.listen = listen;
+        }
+        if self.listenonion.is_none() {
+            self.listenonion = listenonion;
+        }
+        if self.torcontrol.is_none() {
+            self.torcontrol = torcontrol;
+        }
+        if self.torpassword.is_none() {
+            self.torpassword = torpassword;
+        }
+        if self.externalip.is_none() {
+            self.externalip = externalip;
+        }
+        if self.bind.is_none() {
+            self.bind = bind;
+        }
+        if self.whitelist.is_none() {
+            self.whitelist = whitelist;
+        }
+        if self.whitebind.is_none() {
+            self.whitebind = whitebind;
+        }
+        if self.port.is_none() {
+            self.port = port;
+        }
+        if self.maxconnections.is_none() {
+            self.maxconnections = maxconnections;
+        }
+        if self.maxuploadtarget.is_none() {
+            self.maxuploadtarget = maxuploadtarget;
+        }
+        if self.script_threads.is_none() {
+            self.script_threads = script_threads;
+        }
+        if self.asmap.is_none() {
+            self.asmap = asmap;
+        }
+        if self.proxy.is_none() {
+            self.proxy = proxy;
+        }
+        if self.onion.is_none() {
+            self.onion = onion;
+        }
+        if self.onlynet.is_none() {
+            self.onlynet = onlynet;
+        }
+        if self.peers.is_none() {
+            self.peers = peers;
+        }
+        if self.signet.is_none() {
+            self.signet = signet;
+        }
+        if self.signet_seed_nodes.is_none() {
+            self.signet_seed_nodes = signet_seed_nodes;
         }
     }
 }
@@ -663,6 +919,7 @@ pub enum SettingError {
     InvalidTorPassword,
     InvalidExternalIp(String),
     TooManyExternalIps,
+    TooManyIncludeConf,
     InvalidWhitelist {
         value: String,
         reason: crate::net_permissions::PermissionParseError,
@@ -847,6 +1104,9 @@ impl SettingError {
             ),
             SettingError::TooManyExternalIps => {
                 style.fmt_limit("externalip", EXTERNALIP_MAX, "entries", f)
+            }
+            SettingError::TooManyIncludeConf => {
+                style.fmt_limit("includeconf", INCLUDECONF_MAX, "entries", f)
             }
             SettingError::InvalidWhitelist { value, reason } => write!(
                 f,
@@ -1115,6 +1375,8 @@ pub enum ConfigErrorKind {
     NegationNotTrue(&'static str),
     DuplicateOnlyNet(&'static str),
     CookieOverwritesConfig(&'static str),
+    NestedIncludeConf,
+    SectionInScopedInclude(String),
     Setting(SettingError),
 }
 
@@ -1169,6 +1431,17 @@ impl std::fmt::Display for ConfigError {
                     "RPC cookie would overwrite the configuration file (check '{key}')"
                 )
             }
+            ConfigErrorKind::NestedIncludeConf => {
+                write!(
+                    f,
+                    "'includeconf' is not allowed inside an included configuration file"
+                )
+            }
+            ConfigErrorKind::SectionInScopedInclude(name) => write!(
+                f,
+                "section '[{}]' is not allowed inside a section-scoped included configuration file",
+                name.escape_debug()
+            ),
             ConfigErrorKind::Setting(error) => error.fmt_with(ErrorStyle::Config, f),
         }
     }
@@ -1189,7 +1462,7 @@ pub fn load_required(path: &std::path::Path) -> Result<Config, LoadError> {
         message: error.to_string(),
     })?;
     let text = read_bounded(file, path)?;
-    Config::parse(&text, path).map_err(LoadError::Parse)
+    load_with_includes(&text, path)
 }
 
 pub fn load_optional(path: &std::path::Path) -> Result<Option<Config>, LoadError> {
@@ -1204,18 +1477,107 @@ pub fn load_optional(path: &std::path::Path) -> Result<Option<Config>, LoadError
         }
     };
     let text = read_bounded(file, path)?;
-    Config::parse(&text, path)
-        .map(Some)
-        .map_err(LoadError::Parse)
+    load_with_includes(&text, path).map(Some)
+}
+
+fn resolve_include_path(primary_path: &std::path::Path, include: &str) -> std::path::PathBuf {
+    assert!(!include.is_empty());
+    let include_path = std::path::Path::new(include);
+    if include_path.is_absolute() {
+        include_path.to_path_buf()
+    } else {
+        match primary_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(include_path),
+            _ => include_path.to_path_buf(),
+        }
+    }
+}
+
+fn load_included_file(
+    path: &std::path::Path,
+    mode: ParseMode,
+    target_network: Option<crate::chainparams::Network>,
+) -> Result<Config, LoadError> {
+    assert_ne!(mode, ParseMode::Primary);
+    assert_eq!(mode == ParseMode::IncludedSection, target_network.is_some());
+    let file = open_config(path).map_err(|error| LoadError::Io {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let text = read_bounded(file, path)?;
+    let included = Config::parse_with_mode(&text, path, mode).map_err(LoadError::Parse)?;
+    if let Some(network) = target_network {
+        if let Some(peers) = &included.global.peers {
+            peers
+                .value
+                .check_duplicates(Some(network))
+                .map_err(|err| LoadError::Parse(included.error(err.line, err.value)))?;
+        }
+        included
+            .global
+            .check_signet_keys(network)
+            .map_err(|err| LoadError::Parse(included.error(err.line, err.value)))?;
+    }
+    Ok(included)
+}
+
+fn load_with_includes(text: &str, path: &std::path::Path) -> Result<Config, LoadError> {
+    use crate::chainparams::Network;
+
+    let mut config = Config::parse(text, path).map_err(LoadError::Parse)?;
+
+    let mut global_merged = Config::default();
+    if let Some(includes) = config.global.includeconf.as_ref() {
+        assert!(!includes.value.is_empty());
+        assert!(includes.value.len() <= INCLUDECONF_MAX);
+        for include in &includes.value {
+            let resolved = resolve_include_path(path, include);
+            let included = load_included_file(&resolved, ParseMode::IncludedGlobal, None)?;
+            global_merged.merge_defaults(included);
+        }
+    }
+
+    for (network, section) in [
+        (Network::Mainnet, &mut config.main),
+        (Network::Testnet4, &mut config.testnet4),
+        (Network::Signet, &mut config.signet),
+        (Network::Regtest, &mut config.regtest),
+    ] {
+        let include_paths = section
+            .includeconf
+            .as_ref()
+            .map(|entry| entry.value.clone());
+        if let Some(paths) = include_paths {
+            assert!(!paths.is_empty());
+            assert!(paths.len() <= INCLUDECONF_MAX);
+            for include in &paths {
+                let resolved = resolve_include_path(path, include);
+                let included =
+                    load_included_file(&resolved, ParseMode::IncludedSection, Some(network))?;
+                section.merge_defaults(included.global);
+            }
+        }
+    }
+
+    config.merge_defaults(global_merged);
+    config.validate_sections().map_err(LoadError::Parse)?;
+    Ok(config)
 }
 
 fn open_config(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::FileTypeExt;
 
-    if path.metadata()?.file_type().is_fifo() {
+    let file_type = path.metadata()?.file_type();
+    if file_type.is_fifo() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "configuration cannot be a named pipe",
+        ));
+    }
+    if file_type.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "configuration cannot be a directory",
         ));
     }
     std::fs::File::open(path)
@@ -1252,6 +1614,13 @@ fn read_bounded(file: std::fs::File, path: &std::path::Path) -> Result<String, L
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParseMode {
+    Primary,
+    IncludedGlobal,
+    IncludedSection,
+}
+
 enum TomlValue {
     String(String),
     Bool(bool),
@@ -1267,10 +1636,19 @@ enum TomlValue {
     Whitebind(Vec<crate::net_permissions::WhitebindEntry>),
     ZmqEndpoints(Vec<crate::zmq::EndpointAddress>),
     ExternalIp(Vec<ExternalIpAddr>),
+    IncludeConf(Vec<String>),
 }
 
 impl Config {
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Self, ConfigError> {
+        Self::parse_with_mode(text, path, ParseMode::Primary)
+    }
+
+    fn parse_with_mode(
+        text: &str,
+        path: &std::path::Path,
+        mode: ParseMode,
+    ) -> Result<Self, ConfigError> {
         check_size(text.len(), path)?;
         let mut config = Config {
             path: path.to_path_buf(),
@@ -1300,6 +1678,13 @@ impl Config {
                     return Err(error(path, line_number, ConfigErrorKind::Syntax));
                 }
                 let name = trim_toml_ws(inside);
+                if mode == ParseMode::IncludedSection {
+                    return Err(error(
+                        path,
+                        line_number,
+                        ConfigErrorKind::SectionInScopedInclude(name.to_owned()),
+                    ));
+                }
                 section = match name {
                     "main" => main.take(),
                     "testnet4" => testnet4.take(),
@@ -1330,9 +1715,28 @@ impl Config {
             if key.is_empty() {
                 return Err(error(path, line_number, ConfigErrorKind::MalformedLine));
             }
+            if mode != ParseMode::Primary && key == "includeconf" {
+                return Err(error(path, line_number, ConfigErrorKind::NestedIncludeConf));
+            }
             let value_text = trim_toml_ws(raw_value);
             let value = if let Some(after_open) = value_text.strip_prefix('[') {
-                if key == "onlynet" {
+                if key == "includeconf" {
+                    let mut paths = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if paths.len() == INCLUDECONF_MAX {
+                            return Err(ConfigErrorKind::Setting(SettingError::TooManyIncludeConf));
+                        }
+                        if item.is_empty() {
+                            return Err(ConfigErrorKind::Setting(SettingError::EmptyPath(
+                                "includeconf",
+                            )));
+                        }
+                        paths.push(item);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::IncludeConf(paths)
+                } else if key == "onlynet" {
                     let mut allowed = crate::net::AllowedNetworks::NONE;
                     parse_string_array(after_open, line_number, &mut lines, |item, _| {
                         let Some((name, enabled)) = onlynet_entry(&mut allowed, &item) else {
@@ -1540,27 +1944,40 @@ impl Config {
                 .map_err(|kind| error(path, line_number, kind))?;
         }
 
+        config.validate_sections()?;
+        Ok(config)
+    }
+
+    fn merge_defaults(&mut self, defaults: Self) {
+        self.global.merge_defaults(defaults.global);
+        self.main.merge_defaults(defaults.main);
+        self.testnet4.merge_defaults(defaults.testnet4);
+        self.signet.merge_defaults(defaults.signet);
+        self.regtest.merge_defaults(defaults.regtest);
+    }
+
+    fn validate_sections(&self) -> Result<(), ConfigError> {
         use crate::chainparams::Network;
         for (network, section) in [
-            (None, &config.global),
-            (Some(Network::Mainnet), &config.main),
-            (Some(Network::Testnet4), &config.testnet4),
-            (Some(Network::Signet), &config.signet),
-            (Some(Network::Regtest), &config.regtest),
+            (None, &self.global),
+            (Some(Network::Mainnet), &self.main),
+            (Some(Network::Testnet4), &self.testnet4),
+            (Some(Network::Signet), &self.signet),
+            (Some(Network::Regtest), &self.regtest),
         ] {
             if let Some(peers) = &section.peers {
                 peers
                     .value
                     .check_duplicates(network)
-                    .map_err(|err| config.error(err.line, err.value))?;
+                    .map_err(|err| self.error(err.line, err.value))?;
             }
             if let Some(network) = network {
                 section
                     .check_signet_keys(network)
-                    .map_err(|err| config.error(err.line, err.value))?;
+                    .map_err(|err| self.error(err.line, err.value))?;
             }
         }
-        Ok(config)
+        Ok(())
     }
 
     pub fn error(&self, line: NonZeroUsize, kind: ConfigErrorKind) -> ConfigError {
@@ -1898,6 +2315,10 @@ impl Config {
                 .or_else(|| self.global.electrum_limit_exclude.clone())
         };
         Section {
+            includeconf: specific
+                .includeconf
+                .clone()
+                .or_else(|| self.global.includeconf.clone()),
             datadir: specific
                 .datadir
                 .clone()
@@ -2215,7 +2636,8 @@ fn expect_string_or_integer(
         | TomlValue::Whitelist(_)
         | TomlValue::Whitebind(_)
         | TomlValue::ZmqEndpoints(_)
-        | TomlValue::ExternalIp(_) => Err(ConfigErrorKind::InvalidType {
+        | TomlValue::ExternalIp(_)
+        | TomlValue::IncludeConf(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
@@ -2551,6 +2973,21 @@ fn expect_externalip(value: TomlValue) -> Result<Vec<ExternalIpAddr>, ConfigErro
         _ => Err(ConfigErrorKind::InvalidType {
             key: "externalip",
             expected: "array of strings",
+        }),
+    }
+}
+
+fn expect_includeconf(value: TomlValue) -> Result<Vec<String>, ConfigErrorKind> {
+    match value {
+        TomlValue::String(_) => expect_path("includeconf", value).map(|path| vec![path]),
+        TomlValue::IncludeConf(paths) if !paths.is_empty() => {
+            assert!(paths.len() <= INCLUDECONF_MAX);
+            assert!(paths.iter().all(|path| !path.is_empty()));
+            Ok(paths)
+        }
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "includeconf",
+            expected: "string or non-empty array of strings",
         }),
     }
 }
@@ -3405,6 +3842,10 @@ fn apply_key(
                 line,
             )
         }
+        "includeconf" => {
+            let paths = expect_includeconf(value)?;
+            set_once(&mut section.includeconf, "includeconf", paths, line)
+        }
         _ => Err(ConfigErrorKind::UnknownKey(key.to_owned())),
     }
 }
@@ -3426,6 +3867,7 @@ pub(crate) mod fuzz {
 
     fn assert_section_invariants(section: &super::Section, line_count: usize) {
         let super::Section {
+            includeconf,
             datadir,
             blockfilterindex,
             txindex,
@@ -3528,6 +3970,14 @@ pub(crate) mod fuzz {
         if let Some(maxuploadtarget) = maxuploadtarget {
             assert!(maxuploadtarget.line.get() <= line_count);
             assert!(maxuploadtarget.value.mib() <= crate::peer_control::UPLOAD_TARGET_MAX_MIB);
+        }
+        if let Some(includeconf) = includeconf {
+            assert!(includeconf.line.get() <= line_count);
+            assert!(!includeconf.value.is_empty());
+            assert!(includeconf.value.len() <= super::INCLUDECONF_MAX);
+            for path in &includeconf.value {
+                assert_path(path);
+            }
         }
         if let Some(datadir) = datadir {
             assert!(datadir.line.get() <= line_count);
@@ -3749,6 +4199,7 @@ pub(crate) mod fuzz {
             slot.as_ref().map(|entry| &entry.value)
         }
         let super::Section {
+            includeconf,
             datadir,
             blockfilterindex,
             txindex,
@@ -3811,6 +4262,7 @@ pub(crate) mod fuzz {
             signet,
             signet_seed_nodes,
         } = left;
+        assert_eq!(value(includeconf), value(&right.includeconf));
         assert_eq!(value(datadir), value(&right.datadir));
         assert_eq!(value(blockfilterindex), value(&right.blockfilterindex));
         assert_eq!(value(txindex), value(&right.txindex));
@@ -4037,6 +4489,7 @@ pub(crate) mod fuzz {
             out.push_str("]\n");
         }
         let super::Section {
+            includeconf,
             datadir,
             blockfilterindex,
             txindex,
@@ -4099,6 +4552,18 @@ pub(crate) mod fuzz {
             signet_seed_nodes,
             blocksonly,
         } = section;
+        if let Some(includeconf) = includeconf {
+            assert!(!includeconf.value.is_empty());
+            assert!(includeconf.value.len() <= super::INCLUDECONF_MAX);
+            out.push_str("includeconf = [");
+            for (index, path) in includeconf.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, path);
+            }
+            out.push_str("]\n");
+        }
         if let Some(blocksonly) = blocksonly {
             out.push_str(if blocksonly.value {
                 "blocksonly = true\n"
@@ -8266,5 +8731,386 @@ electrum-wss = '0.0.0.0:60604'
             );
         }
         assert!(parse("maxuploadtarget = -1\n").is_err());
+    }
+
+    #[test]
+    fn includeconf_parses_single_and_array_and_rejects_invalid_values() {
+        let parsed = parse(
+            "includeconf = \"secrets.toml\"\n\
+             [main]\n\
+             includeconf = [\n\
+               \"main-a.toml\",\n\
+               'main-b.toml',\n\
+             ]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.global.includeconf,
+            Some(Spanned::new(vec![String::from("secrets.toml")], 1))
+        );
+        assert_eq!(
+            parsed.main.includeconf,
+            Some(Spanned::new(
+                vec![String::from("main-a.toml"), String::from("main-b.toml")],
+                3
+            ))
+        );
+        assert_eq!(
+            parsed.for_network(Network::Mainnet).includeconf,
+            parsed.main.includeconf
+        );
+        assert_eq!(
+            parsed.for_network(Network::Testnet4).includeconf,
+            parsed.global.includeconf
+        );
+
+        let max_entries = (0..super::INCLUDECONF_MAX)
+            .map(|i| format!("\"f{i}.toml\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let at_limit = parse(&format!("includeconf = [{max_entries}]\n")).unwrap();
+        assert_eq!(
+            at_limit.global.includeconf.as_ref().unwrap().value.len(),
+            super::INCLUDECONF_MAX
+        );
+
+        let too_many_entries = (0..=super::INCLUDECONF_MAX)
+            .map(|i| format!("\"f{i}.toml\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let too_many = parse(&format!("includeconf = [{too_many_entries}]\n")).unwrap_err();
+        assert_eq!(
+            (too_many.line, too_many.kind),
+            (
+                Some(1),
+                ConfigErrorKind::Setting(SettingError::TooManyIncludeConf)
+            )
+        );
+
+        let empty_single = parse("includeconf = \"\"\n").unwrap_err();
+        assert_eq!(
+            (empty_single.line, empty_single.kind),
+            (
+                Some(1),
+                ConfigErrorKind::Setting(SettingError::EmptyPath("includeconf"))
+            )
+        );
+
+        let empty_in_array = parse("includeconf = [\n  \"ok.toml\",\n  \"\",\n]\n").unwrap_err();
+        assert_eq!(
+            (empty_in_array.line, empty_in_array.kind),
+            (
+                Some(3),
+                ConfigErrorKind::Setting(SettingError::EmptyPath("includeconf"))
+            )
+        );
+
+        for invalid in [
+            "includeconf = []\n",
+            "includeconf = true\n",
+            "includeconf = 42\n",
+        ] {
+            let err = parse(invalid).unwrap_err();
+            assert_eq!(
+                (err.line, err.kind),
+                (
+                    Some(1),
+                    ConfigErrorKind::InvalidType {
+                        key: "includeconf",
+                        expected: "string or non-empty array of strings",
+                    }
+                )
+            );
+        }
+
+        let dup = parse("includeconf = \"a.toml\"\nincludeconf = \"b.toml\"\n").unwrap_err();
+        assert_eq!(
+            (dup.line, dup.kind),
+            (Some(2), ConfigErrorKind::DuplicateKey("includeconf"))
+        );
+
+        super::fuzz::config_toml(
+            b"includeconf = [\"a.toml\", \"b.toml\"]\n[main]\nincludeconf = \"c.toml\"\n",
+        );
+    }
+
+    #[test]
+    fn includeconf_loads_relative_and_absolute_paths_with_precedence_and_section_scoping() {
+        let dir = temp_path("includeconf-merge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs_dir = temp_path("includeconf-abs");
+        std::fs::create_dir_all(&abs_dir).unwrap();
+
+        let global_first = dir.join("global-first.toml");
+        let global_second = abs_dir.join("global-second.toml");
+        let main_first = dir.join("main-first.toml");
+        let main_second = dir.join("main-second.toml");
+        let t4_secret = dir.join("t4-secret.toml");
+        let signet_inc = dir.join("signet-inc.toml");
+        let primary = dir.join("elo.toml");
+
+        std::fs::write(
+            &global_first,
+            "v1 = false\n\
+             txindex = true\n\
+             blocksonly = true\n\
+             [main]\n\
+             port = 18333\n\
+             maxconnections = 50\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &global_second,
+            "txindex = false\n\
+             blockfilterindex = true\n\
+             [main]\n\
+             port = 19333\n\
+             rest = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_first,
+            "port = 28333\n\
+             maxconnections = 60\n\
+             rpc-auth = [\"alice:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_second,
+            "port = 29333\n\
+             blocksonly = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &t4_secret,
+            "rpc-auth = [\"bob:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &signet_inc,
+            "signetchallenge = \"51\"\n\
+             signetseednode = [\"1.2.3.4:38333\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &primary,
+            format!(
+                "v1 = true\n\
+                 includeconf = [\"global-first.toml\", \"{}\"]\n\
+                 [main]\n\
+                 maxconnections = 70\n\
+                 includeconf = [\"main-first.toml\", \"main-second.toml\"]\n\
+                 [testnet4]\n\
+                 includeconf = \"t4-secret.toml\"\n\
+                 [signet]\n\
+                 includeconf = \"signet-inc.toml\"\n",
+                global_second.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+
+        let loaded_req = super::load_required(&primary).unwrap();
+        let loaded_opt = super::load_optional(&primary).unwrap().unwrap();
+        assert_eq!(loaded_req, loaded_opt);
+
+        let alice = crate::rpc::RpcAuth::parse(
+            "alice:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let bob = crate::rpc::RpcAuth::parse(
+            "bob:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+
+        let main = loaded_req.for_network(Network::Mainnet);
+        assert_eq!(main.v1.map(|s| s.value), Some(true));
+        assert_eq!(main.txindex.map(|s| s.value), Some(true));
+        assert_eq!(main.blockfilterindex.map(|s| s.value), Some(true));
+        assert_eq!(main.blocksonly.map(|s| s.value), Some(false));
+        assert_eq!(main.port.map(|s| s.value.get()), Some(28333));
+        assert_eq!(main.maxconnections.map(|s| s.value.get()), Some(70));
+        assert_eq!(main.rest.map(|s| s.value), Some(true));
+        assert_eq!(
+            main.rpc_auth.as_ref().map(|s| &s.value),
+            Some(&RpcAuthSetting::Users(vec![alice]))
+        );
+
+        let t4 = loaded_req.for_network(Network::Testnet4);
+        assert_eq!(t4.v1.map(|s| s.value), Some(true));
+        assert_eq!(t4.blocksonly.map(|s| s.value), Some(true));
+        assert_eq!(t4.port, None);
+        assert_eq!(t4.rest, None);
+        assert_eq!(
+            t4.rpc_auth.as_ref().map(|s| &s.value),
+            Some(&RpcAuthSetting::Users(vec![bob]))
+        );
+
+        let signet = loaded_req.for_network(Network::Signet);
+        assert!(signet.signet.is_some());
+        assert_eq!(signet.signet_seed_nodes.as_ref().unwrap().value.len(), 1);
+        assert_eq!(signet.rpc_auth, None);
+
+        let regtest = loaded_req.for_network(Network::Regtest);
+        assert_eq!(regtest.rpc_auth, None);
+        assert_eq!(regtest.port, None);
+        assert_eq!(regtest.signet, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&abs_dir).unwrap();
+    }
+
+    #[test]
+    fn includeconf_rejects_missing_dir_oversized_utf8_nested_scoped_sections_and_post_merge_errors()
+    {
+        let dir = temp_path("includeconf-errors");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(matches!(
+            super::load_required(&dir),
+            Err(LoadError::Io { ref path, .. }) if path == &dir
+        ));
+        assert!(matches!(
+            super::load_optional(&dir),
+            Err(LoadError::Io { ref path, .. }) if path == &dir
+        ));
+
+        let primary = dir.join("elo.toml");
+        let missing = dir.join("does-not-exist.toml");
+        std::fs::write(&primary, "includeconf = \"does-not-exist.toml\"\n").unwrap();
+        assert!(matches!(
+            super::load_required(&primary),
+            Err(LoadError::Io { ref path, .. }) if path == &missing
+        ));
+        assert!(matches!(
+            super::load_optional(&primary),
+            Err(LoadError::Io { ref path, .. }) if path == &missing
+        ));
+
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(&primary, "includeconf = \"subdir\"\n").unwrap();
+        assert!(matches!(
+            super::load_required(&primary),
+            Err(LoadError::Io { ref path, .. }) if path == &subdir
+        ));
+
+        let oversized = dir.join("oversized.toml");
+        std::fs::write(&oversized, vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
+        std::fs::write(&primary, "includeconf = \"oversized.toml\"\n").unwrap();
+        assert_eq!(
+            super::load_required(&primary),
+            Err(LoadError::Parse(ConfigError {
+                path: oversized.clone(),
+                line: None,
+                kind: ConfigErrorKind::TooLarge,
+            }))
+        );
+
+        let bad_utf8 = dir.join("bad-utf8.toml");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        std::fs::write(&primary, "includeconf = \"bad-utf8.toml\"\n").unwrap();
+        assert_eq!(
+            super::load_required(&primary),
+            Err(LoadError::Parse(ConfigError {
+                path: bad_utf8.clone(),
+                line: None,
+                kind: ConfigErrorKind::InvalidUtf8,
+            }))
+        );
+
+        let nested = dir.join("nested.toml");
+        std::fs::write(&nested, "v1 = true\nincludeconf = \"leaf.toml\"\n").unwrap();
+        std::fs::write(&primary, "includeconf = \"nested.toml\"\n").unwrap();
+        let nested_err = super::load_required(&primary).unwrap_err();
+        assert_eq!(
+            nested_err,
+            LoadError::Parse(ConfigError {
+                path: nested.clone(),
+                line: Some(2),
+                kind: ConfigErrorKind::NestedIncludeConf,
+            })
+        );
+        if let LoadError::Parse(err) = nested_err {
+            assert!(
+                err.to_string()
+                    .contains("'includeconf' is not allowed inside an included configuration file")
+            );
+        }
+
+        let scoped_nested = dir.join("scoped-nested.toml");
+        std::fs::write(&scoped_nested, "includeconf = [\"leaf.toml\"]\n").unwrap();
+        std::fs::write(&primary, "[main]\nincludeconf = \"scoped-nested.toml\"\n").unwrap();
+        assert_eq!(
+            super::load_required(&primary),
+            Err(LoadError::Parse(ConfigError {
+                path: scoped_nested.clone(),
+                line: Some(1),
+                kind: ConfigErrorKind::NestedIncludeConf,
+            }))
+        );
+
+        let leaked_section = dir.join("leaked-section.toml");
+        std::fs::write(&leaked_section, "v1 = true\n[testnet4]\nport = 18333\n").unwrap();
+        std::fs::write(&primary, "[main]\nincludeconf = \"leaked-section.toml\"\n").unwrap();
+        let scoped_err = super::load_required(&primary).unwrap_err();
+        assert_eq!(
+            scoped_err,
+            LoadError::Parse(ConfigError {
+                path: leaked_section.clone(),
+                line: Some(2),
+                kind: ConfigErrorKind::SectionInScopedInclude(String::from("testnet4")),
+            })
+        );
+        if let LoadError::Parse(err) = scoped_err {
+            assert!(err.to_string().contains(
+                "section '[testnet4]' is not allowed inside a section-scoped included configuration file"
+            ));
+        }
+
+        let bad_signet = dir.join("bad-signet.toml");
+        std::fs::write(&bad_signet, "v1 = true\nsignetchallenge = \"51\"\n").unwrap();
+        std::fs::write(&primary, "[main]\nincludeconf = \"bad-signet.toml\"\n").unwrap();
+        assert_eq!(
+            super::load_required(&primary),
+            Err(LoadError::Parse(ConfigError {
+                path: bad_signet.clone(),
+                line: Some(2),
+                kind: ConfigErrorKind::Setting(SettingError::SignetOnly("signetchallenge")),
+            }))
+        );
+
+        let dup_peers = dir.join("dup-peers.toml");
+        std::fs::write(
+            &dup_peers,
+            "peer = [\n  \"1.2.3.4:8333\",\n  \"1.2.3.4\",\n]\n",
+        )
+        .unwrap();
+        std::fs::write(&primary, "[main]\nincludeconf = \"dup-peers.toml\"\n").unwrap();
+        assert_eq!(
+            super::load_required(&primary),
+            Err(LoadError::Parse(ConfigError {
+                path: dup_peers.clone(),
+                line: Some(3),
+                kind: ConfigErrorKind::Setting(SettingError::DuplicatePeer {
+                    setting: "peer",
+                    value: String::from("1.2.3.4"),
+                }),
+            }))
+        );
+
+        let limit_err = ConfigError {
+            path: std::path::PathBuf::from("/etc/elo/elo.toml"),
+            line: Some(5),
+            kind: ConfigErrorKind::Setting(SettingError::TooManyIncludeConf),
+        };
+        assert_eq!(
+            limit_err.to_string(),
+            format!(
+                "/etc/elo/elo.toml:5: expected at most {} entries for 'includeconf'",
+                super::INCLUDECONF_MAX
+            )
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
