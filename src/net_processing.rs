@@ -1541,12 +1541,21 @@ impl SendHeadersState {
     }
 
     fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.take_reply_of_kind(hash, crate::protocol::GetDataKind::CompactBlock)
+    }
+
+    fn take_reply_of_kind(
+        &mut self,
+        hash: bitcoin_hashes::sha256d::Hash,
+        kind: crate::protocol::GetDataKind,
+    ) -> bool {
         let Self::Sent { pending_replies } = self else {
             return false;
         };
-        if let Some(index) = pending_replies.iter().position(|pending| {
-            pending.hash == hash && pending.kind == crate::protocol::GetDataKind::CompactBlock
-        }) {
+        if let Some(index) = pending_replies
+            .iter()
+            .position(|pending| pending.hash == hash && pending.kind == kind)
+        {
             pending_replies.swap_remove(index);
             true
         } else {
@@ -2580,6 +2589,11 @@ impl SyncedState {
 
     pub(crate) fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
         self.send_headers.take_compact_reply(hash)
+    }
+
+    pub(crate) fn take_witness_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers
+            .take_reply_of_kind(hash, crate::protocol::GetDataKind::WitnessBlock)
     }
 
     pub(crate) fn take_block_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
