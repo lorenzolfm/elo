@@ -168,15 +168,25 @@ pub(crate) enum ErrorStatus {
     BadRequest,
     NotFound,
     InternalServerError,
+    ServiceUnavailable,
 }
 
 impl ErrorStatus {
-    fn text(self) -> &'static str {
-        match self {
-            ErrorStatus::BadRequest => "400 Bad Request",
-            ErrorStatus::NotFound => "404 Not Found",
-            ErrorStatus::InternalServerError => "500 Internal Server Error",
-        }
+    fn response_parts(
+        self,
+        headers: impl std::fmt::Display,
+        body: &[u8],
+    ) -> (&'static str, String, &[u8]) {
+        let (status, headers) = match self {
+            ErrorStatus::BadRequest => ("400 Bad Request", headers.to_string()),
+            ErrorStatus::NotFound => ("404 Not Found", headers.to_string()),
+            ErrorStatus::InternalServerError => ("500 Internal Server Error", headers.to_string()),
+            ErrorStatus::ServiceUnavailable => (
+                "503 Service Unavailable",
+                format!("{headers}Retry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n"),
+            ),
+        };
+        (status, headers, body)
     }
 }
 
@@ -1521,23 +1531,15 @@ impl Response {
                 String::from("Content-Type: text/plain\r\n"),
                 NOT_IMPLEMENTED_BODY.as_bytes(),
             ),
-            Response::ServiceUnavailable => (
-                "503 Service Unavailable",
-                format!(
-                    "Content-Type: text/plain\r\nRetry-After: {SERVICE_UNAVAILABLE_RETRY_AFTER_SECS}\r\n"
-                ),
-                b"too many connections\n".as_slice(),
-            ),
-            Response::JsonError { status, body } => (
-                status.text(),
-                String::from("Content-Type: application/json\r\n"),
-                body.as_bytes(),
-            ),
+            Response::ServiceUnavailable => ErrorStatus::ServiceUnavailable
+                .response_parts("Content-Type: text/plain\r\n", b"too many connections\n"),
+            Response::JsonError { status, body } => {
+                status.response_parts("Content-Type: application/json\r\n", body.as_bytes())
+            }
             Response::TextError { status, body } => {
                 assert!(body.ends_with("\r\n"));
-                (
-                    status.text(),
-                    format!(
+                status.response_parts(
+                    format_args!(
                         "Content-Type: text/plain\r\n{}",
                         CacheControl::NoStore.header()
                     ),
@@ -2193,6 +2195,16 @@ mod tests {
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
             ),
             (
+                super::Response::JsonError {
+                    status: super::ErrorStatus::ServiceUnavailable,
+                    body: String::from("{}"),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
+                 Retry-After: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            ),
+            (
                 super::Response::Content {
                     content_type: "application/octet-stream",
                     cache_control: super::CacheControl::Immutable,
@@ -2216,6 +2228,26 @@ mod tests {
             ),
             (
                 super::Response::TextError {
+                    status: super::ErrorStatus::BadRequest,
+                    body: String::from("a\r\n"),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\na\r\n",
+            ),
+            (
+                super::Response::TextError {
+                    status: super::ErrorStatus::NotFound,
+                    body: String::from("a\r\n"),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\na\r\n",
+            ),
+            (
+                super::Response::TextError {
                     status: super::ErrorStatus::InternalServerError,
                     body: String::from("a\r\n"),
                 },
@@ -2223,6 +2255,17 @@ mod tests {
                 false,
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
                  Cache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\na\r\n",
+            ),
+            (
+                super::Response::TextError {
+                    status: super::ErrorStatus::ServiceUnavailable,
+                    body: String::from("a\r\n"),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: 3\r\n\
+                 Connection: close\r\n\r\na\r\n",
             ),
         ] {
             let connection = response.connection(requested, force_close);
