@@ -348,7 +348,7 @@ enum PendingScriptDeltas {
 }
 
 impl PendingScriptDeltas {
-    fn record(&mut self, entry: &Entry) {
+    fn record(&mut self, txid: Hash, hashes: impl IntoIterator<Item = ScriptHash>) {
         if matches!(self, Self::Empty) {
             *self = Self::Affected {
                 scripts: std::collections::BTreeSet::new(),
@@ -356,8 +356,8 @@ impl PendingScriptDeltas {
             };
         }
         if let Self::Affected { scripts, txids } = self {
-            scripts.extend(entry_script_hashes(entry));
-            txids.insert(entry.transaction.txid());
+            scripts.extend(hashes);
+            txids.insert(txid);
             assert!(!scripts.is_empty());
             assert!(!txids.is_empty());
         }
@@ -521,7 +521,7 @@ impl Total {
 }
 
 impl Entries {
-    fn insert(&mut self, id: TxId, entry: Box<Entry>) {
+    fn insert(&mut self, id: TxId, entry: Box<Entry>) -> std::collections::BTreeSet<ScriptHash> {
         let transaction = &entry.transaction;
         assert_eq!(self.txids.insert(transaction.txid(), id), None);
         assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
@@ -533,7 +533,8 @@ impl Entries {
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
-        for script_hash in entry_script_hashes(&entry) {
+        let script_hashes = entry_script_hashes(&entry);
+        for &script_hash in &script_hashes {
             assert!(
                 self.script_hashes
                     .entry(script_hash)
@@ -545,9 +546,10 @@ impl Entries {
         self.heap_bytes += transaction.heap_bytes() + input_coins_bytes(&entry);
         self.total.add(&entry);
         assert!(self.by_id.insert(id, entry).is_none());
+        script_hashes
     }
 
-    fn remove(&mut self, id: TxId) -> Box<Entry> {
+    fn remove(&mut self, id: TxId) -> (Box<Entry>, std::collections::BTreeSet<ScriptHash>) {
         let Some(entry) = self.by_id.remove(&id) else {
             unreachable!("{id:?} has no entry");
         };
@@ -562,7 +564,8 @@ impl Entries {
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
-        for script_hash in entry_script_hashes(&entry) {
+        let script_hashes = entry_script_hashes(&entry);
+        for &script_hash in &script_hashes {
             let set = self
                 .script_hashes
                 .get_mut(&script_hash)
@@ -575,7 +578,7 @@ impl Entries {
         }
         self.heap_bytes -= transaction.heap_bytes() + input_coins_bytes(&entry);
         self.total.remove(&entry);
-        entry
+        (entry, script_hashes)
     }
 
     fn id(&self, txid: Hash) -> Option<TxId> {
@@ -1223,7 +1226,7 @@ impl Mempool {
         Ok(ChangeSet {
             pool: self,
             removed: std::collections::BTreeSet::new(),
-            added: Entries::default(),
+            added: StagedEntries::default(),
         })
     }
 
@@ -1879,9 +1882,9 @@ impl Mempool {
     }
 
     fn forget(&mut self, id: TxId, kind: RemovalKind) {
-        let entry = self.entries.remove(id);
-        self.pending_deltas.record(&entry);
+        let (entry, script_hashes) = self.entries.remove(id);
         let txid = entry.transaction.txid();
+        self.pending_deltas.record(txid, script_hashes);
         self.estimator.remove(txid);
         self.unbroadcast.remove(&txid);
         if kind == RemovalKind::NonBlock {
@@ -1958,11 +1961,48 @@ pub(crate) struct Replacements {
     pub(crate) total: Total,
 }
 
+#[derive(Debug, Default)]
+struct StagedEntries {
+    by_id: std::collections::BTreeMap<TxId, Box<Entry>>,
+    txids: std::collections::BTreeMap<Hash, TxId>,
+    wtxids: std::collections::BTreeMap<Hash, TxId>,
+    spends: std::collections::BTreeMap<crate::transaction::OutPoint, TxId>,
+}
+
+impl StagedEntries {
+    fn insert(&mut self, id: TxId, entry: Box<Entry>) {
+        let transaction = &entry.transaction;
+        assert_eq!(self.txids.insert(transaction.txid(), id), None);
+        assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
+        assert!(
+            entry.input_coins.is_empty()
+                || entry.input_coins.len() == transaction.checked().inputs_count().get()
+        );
+        for outpoint in transaction.inputs() {
+            assert_eq!(self.spends.insert(outpoint, id), None);
+        }
+        assert!(self.by_id.insert(id, entry).is_none());
+    }
+
+    fn id(&self, txid: Hash) -> Option<TxId> {
+        self.txids.get(&txid).copied()
+    }
+
+    fn spender(&self, outpoint: crate::transaction::OutPoint) -> Option<TxId> {
+        self.spends.get(&outpoint).copied()
+    }
+
+    fn spenders(&self, txid: Hash) -> impl Iterator<Item = TxId> {
+        let [first, last] = [0, u32::MAX].map(|vout| crate::transaction::OutPoint { txid, vout });
+        self.spends.range(first..=last).map(|(_, &id)| id)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ChangeSet<'a> {
     pool: &'a mut Mempool,
     removed: std::collections::BTreeSet<TxId>,
-    added: Entries,
+    added: StagedEntries,
 }
 
 impl ChangeSet<'_> {
@@ -2226,8 +2266,8 @@ impl ChangeSet<'_> {
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
             let txid = entry.transaction.txid();
-            self.pool.pending_deltas.record(&entry);
-            self.pool.entries.insert(id, entry);
+            let script_hashes = self.pool.entries.insert(id, entry);
+            self.pool.pending_deltas.record(txid, script_hashes);
             self.pool
                 .record_sequence_event(SequenceEventKind::Added, txid);
         }
@@ -4375,5 +4415,136 @@ mod tests {
             assert_eq!(witness, expected_witness);
             assert_eq!(witness.capacity(), witness.len());
         }
+    }
+
+    #[test]
+    fn script_deltas_on_commit_rbf_block_eviction_and_dropped_change_set() {
+        let mut pool = pool(10_000_000);
+        let mut deltas = pool.deltas_sender().subscribe();
+
+        let script_in = vec![
+            0x00, 0x14, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        ];
+        let script_out = vec![
+            0x00, 0x14, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        ];
+        let script_dry = vec![
+            0x00, 0x14, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        ];
+        let script_rbf = vec![
+            0x00, 0x14, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        ];
+
+        let hash_in = crate::txindex::script_hash(&script_in);
+        let hash_out = crate::txindex::script_hash(&script_out);
+        let hash_dry = crate::txindex::script_hash(&script_dry);
+        let hash_rbf = crate::txindex::script_hash(&script_rbf);
+
+        let input_amount = crate::transaction::Amount::from_satoshis(5_000).unwrap();
+        let original_tx = transaction(
+            &[outpoint(txid(1), 0)],
+            &[script_out.clone(), script_out.clone(), script_in.clone()],
+            0,
+            0,
+            0,
+        );
+        let mut original_entry = entry(original_tx.clone(), 1_000, 0, 100);
+        original_entry.input_coins = Box::new([(hash_in, input_amount)]);
+
+        let mut changes = pool.change_set().unwrap();
+        changes.add(original_entry).unwrap();
+        changes.commit(100).unwrap();
+        pool.assert_consistent();
+
+        let expected_commit: std::collections::BTreeSet<_> =
+            [hash_in, hash_out].into_iter().collect();
+        assert_eq!(
+            deltas.try_recv(),
+            Ok(super::ScriptDelta::Affected {
+                scripts: expected_commit.into_iter().collect(),
+                txids: [original_tx.txid()].into_iter().collect(),
+            })
+        );
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
+
+        let dry_tx = transaction(
+            &[outpoint(txid(2), 0)],
+            std::slice::from_ref(&script_dry),
+            0,
+            0,
+            0,
+        );
+        let mut dry_entry = entry(dry_tx.clone(), 1_000, 0, 101);
+        dry_entry.input_coins = Box::new([(hash_dry, input_amount)]);
+        {
+            let mut changes = pool.change_set().unwrap();
+            changes.add(dry_entry).unwrap();
+            assert!(changes.has_txid(dry_tx.txid()));
+        }
+        pool.block_connected(101);
+        pool.assert_consistent();
+        assert_eq!(pool.entries.id(dry_tx.txid()), None);
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
+
+        let replacement_tx = transaction(
+            &[outpoint(txid(1), 0)],
+            &[script_rbf.clone(), script_rbf.clone()],
+            0,
+            0,
+            0,
+        );
+        let replacement_txid = replacement_tx.txid();
+        let mut replacement_entry = entry(replacement_tx.clone(), 2_000, 0, 102);
+        replacement_entry.input_coins = Box::new([(hash_in, input_amount)]);
+
+        let mut changes = pool.change_set().unwrap();
+        changes.remove(original_tx.txid()).unwrap();
+        changes.add(replacement_entry).unwrap();
+        changes.commit(102).unwrap();
+        pool.assert_consistent();
+
+        let expected_rbf: std::collections::BTreeSet<_> =
+            [hash_in, hash_out, hash_rbf].into_iter().collect();
+        let expected_rbf_txids: std::collections::BTreeSet<_> =
+            [original_tx.txid(), replacement_txid].into_iter().collect();
+        assert_eq!(
+            deltas.try_recv(),
+            Ok(super::ScriptDelta::Affected {
+                scripts: expected_rbf.into_iter().collect(),
+                txids: expected_rbf_txids.into_iter().collect(),
+            })
+        );
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
+
+        let confirmed = super::UnconfirmedTransaction::new(replacement_tx)
+            .unwrap()
+            .checked()
+            .clone();
+        pool.connect_block(101, &[confirmed], 103).unwrap();
+        pool.assert_consistent();
+        assert_eq!(pool.entries.by_id.len(), 0);
+
+        let expected_block: std::collections::BTreeSet<_> =
+            [hash_in, hash_rbf].into_iter().collect();
+        assert_eq!(
+            deltas.try_recv(),
+            Ok(super::ScriptDelta::Affected {
+                scripts: expected_block.into_iter().collect(),
+                txids: [replacement_txid].into_iter().collect(),
+            })
+        );
+        assert_eq!(
+            deltas.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        );
     }
 }
