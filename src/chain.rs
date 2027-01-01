@@ -8891,21 +8891,83 @@ impl ChainInner {
             return true;
         };
 
+        enum VerifiedBlockRecord {
+            Standard {
+                meta: crate::storage::BlockMeta,
+                raw_block: Vec<u8>,
+                raw_undo: Vec<u8>,
+            },
+            Snapshot(crate::storage::SnapshotUndoRecord),
+        }
+
+        impl VerifiedBlockRecord {
+            fn raw_block(&self) -> &[u8] {
+                match self {
+                    Self::Standard { raw_block, .. } => raw_block,
+                    Self::Snapshot(record) => record.raw_block(),
+                }
+            }
+
+            fn raw_undo(&self) -> &[u8] {
+                match self {
+                    Self::Standard { raw_undo, .. } => raw_undo,
+                    Self::Snapshot(record) => record.raw_undo(),
+                }
+            }
+
+            fn out_range(&self) -> crate::swiftsync::BlockOutRange {
+                match self {
+                    Self::Standard { meta, .. } => meta.out_range(),
+                    Self::Snapshot(record) => record.out_range,
+                }
+            }
+
+            fn tx_count(&self) -> u32 {
+                match self {
+                    Self::Standard { meta, .. } => meta.tx_count,
+                    Self::Snapshot(record) => record.tx_count.get(),
+                }
+            }
+        }
+
+        const { assert!(usize::BITS <= u64::BITS) };
         let guard = lock_header_store(store);
         let prune_height = guard.prune_state().prune_height();
         let is_snapshot_backed = self.mode.is_snapshot_backed();
         let staged_blocks_height = guard.staged_blocks_height();
-        let mut expected_end_out_num = if check_level.get() >= 4 && !is_snapshot_backed {
-            if self.utxo.next_out_num() != guard.staged_next_out_num() {
+        let mut snapshot_undo = if is_snapshot_backed {
+            let cursor = guard.staged_snapshot_undo();
+            if let Some(cursor) = cursor
+                && cursor.height.get() != connected_height as u64
+            {
                 return false;
             }
-            Some(self.utxo.next_out_num())
+            cursor
+        } else {
+            None
+        };
+        let mut in_snapshot_undo = snapshot_undo.is_some();
+        let mut expected_end_out_num = if check_level.get() >= 4 {
+            if is_snapshot_backed {
+                if let Some(cursor) = snapshot_undo {
+                    if self.utxo.next_out_num() != cursor.next_out_num {
+                        return false;
+                    }
+                    Some(cursor.next_out_num)
+                } else {
+                    None
+                }
+            } else {
+                if self.utxo.next_out_num() != guard.staged_next_out_num() {
+                    return false;
+                }
+                Some(self.utxo.next_out_num())
+            }
         } else {
             None
         };
 
         for height in (stop_height..=connected_height).rev() {
-            const { assert!(usize::BITS <= u64::BITS) };
             if (height as u64) <= prune_height {
                 break;
             }
@@ -8916,17 +8978,38 @@ impl ChainInner {
             if header.prev != self.header_at(height - 1).hash() {
                 return false;
             }
-            if is_snapshot_backed && height > staged_blocks_height {
-                continue;
-            }
+            let record = if let Some(cursor) = snapshot_undo.as_mut()
+                && (height as u64) > cursor.base_height.get()
+            {
+                assert_eq!(cursor.height.get(), height as u64);
+                let Ok(record) = guard.read_snapshot_undo(cursor) else {
+                    return false;
+                };
+                VerifiedBlockRecord::Snapshot(record)
+            } else {
+                if is_snapshot_backed && height > staged_blocks_height {
+                    break;
+                }
+                if in_snapshot_undo {
+                    expected_end_out_num = None;
+                    in_snapshot_undo = false;
+                }
+                let Ok((meta, raw_block, raw_undo)) = guard.read_block_and_undo(height_nz) else {
+                    return false;
+                };
+                VerifiedBlockRecord::Standard {
+                    meta,
+                    raw_block,
+                    raw_undo,
+                }
+            };
             let Some(position) = self.block_position(height_nz) else {
                 return false;
             };
-            let Ok((meta, raw_block, raw_undo)) = guard.read_block_and_undo(height_nz) else {
-                return false;
-            };
+            let raw_block = record.raw_block();
+            let raw_undo = record.raw_undo();
 
-            let Some(block) = crate::block::Block::decode_exact(&raw_block) else {
+            let Some(block) = crate::block::Block::decode_exact(raw_block) else {
                 return false;
             };
             if block.header != header || block.header.hash() != position.hash() {
@@ -8936,17 +9019,20 @@ impl ChainInner {
                 continue;
             }
 
-            let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw_block) else {
+            let Some(checked) = crate::block::CheckedBlock::decode_raw(position, raw_block) else {
                 return false;
             };
             if check_level.get() == 1 {
                 continue;
             }
 
-            if meta.out_count != checked.outputs_count() {
+            let out_range = record.out_range();
+            if out_range.out_count().get() != checked.outputs_count()
+                || record.tx_count() as usize != checked.transactions_count().get()
+            {
                 return false;
             }
-            let Some(decoded) = crate::utxo::decode_block_disconnect(&checked, &raw_undo) else {
+            let Some(decoded) = crate::utxo::decode_block_disconnect(&checked, raw_undo) else {
                 return false;
             };
             if check_level.get() == 2 {
@@ -8988,7 +9074,6 @@ impl ChainInner {
             }
 
             if check_level.get() >= 4 {
-                let out_range = meta.out_range();
                 if let Some(expected_end) = expected_end_out_num
                     && out_range.end_out_num() != expected_end
                 {
@@ -26739,6 +26824,471 @@ mod tests {
         assert!(!chain.inner.borrow().verify_chain(
             super::VerifyChainLevel::new(1).unwrap(),
             super::VerifyChainBlocks::from_count(1),
+        ));
+    }
+
+    #[test]
+    fn verify_chain_checks_snapshot_undo_during_and_after_background_validation() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut target, target_shared, base_blocks, clock) = persistent_snapshot();
+        let txid = base_blocks[0].transactions.as_ref().unwrap().first.txid();
+        let mut branch = coinbase_branch_from(network, base_blocks[9].header, 11, 91, 100);
+        let spend = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint { txid, vout: 0 },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let tip_block = branch.last_mut().unwrap();
+        let transactions = tip_block.transactions.as_mut().unwrap();
+        tip_block.header.merkle_root = crate::merkle::root(vec![
+            transactions.first.txid().to_byte_array(),
+            spend.txid().to_byte_array(),
+        ])
+        .hash;
+        transactions.rest.push(spend);
+        tip_block.header = crate::pow::mined_for_regtest(tip_block.header);
+
+        let headers: Vec<_> = branch.iter().map(|block| block.header).collect();
+        target
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (11..).zip(&branch) {
+            let checked = decode_checked(&target, height, block);
+            target.connect_blocks(&checked, &[]).unwrap();
+        }
+        target.inner.borrow_mut().checkpoint_utxo().unwrap();
+
+        let cursor_before = {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            super::lock_header_store(store)
+                .staged_snapshot_undo()
+                .unwrap()
+        };
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::from_count(2))
+            );
+        }
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            assert_eq!(
+                super::lock_header_store(store).staged_snapshot_undo(),
+                Some(cursor_before)
+            );
+        }
+
+        let tip_segment = cursor_before.tip_segment;
+        let tip_byte = usize::try_from(cursor_before.tip_sector)
+            .unwrap()
+            .checked_mul(crate::storage::SECTOR_SIZE)
+            .unwrap();
+        target_shared.disk().corrupt_bit(
+            crate::storage::FileId::SnapshotUndoSegment(tip_segment),
+            tip_byte,
+            0,
+        );
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                !target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+            assert!(
+                !target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::from_count(1))
+            );
+        }
+        target_shared.disk().corrupt_bit(
+            crate::storage::FileId::SnapshotUndoSegment(tip_segment),
+            tip_byte,
+            0,
+        );
+        assert!(target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(4).unwrap(),
+            super::VerifyChainBlocks::All,
+        ));
+
+        for (height, block) in (1..=10).zip(&base_blocks) {
+            let checked = decode_checked(&target, height, block);
+            let step = target
+                .inner
+                .borrow_mut()
+                .connect_background_block(&checked)
+                .unwrap();
+            if height < 10 {
+                assert!(matches!(
+                    step,
+                    super::BackgroundValidationStep::Progress { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    step,
+                    super::BackgroundValidationStep::Completed {
+                        snapshot_height: 10
+                    }
+                ));
+            }
+        }
+        drop(target);
+
+        let rebooted =
+            crate::storage::test_support::SharedSimStorage::new(target_shared.disk().reboot());
+        let reopened =
+            super::Chain::open_with_storage(network, Box::new(rebooted.clone()), clock).unwrap();
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                reopened
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+        }
+
+        rebooted.disk().corrupt_bit(
+            crate::storage::FileId::SnapshotUndoSegment(tip_segment),
+            tip_byte,
+            0,
+        );
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                !reopened
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+        }
+    }
+
+    #[test]
+    fn verify_chain_detects_corrupt_snapshot_undo_payloads_metadata_and_handles_legacy_stores() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut target, _target_shared, base_blocks, clock) = persistent_snapshot();
+        let txid = base_blocks[0].transactions.as_ref().unwrap().first.txid();
+        let mut branch = coinbase_branch_from(network, base_blocks[9].header, 11, 91, 200);
+        let spend = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint { txid, vout: 0 },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let tip_block = branch.last_mut().unwrap();
+        let transactions = tip_block.transactions.as_mut().unwrap();
+        tip_block.header.merkle_root = crate::merkle::root(vec![
+            transactions.first.txid().to_byte_array(),
+            spend.txid().to_byte_array(),
+        ])
+        .hash;
+        transactions.rest.push(spend);
+        tip_block.header = crate::pow::mined_for_regtest(tip_block.header);
+
+        let headers: Vec<_> = branch.iter().map(|block| block.header).collect();
+        target
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (11..101).zip(&branch[..90]) {
+            let checked = decode_checked(&target, height, block);
+            target.connect_blocks(&checked, &[]).unwrap();
+        }
+        target.inner.borrow_mut().checkpoint_utxo().unwrap();
+        let tip_checked = decode_checked(&target, 101, &branch[90]);
+        target.connect_blocks(&tip_checked, &[]).unwrap();
+
+        let (orig_raw_block, orig_raw_undo, orig_out_count, orig_tx_count) = {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let guard = super::lock_header_store(store);
+            let mut cursor = guard.staged_snapshot_undo().unwrap();
+            let record = guard.read_snapshot_undo(&mut cursor).unwrap();
+            (
+                record.raw_block().to_vec(),
+                record.raw_undo().to_vec(),
+                record.out_range.out_count().get(),
+                record.tx_count.get(),
+            )
+        };
+
+        let restage_tip = |raw_block: &[u8], raw_undo: &[u8], tx_count: u32, out_count: u32| {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut guard = super::lock_header_store(store);
+            guard.discard_staged_snapshot_undo_to(100);
+            guard
+                .stage_snapshot_undo(&[crate::storage::BlockRecord {
+                    raw_block,
+                    raw_undo,
+                    tx_count,
+                    out_count,
+                }])
+                .unwrap();
+        };
+
+        let mut bad_header_block = orig_raw_block.clone();
+        bad_header_block[4] ^= 0x01;
+        restage_tip(
+            &bad_header_block,
+            &orig_raw_undo,
+            orig_tx_count,
+            orig_out_count,
+        );
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(0).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        let mut bad_undo = orig_raw_undo.clone();
+        bad_undo.push(0xff);
+        restage_tip(&orig_raw_block, &bad_undo, orig_tx_count, orig_out_count);
+        assert!(target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(1).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(2).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        restage_tip(
+            &orig_raw_block,
+            &orig_raw_undo,
+            orig_tx_count + 1,
+            orig_out_count,
+        );
+        assert!(target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(1).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(2).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        restage_tip(
+            &orig_raw_block,
+            &orig_raw_undo,
+            orig_tx_count,
+            orig_out_count + 1,
+        );
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(2).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(4).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        let mut bad_script_undo = orig_raw_undo.clone();
+        let script_pos = bad_script_undo
+            .iter()
+            .rposition(|&byte| byte == 0x51)
+            .expect("OP_1 script byte present in undo payload");
+        bad_script_undo[script_pos] = 0x00;
+        restage_tip(
+            &orig_raw_block,
+            &bad_script_undo,
+            orig_tx_count,
+            orig_out_count,
+        );
+        assert!(target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(2).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(3).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        restage_tip(
+            &orig_raw_block,
+            &orig_raw_undo,
+            orig_tx_count,
+            orig_out_count,
+        );
+        assert!(target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(4).unwrap(),
+            super::VerifyChainBlocks::All,
+        ));
+
+        let valid_cursor = {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            super::lock_header_store(store)
+                .staged_snapshot_undo()
+                .unwrap()
+        };
+
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut wrong_height = valid_cursor;
+            wrong_height.height = std::num::NonZeroU64::new(100).unwrap();
+            super::lock_header_store(store)
+                .set_staged_snapshot_undo_cursor_for_test(Some(wrong_height));
+        }
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(0).unwrap(),
+            super::VerifyChainBlocks::All,
+        ));
+
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut wrong_out_num = valid_cursor;
+            wrong_out_num.next_out_num += 1;
+            super::lock_header_store(store)
+                .set_staged_snapshot_undo_cursor_for_test(Some(wrong_out_num));
+        }
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(4).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            super::lock_header_store(store).set_staged_snapshot_undo_cursor_for_test(None);
+        }
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+        }
+    }
+
+    #[test]
+    fn verify_chain_falls_back_to_staged_blocks_below_snapshot_boundary() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut target, target_shared, base_blocks, clock) = persistent_snapshot();
+        let branch = coinbase_branch_from(network, base_blocks[9].header, 11, 2, 300);
+        let headers: Vec<_> = branch.iter().map(|block| block.header).collect();
+        target
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (11..=12).zip(&branch) {
+            let checked = decode_checked(&target, height, block);
+            target.connect_blocks(&checked, &[]).unwrap();
+        }
+        target.inner.borrow_mut().checkpoint_utxo().unwrap();
+
+        let mut raw_blocks = Vec::with_capacity(base_blocks.len());
+        let mut raw_undos = Vec::with_capacity(base_blocks.len());
+        for (height, block) in (1..=10).zip(&base_blocks) {
+            let checked = decode_checked(&target, height, block);
+            raw_blocks.push(checked.raw().to_vec());
+            raw_undos.push(crate::undo::encode_undo(block.header.hash(), &[], &[]));
+        }
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let records: Vec<_> = raw_blocks
+                .iter()
+                .zip(&raw_undos)
+                .map(|(raw_block, raw_undo)| crate::storage::BlockRecord {
+                    raw_block,
+                    raw_undo,
+                    tx_count: 1,
+                    out_count: 1,
+                })
+                .collect();
+            super::lock_header_store(store)
+                .stage_blocks(&records)
+                .unwrap();
+        }
+
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+        }
+
+        let block_5_segment = {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut guard = super::lock_header_store(store);
+            let segment = guard
+                .read_block_and_undo(std::num::NonZeroUsize::new(5).unwrap())
+                .unwrap()
+                .0
+                .blk_segment;
+            guard
+                .storage_mut()
+                .sync(crate::storage::FileId::BlockSegment(segment))
+                .unwrap();
+            segment
+        };
+        target_shared.disk().corrupt_bit(
+            crate::storage::FileId::BlockSegment(block_5_segment),
+            0,
+            0,
+        );
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(1).unwrap(),
+            super::VerifyChainBlocks::All,
         ));
     }
 

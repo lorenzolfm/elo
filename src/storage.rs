@@ -13980,6 +13980,23 @@ impl HeaderStore {
         Ok(record)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_staged_snapshot_undo_cursor_for_test(
+        &mut self,
+        cursor: Option<SnapshotUndoCursor>,
+    ) {
+        match cursor {
+            Some(cursor) => {
+                if let Some(staged) = &mut self.staged_snapshot_undo {
+                    staged.cursor = cursor;
+                }
+            }
+            None => {
+                self.staged_snapshot_undo = None;
+            }
+        }
+    }
+
     pub(crate) fn commit_assumeutxo_background(
         &mut self,
         pending: Option<PendingAssumeUtxo>,
