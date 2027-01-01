@@ -57,6 +57,8 @@ const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
 
 const NOTIFY_BATCH_MAX: usize = 16;
 
+const NOTIFY_DEFERRALS_MAX: usize = 16;
+
 const NOTIFY_CONCURRENCY_MAX: usize = BLOCK_READ_CONCURRENCY_MAX;
 
 const READ_CHUNK_BYTES: usize = 8_192;
@@ -304,6 +306,7 @@ const _: () = assert!(NOTIFY_CONCURRENCY_MAX >= 1);
 const _: () = assert!(NOTIFY_CONCURRENCY_MAX <= BLOCK_READ_CONCURRENCY_MAX);
 const _: () = assert!(NOTIFY_BATCH_MAX >= NOTIFY_CONCURRENCY_MAX);
 const _: () = assert!(NOTIFY_BATCH_MAX <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+const _: () = assert!(NOTIFY_DEFERRALS_MAX > 0);
 const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
 const _: () = assert!(!WRITE_TIMEOUT.is_zero());
@@ -1581,20 +1584,13 @@ impl ElectrumSnapshotState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct PendingNotificationQueue {
     order: std::collections::VecDeque<crate::mempool::ScriptHash>,
     members: std::collections::BTreeSet<crate::mempool::ScriptHash>,
 }
 
 impl PendingNotificationQueue {
-    fn new() -> Self {
-        Self {
-            order: std::collections::VecDeque::new(),
-            members: std::collections::BTreeSet::new(),
-        }
-    }
-
     fn is_empty(&self) -> bool {
         assert_eq!(self.order.len(), self.members.len());
         self.order.is_empty()
@@ -1623,26 +1619,23 @@ impl PendingNotificationQueue {
         assert!(self.order.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
     }
 
-    fn remove(&mut self, script_hash: &crate::mempool::ScriptHash) -> bool {
+    fn remove(&mut self, script_hash: &crate::mempool::ScriptHash) {
         assert_eq!(self.order.len(), self.members.len());
         if !self.members.remove(script_hash) {
-            return false;
+            return;
         }
         let position = self
             .order
             .iter()
             .position(|queued| queued == script_hash)
             .expect("pending notification member missing from order");
-        self.order.remove(position);
+        assert_eq!(self.order.remove(position), Some(*script_hash));
         assert_eq!(self.order.len(), self.members.len());
-        true
     }
 
-    fn pop_batch(&mut self, max_count: usize) -> Vec<crate::mempool::ScriptHash> {
-        assert!(max_count >= 1);
-        assert!(max_count <= NOTIFY_BATCH_MAX);
+    fn pop_batch(&mut self) -> Vec<crate::mempool::ScriptHash> {
         assert_eq!(self.order.len(), self.members.len());
-        let count = self.order.len().min(max_count);
+        let count = self.order.len().min(NOTIFY_BATCH_MAX);
         let mut batch = Vec::with_capacity(count);
         for _ in 0..count {
             let script_hash = self
@@ -1654,11 +1647,6 @@ impl PendingNotificationQueue {
         }
         assert_eq!(self.order.len(), self.members.len());
         batch
-    }
-
-    fn clear(&mut self) {
-        self.order.clear();
-        self.members.clear();
     }
 }
 
@@ -1685,7 +1673,7 @@ impl ConnectionState {
             last_electrum_state: None,
             pending_electrum_state: None,
             script_subscriptions: std::collections::BTreeMap::new(),
-            pending_notifications: PendingNotificationQueue::new(),
+            pending_notifications: PendingNotificationQueue::default(),
             dirty_scripts: std::collections::BTreeSet::new(),
             peer_guard,
         }
@@ -2101,11 +2089,17 @@ fn validate_ws_close_payload(payload: &[u8]) -> u16 {
 }
 
 fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    append_ws_frame(&mut frame, opcode, payload);
+    frame
+}
+
+fn append_ws_frame(frame: &mut Vec<u8>, opcode: WsOpcode, payload: &[u8]) {
     assert!(payload.len() <= RESPONSE_BYTES_MAX);
     if opcode.is_control() {
         assert!(payload.len() <= WS_CONTROL_PAYLOAD_BYTES_MAX);
     }
-    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.reserve(10 + payload.len());
     frame.push(0x80 | opcode as u8);
     if payload.len() <= 125 {
         frame.push(payload.len() as u8);
@@ -2117,7 +2111,6 @@ fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
         frame.extend_from_slice(&usize_to_u64(payload.len()).to_be_bytes());
     }
     frame.extend_from_slice(payload);
-    frame
 }
 
 fn encode_ws_close_frame(code: u16) -> [u8; 4] {
@@ -2127,16 +2120,14 @@ fn encode_ws_close_frame(code: u16) -> [u8; 4] {
 
 fn append_framed_message(buffer: &mut Vec<u8>, framing: Framing, message: &str) {
     assert!(!message.is_empty());
+    assert!(message.len() <= RESPONSE_BYTES_MAX);
     match framing {
         Framing::Newline => {
             buffer.reserve(message.len() + 1);
             buffer.extend_from_slice(message.as_bytes());
             buffer.push(b'\n');
         }
-        Framing::WebSocket => {
-            let frame = encode_ws_frame(WsOpcode::Text, message.as_bytes());
-            buffer.extend_from_slice(&frame);
-        }
+        Framing::WebSocket => append_ws_frame(buffer, WsOpcode::Text, message.as_bytes()),
     }
 }
 
@@ -2164,6 +2155,7 @@ impl<'a, S: AsyncWrite + Unpin> MessageStream<'a, S> {
 
     async fn write_messages(&mut self, messages: &[String]) -> Result<(), ConnectionFailure> {
         assert!(!messages.is_empty());
+        assert!(messages.len() <= NOTIFY_BATCH_MAX);
         let estimated_bytes: usize = messages
             .iter()
             .map(|message| message.len() + WS_FRAME_HEADER_BYTES_MAX)
@@ -2296,6 +2288,7 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let mut idle_deadline = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
+    let mut notification_deferrals = 0;
 
     loop {
         let event = next_connection_event(
@@ -2303,8 +2296,8 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
             &mut chunk,
             &mut snapshot_rx,
             deltas_rx.as_mut(),
-            state.has_subscriptions(),
-            state.has_pending_notifications(),
+            &state,
+            &mut notification_deferrals,
             idle_deadline.as_mut(),
         )
         .await;
@@ -2398,19 +2391,24 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
     chunk: &mut [u8],
     snapshot_rx: &mut tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     deltas_rx: Option<&mut tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
-    has_subscriptions: bool,
-    has_pending_notifications: bool,
+    state: &ConnectionState,
+    notification_deferrals: &mut usize,
     mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> ConnectionEvent {
+    assert!(*notification_deferrals <= NOTIFY_DEFERRALS_MAX);
+    let has_pending_notifications = state.has_pending_notifications();
     let has_deltas = deltas_rx.is_some();
     let mut wait_snapshot = std::pin::pin!(snapshot_rx.changed());
     let mut wait_delta = std::pin::pin!(async move {
         let rx = deltas_rx.expect("wait_delta polled only when deltas_rx is Some");
         rx.recv().await
     });
-    std::future::poll_fn(|context| {
+    let event = std::future::poll_fn(|context| {
         if idle_deadline.as_mut().poll(context).is_ready() {
             return std::task::Poll::Ready(ConnectionEvent::IdleTimeout);
+        }
+        if has_pending_notifications && *notification_deferrals == NOTIFY_DEFERRALS_MAX {
+            return std::task::Poll::Ready(ConnectionEvent::DrainNotifications);
         }
         let mut read_buf = tokio::io::ReadBuf::new(chunk);
         if let std::task::Poll::Ready(result) =
@@ -2420,7 +2418,7 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
                 result.map(|()| read_buf.filled().len()),
             ));
         }
-        if has_subscriptions {
+        if state.has_subscriptions() {
             match wait_snapshot.as_mut().poll(context) {
                 std::task::Poll::Ready(Ok(())) => {
                     return std::task::Poll::Ready(ConnectionEvent::SnapshotChanged);
@@ -2439,7 +2437,18 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
         }
         std::task::Poll::Pending
     })
-    .await
+    .await;
+    if has_pending_notifications
+        && !matches!(
+            event,
+            ConnectionEvent::DrainNotifications | ConnectionEvent::IdleTimeout
+        )
+    {
+        *notification_deferrals += 1;
+    } else {
+        *notification_deferrals = 0;
+    }
+    event
 }
 
 async fn process_buffered_lines<S: AsyncWrite + Unpin>(
@@ -2673,112 +2682,82 @@ fn handle_mempool_delta(
     Ok(())
 }
 
-enum StatusFailure {
-    ChainClosed,
-    Transient,
-    Permanent,
+enum NotificationOutcome {
+    Status(Option<bitcoin_hashes::sha256::Hash>),
+    Retry,
+    Skip,
 }
 
 async fn compute_script_hash_status_for_notify(
     server: &Server,
     script_hash: crate::mempool::ScriptHash,
-) -> Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure> {
-    let mempool = server
-        .chain
-        .mempool_script_hash(script_hash)
-        .await
-        .map_err(|_| StatusFailure::ChainClosed)?;
+) -> Result<NotificationOutcome, ConnectionClose> {
     let permit = std::sync::Arc::new(
         std::sync::Arc::clone(&server.read_slots)
             .acquire_owned()
             .await
-            .map_err(|_| StatusFailure::ChainClosed)?,
+            .map_err(|_| ConnectionClose::Clean)?,
     );
+    let mempool = server
+        .chain
+        .mempool_script_hash(script_hash)
+        .await
+        .map_err(|_| ConnectionClose::Clean)?;
     let confirmed = match server
         .chain
         .lookup_script_hash(script_hash, server.candidates_max, permit)
         .await
+        .map_err(|_| ConnectionClose::Clean)?
     {
-        Ok(Ok(confirmed)) => confirmed,
-        Ok(Err(
+        Ok(confirmed) => confirmed,
+        Err(
             crate::chain::ReadIndexError::CommitInFlight
             | crate::chain::ReadIndexError::ElectrumIndexSyncing,
-        )) => {
-            return Err(StatusFailure::Transient);
-        }
-        Ok(Err(_)) => return Err(StatusFailure::Permanent),
-        Err(_) => return Err(StatusFailure::ChainClosed),
+        ) => return Ok(NotificationOutcome::Retry),
+        Err(_) => return Ok(NotificationOutcome::Skip),
     };
     let combined = combine_script_hash_state(confirmed, mempool);
-    Ok(script_hash_status(&combined))
+    Ok(NotificationOutcome::Status(script_hash_status(&combined)))
 }
 
 async fn evaluate_notification_batch<F, Fut>(
     targets: &[crate::mempool::ScriptHash],
-    concurrency_max: usize,
     mut evaluate: F,
-) -> Result<
-    Vec<(
-        crate::mempool::ScriptHash,
-        Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure>,
-    )>,
-    ConnectionClose,
->
+) -> Result<Vec<(crate::mempool::ScriptHash, NotificationOutcome)>, ConnectionClose>
 where
     F: FnMut(crate::mempool::ScriptHash) -> Fut,
-    Fut: Future<Output = Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure>>
-        + Send
-        + 'static,
+    Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
 {
     assert!(!targets.is_empty());
     assert!(targets.len() <= NOTIFY_BATCH_MAX);
-    assert!(concurrency_max >= 1);
-    assert!(concurrency_max <= NOTIFY_CONCURRENCY_MAX);
-
-    let mut results: Vec<Option<Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure>>> =
-        (0..targets.len()).map(|_| None).collect();
-    let mut join_set = tokio::task::JoinSet::new();
-    let mut next_index = 0usize;
-
-    while next_index < targets.len() && join_set.len() < concurrency_max {
-        let index = next_index;
-        next_index += 1;
-        let fut = evaluate(targets[index]);
-        join_set.spawn(async move { (index, fut.await) });
-    }
-    assert!(join_set.len() <= concurrency_max);
-
-    while let Some(joined) = join_set.join_next().await {
+    let mut pending = targets.iter().copied().enumerate();
+    let mut results = [const { None }; NOTIFY_BATCH_MAX];
+    let mut lookups = tokio::task::JoinSet::new();
+    for _ in 0..targets.len() {
+        while lookups.len() < NOTIFY_CONCURRENCY_MAX
+            && let Some((index, script_hash)) = pending.next()
+        {
+            let lookup = evaluate(script_hash);
+            lookups.spawn(async move { (index, lookup.await) });
+        }
+        assert!(lookups.len() <= NOTIFY_CONCURRENCY_MAX);
+        let joined = lookups.join_next().await.expect("one lookup per target");
         let (index, outcome) = match joined {
             Ok(pair) => pair,
-            Err(_) => {
-                join_set.abort_all();
-                return Err(ConnectionClose::Clean);
-            }
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => return Err(ConnectionClose::Clean),
         };
-        if matches!(outcome, Err(StatusFailure::ChainClosed)) {
-            join_set.abort_all();
-            return Err(ConnectionClose::Clean);
-        }
-        assert!(index < results.len());
+        assert!(index < targets.len());
         assert!(results[index].is_none());
-        results[index] = Some(outcome);
-        if next_index < targets.len() {
-            assert!(join_set.len() < concurrency_max);
-            let index = next_index;
-            next_index += 1;
-            let fut = evaluate(targets[index]);
-            join_set.spawn(async move { (index, fut.await) });
-        }
+        results[index] = Some(outcome?);
     }
-
-    let ordered = targets
+    assert!(lookups.is_empty());
+    Ok(targets
         .iter()
         .copied()
         .zip(results)
         .map(|(script_hash, outcome)| (script_hash, outcome.expect("every target evaluated")))
-        .collect();
-    Ok(ordered)
+        .collect())
 }
 
 async fn drain_pending_notification_batch<S: AsyncWrite + Unpin>(
@@ -2786,17 +2765,10 @@ async fn drain_pending_notification_batch<S: AsyncWrite + Unpin>(
     state: &mut ConnectionState,
     stream: &mut MessageStream<'_, S>,
 ) -> Result<(), ConnectionClose> {
-    drain_pending_notification_batch_with(
-        state,
-        stream,
-        server.response_bytes_max,
-        NOTIFY_BATCH_MAX,
-        NOTIFY_CONCURRENCY_MAX,
-        |script_hash| {
-            let server = server.clone();
-            async move { compute_script_hash_status_for_notify(&server, script_hash).await }
-        },
-    )
+    drain_pending_notification_batch_with(state, stream, server.response_bytes_max, |script_hash| {
+        let server = server.clone();
+        async move { compute_script_hash_status_for_notify(&server, script_hash).await }
+    })
     .await
 }
 
@@ -2804,54 +2776,39 @@ async fn drain_pending_notification_batch_with<S, F, Fut>(
     state: &mut ConnectionState,
     stream: &mut MessageStream<'_, S>,
     response_bytes_max: usize,
-    batch_max: usize,
-    concurrency_max: usize,
     evaluate: F,
 ) -> Result<(), ConnectionClose>
 where
     S: AsyncWrite + Unpin,
     F: FnMut(crate::mempool::ScriptHash) -> Fut,
-    Fut: Future<Output = Result<Option<bitcoin_hashes::sha256::Hash>, StatusFailure>>
-        + Send
-        + 'static,
+    Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
 {
-    assert!(batch_max >= 1);
-    assert!(batch_max <= NOTIFY_BATCH_MAX);
-    assert!(concurrency_max >= 1);
-    assert!(concurrency_max <= NOTIFY_CONCURRENCY_MAX);
-    let batch = state.pending_notifications.pop_batch(batch_max);
-    if batch.is_empty() {
-        state.maybe_advance_electrum_state();
-        return Ok(());
-    }
-    let evaluated = evaluate_notification_batch(&batch, concurrency_max, evaluate).await?;
-    let mut notifications = Vec::new();
+    let batch = state.pending_notifications.pop_batch();
+    assert!(!batch.is_empty());
+    assert!(batch.len() <= state.script_subscriptions.len());
+    let evaluated = evaluate_notification_batch(&batch, evaluate).await?;
+    let mut notifications = Vec::with_capacity(batch.len());
     for (script_hash, outcome) in evaluated {
-        let status = match outcome {
-            Ok(status) => {
-                state.dirty_scripts.remove(&script_hash);
-                status
-            }
-            Err(StatusFailure::ChainClosed) => return Err(ConnectionClose::Clean),
-            Err(StatusFailure::Transient) => {
-                if state.script_subscriptions.contains_key(&script_hash) {
-                    state.dirty_scripts.insert(script_hash);
-                }
-                continue;
-            }
-            Err(StatusFailure::Permanent) => {
-                state.dirty_scripts.remove(&script_hash);
-                continue;
-            }
-        };
-        let changed = state
+        let previous = state
             .script_subscriptions
-            .get(&script_hash)
-            .is_some_and(|previous| previous != &status);
-        if !changed {
+            .get_mut(&script_hash)
+            .expect("queued notifications belong to active subscriptions");
+        let status = match outcome {
+            NotificationOutcome::Retry => {
+                state.dirty_scripts.insert(script_hash);
+                continue;
+            }
+            NotificationOutcome::Skip => {
+                state.dirty_scripts.remove(&script_hash);
+                continue;
+            }
+            NotificationOutcome::Status(status) => status,
+        };
+        state.dirty_scripts.remove(&script_hash);
+        if *previous == status {
             continue;
         }
-        state.script_subscriptions.insert(script_hash, status);
+        *previous = status;
         let status_value = status_to_json(status);
         let notification = encode_notification(
             "blockchain.scripthash.subscribe",
@@ -4060,8 +4017,8 @@ fn handle_scripthash_unsubscribe(
         *deltas_rx = None;
         state.last_electrum_state = None;
         state.pending_electrum_state = None;
-        state.pending_notifications.clear();
-        state.dirty_scripts.clear();
+        assert!(state.pending_notifications.is_empty());
+        assert!(state.dirty_scripts.is_empty());
     } else {
         state.maybe_advance_electrum_state();
     }
@@ -11015,6 +10972,102 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
     }
 
     #[test]
+    fn notification_queue_preserves_order_at_capacity_after_lag_removal_and_requeue() {
+        let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+        for index in 0..SUBSCRIPTIONS_PER_CONNECTION_MAX {
+            let script = crate::txindex::script_hash(&index.to_le_bytes());
+            state.script_subscriptions.insert(script, None);
+        }
+        let mut expected: Vec<_> = state.script_subscriptions.keys().copied().collect();
+        handle_mempool_delta(
+            &mut state,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(1)),
+        )
+        .unwrap();
+        handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
+        assert_eq!(
+            state.pending_notifications.len(),
+            SUBSCRIPTIONS_PER_CONNECTION_MAX
+        );
+
+        let removed = expected.remove(NOTIFY_BATCH_MAX - 1);
+        state.pending_notifications.remove(&removed);
+        handle_mempool_delta(
+            &mut state,
+            Ok(crate::mempool::ScriptDelta::Affected([removed].into())),
+        )
+        .unwrap();
+        expected.push(removed);
+        for batch in expected.chunks(NOTIFY_BATCH_MAX) {
+            assert_eq!(state.pending_notifications.pop_batch(), batch);
+        }
+        assert!(state.pending_notifications.is_empty());
+    }
+
+    #[test]
+    fn notification_drain_makes_progress_under_continuous_reads_and_deltas() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let mut snapshots = handle.watch_receiver();
+            let (sender, mut deltas) = tokio::sync::broadcast::channel(1);
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            let script = crate::txindex::script_hash(b"queued");
+            state.script_subscriptions.insert(script, None);
+            handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
+            let (mut reader, mut writer) = tokio::io::duplex(1);
+            let mut idle = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
+            let mut deferrals = 0;
+            for turn in 0..=NOTIFY_DEFERRALS_MAX {
+                if turn.is_multiple_of(2) {
+                    writer.write_all(&[1]).await.unwrap();
+                } else {
+                    sender.send(crate::mempool::ScriptDelta::Reset).unwrap();
+                }
+                let event = next_connection_event(
+                    &mut reader,
+                    &mut [0],
+                    &mut snapshots,
+                    Some(&mut deltas),
+                    &state,
+                    &mut deferrals,
+                    idle.as_mut(),
+                )
+                .await;
+                if turn == NOTIFY_DEFERRALS_MAX {
+                    assert!(matches!(event, ConnectionEvent::DrainNotifications));
+                    assert_eq!(deferrals, 0);
+                } else if turn.is_multiple_of(2) {
+                    assert!(matches!(event, ConnectionEvent::Read(Ok(1))));
+                } else {
+                    assert!(matches!(event, ConnectionEvent::MempoolDelta(Ok(_))));
+                }
+            }
+            assert_eq!(state.pending_notifications.pop_batch(), [script]);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "notification lookup invariant")]
+    fn notification_lookup_panics_reach_the_connection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script = crate::txindex::script_hash(b"panic");
+            evaluate_notification_batch(&[script], |_| async {
+                panic!("notification lookup invariant")
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn notification_batch_coalesces_framed_writes_for_newline_and_websocket() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -11033,7 +11086,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .map(|(index, &script_hash)| {
                     let status = if index < 5 {
                         Some(bitcoin_hashes::sha256::Hash::from_byte_array(
-                            [index as u8 + 1; 32],
+                            [u8::try_from(index).unwrap() + 1; 32],
                         ))
                     } else {
                         None
@@ -11049,16 +11102,20 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             }
             let mut newline_writer = RecordingWriter::new();
             let mut newline_stream = MessageStream::new(&mut newline_writer, Framing::Newline);
-            let newline_statuses = std::sync::Arc::new(statuses.clone());
+            let first_script = scripts[0];
+            tokio::time::pause();
             drain_pending_notification_batch_with(
                 &mut newline_state,
                 &mut newline_stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
-                move |script_hash| {
-                    let lookup = std::sync::Arc::clone(&newline_statuses);
-                    async move { Ok(*lookup.get(&script_hash).unwrap()) }
+                |script_hash| {
+                    let status = statuses[&script_hash];
+                    async move {
+                        if script_hash == first_script {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                        Ok(NotificationOutcome::Status(status))
+                    }
                 },
             )
             .await
@@ -11084,7 +11141,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 );
                 assert_eq!(
                     params[1].as_str(),
-                    Some(hex_lower(&[index as u8 + 1; 32]).as_str())
+                    Some(hex_lower(&[u8::try_from(index).unwrap() + 1; 32]).as_str())
                 );
             }
 
@@ -11097,9 +11154,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 &mut newline_state,
                 &mut noop_stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
-                |_script_hash| async { Ok(None) },
+                |_script_hash| async { Ok(NotificationOutcome::Status(None)) },
             )
             .await
             .unwrap();
@@ -11113,16 +11168,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             }
             let mut ws_writer = RecordingWriter::new();
             let mut ws_stream = MessageStream::new(&mut ws_writer, Framing::WebSocket);
-            let ws_statuses = std::sync::Arc::new(statuses);
             drain_pending_notification_batch_with(
                 &mut ws_state,
                 &mut ws_stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
-                move |script_hash| {
-                    let lookup = std::sync::Arc::clone(&ws_statuses);
-                    async move { Ok(*lookup.get(&script_hash).unwrap()) }
+                |script_hash| {
+                    std::future::ready(Ok(NotificationOutcome::Status(statuses[&script_hash])))
                 },
             )
             .await
@@ -11163,11 +11214,9 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 electrum_height: Some(10),
                 best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x10; 32]),
             };
-            let state_1 = ElectrumSnapshotState {
-                txpos_height: Some(11),
-                electrum_height: Some(11),
-                best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
-            };
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let state_1 = ElectrumSnapshotState::from_snapshot(handle.snapshot());
+            let server = Server::new(handle, test_clock);
 
             let sh0 = crate::txindex::script_hash(b"transient-0");
             let sh1 = crate::txindex::script_hash(b"transient-1");
@@ -11175,31 +11224,36 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             state.last_electrum_state = Some(state_0);
-            state.pending_electrum_state = Some(state_1);
             for script_hash in [sh0, sh1, sh2] {
                 state.script_subscriptions.insert(script_hash, None);
-                state.pending_notifications.enqueue(script_hash);
             }
-            state.pending_notifications.enqueue(sh1);
-            assert_eq!(state.pending_notifications.len(), 3);
-
             let mut writer = RecordingWriter::new();
             let mut stream = MessageStream::new(&mut writer, Framing::Newline);
+            handle_snapshot_change(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            handle_mempool_delta(
+                &mut state,
+                Ok(crate::mempool::ScriptDelta::Affected(
+                    [sh1, crate::txindex::script_hash(b"unsubscribed")].into(),
+                )),
+            )
+            .unwrap();
+            assert_eq!(state.pending_notifications.len(), 3);
+            assert_eq!(state.pending_electrum_state, Some(state_1));
             drain_pending_notification_batch_with(
                 &mut state,
                 &mut stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
                 move |script_hash| async move {
                     if script_hash == sh0 {
-                        Ok(Some(bitcoin_hashes::sha256::Hash::from_byte_array(
-                            [0x01; 32],
+                        Ok(NotificationOutcome::Status(Some(
+                            bitcoin_hashes::sha256::Hash::from_byte_array([0x01; 32]),
                         )))
                     } else if script_hash == sh1 {
-                        Err(StatusFailure::Transient)
+                        Ok(NotificationOutcome::Retry)
                     } else {
-                        Err(StatusFailure::Permanent)
+                        Ok(NotificationOutcome::Skip)
                     }
                 },
             )
@@ -11213,19 +11267,19 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             assert_eq!(state.pending_electrum_state, Some(state_1));
             assert_eq!(stream.stream.writes.len(), 1);
 
-            for &dirty_hash in &state.dirty_scripts {
-                state.pending_notifications.enqueue(dirty_hash);
-            }
+            handle_snapshot_change(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            assert_eq!(state.pending_notifications.len(), 1);
+            assert!(state.pending_notifications.contains(&sh1));
             drain_pending_notification_batch_with(
                 &mut state,
                 &mut stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
                 move |script_hash| async move {
                     assert_eq!(script_hash, sh1);
-                    Ok(Some(bitcoin_hashes::sha256::Hash::from_byte_array(
-                        [0x02; 32],
+                    Ok(NotificationOutcome::Status(Some(
+                        bitcoin_hashes::sha256::Hash::from_byte_array([0x02; 32]),
                     )))
                 },
             )
@@ -11241,25 +11295,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 &mut state,
                 &mut stream,
                 RESPONSE_BYTES_MAX,
-                NOTIFY_BATCH_MAX,
-                NOTIFY_CONCURRENCY_MAX,
-                |_script_hash| async { Err(StatusFailure::ChainClosed) },
+                |_script_hash| async { Err(ConnectionClose::Clean) },
             )
             .await
             .unwrap_err();
             assert_eq!(close, ConnectionClose::Clean);
 
-            let script_pool = crate::script_pool::ScriptPool::new(
-                crate::script_pool::ScriptThreads::new(1).unwrap(),
-            )
-            .unwrap();
-            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
-                crate::chainparams::Network::Regtest,
-                crate::chain::DEFAULT_MEMPOOL_BYTES,
-                script_pool,
-            )
-            .unwrap();
-            let server = Server::new(handle, test_clock);
             let mut live_state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let mut deltas_rx = None;
             let sh_a = crate::txindex::script_hash(b"unsub-a");
@@ -11279,10 +11320,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     .is_ok()
                 );
             }
-            live_state.pending_electrum_state = Some(state_1);
-            for script_hash in [sh_a, sh_b, sh_c] {
-                live_state.pending_notifications.enqueue(script_hash);
-            }
+            live_state.last_electrum_state = Some(state_0);
+            handle_snapshot_change(&server, &mut live_state, &mut stream)
+                .await
+                .unwrap();
             assert!(live_state.pending_notifications.contains(&sh_a));
             assert!(live_state.pending_notifications.contains(&sh_b));
             assert!(live_state.pending_notifications.contains(&sh_c));
@@ -11414,10 +11455,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     batch_request.push(',');
                 }
                 let sh_hex = format_script_hash(crate::txindex::script_hash(script));
-                let _ = write!(
+                write!(
                     batch_request,
                     r#"{{"jsonrpc":"2.0","id":{index},"method":"blockchain.scripthash.subscribe","params":["{sh_hex}"]}}"#
-                );
+                ).expect("writing to String is infallible");
             }
             batch_request.push_str("]\n");
             client_write
@@ -11433,6 +11474,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 panic!("expected subscribe batch reply array");
             };
             assert_eq!(replies.len(), subscription_count);
+            assert!(replies.iter().all(|reply| field(reply, "result").is_null()));
 
             let held_permits = std::sync::Arc::clone(&server.read_slots)
                 .acquire_many_owned(u32::try_from(BLOCK_READ_CONCURRENCY_MAX).unwrap())
@@ -11461,11 +11503,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             client_write.flush().await.unwrap();
 
             drop(held_permits);
+            assert!(server.read_slots.available_permits() < BLOCK_READ_CONCURRENCY_MAX);
 
             let mut ping_seen = false;
             let mut notifications_before_ping = 0usize;
             let mut notified_hashes = std::collections::BTreeSet::new();
-            while !ping_seen || notified_hashes.len() < subscription_count {
+            for _ in 0..=subscription_count {
                 let mut line = String::new();
                 let read = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
@@ -11480,6 +11523,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     && find_field(fields, "id").and_then(Value::as_i64) == Some(999)
                 {
                     assert!(field(&parsed, "result").is_null());
+                    assert!(!ping_seen);
                     ping_seen = true;
                 } else {
                     assert_eq!(
@@ -11573,21 +11617,20 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let mut batched_stream = MessageStream::new(&mut batched_writer, Framing::Newline);
             let batched_start = tokio::time::Instant::now();
             let mut batched_rpc_tail_max = std::time::Duration::ZERO;
-            while state.has_pending_notifications() {
+            for _ in 0..SUBSCRIPTION_COUNT.div_ceil(NOTIFY_BATCH_MAX) {
+                assert!(state.has_pending_notifications());
                 let turn_start = tokio::time::Instant::now();
                 let slots = std::sync::Arc::clone(&batched_slots);
                 drain_pending_notification_batch_with(
                     &mut state,
                     &mut batched_stream,
                     RESPONSE_BYTES_MAX,
-                    NOTIFY_BATCH_MAX,
-                    NOTIFY_CONCURRENCY_MAX,
                     move |script_hash| {
                         let slots = std::sync::Arc::clone(&slots);
                         async move {
                             let _permit = slots.acquire_owned().await.unwrap();
                             tokio::time::sleep(INDEX_DELAY).await;
-                            Ok(Some(script_hash))
+                            Ok(NotificationOutcome::Status(Some(script_hash)))
                         }
                     },
                 )
@@ -11598,13 +11641,14 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     batched_rpc_tail_max = turn_elapsed;
                 }
             }
+            assert!(!state.has_pending_notifications());
             let batched_sweep = batched_start.elapsed();
             let batched_writes = batched_writer.writes.len();
 
             assert_eq!(state.last_electrum_state, Some(target_snapshot));
             assert_eq!(state.pending_electrum_state, None);
             assert_eq!(baseline_writes, SUBSCRIPTION_COUNT);
-            assert_eq!(batched_writes, SUBSCRIPTION_COUNT / NOTIFY_BATCH_MAX);
+            assert_eq!(batched_writes, SUBSCRIPTION_COUNT.div_ceil(NOTIFY_BATCH_MAX));
             assert!(
                 batched_sweep * 3 <= baseline_sweep,
                 "expected >=3x sweep speedup: baseline={baseline_sweep:?}, batched={batched_sweep:?}"
