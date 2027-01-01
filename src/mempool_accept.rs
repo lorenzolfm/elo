@@ -1636,6 +1636,21 @@ pub(crate) struct ImportStorageError {
     pub(crate) error: crate::storage::StorageError,
 }
 
+#[derive(Clone, Copy)]
+struct IngestSavedOptions {
+    use_current_time: bool,
+    apply_unbroadcast_set: bool,
+    reset_sequence: bool,
+}
+
+enum IngestSavedError<E> {
+    Progress(E),
+    Storage {
+        loaded: u64,
+        error: crate::storage::StorageError,
+    },
+}
+
 impl crate::mempool::Mempool {
     pub(crate) fn accept(
         &mut self,
@@ -1705,19 +1720,20 @@ impl crate::mempool::Mempool {
         Ok(txid)
     }
 
-    pub(crate) fn import(
+    fn ingest_saved_entries<E>(
         &mut self,
         chain: &mut crate::chain::ChainInner,
         entries: Vec<crate::mempool_persist::SavedEntry>,
         now: u64,
-        options: ImportOptions,
-    ) -> Result<ImportResult, ImportStorageError> {
-        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        options: IngestSavedOptions,
+        mut on_entry: impl FnMut() -> Result<(), E>,
+        mut on_accepted: impl FnMut(crate::mempool::Hash),
+    ) -> Result<crate::mempool_persist::ReloadReport, IngestSavedError<E>> {
         let total = u64::try_from(entries.len()).expect("entry count fits in u64");
         let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
         let mut report = crate::mempool_persist::ReloadReport::default();
-        let mut accepted_txids = Vec::new();
         for saved in entries {
+            on_entry().map_err(IngestSavedError::Progress)?;
             let entry_time = if options.use_current_time {
                 now
             } else {
@@ -1728,12 +1744,16 @@ impl crate::mempool::Mempool {
                 saved.time
             };
             assert!(entry_time >= cutoff);
-            match self.check_and_add(chain, saved.transaction, entry_time, now) {
+            let added = self.check_and_add(chain, saved.transaction, entry_time, now);
+            if options.reset_sequence {
+                self.reset_sequence();
+            }
+            match added {
                 Ok(txid) => {
                     if options.apply_unbroadcast_set && saved.unbroadcast {
                         self.mark_unbroadcast(txid);
                     }
-                    accepted_txids.push(txid);
+                    on_accepted(txid);
                     report.loaded += 1;
                 }
                 Err(Error::Reject(_)) => {
@@ -1744,12 +1764,8 @@ impl crate::mempool::Mempool {
                     report.errors += 1;
                 }
                 Err(Error::Fault(Fault::Storage(error))) => {
-                    assert_eq!(
-                        u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
-                        report.loaded
-                    );
-                    return Err(ImportStorageError {
-                        accepted_txids,
+                    return Err(IngestSavedError::Storage {
+                        loaded: report.loaded,
                         error,
                     });
                 }
@@ -1759,14 +1775,53 @@ impl crate::mempool::Mempool {
             report.loaded + report.expired + report.rejected + report.errors,
             total
         );
-        assert_eq!(
-            u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
-            report.loaded
-        );
-        Ok(ImportResult {
-            report,
-            accepted_txids,
-        })
+        Ok(report)
+    }
+
+    pub(crate) fn import(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        now: u64,
+        options: ImportOptions,
+    ) -> Result<ImportResult, ImportStorageError> {
+        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        let mut accepted_txids = Vec::new();
+        let ingest_options = IngestSavedOptions {
+            use_current_time: options.use_current_time,
+            apply_unbroadcast_set: options.apply_unbroadcast_set,
+            reset_sequence: false,
+        };
+        match self.ingest_saved_entries(
+            chain,
+            entries,
+            now,
+            ingest_options,
+            || Ok::<(), std::convert::Infallible>(()),
+            |txid| accepted_txids.push(txid),
+        ) {
+            Ok(report) => {
+                assert_eq!(
+                    u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+                    report.loaded
+                );
+                Ok(ImportResult {
+                    report,
+                    accepted_txids,
+                })
+            }
+            Err(IngestSavedError::Progress(never)) => match never {},
+            Err(IngestSavedError::Storage { loaded, error }) => {
+                assert_eq!(
+                    u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+                    loaded
+                );
+                Err(ImportStorageError {
+                    accepted_txids,
+                    error,
+                })
+            }
+        }
     }
 
     pub(crate) fn reload<E>(
@@ -1774,44 +1829,31 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         entries: Vec<crate::mempool_persist::SavedEntry>,
         now: u64,
-        mut on_entry: impl FnMut() -> Result<(), E>,
+        on_entry: impl FnMut() -> Result<(), E>,
     ) -> Result<crate::mempool_persist::ReloadReport, crate::chain::OpenProgressError<E>> {
-        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
-        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
-        let mut report = crate::mempool_persist::ReloadReport::default();
-        for saved in entries {
-            on_entry().map_err(crate::chain::OpenProgressError::Progress)?;
-            if saved.time < cutoff {
-                report.expired += 1;
-                continue;
+        let ingest_options = IngestSavedOptions {
+            use_current_time: false,
+            apply_unbroadcast_set: true,
+            reset_sequence: true,
+        };
+        let report = match self.ingest_saved_entries(
+            chain,
+            entries,
+            now,
+            ingest_options,
+            on_entry,
+            |_| {},
+        ) {
+            Ok(report) => report,
+            Err(IngestSavedError::Progress(error)) => {
+                return Err(crate::chain::OpenProgressError::Progress(error));
             }
-            let added = self.check_and_add(chain, saved.transaction, saved.time, now);
-            self.reset_sequence();
-            match added {
-                Ok(txid) => {
-                    if saved.unbroadcast {
-                        self.mark_unbroadcast(txid);
-                    }
-                    report.loaded += 1;
-                }
-                Err(Error::Reject(_)) => {
-                    report.rejected += 1;
-                }
-                Err(Error::Fault(Fault::Mempool(_))) => {
-                    self.count_accept_error();
-                    report.errors += 1;
-                }
-                Err(Error::Fault(Fault::Storage(error))) => {
-                    return Err(crate::storage::OpenError::Io(error).into());
-                }
+            Err(IngestSavedError::Storage { error, .. }) => {
+                return Err(crate::storage::OpenError::Io(error).into());
             }
-        }
+        };
         self.reset_sequence();
         assert!(!self.has_pending_sequence_events());
-        assert_eq!(
-            report.loaded + report.expired + report.rejected + report.errors,
-            total
-        );
         Ok(report)
     }
 
