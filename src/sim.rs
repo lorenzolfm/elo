@@ -122,6 +122,10 @@ const _: () = assert!(TRICKLE_HEADERS_DELAY.as_millis() < HEADERS_TIMEOUT.as_mil
 const _: () = assert!(HEADERS_SYNC_PROGRESS_WINDOW.as_millis() > HEADERS_TIMEOUT.as_millis());
 const _: () =
     assert!(HEADERS_SYNC_PROGRESS_WINDOW.as_millis() < HEADERS_SYNC_TIMEOUT_BASE.as_millis());
+#[cfg(test)]
+const STALE_HEADER_REPLAY_DELAY: SimDuration = SimDuration::from_secs(115);
+#[cfg(test)]
+const _: () = assert!(STALE_HEADER_REPLAY_DELAY.as_millis() < HEADERS_TIMEOUT.as_millis());
 const _: () = assert!(BLOCK_TIMEOUT.as_millis() == 600_000);
 const _: () = assert!(BLOCK_STALLING_TIMEOUT_DEFAULT.as_millis() == 2_000);
 const _: () = assert!(BLOCK_STALLING_TIMEOUT_MAX.as_millis() == 64_000);
@@ -380,18 +384,31 @@ const _: () = assert!(OversizedPayloadLen::MIN.get() == 4_000_001);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimMessage {
-    GetHeaders { from_height: u64 },
-    Headers { tip_height: u64, count: u16 },
+    GetHeaders {
+        from_height: u64,
+    },
+    Headers {
+        tip_height: u64,
+        count: u16,
+    },
     InvalidHeaders,
     GetData(BlockRequest),
-    Block { height: u64 },
-    InvalidBlock { height: u64 },
-    MutatedBlock { height: u64 },
+    Block {
+        height: u64,
+    },
+    InvalidBlock {
+        height: u64,
+    },
+    MutatedBlock {
+        height: u64,
+    },
     OversizedFrame(OversizedPayloadLen),
     Ping(u64),
     Pong(u64),
     GetAddr,
     Addr(AddrBatch),
+    #[cfg(test)]
+    BlockInv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -666,6 +683,8 @@ pub(crate) enum NodeBehavior {
         prefixes: Option<EclipsePrefixFlood>,
         reachable: EclipseReachableFlood,
     },
+    #[cfg(test)]
+    StaleHeaderReplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1170,6 +1189,8 @@ impl<M: PeerManager> Simulation<M> {
                         | SimMessage::Pong(_)
                         | SimMessage::GetAddr
                         | SimMessage::Addr(_) => {}
+                        #[cfg(test)]
+                        SimMessage::BlockInv => {}
                     }
                     self.messages_delivered = self.messages_delivered.saturating_add(1);
                     assert!(node_index < self.nodes.len());
@@ -1460,6 +1481,11 @@ impl<M: PeerManager> Simulation<M> {
             role,
             now: self.now,
         })?;
+        #[cfg(test)]
+        if node.behavior == NodeBehavior::StaleHeaderReplay && self.connections.contains_key(&peer)
+        {
+            self.reply_to_manager(peer, SimMessage::BlockInv)?;
+        }
         if role != PeerRole::Manual && ip_was_discouraged {
             let kept = self.connections.contains_key(&peer)
                 || self
@@ -1500,6 +1526,8 @@ impl<M: PeerManager> Simulation<M> {
                 prefixes: Option<EclipsePrefixFlood>,
                 reachable: EclipseReachableFlood,
             },
+            #[cfg(test)]
+            StaleHeaderReplay,
         }
 
         enum ConnectedDispatch {
@@ -1558,6 +1586,10 @@ impl<M: PeerManager> Simulation<M> {
                 prefixes,
                 reachable,
             }),
+            #[cfg(test)]
+            NodeBehavior::StaleHeaderReplay => {
+                ConnectedDispatch::PerRequest(RequestBehavior::StaleHeaderReplay)
+            }
         };
         let request = match message {
             SimMessage::GetHeaders { from_height } => NodeRequest::GetHeaders { from_height },
@@ -1572,6 +1604,8 @@ impl<M: PeerManager> Simulation<M> {
             | SimMessage::OversizedFrame(_)
             | SimMessage::Pong(_)
             | SimMessage::Addr(_) => return Ok(()),
+            #[cfg(test)]
+            SimMessage::BlockInv => return Ok(()),
         };
         let behavior = match dispatch {
             ConnectedDispatch::OversizedFrame => {
@@ -1619,6 +1653,15 @@ impl<M: PeerManager> Simulation<M> {
                     let reply = headers_reply(node.chain_height, from_height);
                     self.reply_to_manager(peer, reply)?;
                 }
+                #[cfg(test)]
+                RequestBehavior::StaleHeaderReplay => {
+                    for message in [headers_reply(node.chain_height, 0), SimMessage::BlockInv] {
+                        self.schedule_after(
+                            STALE_HEADER_REPLAY_DELAY,
+                            NetworkEvent::DeliverToManager { peer, message },
+                        )?;
+                    }
+                }
             },
             NodeRequest::GetData(request) => match behavior {
                 RequestBehavior::InvalidBlock => {
@@ -1642,6 +1685,8 @@ impl<M: PeerManager> Simulation<M> {
                 RequestBehavior::EclipseFlood { .. } => {
                     self.reply_blocks(peer, node.chain_height, request)?;
                 }
+                #[cfg(test)]
+                RequestBehavior::StaleHeaderReplay => {}
             },
             NodeRequest::Ping(nonce) => match behavior {
                 RequestBehavior::Honest
@@ -1659,6 +1704,10 @@ impl<M: PeerManager> Simulation<M> {
                 }
                 #[cfg(test)]
                 RequestBehavior::EclipseFlood { .. } => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+                #[cfg(test)]
+                RequestBehavior::StaleHeaderReplay => {
                     self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
                 }
             },
@@ -1689,6 +1738,8 @@ impl<M: PeerManager> Simulation<M> {
                 | RequestBehavior::InvalidHeaders
                 | RequestBehavior::InvalidBlock
                 | RequestBehavior::MutatedBlock => {}
+                #[cfg(test)]
+                RequestBehavior::StaleHeaderReplay => {}
             },
         }
         Ok(())
@@ -1875,6 +1926,8 @@ impl<M: PeerManager> Simulation<M> {
                         | SimMessage::Ping(_)
                         | SimMessage::Pong(_)
                         | SimMessage::Addr(_) => {}
+                        #[cfg(test)]
+                        SimMessage::BlockInv => {}
                     }
                 }
                 if self.connections.contains_key(&peer)
@@ -2132,6 +2185,8 @@ fn message_invalid_data_violation(message: SimMessage) -> Option<crate::misbehav
         | SimMessage::Pong(_)
         | SimMessage::GetAddr
         | SimMessage::Addr(_) => None,
+        #[cfg(test)]
+        SimMessage::BlockInv => None,
     }
 }
 
@@ -3541,6 +3596,8 @@ impl PeerManager for SimPeerManager {
                     | SimMessage::GetData(_)
                     | SimMessage::Pong(_)
                     | SimMessage::GetAddr => {}
+                    #[cfg(test)]
+                    SimMessage::BlockInv => {}
                 }
             }
             PeerEvent::Tick { now } => {
@@ -4008,6 +4065,8 @@ impl SkeletonPeerManager {
                     | SimMessage::Block { .. }
                     | SimMessage::Pong(_)
                     | SimMessage::GetAddr => {}
+                    #[cfg(test)]
+                    SimMessage::BlockInv => {}
                 }
             }
             PeerEvent::Tick { now } => {
@@ -5722,7 +5781,8 @@ mod tests {
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Ping(_)
                         | super::SimMessage::GetAddr
-                        | super::SimMessage::Addr(_) => {}
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {}
                     },
                     super::PeerEvent::DialFailed { .. }
                     | super::PeerEvent::PreHandshakeMessage { .. } => {}
@@ -10384,7 +10444,8 @@ mod tests {
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Ping(_)
                         | super::SimMessage::GetAddr
-                        | super::SimMessage::Addr(_) => {}
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {}
                     },
                     super::PeerEvent::DialFailed { .. }
                     | super::PeerEvent::PreHandshakeMessage { .. }
@@ -12425,6 +12486,7 @@ mod tests {
         let block_request = super::BlockRequest::new(&[3, 4, 6]);
         let all_messages = [
             super::SimMessage::GetHeaders { from_height: 2 },
+            super::SimMessage::BlockInv,
             super::SimMessage::Headers {
                 tip_height: 5,
                 count: 3,
@@ -12447,6 +12509,7 @@ mod tests {
             prefix_count: std::num::NonZeroU8::new(3).unwrap(),
         };
         let behaviors = [
+            super::NodeBehavior::StaleHeaderReplay,
             super::NodeBehavior::Honest,
             super::NodeBehavior::Sybil,
             super::NodeBehavior::Silent,
@@ -12540,7 +12603,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::Silent => assert!(replies.is_empty()),
                     super::NodeBehavior::AddrFlood => {
@@ -12578,7 +12644,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::Stall(super::StallKind::TrickleHeaders) => match message {
                         super::SimMessage::GetHeaders { from_height } => {
@@ -12610,7 +12679,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::Stall(super::StallKind::Blocks) => match message {
                         super::SimMessage::GetHeaders { from_height } => {
@@ -12628,7 +12700,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::Stall(super::StallKind::HeadersAndBlocks) => match message
                     {
@@ -12645,7 +12720,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::InvalidData(super::InvalidDataKind::InvalidHeaders) => {
                         match message {
@@ -12664,7 +12742,10 @@ mod tests {
                             | super::SimMessage::MutatedBlock { .. }
                             | super::SimMessage::OversizedFrame(_)
                             | super::SimMessage::Pong(_)
-                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                            | super::SimMessage::Addr(_)
+                            | super::SimMessage::BlockInv => {
+                                assert!(replies.is_empty())
+                            }
                         }
                     }
                     super::NodeBehavior::InvalidData(super::InvalidDataKind::InvalidBlock) => {
@@ -12693,7 +12774,10 @@ mod tests {
                             | super::SimMessage::MutatedBlock { .. }
                             | super::SimMessage::OversizedFrame(_)
                             | super::SimMessage::Pong(_)
-                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                            | super::SimMessage::Addr(_)
+                            | super::SimMessage::BlockInv => {
+                                assert!(replies.is_empty())
+                            }
                         }
                     }
                     super::NodeBehavior::InvalidData(super::InvalidDataKind::MutatedBlock) => {
@@ -12722,7 +12806,10 @@ mod tests {
                             | super::SimMessage::MutatedBlock { .. }
                             | super::SimMessage::OversizedFrame(_)
                             | super::SimMessage::Pong(_)
-                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                            | super::SimMessage::Addr(_)
+                            | super::SimMessage::BlockInv => {
+                                assert!(replies.is_empty())
+                            }
                         }
                     }
                     super::NodeBehavior::InvalidData(super::InvalidDataKind::OversizedFrame) => {
@@ -12745,9 +12832,24 @@ mod tests {
                             | super::SimMessage::MutatedBlock { .. }
                             | super::SimMessage::OversizedFrame(_)
                             | super::SimMessage::Pong(_)
-                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                            | super::SimMessage::Addr(_)
+                            | super::SimMessage::BlockInv => {
+                                assert!(replies.is_empty())
+                            }
                         }
                     }
+                    super::NodeBehavior::StaleHeaderReplay => match message {
+                        super::SimMessage::GetHeaders { .. } => {
+                            assert_eq!(
+                                replies,
+                                [super::headers_reply(5, 0), super::SimMessage::BlockInv]
+                            );
+                        }
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, [super::SimMessage::Pong(nonce)]);
+                        }
+                        _ => assert!(replies.is_empty()),
+                    },
                     super::NodeBehavior::EclipseFlood { prefixes, .. } => match message {
                         super::SimMessage::GetHeaders { from_height } => {
                             assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
@@ -12804,7 +12906,10 @@ mod tests {
                         | super::SimMessage::MutatedBlock { .. }
                         | super::SimMessage::OversizedFrame(_)
                         | super::SimMessage::Pong(_)
-                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        | super::SimMessage::Addr(_)
+                        | super::SimMessage::BlockInv => {
+                            assert!(replies.is_empty())
+                        }
                     },
                     super::NodeBehavior::InvalidData(
                         super::InvalidDataKind::PreHandshakeMessage,
@@ -15182,5 +15287,466 @@ mod tests {
             assert!(txids.contains(&child.txid()));
             assert_eq!(relay.orphan_count(), 0);
         });
+    }
+
+    fn sim_headers_message(headers: &[crate::block::BlockHeader]) -> crate::transport::Message {
+        sim_transport_message(
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(headers),
+        )
+    }
+
+    fn sim_pong_message(nonce: u64) -> crate::transport::Message {
+        sim_transport_message(crate::protocol::PONG, &nonce.to_le_bytes())
+    }
+
+    struct ChainSyncSimManager {
+        inner: crate::peer_manager::PeerManager<super::SimGroupMapper>,
+        chain: crate::chain::Chain,
+        all_headers: Vec<crate::block::BlockHeader>,
+        blocks: crate::net_processing::Blocks,
+        base_instant: std::time::Instant,
+        peers: std::collections::BTreeMap<
+            super::PeerId,
+            (std::net::SocketAddr, crate::net_processing::SyncedState),
+        >,
+        honest_addrs: std::collections::BTreeSet<std::net::SocketAddr>,
+        disconnect_errors: Vec<(
+            super::PeerId,
+            std::net::SocketAddr,
+            super::SimTime,
+            crate::net_processing::PeerError,
+        )>,
+        next_nonce: u64,
+    }
+
+    impl ChainSyncSimManager {
+        fn new(
+            nodes: &[super::SimNodeConfig],
+            initial_height: usize,
+            total_headers: usize,
+        ) -> Self {
+            assert!(initial_height < total_headers);
+            let all_headers = crate::fixtures::headers_on_genesis(total_headers);
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            for batch in crate::protocol::Headers::batches(all_headers[..initial_height].to_vec()) {
+                chain
+                    .extend(batch, crate::fixtures::CLOCK)
+                    .expect("initial headers extend");
+            }
+            assert_eq!(chain.tip().height(), initial_height);
+            let mut addrman = crate::addrman::AddrMan::new(
+                [1; 32],
+                super::ADDR_NETWORK,
+                super::SimGroupMapper::from_nodes(nodes),
+            );
+            let mut rng = super::SimRng::new(900_001);
+            for node in nodes {
+                addrman.add(node.addr, 0, 0, node.addr.ip(), 0, 0, &mut rng);
+            }
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::automatic_with_manual(std::iter::empty::<
+                    std::net::SocketAddr,
+                >()),
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .expect("valid peer manager config");
+            let inner = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let honest_addrs = nodes
+                .iter()
+                .filter(|node| node.behavior == super::NodeBehavior::Honest)
+                .map(|node| node.addr)
+                .collect();
+            Self {
+                inner,
+                chain,
+                all_headers,
+                blocks: crate::net_processing::Blocks::new(),
+                base_instant: std::time::Instant::now(),
+                peers: std::collections::BTreeMap::new(),
+                honest_addrs,
+                disconnect_errors: Vec::new(),
+                next_nonce: 1,
+            }
+        }
+
+        fn instant_at(&self, now: super::SimTime) -> std::time::Instant {
+            self.base_instant + std::time::Duration::from_millis(now.as_millis())
+        }
+
+        fn make_synced_peer(&mut self, now: super::SimTime) -> crate::net_processing::SyncedState {
+            let instant = self.instant_at(now);
+            let work_min = crate::pow::chain_work_min(self.chain.network());
+            let salt = crate::headerssync::Salt::new([7, 11], 0);
+            let syncing = crate::net_processing::SyncingState::new(
+                &self.chain,
+                work_min,
+                salt,
+                i64::try_from(crate::fixtures::CLOCK).expect("clock fits in i64"),
+            );
+            let nonce = self.next_nonce;
+            self.next_nonce += 1;
+            let (syncing, _, _) = syncing
+                .tick(&self.chain, instant, nonce)
+                .expect("initial syncing tick succeeds");
+            let pong = sim_pong_message(nonce);
+            let syncing = match syncing
+                .receive_step(
+                    &mut self.chain,
+                    Some(&mut self.blocks),
+                    &pong,
+                    crate::fixtures::CLOCK,
+                    instant,
+                )
+                .expect("initial pong succeeds")
+            {
+                crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::NoReply(state),
+                ) => state,
+                other => panic!("unexpected pong outcome: {other:?}"),
+            };
+            let empty = sim_headers_message(&[]);
+            match syncing
+                .receive_step(
+                    &mut self.chain,
+                    Some(&mut self.blocks),
+                    &empty,
+                    crate::fixtures::CLOCK,
+                    instant,
+                )
+                .expect("empty headers transitions to synced")
+            {
+                crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(state, _),
+                ) => *state,
+                other => panic!("unexpected syncing outcome: {other:?}"),
+            }
+        }
+
+        fn translate_pm_actions(
+            &mut self,
+            pm_actions: &[crate::peer_manager::PeerAction],
+            actions: &mut Vec<super::PeerAction>,
+        ) {
+            for action in pm_actions {
+                match *action {
+                    crate::peer_manager::PeerAction::Dial { addr, role } => {
+                        if let Some(socket) = addr.socket_addr() {
+                            actions.push(super::PeerAction::Dial { addr: socket, role });
+                        }
+                    }
+                    crate::peer_manager::PeerAction::SendGetAddr { peer } => {
+                        actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::GetAddr,
+                        });
+                    }
+                    crate::peer_manager::PeerAction::Disconnect { peer, .. } => {
+                        self.peers.remove(&peer);
+                        actions.push(super::PeerAction::Disconnect { peer });
+                    }
+                }
+            }
+        }
+
+        fn disconnect_with_error(
+            &mut self,
+            peer: super::PeerId,
+            addr: std::net::SocketAddr,
+            now: super::SimTime,
+            err: crate::net_processing::PeerError,
+            rng: &mut super::SimRng,
+            actions: &mut Vec<super::PeerAction>,
+        ) {
+            self.disconnect_errors.push((peer, addr, now, err));
+            self.peers.remove(&peer);
+            let mut pm_actions = Vec::new();
+            self.inner.handle(
+                crate::peer_manager::PeerEvent::Disconnected {
+                    peer,
+                    now_secs: now.as_secs(),
+                },
+                rng,
+                &mut pm_actions,
+            );
+            actions.push(super::PeerAction::Disconnect { peer });
+            self.translate_pm_actions(&pm_actions, actions);
+        }
+    }
+
+    impl super::PeerManager for ChainSyncSimManager {
+        fn handle(
+            &mut self,
+            event: super::PeerEvent,
+            rng: &mut super::SimRng,
+            actions: &mut Vec<super::PeerAction>,
+        ) {
+            let mut pm_actions = Vec::new();
+            match event {
+                super::PeerEvent::Connected {
+                    peer,
+                    addr,
+                    role,
+                    now,
+                    ..
+                } => {
+                    self.inner.handle(
+                        crate::peer_manager::PeerEvent::Connected {
+                            peer,
+                            addr: addr.into(),
+                            role,
+                            now_secs: now.as_secs(),
+                        },
+                        rng,
+                        &mut pm_actions,
+                    );
+                    if self.inner.peer(peer).is_some() {
+                        let state = self.make_synced_peer(now);
+                        self.peers.insert(peer, (addr, state));
+                    }
+                    self.translate_pm_actions(&pm_actions, actions);
+                }
+                super::PeerEvent::DialFailed { addr, role, now } => {
+                    self.inner.handle(
+                        crate::peer_manager::PeerEvent::DialFailed {
+                            addr: addr.into(),
+                            role,
+                            now_secs: now.as_secs(),
+                        },
+                        rng,
+                        &mut pm_actions,
+                    );
+                    self.translate_pm_actions(&pm_actions, actions);
+                }
+                super::PeerEvent::PreHandshakeMessage { .. } => {}
+                super::PeerEvent::Message { peer, message, now } => {
+                    let Some((addr, state)) = self.peers.remove(&peer) else {
+                        return;
+                    };
+                    let instant = self.instant_at(now);
+                    let wire = match message {
+                        super::SimMessage::BlockInv => {
+                            assert!(!self.honest_addrs.contains(&addr));
+                            Some(sim_transport_message(
+                                crate::protocol::INV,
+                                &crate::fixtures::inv_payload(&[2]),
+                            ))
+                        }
+                        super::SimMessage::Headers { tip_height, count } => {
+                            let end = usize::try_from(tip_height).expect("height fits in usize");
+                            let start = end
+                                .checked_sub(usize::from(count))
+                                .expect("valid header range");
+                            assert!(count <= super::HEADERS_PER_MESSAGE_MAX);
+                            assert!(end <= self.all_headers.len());
+                            Some(sim_headers_message(&self.all_headers[start..end]))
+                        }
+                        super::SimMessage::Pong(nonce) => Some(sim_pong_message(nonce)),
+                        _ => None,
+                    };
+                    let Some(wire) = wire else {
+                        self.peers.insert(peer, (addr, state));
+                        return;
+                    };
+                    match state.receive_step_non_block(
+                        &mut self.chain,
+                        &mut self.blocks,
+                        &wire,
+                        crate::fixtures::CLOCK,
+                        instant,
+                    ) {
+                        Ok(crate::net_processing::SyncedStateStep::Done(next_state, _)) => {
+                            self.peers.insert(peer, (addr, next_state));
+                        }
+                        Ok(crate::net_processing::SyncedStateStep::Commit(..)) => {
+                            panic!("in-memory chain commits synchronously");
+                        }
+                        Err(err) => {
+                            self.disconnect_with_error(peer, addr, now, err, rng, actions);
+                        }
+                    }
+                }
+                super::PeerEvent::Tick { now } => {
+                    let instant = self.instant_at(now);
+                    let peer_ids: Vec<super::PeerId> = self.peers.keys().copied().collect();
+                    for peer in peer_ids {
+                        let (addr, mut state) =
+                            self.peers.remove(&peer).expect("listed peer is connected");
+                        if self.honest_addrs.contains(&addr) && now.as_secs().is_multiple_of(10) {
+                            state.request_headers_resync();
+                        }
+                        let nonce = self.next_nonce;
+                        self.next_nonce += 1;
+                        match state.tick(&self.chain, None, instant, nonce) {
+                            Ok((next_state, outbound, _wake)) => {
+                                let (outbounds, _) = outbound.into_parts();
+                                for item in outbounds {
+                                    match item {
+                                        crate::net_processing::PeerOutbound::Ping(n) => {
+                                            actions.push(super::PeerAction::Send {
+                                                peer,
+                                                message: super::SimMessage::Ping(n),
+                                            });
+                                        }
+                                        crate::net_processing::PeerOutbound::GetHeaders(
+                                            request,
+                                        ) => {
+                                            let (_, height) = self
+                                                .chain
+                                                .header_work_and_height(request.locator()[0])
+                                                .expect("locator starts on the simulated chain");
+                                            actions.push(super::PeerAction::Send {
+                                                peer,
+                                                message: super::SimMessage::GetHeaders {
+                                                    from_height: u64::try_from(height)
+                                                        .expect("height fits in u64"),
+                                                },
+                                            });
+                                        }
+                                        crate::net_processing::PeerOutbound::SendHeaders => {}
+                                        other => panic!("unexpected outbound: {other:?}"),
+                                    }
+                                }
+                                self.peers.insert(peer, (addr, next_state));
+                            }
+                            Err(err) => {
+                                self.disconnect_with_error(peer, addr, now, err, rng, actions);
+                            }
+                        }
+                    }
+                    self.inner.handle(
+                        crate::peer_manager::PeerEvent::Tick {
+                            now_secs: now.as_secs(),
+                        },
+                        rng,
+                        &mut pm_actions,
+                    );
+                    self.translate_pm_actions(&pm_actions, actions);
+                }
+                super::PeerEvent::Disconnected { peer, now } => {
+                    self.peers.remove(&peer);
+                    self.inner.handle(
+                        crate::peer_manager::PeerEvent::Disconnected {
+                            peer,
+                            now_secs: now.as_secs(),
+                        },
+                        rng,
+                        &mut pm_actions,
+                    );
+                    self.translate_pm_actions(&pm_actions, actions);
+                }
+            }
+        }
+
+        fn snapshot(&self) -> super::ManagerSnapshot {
+            let peers = self
+                .inner
+                .peers()
+                .map(|peer| super::ConnectedPeerView {
+                    peer: peer.peer(),
+                    group: super::netgroup_to_sim_group(peer.group()),
+                    role: peer.role(),
+                    in_flight: 0,
+                })
+                .collect();
+            super::ManagerSnapshot {
+                peers,
+                best_tip_height: u64::try_from(self.chain.tip().height())
+                    .expect("height fits in u64"),
+            }
+        }
+
+        fn addresses(&self) -> super::AddressView {
+            super::AddressView::default()
+        }
+    }
+
+    #[test]
+    fn stale_header_replay_peer_disconnects_with_chain_sync_timeout() {
+        const INITIAL_HEIGHT: usize = 2_005;
+        const TOTAL_HEADERS: usize = 2_100;
+        let honest_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 0, 1)),
+            8333,
+        );
+        let stale_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 0, 1)),
+            8333,
+        );
+        let nodes = vec![
+            super::SimNodeConfig {
+                addr: honest_addr,
+                group: super::NetGroup::Asn(1),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: u64::try_from(INITIAL_HEIGHT).expect("height fits in u64"),
+            },
+            super::SimNodeConfig {
+                addr: stale_addr,
+                group: super::NetGroup::Asn(2),
+                behavior: super::NodeBehavior::StaleHeaderReplay,
+                reachable: true,
+                initial_height: u64::try_from(INITIAL_HEIGHT).expect("height fits in u64"),
+            },
+        ];
+        let config = super::SimConfig {
+            nodes: nodes.clone(),
+            latency_min: super::SimDuration::from_millis(50),
+            latency_max: super::SimDuration::from_millis(100),
+            tick_interval: super::SimDuration::from_secs(1),
+            block_interval: Some(super::SimDuration::from_secs(60)),
+            drop_bps: 0,
+            bounds: super::PeerBounds::DEFAULT,
+            liveness_bound: super::SimDuration::from_mins(5),
+        };
+        let manager = ChainSyncSimManager::new(&nodes, INITIAL_HEIGHT, TOTAL_HEADERS);
+        let mut sim = super::Simulation::new(42_001, config, manager).expect("valid config");
+        let limit = super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(30));
+        sim.run_until(super::SimTime::from_millis(5_000), 500)
+            .expect("both peers connect");
+        let (&stale_peer, _) = sim
+            .manager()
+            .peers
+            .iter()
+            .find(|(_, (addr, _))| *addr == stale_addr)
+            .expect("stale peer connected");
+        let first_request = sim.connections[&stale_peer]
+            .headers_pending_since
+            .expect("the first tick starts a headers request");
+        let grace = first_request.saturating_add(super::SimDuration::from_mins(20));
+        let deadline = grace.saturating_add(super::HEADERS_TIMEOUT);
+        for at in [grace, super::SimTime::from_millis(deadline.as_millis() - 1)] {
+            sim.run_until(at, 50_000)
+                .expect("simulation satisfies invariants");
+            assert!(sim.manager().disconnect_errors.is_empty());
+            let (_, state) = &sim.manager().peers[&stale_peer];
+            assert!(sim.connections[&stale_peer].headers_pending_since.is_some());
+            assert!(!state.is_synced());
+            assert_eq!(
+                state.best().unwrap().height(),
+                usize::from(super::HEADERS_PER_MESSAGE_MAX)
+            );
+        }
+        let outcome = sim
+            .run_until(limit, 50_000)
+            .expect("simulation satisfies invariants");
+        let [(peer, addr, at, err)] = sim.manager().disconnect_errors.as_slice() else {
+            panic!(
+                "expected one disconnect: {:?}",
+                sim.manager().disconnect_errors
+            );
+        };
+        assert_eq!(*peer, stale_peer);
+        assert_eq!(*addr, stale_addr);
+        assert_eq!(*at, deadline);
+        assert_eq!(*err, crate::net_processing::PeerError::ChainSyncTimeout);
+        assert_eq!(outcome.end_time, limit);
+        assert!(outcome.best_tip_height >= u64::try_from(INITIAL_HEIGHT + 29).unwrap());
+        assert!(
+            sim.manager()
+                .peers
+                .values()
+                .any(|(addr, _)| *addr == honest_addr)
+        );
     }
 }
