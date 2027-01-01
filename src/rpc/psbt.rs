@@ -37,6 +37,7 @@ const PSBT_OUT_PROPRIETARY: u64 = 0xfc;
 
 const PSBT_MAP_ENTRIES_MAX: usize = 65_536;
 const PSBT_ARRAY_ITEMS_MAX: usize = 1_024;
+const COMBINE_SIGNATURE_CANDIDATES_MAX: usize = 64;
 const PSBT_XPUB_BYTES: usize = 78;
 const BIP32_FINGERPRINT_BYTES: usize = 4;
 const BIP32_HARDENED_BIT: u32 = 0x8000_0000;
@@ -68,6 +69,9 @@ const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghij
 const _: () = assert!(PSBT_MAGIC.len() == 5);
 const _: () = assert!(PSBT_MAP_ENTRIES_MAX > 0);
 const _: () = assert!(PSBT_ARRAY_ITEMS_MAX > 0);
+const _: () =
+    assert!(COMBINE_SIGNATURE_CANDIDATES_MAX >= crate::script::MULTISIG_PUBKEYS_COUNT_MAX);
+const _: () = assert!(COMBINE_SIGNATURE_CANDIDATES_MAX <= 256);
 const _: () = assert!(PSBT_XPUB_BYTES == 78);
 const _: () = assert!(BIP32_FINGERPRINT_BYTES == 4);
 const _: () = assert!(crate::policy::STANDARD_TX_VERSION_MIN <= DEFAULT_TX_VERSION);
@@ -3902,61 +3906,36 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [txs_value] = super::take_params(params, &COMBINE_RAW_TRANSACTION_ARGS)?;
-        super::run_blocking(move || {
-            let hexes = require_string_array_param(txs_value.as_ref(), "txs")?;
-            let mut decoded_txs = Vec::with_capacity(hexes.len());
-            for hex in &hexes {
-                if hex.len() > super::BODY_LENGTH_MAX {
-                    return Err(deserialization_error("TX decode failed: hex too large"));
-                }
-                let raw = super::hex_bytes(hex)
-                    .ok_or_else(|| deserialization_error("TX decode failed"))?;
-                let hashed = super::decode_transaction_with_mode(&raw, None)
-                    .ok_or_else(|| deserialization_error("TX decode failed"))?;
-                decoded_txs.push(hashed.transaction().clone());
-            }
-            let first = decoded_txs[0].clone();
-            let mut combined_inputs = first.inputs().to_vec();
-            for tx in &decoded_txs[1..] {
-                let inputs_match = tx.inputs().len() == combined_inputs.len()
-                    && tx.inputs().iter().zip(&combined_inputs).all(|(a, b)| {
-                        a.previous_output == b.previous_output && a.sequence == b.sequence
-                    });
-                if !inputs_match
-                    || tx.outputs() != first.outputs()
-                    || tx.version() != first.version()
-                    || tx.lock_time() != first.lock_time()
-                {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_PARAMETER,
-                        "Transactions do not match",
-                    ));
-                }
-                for (dst, src) in combined_inputs.iter_mut().zip(tx.inputs()) {
-                    let dst_unsigned = dst.script_sig.is_empty() && dst.witness.is_empty();
-                    let src_signed = !src.script_sig.is_empty() || !src.witness.is_empty();
-                    if dst_unsigned && src_signed {
-                        dst.script_sig = src.script_sig.clone();
-                        dst.witness = src.witness.clone();
-                    } else if dst.witness.is_empty()
-                        && !src.witness.is_empty()
-                        && dst.script_sig == src.script_sig
-                    {
-                        dst.witness = src.witness.clone();
-                    }
-                }
-            }
-            let combined = build_transaction(
-                first.version(),
-                combined_inputs,
-                first.outputs().to_vec(),
-                first.lock_time().to_u32(),
-            )?;
-            let mut raw = Vec::new();
-            combined.encode(&mut raw);
-            Ok(crate::json::Value::String(hex_lower(&raw)))
-        })
-        .await?
+        let decoded_txs = decode_matching_raw_transactions(txs_value.as_ref())?;
+        let first = &decoded_txs[0];
+        let mut prevouts = Vec::with_capacity(first.inputs().len());
+        for input in first.inputs() {
+            let Some(non_null) = crate::transaction::NonNullOutPoint::new(input.previous_output)
+            else {
+                return Err(super::RpcError::new(
+                    super::RPC_VERIFY_ERROR,
+                    "Input not found or already spent",
+                ));
+            };
+            let Some(coin) = self
+                .chain
+                .unspent_output(non_null, crate::mempool_desk::CoinView::ChainAndMempool)
+                .await
+                .map_err(super::chain_unavailable)?
+                .map_err(super::utxo::read_error)?
+            else {
+                return Err(super::RpcError::new(
+                    super::RPC_VERIFY_ERROR,
+                    "Input not found or already spent",
+                ));
+            };
+            prevouts.push(PrevoutInfo {
+                amount: Some(coin.value),
+                script_pubkey: coin.script_pubkey,
+                scripts: SpendScripts::default(),
+            });
+        }
+        super::run_blocking(move || combine_raw_transactions(decoded_txs, prevouts)).await?
     }
 
     pub(super) async fn sign_raw_transaction_with_key(
@@ -5141,6 +5120,7 @@ struct EcdsaSigner<'a> {
     script_code: crate::script::bounded_script::BoundedScript<'a>,
     hash_type: SigningHashType,
     signatures: Vec<&'a [u8]>,
+    require_signature: bool,
 }
 
 impl EcdsaSigner<'_> {
@@ -5201,6 +5181,9 @@ impl EcdsaSigner<'_> {
                         .filter_map(|public_key| self.signature_of(public_key))
                         .take(required),
                 );
+                if self.require_signature && stack.len() == 1 {
+                    return None;
+                }
                 stack.resize(required + 1, Vec::new());
                 Some(stack)
             }
@@ -5262,15 +5245,25 @@ struct InputSigner<'a> {
     prevout: &'a PrevoutInfo,
     hash_type: SigningHashType,
     taproot_prevouts: TaprootPrevouts<'a>,
+    pooled_signatures: Option<&'a [&'a [u8]]>,
 }
 
 impl InputSigner<'_> {
     fn satisfy(&self, version: EcdsaVersion, script: &[u8]) -> Option<Vec<Vec<u8>>> {
-        let signatures = match version {
-            EcdsaVersion::Legacy => {
-                signature_candidates(script_pushes(&self.input.script_sig).into_iter())
+        let (signatures, require_signature) = match self.pooled_signatures {
+            Some(pooled) => {
+                assert!(pooled.len() <= COMBINE_SIGNATURE_CANDIDATES_MAX);
+                (pooled.to_vec(), true)
             }
-            EcdsaVersion::WitnessV0 => signature_candidates(self.input.witness.items()),
+            None => (
+                match version {
+                    EcdsaVersion::Legacy => {
+                        signature_candidates(script_pushes(&self.input.script_sig).into_iter())
+                    }
+                    EcdsaVersion::WitnessV0 => signature_candidates(self.input.witness.items()),
+                },
+                false,
+            ),
         };
         EcdsaSigner {
             keys: self.keys,
@@ -5280,6 +5273,7 @@ impl InputSigner<'_> {
             script_code: crate::script::bounded_script::BoundedScript::new(script).ok()?,
             hash_type: self.hash_type,
             signatures,
+            require_signature,
         }
         .satisfy()
     }
@@ -5411,6 +5405,251 @@ impl InputSigner<'_> {
     }
 }
 
+fn decode_matching_raw_transactions(
+    txs_value: Option<&crate::json::Value>,
+) -> Result<Vec<crate::transaction::Transaction>, super::RpcError> {
+    let hexes = require_string_array_param(txs_value, "txs")?;
+    let mut decoded_txs = Vec::with_capacity(hexes.len());
+    for hex in &hexes {
+        if hex.len() > super::BODY_LENGTH_MAX {
+            return Err(deserialization_error("TX decode failed: hex too large"));
+        }
+        let raw = super::hex_bytes(hex).ok_or_else(|| deserialization_error("TX decode failed"))?;
+        let hashed = super::decode_transaction_with_mode(&raw, None)
+            .ok_or_else(|| deserialization_error("TX decode failed"))?;
+        decoded_txs.push(hashed.transaction().clone());
+    }
+    let first = &decoded_txs[0];
+    for tx in &decoded_txs[1..] {
+        let inputs_match =
+            tx.inputs().len() == first.inputs().len()
+                && tx.inputs().iter().zip(first.inputs()).all(|(a, b)| {
+                    a.previous_output == b.previous_output && a.sequence == b.sequence
+                });
+        if !inputs_match
+            || tx.outputs() != first.outputs()
+            || tx.version() != first.version()
+            || tx.lock_time() != first.lock_time()
+        {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Transactions do not match",
+            ));
+        }
+    }
+    Ok(decoded_txs)
+}
+
+fn pool_signature_candidates<'a>(
+    decoded_txs: &'a [crate::transaction::Transaction],
+    index: usize,
+    version: EcdsaVersion,
+    trailing_script: Option<&[u8]>,
+) -> Vec<&'a [u8]> {
+    let mut candidates = Vec::new();
+    for tx in decoded_txs {
+        let input = &tx.inputs()[index];
+        let mut items: Vec<&'a [u8]> = match version {
+            EcdsaVersion::Legacy => script_pushes(&input.script_sig),
+            EcdsaVersion::WitnessV0 => input.witness.items().collect(),
+        };
+        if let Some(script) = trailing_script
+            && items.last().is_some_and(|last| *last == script)
+        {
+            items.pop();
+        }
+        for candidate in signature_candidates(items.into_iter()) {
+            if candidates.len() == COMBINE_SIGNATURE_CANDIDATES_MAX {
+                break;
+            }
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.len() == COMBINE_SIGNATURE_CANDIDATES_MAX {
+            break;
+        }
+    }
+    assert!(candidates.len() <= COMBINE_SIGNATURE_CANDIDATES_MAX);
+    candidates
+}
+
+fn combine_partial_input(
+    empty_keys: &SigningKeyStore,
+    spending: crate::transaction::SpendingInput<'_>,
+    prevout: &PrevoutInfo,
+    decoded_txs: &[crate::transaction::Transaction],
+    index: usize,
+) -> Option<InputSignature> {
+    let script_pubkey = prevout.script_pubkey.as_slice();
+    let redeem_script = match crate::script::p2sh_hash(script_pubkey) {
+        Some(hash) => decoded_txs
+            .iter()
+            .find_map(|tx| {
+                script_pushes(&tx.inputs()[index].script_sig)
+                    .pop()
+                    .filter(|script| hash160(script) == hash)
+                    .map(<[u8]>::to_vec)
+            })
+            .or_else(|| {
+                decoded_txs.iter().find_map(|tx| {
+                    let witness_script = tx.inputs()[index].witness.items().last()?;
+                    let mut program = Vec::with_capacity(P2WSH_SCRIPT_SIZE);
+                    program.push(crate::script::OP_0);
+                    program.push(32);
+                    program.extend_from_slice(&sha256(witness_script));
+                    (hash160(&program) == hash).then_some(program)
+                })
+            }),
+        None => None,
+    };
+    let effective_script = redeem_script.as_deref().unwrap_or(script_pubkey);
+    let (witness_script, candidates) = match crate::script::witness_program(effective_script) {
+        None => (
+            None,
+            pool_signature_candidates(
+                decoded_txs,
+                index,
+                EcdsaVersion::Legacy,
+                redeem_script.as_deref(),
+            ),
+        ),
+        Some(crate::script::WitnessProgram::ScriptHash(hash)) => {
+            let witness_script = decoded_txs.iter().find_map(|tx| {
+                tx.inputs()[index]
+                    .witness
+                    .items()
+                    .last()
+                    .filter(|script| sha256(script) == hash)
+                    .map(<[u8]>::to_vec)
+            });
+            let candidates = pool_signature_candidates(
+                decoded_txs,
+                index,
+                EcdsaVersion::WitnessV0,
+                witness_script.as_deref(),
+            );
+            (witness_script, candidates)
+        }
+        Some(_) => return None,
+    };
+    let pooled_prevout = PrevoutInfo {
+        amount: prevout.amount,
+        script_pubkey: prevout.script_pubkey.clone(),
+        scripts: SpendScripts {
+            redeem: redeem_script,
+            witness: witness_script,
+        },
+    };
+    let signer = InputSigner {
+        keys: empty_keys,
+        spending,
+        input: &decoded_txs[0].inputs()[index],
+        prevout: &pooled_prevout,
+        hash_type: SigningHashType::All,
+        taproot_prevouts: TaprootPrevouts::Complete,
+        pooled_signatures: Some(&candidates),
+    };
+    signer.sign_ecdsa()
+}
+
+fn combine_raw_transactions(
+    decoded_txs: Vec<crate::transaction::Transaction>,
+    prevouts: Vec<PrevoutInfo>,
+) -> Result<crate::json::Value, super::RpcError> {
+    let first = &decoded_txs[0];
+    if first.inputs().is_empty() {
+        let mut raw = Vec::new();
+        first.encode(&mut raw);
+        return Ok(crate::json::Value::String(hex_lower(&raw)));
+    }
+    let spent_outputs: Vec<crate::transaction::SpendableOutput> = prevouts
+        .iter()
+        .map(|info| {
+            spendable_output(info).ok_or_else(|| {
+                super::RpcError::new(super::RPC_VERIFY_ERROR, "Input not found or already spent")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut combined_inputs = first.inputs().to_vec();
+    let mut verified = vec![false; combined_inputs.len()];
+    for tx in &decoded_txs {
+        if verified.iter().all(|&done| done) {
+            break;
+        }
+        let checked = check_transaction_to_sign(tx.clone())?;
+        let mut outputs = spent_outputs.iter();
+        let resolved = checked.resolve_inputs(|_| outputs.next()).ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_INTERNAL_ERROR,
+                "Failed to resolve transaction inputs",
+            )
+        })?;
+        let precomputed = resolved.precompute(|output| output);
+        for (index, done) in verified.iter_mut().enumerate() {
+            if *done {
+                continue;
+            }
+            let spending = precomputed.spending_input_at(index);
+            if crate::script::verify_script(spending, crate::script::ScriptFlags::STANDARD).is_ok()
+            {
+                combined_inputs[index].script_sig = tx.inputs()[index].script_sig.clone();
+                combined_inputs[index].witness = tx.inputs()[index].witness.clone();
+                *done = true;
+            }
+        }
+    }
+    if verified.iter().any(|&done| !done) {
+        let checked = check_transaction_to_sign(first.clone())?;
+        let mut outputs = spent_outputs.iter();
+        let resolved = checked.resolve_inputs(|_| outputs.next()).ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_INTERNAL_ERROR,
+                "Failed to resolve transaction inputs",
+            )
+        })?;
+        let precomputed = resolved.precompute(|output| output);
+        let empty_keys = SigningKeyStore::from_keys(&[]);
+        for (index, &done) in verified.iter().enumerate() {
+            if done {
+                continue;
+            }
+            let has_non_empty = decoded_txs.iter().any(|tx| {
+                let input = &tx.inputs()[index];
+                !input.script_sig.is_empty() || !input.witness.is_empty()
+            });
+            if !has_non_empty {
+                continue;
+            }
+            if let Some(signature) = combine_partial_input(
+                &empty_keys,
+                precomputed.spending_input_at(index),
+                &prevouts[index],
+                &decoded_txs,
+                index,
+            ) {
+                combined_inputs[index].script_sig = signature.script_sig;
+                combined_inputs[index].witness = signature.witness;
+            } else if let Some(first_non_empty) = decoded_txs.iter().find_map(|tx| {
+                let input = &tx.inputs()[index];
+                (!input.script_sig.is_empty() || !input.witness.is_empty()).then_some(input)
+            }) {
+                combined_inputs[index].script_sig = first_non_empty.script_sig.clone();
+                combined_inputs[index].witness = first_non_empty.witness.clone();
+            }
+        }
+    }
+    let combined = build_transaction(
+        first.version(),
+        combined_inputs,
+        first.outputs().to_vec(),
+        first.lock_time().to_u32(),
+    )?;
+    let mut raw = Vec::new();
+    combined.encode(&mut raw);
+    Ok(crate::json::Value::String(hex_lower(&raw)))
+}
+
 fn spendable_output(info: &PrevoutInfo) -> Option<crate::transaction::SpendableOutput> {
     let script = crate::transaction::SpendableScript::from_slice(&info.script_pubkey)?;
     let amount = info.amount.unwrap_or(crate::transaction::Amount::MAX);
@@ -5527,6 +5766,7 @@ fn sign_transaction_json(
             prevout,
             hash_type,
             taproot_prevouts,
+            pooled_signatures: None,
         };
         if !is_signed && let Some(signature) = signer.sign()? {
             input.script_sig = signature.script_sig;
@@ -5661,6 +5901,7 @@ fn sign_psbt_ecdsa_script(
         script_code,
         hash_type,
         signatures: Vec::new(),
+        require_signature: false,
     };
 
     let mut sign_for_key = |key: &SigningKey| {
@@ -6380,19 +6621,13 @@ mod tests {
             2,
             vec![
                 crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
-                        vout: 0,
-                    },
+                    previous_output: coin(0),
                     script_sig: vec![0x01, 0xaa],
                     sequence: SEQUENCE_FINAL,
                     witness: crate::transaction::Witness::default(),
                 },
                 crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
-                        vout: 0,
-                    },
+                    previous_output: coin(1),
                     script_sig: Vec::new(),
                     sequence: SEQUENCE_FINAL,
                     witness: crate::transaction::Witness::default(),
@@ -6409,19 +6644,13 @@ mod tests {
             2,
             vec![
                 crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
-                        vout: 0,
-                    },
+                    previous_output: coin(0),
                     script_sig: Vec::new(),
                     sequence: SEQUENCE_FINAL,
                     witness: crate::transaction::Witness::default(),
                 },
                 crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
-                        vout: 0,
-                    },
+                    previous_output: coin(1),
                     script_sig: Vec::new(),
                     sequence: SEQUENCE_FINAL,
                     witness: build_witness(&[sample_der_sig(2), sample_pubkey(2)]),
@@ -9487,6 +9716,358 @@ mod tests {
             json_field(&mixed, "next").and_then(crate::json::Value::as_str),
             Some("updater")
         );
+    }
+
+    fn multisig_script(required: u8, wifs: &[&str]) -> Vec<u8> {
+        let mut script = vec![crate::script::OP_1 + required - 1];
+        for wif in wifs {
+            push_script_data(&mut script, &signing_public_key(wif));
+        }
+        script.push(crate::script::OP_1 + u8::try_from(wifs.len()).unwrap() - 1);
+        script.push(crate::script::OP_CHECKMULTISIG);
+        script
+    }
+
+    fn fund_outputs(
+        rpc: &Rpc,
+        source_coin: crate::transaction::OutPoint,
+        scripts: &[Vec<u8>],
+    ) -> (bitcoin_hashes::sha256d::Hash, i64) {
+        let each = 1_000_000;
+        let outputs: Vec<crate::transaction::TxOut> = scripts
+            .iter()
+            .map(|script_pubkey| crate::transaction::TxOut {
+                value: each,
+                script_pubkey: script_pubkey.clone(),
+            })
+            .collect();
+        let funding = spend(&[source_coin], outputs);
+        rpc.result("sendrawtransaction", &format!(r#"["{}",0]"#, hex(&funding)));
+        (funding.txid(), each)
+    }
+
+    fn unsigned_spending_hex(
+        funding_txid: bitcoin_hashes::sha256d::Hash,
+        input_count: u32,
+        output_value: i64,
+    ) -> String {
+        let inputs = (0..input_count)
+            .map(|vout| crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: funding_txid,
+                    vout,
+                },
+                script_sig: Vec::new(),
+                sequence: SEQUENCE_FINAL,
+                witness: crate::transaction::Witness::default(),
+            })
+            .collect();
+        let tx = build_transaction(2, inputs, vec![output(output_value)], 0).unwrap();
+        hex(&tx)
+    }
+
+    fn prevtx_for(
+        txid: bitcoin_hashes::sha256d::Hash,
+        vout: u32,
+        script_pubkey: &[u8],
+        rest: &str,
+    ) -> String {
+        format!(
+            r#"{{"txid":"{}","vout":{vout},"scriptPubKey":"{}"{rest}}}"#,
+            crate::chain::hash_display(txid),
+            hex_lower(script_pubkey),
+        )
+    }
+
+    #[test]
+    fn combinerawtransaction_merges_multisig_2_of_2_and_2_of_3_across_script_types() {
+        let rpc = Rpc::new();
+        let [first, second, third] = SIGNING_WIFS;
+
+        for (coin_index, required, keys, signers) in [
+            (0_u32, 2_u8, &SIGNING_WIFS[..2], (second, first)),
+            (1_u32, 2_u8, &SIGNING_WIFS[..], (third, first)),
+        ] {
+            let ms = multisig_script(required, keys);
+            let ms_hex = hex_lower(&ms);
+            let p2sh_ms = p2sh_script(&ms);
+            let p2wsh_ms = p2wsh_script(&ms);
+            let p2sh_p2wsh_ms = p2sh_script(&p2wsh_ms);
+            let p2wsh_hex = hex_lower(&p2wsh_ms);
+            let scripts = [
+                ms.clone(),
+                p2sh_ms.clone(),
+                p2wsh_ms.clone(),
+                p2sh_p2wsh_ms.clone(),
+            ];
+            let (funding_txid, each) = fund_outputs(&rpc, coin(coin_index), &scripts);
+            let unsigned_hex = unsigned_spending_hex(funding_txid, 4, each * 4 - 10_000);
+            let prevtxs = [
+                prevtx_for(funding_txid, 0, &ms, ""),
+                prevtx_for(
+                    funding_txid,
+                    1,
+                    &p2sh_ms,
+                    &format!(r#","redeemScript":"{ms_hex}""#),
+                ),
+                prevtx_for(
+                    funding_txid,
+                    2,
+                    &p2wsh_ms,
+                    &format!(r#","witnessScript":"{ms_hex}","amount":0.01"#),
+                ),
+                prevtx_for(
+                    funding_txid,
+                    3,
+                    &p2sh_p2wsh_ms,
+                    &format!(
+                        r#","redeemScript":"{p2wsh_hex}","witnessScript":"{ms_hex}","amount":0.01"#
+                    ),
+                ),
+            ]
+            .join(",");
+
+            let partial_a = sign_with(&rpc, &unsigned_hex, signers.0, &prevtxs, "ALL");
+            let partial_b = sign_with(&rpc, &unsigned_hex, signers.1, &prevtxs, "ALL");
+            assert!(partial_a.contains(r#""complete":false"#), "{partial_a}");
+            assert!(partial_b.contains(r#""complete":false"#), "{partial_b}");
+
+            let combined_hex = parse_json_str(&rpc.result(
+                "combinerawtransaction",
+                &format!(
+                    r#"[["{}","{}"]]"#,
+                    signed_hex(&partial_a),
+                    signed_hex(&partial_b)
+                ),
+            ));
+            let accept = rpc.result("testmempoolaccept", &format!(r#"[["{combined_hex}"]]"#));
+            assert!(accept.contains(r#""allowed":true"#), "{accept}");
+        }
+
+        let ms_3_of_3 = multisig_script(3, &SIGNING_WIFS);
+        let ms_3_of_3_hex = hex_lower(&ms_3_of_3);
+        let p2wsh_3_of_3 = p2wsh_script(&ms_3_of_3);
+        let (funding_txid, each) = fund_outputs(&rpc, coin(2), std::slice::from_ref(&p2wsh_3_of_3));
+        let unsigned_hex = unsigned_spending_hex(funding_txid, 1, each - 10_000);
+        let prevtxs = prevtx_for(
+            funding_txid,
+            0,
+            &p2wsh_3_of_3,
+            &format!(r#","witnessScript":"{ms_3_of_3_hex}","amount":0.01"#),
+        );
+        let partial_3 = sign_with(&rpc, &unsigned_hex, third, &prevtxs, "ALL");
+        let partial_1 = sign_with(&rpc, &unsigned_hex, first, &prevtxs, "ALL");
+        let partial_combined = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(
+                r#"[["{}","{}"]]"#,
+                signed_hex(&partial_3),
+                signed_hex(&partial_1)
+            ),
+        ));
+        let partial_tx = super::super::decode_transaction_with_mode(
+            &super::super::hex_bytes(&partial_combined).unwrap(),
+            None,
+        )
+        .unwrap();
+        let items: Vec<&[u8]> = partial_tx.transaction().inputs()[0]
+            .witness
+            .items()
+            .collect();
+        assert_eq!(items.len(), 5);
+        assert!(items[0].is_empty());
+        assert!(!items[1].is_empty());
+        assert!(!items[2].is_empty());
+        assert!(items[3].is_empty());
+        assert_eq!(items[4], ms_3_of_3.as_slice());
+
+        let partial_2 = sign_with(&rpc, &unsigned_hex, second, &prevtxs, "ALL");
+        let full_combined = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{partial_combined}","{}"]]"#, signed_hex(&partial_2)),
+        ));
+        let accept = rpc.result("testmempoolaccept", &format!(r#"[["{full_combined}"]]"#));
+        assert!(accept.contains(r#""allowed":true"#), "{accept}");
+    }
+
+    #[test]
+    fn combinerawtransaction_checks_chain_and_mempool_utxos() {
+        let rpc = Rpc::new();
+        let chain_spend = spend(&[coin(0)], vec![output(9_990_000)]);
+        let chain_combined = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{}"]]"#, hex(&chain_spend)),
+        ));
+        assert_eq!(chain_combined, hex(&chain_spend));
+
+        rpc.result(
+            "sendrawtransaction",
+            &format!(r#"["{}"]"#, hex(&chain_spend)),
+        );
+        let mempool_outpoint = crate::transaction::OutPoint {
+            txid: chain_spend.txid(),
+            vout: 0,
+        };
+        let mempool_spend = spend(&[mempool_outpoint], vec![output(9_980_000)]);
+        let mempool_combined = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{}"]]"#, hex(&mempool_spend)),
+        ));
+        assert_eq!(mempool_combined, hex(&mempool_spend));
+
+        let mempool_spent_tx = spend(&[coin(0)], vec![output(9_900_000)]);
+        assert_eq!(
+            rpc.error(
+                "combinerawtransaction",
+                &format!(r#"[["{}"]]"#, hex(&mempool_spent_tx)),
+            ),
+            (
+                super::super::RPC_VERIFY_ERROR,
+                String::from("Input not found or already spent"),
+            )
+        );
+
+        let missing_tx = spend(
+            &[crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]),
+                vout: 0,
+            }],
+            vec![output(1_000)],
+        );
+        assert_eq!(
+            rpc.error(
+                "combinerawtransaction",
+                &format!(r#"[["{}"]]"#, hex(&missing_tx)),
+            ),
+            (
+                super::super::RPC_VERIFY_ERROR,
+                String::from("Input not found or already spent"),
+            )
+        );
+
+        let null_outpoint_tx = spend(&[crate::transaction::OutPoint::NULL], vec![output(1_000)]);
+        assert_eq!(
+            rpc.error(
+                "combinerawtransaction",
+                &format!(r#"[["{}"]]"#, hex(&null_outpoint_tx)),
+            ),
+            (
+                super::super::RPC_VERIFY_ERROR,
+                String::from("Input not found or already spent"),
+            )
+        );
+
+        let (_, confirmed_hex) = crate::fixtures::mempool_accept::CONFIRMED[0];
+        let chain_spent_outpoint =
+            crate::fixtures::transaction(confirmed_hex).inputs()[0].previous_output;
+        let chain_spent_tx = spend(&[chain_spent_outpoint], vec![output(1_000)]);
+        assert_eq!(
+            rpc.error(
+                "combinerawtransaction",
+                &format!(r#"[["{}"]]"#, hex(&chain_spent_tx)),
+            ),
+            (
+                super::super::RPC_VERIFY_ERROR,
+                String::from("Input not found or already spent"),
+            )
+        );
+    }
+
+    #[test]
+    fn combinerawtransaction_ignores_duplicate_and_invalid_signatures() {
+        let rpc = Rpc::new();
+        let [first, second, _] = SIGNING_WIFS;
+        let ms = multisig_script(2, &SIGNING_WIFS[..2]);
+        let ms_hex = hex_lower(&ms);
+        let p2wsh_ms = p2wsh_script(&ms);
+        let (funding_txid, each) = fund_outputs(&rpc, coin(0), std::slice::from_ref(&p2wsh_ms));
+        let unsigned_hex = unsigned_spending_hex(funding_txid, 1, each - 10_000);
+        let prevtxs = prevtx_for(
+            funding_txid,
+            0,
+            &p2wsh_ms,
+            &format!(r#","witnessScript":"{ms_hex}","amount":0.01"#),
+        );
+
+        let partial_2 = sign_with(&rpc, &unsigned_hex, second, &prevtxs, "ALL");
+        let partial_1 = sign_with(&rpc, &unsigned_hex, first, &prevtxs, "ALL");
+        let decoded_2 = super::super::decode_transaction_with_mode(
+            &super::super::hex_bytes(&signed_hex(&partial_2)).unwrap(),
+            None,
+        )
+        .unwrap();
+        let sig2 = decoded_2.transaction().inputs()[0]
+            .witness
+            .items()
+            .nth(1)
+            .unwrap()
+            .to_vec();
+
+        let mut noisy_inputs = decoded_2.transaction().inputs().to_vec();
+        noisy_inputs[0].witness = build_witness(&[
+            Vec::new(),
+            sample_der_sig(0xaa),
+            sig2.clone(),
+            sig2,
+            sample_der_sig(0xbb),
+            ms,
+        ]);
+        let noisy_tx = build_transaction(
+            decoded_2.transaction().version(),
+            noisy_inputs,
+            decoded_2.transaction().outputs().to_vec(),
+            decoded_2.transaction().lock_time().to_u32(),
+        )
+        .unwrap();
+
+        let combined_hex = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{}","{}"]]"#, hex(&noisy_tx), signed_hex(&partial_1)),
+        ));
+        let accept = rpc.result("testmempoolaccept", &format!(r#"[["{combined_hex}"]]"#));
+        assert!(accept.contains(r#""allowed":true"#), "{accept}");
+    }
+
+    #[test]
+    fn combinerawtransaction_keeps_complete_single_sig_inputs_unchanged() {
+        let rpc = Rpc::new();
+        let wif = SIGNING_WIFS[0];
+        let key = super::super::signmessage::decode_wif(wif, crate::chainparams::Network::Regtest)
+            .unwrap();
+        let pk = signing_public_key(wif);
+        let p2pkh_spk = p2pkh_script(&pk);
+        let p2wpkh_spk = p2wpkh_script(&pk);
+        let keypair = secp256k1::Keypair::from_secret_key(&key.secret_key);
+        let (xonly, _) = keypair.x_only_public_key();
+        let tweak = secp256k1::Scalar::from_be_bytes(crate::script::taproot_key_path_tweak(
+            xonly.to_byte_array(),
+        ))
+        .unwrap();
+        let (output_key, _) = keypair.add_xonly_tweak(&tweak).unwrap().x_only_public_key();
+        let p2tr_spk = p2tr_script(output_key.to_byte_array());
+
+        let (funding_txid, each) = fund_outputs(&rpc, coin(0), &[p2pkh_spk, p2wpkh_spk, p2tr_spk]);
+        let unsigned_hex = unsigned_spending_hex(funding_txid, 3, each * 3 - 10_000);
+        let complete = rpc.result(
+            "signrawtransactionwithkey",
+            &format!(r#"["{unsigned_hex}",["{wif}"]]"#),
+        );
+        assert!(complete.contains(r#""complete":true"#), "{complete}");
+        let complete_hex = signed_hex(&complete);
+
+        let combined_a = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{unsigned_hex}","{complete_hex}"]]"#),
+        ));
+        let combined_b = parse_json_str(&rpc.result(
+            "combinerawtransaction",
+            &format!(r#"[["{complete_hex}","{unsigned_hex}"]]"#),
+        ));
+        assert_eq!(combined_a, complete_hex);
+        assert_eq!(combined_b, complete_hex);
+
+        let accept = rpc.result("testmempoolaccept", &format!(r#"[["{combined_a}"]]"#));
+        assert!(accept.contains(r#""allowed":true"#), "{accept}");
     }
 
     fn process_and_verify(rpc: &Rpc, psbt: &Psbt, descriptors: &str) {
