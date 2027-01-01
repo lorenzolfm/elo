@@ -599,13 +599,7 @@ fn walk_proof_tree<V: ProofTreeVisitor>(
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge proof handling in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn expected_proof_hashes(
     num_leaves: u64,
     sorted_targets: &[u64],
@@ -1054,12 +1048,14 @@ impl ForestUndo {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 struct UndoRecorder {
     prev_num_leaves: u64,
     prev_live_leaves_count: u64,
     saved: std::collections::BTreeMap<(u8, u64), Option<Hash>>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl UndoRecorder {
     fn new(forest: &Forest) -> Self {
         Self {
@@ -1416,8 +1412,10 @@ pub(crate) fn modify_forest<B: ForestWriteBackend>(
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 struct ForestReadView<'a>(&'a Forest);
 
+#[cfg(any(test, fuzzing))]
 impl ForestReadBackend for ForestReadView<'_> {
     type Error = Error;
 
@@ -1438,11 +1436,13 @@ impl ForestReadBackend for ForestReadView<'_> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 struct ForestWriteView<'a> {
     forest: &'a mut Forest,
     undo: &'a mut UndoRecorder,
 }
 
+#[cfg(any(test, fuzzing))]
 impl ForestReadBackend for ForestWriteView<'_> {
     type Error = Error;
 
@@ -1463,6 +1463,7 @@ impl ForestReadBackend for ForestWriteView<'_> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl ForestWriteBackend for ForestWriteView<'_> {
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), Error> {
         self.forest.set_coord(row, col, value, self.undo);
@@ -1491,6 +1492,7 @@ impl ForestWriteBackend for ForestWriteView<'_> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Forest {
     rows: Vec<Vec<Option<Hash>>>,
@@ -1498,13 +1500,7 @@ pub(crate) struct Forest {
     live_leaves_count: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 impl Forest {
     pub(crate) fn new() -> Self {
         Self {
@@ -1514,10 +1510,12 @@ impl Forest {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn num_leaves(&self) -> u64 {
         self.num_leaves
     }
 
+    #[cfg(test)]
     pub(crate) fn live_leaves_count(&self) -> u64 {
         self.live_leaves_count
     }
@@ -1595,6 +1593,7 @@ impl Forest {
         };
     }
 
+    #[cfg(test)]
     pub(crate) fn add(&mut self, adds: &[Hash]) -> Result<ForestUndo, Error> {
         self.modify(adds, &[])
     }
