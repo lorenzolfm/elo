@@ -2568,18 +2568,27 @@ pub(super) mod tests {
             "missing-ephemeral-spends, unspent ephemeral dust output {}:1",
             txid(&dusty_free)
         );
-        let tests = rpc.result(
-            "testmempoolaccept",
+        let submitted = rpc.result(
+            "submitpackage",
             &format!(r#"[["{}","{}"]]"#, hex(&dusty_free), hex(&skips_dust)),
         );
-        let refused = format!(
-            r#""allowed":false,"reject-reason":"missing-ephemeral-spends","reject-details":"{missing_dust_details}"}}]"#
+        assert!(
+            submitted.contains(&format!(r#""error":"{missing_dust_details}""#)),
+            "{submitted}"
         );
-        assert!(tests.ends_with(&refused), "{tests}");
 
         let policy_script = format!("mempool-script-verify-flag-failed ({SCRIPT_ERROR})");
         let consensus_script = format!("block-script-verify-flag-failed ({SCRIPT_ERROR})");
+        let missing_dust_outpoint =
+            crate::transaction::NonNullOutPoint::from_txid_vout(dusty_free.txid(), 1);
         for (reject, reason, details) in [
+            (
+                Reject::Detailed(RejectDetail::MissingEphemeralSpend {
+                    outpoint: missing_dust_outpoint,
+                }),
+                "missing-ephemeral-spends",
+                missing_dust_details.as_str(),
+            ),
             (
                 Reject::Detailed(RejectDetail::BelowMempoolMinFee {
                     fee_sats: 100,
@@ -2608,6 +2617,70 @@ pub(super) mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn testmempoolaccept_rejects_zero_fee_ephemeral_dust_parent_with_min_relay_fee() {
+        let rpc = Rpc::new();
+        let dusty = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(0),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![
+                output(COIN_VALUE),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_1, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let sweep = super::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: dusty.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: dusty.txid(),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[]),
+                },
+            ],
+            vec![output(COIN_VALUE - 5_000)],
+            0,
+        )
+        .unwrap();
+        let dusty_min_fee = crate::policy::min_relay_fee(dusty.weight().div_ceil(4));
+        let details = format!("min relay fee not met, 0 < {dusty_min_fee}");
+        let tests = rpc.result(
+            "testmempoolaccept",
+            &format!(r#"[["{}","{}"]]"#, hex(&dusty), hex(&sweep)),
+        );
+        let expected = format!(
+            r#"[{{"txid":"{}","wtxid":"{}","allowed":false,"reject-reason":"min relay fee not met","reject-details":"{details}"}},{{"txid":"{}","wtxid":"{}"}}]"#,
+            txid(&dusty),
+            crate::chain::hash_display(dusty.wtxid()),
+            txid(&sweep),
+            crate::chain::hash_display(sweep.wtxid()),
+        );
+        assert_eq!(tests, expected);
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
     }
 
     #[test]

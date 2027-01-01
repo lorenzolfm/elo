@@ -954,7 +954,7 @@ fn check_scripts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     Single,
-    Package,
+    PackageTestAccept,
     Reorg,
 }
 
@@ -967,7 +967,6 @@ struct Staged {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UnspentDust {
     index: usize,
-    virtual_size: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1411,13 +1410,12 @@ fn check_and_stage(
         chain,
         transaction,
         entry_time,
-        origin != Origin::Package,
+        origin != Origin::PackageTestAccept,
     )?;
     let transaction = entry.transaction.checked_arc();
     let [checked] = &*transaction;
     let is_fee_checked = match origin {
-        Origin::Single => true,
-        Origin::Package => dust.is_none(),
+        Origin::Single | Origin::PackageTestAccept => true,
         Origin::Reorg => false,
     };
     if is_fee_checked {
@@ -1430,7 +1428,7 @@ fn check_and_stage(
     if origin != Origin::Reorg
         && let Some(sibling) = check_truc(changes, checked, tested.virtual_size, &conflicts)?
     {
-        if origin == Origin::Package {
+        if origin == Origin::PackageTestAccept {
             return Err(RejectDetail::TrucPackageSiblingConflict { sibling }.into());
         }
         conflicts.push(sibling);
@@ -1810,7 +1808,7 @@ impl crate::mempool::Mempool {
         let origin = if transactions.len() == 1 {
             Origin::Single
         } else {
-            Origin::Package
+            Origin::PackageTestAccept
         };
         let mut results = Vec::with_capacity(transactions.len());
         let mut unspent_dust: std::collections::BTreeMap<_, UnspentDust> =
@@ -1831,27 +1829,14 @@ impl crate::mempool::Mempool {
                 }
                 Err(Error::Fault(fault)) => return Err(fault),
             };
-            let mut virtual_size = tested.virtual_size;
             for outpoint in spent {
                 let outpoint = crate::transaction::NonNullOutPoint::new(outpoint)
                     .expect("staged regular transaction has non-null inputs");
-                if let Some(parent) = unspent_dust.remove(&outpoint) {
-                    virtual_size += parent.virtual_size;
-                }
+                unspent_dust.remove(&outpoint);
             }
             if let Some(outpoint) = dust {
-                let unspent = UnspentDust {
-                    index,
-                    virtual_size,
-                };
+                let unspent = UnspentDust { index };
                 assert_eq!(unspent_dust.insert(outpoint, unspent), None);
-            } else if let Err(detail) = check_fee(
-                tested.modified_fee_sats,
-                virtual_size,
-                changes.min_fee_rate(now),
-            ) {
-                results.push(Err(Reject::Detailed(detail)));
-                return Ok(results);
             }
             results.push(Ok(tested));
         }
@@ -4640,13 +4625,10 @@ mod tests {
         let sweep = |parent, fee| spend_with(3, &inputs_of(parent), plain_outputs(&[VALUE - fee]));
         let dusty = anchored(3, &[coin(1)], VALUE);
         let other = spend(&[confirmed(3)], &[VALUE - 50_000]);
-        let mut test = |transactions: &[&crate::transaction::Transaction]| {
-            let transactions = transactions.iter().copied().cloned().collect();
-            pool.test_accept(&mut chain, transactions, 0).unwrap()
-        };
         let family_size = virtual_size(&dusty) + virtual_size(&sweep(&dusty, 0));
         let fee_sats_min = crate::policy::min_relay_fee(family_size);
         let fee_min = i64::try_from(fee_sats_min).unwrap();
+        let dusty_fee_sats_min = crate::policy::min_relay_fee(virtual_size(&dusty));
         let too_low = |fee_sats, fee_sats_min| {
             super::Reject::Detailed(super::RejectDetail::BelowMinRelayFee {
                 fee_sats,
@@ -4654,27 +4636,45 @@ mod tests {
             })
         };
 
-        let tests = test(&[&dusty, &sweep(&dusty, fee_min), &other]);
-        assert!(matches!(tests[..], [Ok(_), Ok(_), Ok(_)]));
-        assert_eq!(tests[0].unwrap().fee, satoshis(0));
-        assert_eq!(tests[1].unwrap().fee, satoshis(fee_min));
+        let dusty_too_low = too_low(0, dusty_fee_sats_min);
+        assert_eq!(dusty_too_low.reason(), "min relay fee not met");
+        let tests = pool
+            .test_accept(&mut chain, vec![dusty.clone(), sweep(&dusty, fee_min)], 0)
+            .unwrap();
+        assert_eq!(tests, vec![Err(dusty_too_low)]);
 
-        let tests = test(&[&other, &dusty, &sweep(&dusty, fee_min - 1), &other]);
-        assert!(matches!(tests[..], [Ok(_), Ok(_), Err(_)]));
-        assert_eq!(tests[2], Err(too_low(fee_min - 1, fee_sats_min)));
+        let tests = pool
+            .test_accept(
+                &mut chain,
+                vec![other.clone(), dusty.clone(), sweep(&dusty, fee_min)],
+                0,
+            )
+            .unwrap();
+        assert!(matches!(tests[..], [Ok(_), Err(_)]));
+        assert_eq!(tests[1], Err(dusty_too_low));
 
-        let rich = anchored(3, &[coin(2)], VALUE);
-        let tests = test(&[
-            &rich,
-            &sweep(&rich, 50_000),
-            &dusty,
-            &sweep(&dusty, fee_min - 1),
-        ]);
-        assert!(matches!(tests[..], [Ok(_), Ok(_), Ok(_), Err(_)]));
-        assert_eq!(tests[3], Err(too_low(fee_min - 1, fee_sats_min)));
+        let low_pkg = pool
+            .accept_package(
+                &mut chain,
+                vec![dusty.clone(), sweep(&dusty, fee_min - 1)],
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(low_pkg.package_msg(), "transaction failed");
+        assert_eq!(
+            low_pkg.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(dusty_too_low))
+        );
+        assert_eq!(
+            low_pkg.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(too_low(
+                fee_min - 1,
+                fee_sats_min,
+            )))
+        );
 
         let dusty_unspent = unspent_dust(&dusty);
-        let rich_unspent = unspent_dust(&rich);
         assert_eq!(dusty_unspent.reason(), "missing-ephemeral-spends");
         assert_eq!(
             dusty_unspent.to_string(),
@@ -4684,27 +4684,26 @@ mod tests {
             )
         );
         let skips_dust = spend_version(3, &[output_of(&dusty)], &[VALUE - 1_000]);
-        let tests = test(&[&dusty, &skips_dust]);
-        assert!(matches!(tests[..], [Ok(_), Err(_)]));
-        assert_eq!(tests[1], Err(dusty_unspent));
-        let tests = test(&[&other, &dusty, &rich]);
-        assert!(matches!(tests[..], [Ok(_), Err(_)]));
-        assert_eq!(tests[1], Err(dusty_unspent));
-        let tests = test(&[&other, &rich, &dusty]);
-        assert!(matches!(tests[..], [Ok(_), Err(_)]));
-        assert_eq!(tests[1], Err(rich_unspent));
+        let skipped_pkg = pool
+            .accept_package(&mut chain, vec![dusty.clone(), skips_dust], 0, 0)
+            .unwrap();
+        assert_eq!(skipped_pkg.package_msg(), "transaction failed");
+        assert_eq!(
+            skipped_pkg.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(dusty_unspent))
+        );
 
-        let first = anchored(2, &[coin(1)], VALUE);
-        let second = anchored(2, &inputs_of(&first), VALUE);
-        let last = |fee| spend_with(2, &inputs_of(&second), plain_outputs(&[VALUE - fee]));
-        let chain_size = [&first, &second, &last(0)].map(virtual_size).iter().sum();
-        let fee_sats_min = crate::policy::min_relay_fee(chain_size);
-        let fee_min = i64::try_from(fee_sats_min).unwrap();
-        let tests = test(&[&first, &second, &last(fee_min)]);
-        assert!(matches!(tests[..], [Ok(_), Ok(_), Ok(_)]));
-        let tests = test(&[&first, &second, &last(fee_min - 1)]);
-        assert!(matches!(tests[..], [Ok(_), Ok(_), Err(_)]));
-        assert_eq!(tests[2], Err(too_low(fee_min - 1, fee_sats_min)));
+        let valid_sweep = sweep(&dusty, fee_min);
+        let accepted = pool
+            .accept_package(&mut chain, vec![dusty.clone(), valid_sweep.clone()], 0, 0)
+            .unwrap();
+        assert_eq!(accepted.package_msg(), "success");
+        assert_eq!(
+            accepted.accepted_txids(),
+            &[dusty.txid(), valid_sweep.txid()]
+        );
+        assert_eq!(pool.get(dusty.txid()).unwrap().fee, satoshis(0));
+        assert_eq!(pool.get(valid_sweep.txid()).unwrap().fee, satoshis(fee_min));
         pool.assert_consistent();
     }
 
