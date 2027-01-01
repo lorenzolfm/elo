@@ -1505,8 +1505,8 @@ impl TxRelay {
         let txid_hash = crate::protocol::TxHash::Txid(received.txid);
         let wtxid_hash = crate::protocol::TxHash::Wtxid(received.wtxid);
         let peer = self.peers.get_mut(&from)?;
-        let requested_txid = peer.remove_in_flight(txid_hash).is_some();
-        let requested_wtxid = peer.remove_in_flight(wtxid_hash).is_some();
+        let requested_txid = peer.complete_in_flight(txid_hash).is_some();
+        let requested_wtxid = peer.complete_in_flight(wtxid_hash).is_some();
         peer.known.insert(txid_hash);
         peer.known.insert(wtxid_hash);
         let requested = match (requested_txid, requested_wtxid) {
@@ -1911,9 +1911,7 @@ impl TxRelay {
                     return Ok(());
                 }
                 self.pace_peer_rejection(received.from, now);
-                if !may_lack_witness(&received, reject) {
-                    self.reject(&received);
-                }
+                self.record_reject(&received, may_lack_witness(&received, reject));
             }
             Err(Error::Fault(fault)) => {
                 self.forget_unaccepted(&received, now);
@@ -1976,9 +1974,7 @@ impl TxRelay {
             } => {
                 self.forget_unaccepted(&child, now);
                 self.pace_peer_rejection(child.from, now);
-                if !child_may_lack_witness {
-                    self.reject(&child);
-                }
+                self.record_reject(&child, child_may_lack_witness);
             }
         }
 
@@ -2024,9 +2020,7 @@ impl TxRelay {
             } => {
                 self.forget_unaccepted(&parent, now);
                 self.pace_peer_rejection(parent.from, now);
-                if !parent_may_lack_witness {
-                    self.reject(&parent);
-                }
+                self.record_reject(&parent, parent_may_lack_witness);
             }
         }
         assert!(self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX);
@@ -2041,9 +2035,13 @@ impl TxRelay {
     }
 
     fn reject(&mut self, received: &Received) {
+        self.record_reject(received, false);
+    }
+
+    fn record_reject(&mut self, received: &Received, may_lack_witness: bool) {
         self.rejects
             .insert(crate::protocol::TxHash::Wtxid(received.wtxid));
-        if received.wtxid == received.txid {
+        if received.wtxid == received.txid && !may_lack_witness {
             assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
             let txid_hash = crate::protocol::TxHash::Txid(received.txid);
             self.rejects.insert(txid_hash);
@@ -3182,7 +3180,7 @@ mod tests {
             .map(|hash| relay.rejects.contains(&hash))
         };
         let witness_rule = Rule::NonStandardWitness;
-        assert_eq!(is_remembered(&stripped, witness_rule), [false, false]);
+        assert_eq!(is_remembered(&stripped, witness_rule), [false, true]);
         assert_eq!(is_remembered(&with_witness, witness_rule), [false, true]);
         assert_eq!(is_remembered(&stripped, Rule::Dust), [true, true]);
         assert_eq!(is_remembered(&with_witness, Rule::Dust), [false, true]);
@@ -5128,6 +5126,220 @@ mod tests {
             now,
         );
         assert!(relay.orphanage.is_empty());
+    }
+
+    #[test]
+    fn receive_transaction_marks_completed_and_blocks_repeat_inv_after_reject_and_orphan_eviction()
+    {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+
+        let with_witness = transaction(hash(410), 0);
+        let mut stripped_inputs = with_witness.inputs().to_vec();
+        stripped_inputs[0].witness = crate::mempool_accept::support::witness(&[]);
+        let stripped =
+            Transaction::new(2, stripped_inputs, with_witness.outputs().to_vec(), 0).unwrap();
+        assert_eq!(stripped.txid(), stripped.wtxid());
+
+        let stripped_wtxid = TxHash::Wtxid(stripped.wtxid());
+        let stripped_txid = TxHash::Txid(stripped.txid());
+        let stripped_inv = [TxEntry::Wtxid(stripped.wtxid())];
+        relay.receive_inv(A, &stripped_inv, now);
+        assert_eq!(request(&mut relay, now), Some((A, vec![stripped_wtxid])));
+        assert!(
+            relay
+                .receive_transaction(A, stripped.clone(), None)
+                .is_some()
+        );
+        assert!(relay.peers[&A].completed.contains(&stripped_wtxid));
+        assert!(!relay.peers[&A].completed.contains(&stripped_txid));
+
+        finish_accept(&mut relay, &stripped, rule(Rule::NonStandardWitness), now);
+        assert!(relay.rejects.contains(&stripped_wtxid));
+        assert!(!relay.rejects.contains(&stripped_txid));
+
+        let after_backoff = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        relay.receive_inv(A, &stripped_inv, after_backoff);
+        assert_eq!(request(&mut relay, after_backoff), None);
+
+        relay.receive_inv(B, &stripped_inv, after_backoff);
+        assert_eq!(request(&mut relay, after_backoff), None);
+
+        relay.tip_changed();
+        assert!(!relay.rejects.contains(&stripped_wtxid));
+        relay.receive_inv(A, &stripped_inv, after_backoff);
+        assert_eq!(request(&mut relay, after_backoff), None);
+
+        let make_large_orphan = |seed: u32| {
+            let parent = hash(seed);
+            Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent,
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[vec![1]]),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51; 62_450],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+        let orphan_a = make_large_orphan(411);
+        let orphan_b = make_large_orphan(412);
+        assert!(
+            orphan_a.weight() + orphan_b.weight()
+                > crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER
+        );
+
+        let orphan_a_wtxid = TxHash::Wtxid(orphan_a.wtxid());
+        let orphan_b_wtxid = TxHash::Wtxid(orphan_b.wtxid());
+        relay.receive_inv(A, &[TxEntry::Wtxid(orphan_a.wtxid())], after_backoff);
+        assert_eq!(
+            request(&mut relay, after_backoff),
+            Some((A, vec![orphan_a_wtxid]))
+        );
+        assert!(
+            relay
+                .receive_transaction(A, orphan_a.clone(), None)
+                .is_some()
+        );
+        assert!(relay.peers[&A].completed.contains(&orphan_a_wtxid));
+        finish_accept(
+            &mut relay,
+            &orphan_a,
+            rule(Rule::MissingInputs),
+            after_backoff,
+        );
+        assert!(relay.orphanage.contains(orphan_a_wtxid));
+
+        let parent_a_txid = orphan_a.inputs()[0].previous_output.txid;
+        assert_eq!(
+            request(&mut relay, after_backoff),
+            Some((A, vec![TxHash::Txid(parent_a_txid)]))
+        );
+        relay.receive_not_found(
+            A,
+            &[TxEntry::Txid(parent_a_txid, TxEncoding::Witness)],
+            after_backoff,
+        );
+
+        relay.receive_inv(A, &[TxEntry::Wtxid(orphan_b.wtxid())], after_backoff);
+        assert_eq!(
+            request(&mut relay, after_backoff),
+            Some((A, vec![orphan_b_wtxid]))
+        );
+        assert!(
+            relay
+                .receive_transaction(A, orphan_b.clone(), None)
+                .is_some()
+        );
+        assert!(relay.peers[&A].completed.contains(&orphan_b_wtxid));
+        finish_accept(
+            &mut relay,
+            &orphan_b,
+            rule(Rule::MissingInputs),
+            after_backoff,
+        );
+        assert!(!relay.orphanage.contains(orphan_a_wtxid));
+        assert!(relay.orphanage.contains(orphan_b_wtxid));
+
+        let parent_b_txid = orphan_b.inputs()[0].previous_output.txid;
+        assert_eq!(
+            request(&mut relay, after_backoff),
+            Some((A, vec![TxHash::Txid(parent_b_txid)]))
+        );
+        relay.receive_not_found(
+            A,
+            &[TxEntry::Txid(parent_b_txid, TxEncoding::Witness)],
+            after_backoff,
+        );
+
+        relay.receive_inv(A, &[TxEntry::Wtxid(orphan_a.wtxid())], after_backoff);
+        assert_eq!(request(&mut relay, after_backoff), None);
+    }
+
+    #[test]
+    fn finish_package_accept_caches_wtxid_for_stripped_witness_script_failure() {
+        let now = Instant::now();
+        let mut relay = relay(&[(A, IdKind::Txid), (B, IdKind::Wtxid)], now);
+        let parent_with_witness = transaction(hash(420), 0);
+        let mut stripped_parent_inputs = parent_with_witness.inputs().to_vec();
+        stripped_parent_inputs[0].witness = crate::mempool_accept::support::witness(&[]);
+        let stripped_parent = Transaction::new(
+            2,
+            stripped_parent_inputs,
+            parent_with_witness.outputs().to_vec(),
+            0,
+        )
+        .unwrap();
+        let child_with_witness = transaction(stripped_parent.txid(), 0);
+        let mut stripped_child_inputs = child_with_witness.inputs().to_vec();
+        stripped_child_inputs[0].witness = crate::mempool_accept::support::witness(&[]);
+        let stripped_child = Transaction::new(
+            2,
+            stripped_child_inputs,
+            child_with_witness.outputs().to_vec(),
+            0,
+        )
+        .unwrap();
+
+        let failed_package = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: vec![
+                crate::mempool_accept::PackageTxResult {
+                    txid: stripped_parent.txid(),
+                    wtxid: stripped_parent.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Rule(
+                            Rule::NonStandardWitness,
+                        )),
+                    ),
+                },
+                crate::mempool_accept::PackageTxResult {
+                    txid: stripped_child.txid(),
+                    wtxid: stripped_child.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Rule(
+                            Rule::NonStandardWitness,
+                        )),
+                    ),
+                },
+            ],
+            replaced_transactions: Vec::new(),
+            accepted_txids: Vec::new(),
+        };
+        assert_eq!(
+            relay.finish_package_accept(
+                super::Received::new(A, stripped_parent.clone(), None),
+                super::Received::new(A, stripped_child.clone(), None),
+                1,
+                Ok(failed_package),
+                now,
+            ),
+            Ok(())
+        );
+        assert!(
+            relay
+                .rejects
+                .contains(&TxHash::Wtxid(stripped_parent.wtxid()))
+        );
+        assert!(
+            relay
+                .rejects
+                .contains(&TxHash::Wtxid(stripped_child.wtxid()))
+        );
+        assert!(
+            !relay
+                .rejects
+                .contains(&TxHash::Txid(stripped_parent.txid()))
+        );
+        assert!(!relay.rejects.contains(&TxHash::Txid(stripped_child.txid())));
     }
 
     #[test]

@@ -24879,31 +24879,31 @@ mod tests {
                 crate::tx_relay::PeerDirection::Outbound,
                 now,
             );
-            let tx = crate::transaction::Transaction::new(
-                2,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
-                        vout: 0,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 1_000,
-                    script_pubkey: vec![0x51],
-                }],
-                0,
-            )
-            .unwrap();
             let conditions = crate::tx_relay::Conditions {
                 now,
                 is_initial_download: false,
                 min_sat_per_kvb: crate::policy::MIN_RELAY_FEE_SAT_PER_KVB,
             };
-            let wtxid = crate::protocol::TxEntry::Wtxid(tx.wtxid());
-            for _ in 0..2 {
+            for vout in 0..2_u32 {
+                let tx = crate::transaction::Transaction::new(
+                    2,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                            vout,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 1_000,
+                        script_pubkey: vec![0x51],
+                    }],
+                    0,
+                )
+                .unwrap();
+                let wtxid = crate::protocol::TxEntry::Wtxid(tx.wtxid());
                 node.relay.receive_inv(peer_id, &[wtxid], now);
                 let Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) =
                     node.relay.next_job(&conditions)
