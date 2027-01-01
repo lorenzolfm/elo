@@ -443,7 +443,7 @@ const ELECTRUM_CONNECTIONS: Definition = Definition::gauge(
 
 const ELECTRUM_FAILURES: Definition = Definition::counter(
     "elo_electrum_failures_total",
-    "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.",
+    "The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, too many connections, or a per-IP connection limit.",
 );
 
 const P2P_INBOUND_FAILURES: Definition = Definition::counter(
@@ -2201,12 +2201,13 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
 # HELP elo_electrum_connections The open Electrum client connections.
 # TYPE elo_electrum_connections gauge
 elo_electrum_connections 0
-# HELP elo_electrum_failures_total The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, or too many connections.
+# HELP elo_electrum_failures_total The connections to the Electrum server that failed: an accept error, a read or write error, an idle or write timeout, too many connections, or a per-IP connection limit.
 # TYPE elo_electrum_failures_total counter
 elo_electrum_failures_total{kind=\"accept\"} 0
 elo_electrum_failures_total{kind=\"io\"} 0
 elo_electrum_failures_total{kind=\"timeout\"} 0
 elo_electrum_failures_total{kind=\"busy\"} 0
+elo_electrum_failures_total{kind=\"ip_limit\"} 0
 ";
 
     const EXPECTED_P2P_INBOUND_ZERO: &str = "\
@@ -2546,13 +2547,18 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
         metrics.electrum_failed(crate::electrum::Failure::Busy);
         metrics.electrum_failed(crate::electrum::Failure::Busy);
         metrics.electrum_failed(crate::electrum::Failure::Busy);
+        for _ in 0..5 {
+            metrics.electrum_failed(crate::electrum::Failure::IpLimit);
+        }
         let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
         for line in [
             "elo_electrum_connections 12\n",
             "elo_electrum_failures_total{kind=\"accept\"} 1\n",
             "elo_electrum_failures_total{kind=\"io\"} 2\n",
             "elo_electrum_failures_total{kind=\"timeout\"} 3\n",
             "elo_electrum_failures_total{kind=\"busy\"} 4\n",
+            "elo_electrum_failures_total{kind=\"ip_limit\"} 5\n",
         ] {
             assert!(text.contains(line), "{line}");
         }

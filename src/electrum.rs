@@ -355,14 +355,16 @@ pub enum Failure {
     Io,
     Timeout,
     Busy,
+    IpLimit,
 }
 
 impl Failure {
-    pub(crate) const ALL: [Failure; 4] = [
+    pub(crate) const ALL: [Failure; 5] = [
         Failure::Accept,
         Failure::Io,
         Failure::Timeout,
         Failure::Busy,
+        Failure::IpLimit,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -371,6 +373,7 @@ impl Failure {
             Failure::Io => "io",
             Failure::Timeout => "timeout",
             Failure::Busy => "busy",
+            Failure::IpLimit => "ip_limit",
         }
     }
 
@@ -380,6 +383,7 @@ impl Failure {
             Failure::Io => 1,
             Failure::Timeout => 2,
             Failure::Busy => 3,
+            Failure::IpLimit => 4,
         }
     }
 }
@@ -443,6 +447,26 @@ fn record_accept_error<E>(
     if throttle.should_emit(now) {
         on_log(&crate::logging::Event::ElectrumFailure {
             kind: Failure::Accept,
+        })?;
+    }
+    Ok(())
+}
+
+fn record_peer_limit_rejection<E>(
+    limiter: &crate::rpc::DenialLogLimiter,
+    metrics: &crate::metrics::Metrics,
+    rejection: PeerLimitRejection,
+    now: tokio::time::Instant,
+    on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let PeerLimitRejection { peer, limit } = rejection;
+    assert!(limit.get() <= CONNECTIONS_MAX);
+    metrics.electrum_failed(Failure::IpLimit);
+    if let crate::rpc::DenialLogDecision::Emit { suppressed } = limiter.check(now) {
+        on_log(&crate::logging::Event::ElectrumPeerLimited {
+            peer,
+            limit,
+            suppressed,
         })?;
     }
     Ok(())
@@ -916,6 +940,12 @@ struct PeerIpTracker {
     counts: std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, PeerIpCounts>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PeerLimitRejection {
+    peer: std::net::IpAddr,
+    limit: std::num::NonZeroUsize,
+}
+
 impl PeerIpTracker {
     fn new(limits: PerIpLimits) -> Self {
         Self {
@@ -927,26 +957,29 @@ impl PeerIpTracker {
     fn try_acquire_connection(
         self: &std::sync::Arc<Self>,
         peer_ip: std::net::IpAddr,
-    ) -> Option<PeerConnectionGuard> {
+    ) -> Result<PeerConnectionGuard, PeerLimitRejection> {
         let canonical = peer_ip.to_canonical();
         if self.limits.is_excluded(canonical) {
-            return Some(PeerConnectionGuard::Excluded);
+            return Ok(PeerConnectionGuard::Excluded);
         }
         let mut counts = self
             .counts
             .lock()
             .expect("electrum peer IP tracker mutex poisoned");
         assert!(counts.len() <= CONNECTIONS_MAX);
-        let max_connections = self.limits.max_connections_per_ip.get();
+        let limit = self.limits.max_connections_per_ip;
         let entry = counts.entry(canonical).or_default();
-        if entry.connections >= max_connections {
-            assert_eq!(entry.connections, max_connections);
-            return None;
+        if entry.connections >= limit.get() {
+            assert_eq!(entry.connections, limit.get());
+            return Err(PeerLimitRejection {
+                peer: canonical,
+                limit,
+            });
         }
         entry.connections += 1;
-        assert!(entry.connections <= max_connections);
+        assert!(entry.connections <= limit.get());
         assert!(counts.len() <= CONNECTIONS_MAX);
-        Some(PeerConnectionGuard::Tracked(TrackedPeerGuard {
+        Ok(PeerConnectionGuard::Tracked(TrackedPeerGuard {
             tracker: std::sync::Arc::clone(self),
             ip: canonical,
             subscriptions: 0,
@@ -1129,7 +1162,10 @@ impl Server {
         self
     }
 
-    fn try_acquire_peer(&self, peer_ip: std::net::IpAddr) -> Option<PeerConnectionGuard> {
+    fn try_acquire_peer(
+        &self,
+        peer_ip: std::net::IpAddr,
+    ) -> Result<PeerConnectionGuard, PeerLimitRejection> {
         self.peer_tracker.try_acquire_connection(peer_ip)
     }
 
@@ -1274,6 +1310,7 @@ struct ActiveRunner {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     active: tokio::task::JoinSet<ConnectionClose>,
     accept_failure_throttle: FailureLogThrottle,
+    peer_limit_log_limiter: crate::rpc::DenialLogLimiter,
     is_saturated: bool,
 }
 
@@ -1299,10 +1336,18 @@ impl ActiveRunner {
         self.reap_completed(metrics);
         if self.active.len() < CONNECTIONS_MAX {
             assert!(!self.is_saturated);
-            let Some(peer_guard) = self.server.try_acquire_peer(peer.ip()) else {
-                drop(stream);
-                metrics.electrum_failed(Failure::Busy);
-                return Ok(());
+            let peer_guard = match self.server.try_acquire_peer(peer.ip()) {
+                Ok(guard) => guard,
+                Err(rejection) => {
+                    drop(stream);
+                    return record_peer_limit_rejection(
+                        &self.peer_limit_log_limiter,
+                        metrics,
+                        rejection,
+                        tokio::time::Instant::now(),
+                        on_log,
+                    );
+                }
             };
             let server = self.server.clone();
             let conn_shutdown = self.shutdown_rx.clone();
@@ -1444,6 +1489,7 @@ impl Runner {
                 shutdown_rx,
                 active: tokio::task::JoinSet::new(),
                 accept_failure_throttle: FailureLogThrottle::default(),
+                peer_limit_log_limiter: crate::rpc::DenialLogLimiter::default(),
                 is_saturated: false,
             })),
         }
@@ -7565,7 +7611,12 @@ mod tests {
             let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let server = Server::new(handle.clone(), test_clock);
+            let server =
+                Server::new(handle.clone(), test_clock).with_per_ip_limits(PerIpLimits::new(
+                    CONNECTIONS_MAX_NON_ZERO,
+                    SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+                    Vec::new(),
+                ));
 
             let serve_metrics = std::rc::Rc::clone(&metrics);
             let serve_logs = std::rc::Rc::clone(&logs);
@@ -7623,6 +7674,10 @@ mod tests {
             assert!(text.contains("elo_electrum_connections 64\n"), "{text}");
             assert!(
                 text.contains("elo_electrum_failures_total{kind=\"busy\"} 2\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"ip_limit\"} 0\n"),
                 "{text}"
             );
             assert_eq!(
@@ -10525,8 +10580,15 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         let v4_mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
         let mut guard_a = tracker.try_acquire_connection(v4).unwrap();
         let mut guard_b = tracker.try_acquire_connection(v4_mapped).unwrap();
-        assert!(tracker.try_acquire_connection(v4).is_none());
-        assert!(tracker.try_acquire_connection(v4_mapped).is_none());
+        let rejection = PeerLimitRejection {
+            peer: v4,
+            limit: std::num::NonZeroUsize::new(2).unwrap(),
+        };
+        assert_eq!(tracker.try_acquire_connection(v4).unwrap_err(), rejection);
+        assert_eq!(
+            tracker.try_acquire_connection(v4_mapped).unwrap_err(),
+            rejection
+        );
         assert_eq!(tracker.tracked_ip_count(), 1);
         assert_eq!(
             tracker.snapshot(v4),
@@ -10577,6 +10639,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let metrics_task = std::rc::Rc::clone(&metrics);
             let saturated_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
             let saturated_task = std::rc::Rc::clone(&saturated_count);
+            let peer_limited_logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let peer_limited_task = std::rc::Rc::clone(&peer_limited_logs);
             let server =
                 Server::new(handle.clone(), test_clock).with_per_ip_limits(PerIpLimits::new(
                     std::num::NonZeroUsize::new(2).unwrap(),
@@ -10590,6 +10654,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 run_and_drain(runner, shutdown_rx, &metrics_task, |event| {
                     if matches!(event, crate::logging::Event::ElectrumSaturated { .. }) {
                         saturated_task.set(saturated_task.get() + 1);
+                    }
+                    if matches!(event, crate::logging::Event::ElectrumPeerLimited { .. }) {
+                        let mut buf = Vec::new();
+                        event.write(&mut buf).unwrap();
+                        peer_limited_task
+                            .borrow_mut()
+                            .push(String::from_utf8(buf).unwrap());
                     }
                     Ok::<(), std::convert::Infallible>(())
                 })
@@ -10626,7 +10697,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             for _ in 0..50 {
                 if metrics
                     .text()
-                    .contains("elo_electrum_failures_total{kind=\"busy\"} 1\n")
+                    .contains("elo_electrum_failures_total{kind=\"ip_limit\"} 1\n")
                 {
                     break;
                 }
@@ -10634,11 +10705,19 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             }
             let text = metrics.text();
             assert!(
-                text.contains("elo_electrum_failures_total{kind=\"busy\"} 1\n"),
+                text.contains("elo_electrum_failures_total{kind=\"ip_limit\"} 1\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"busy\"} 0\n"),
                 "{text}"
             );
             assert!(text.contains("elo_electrum_connections 2\n"), "{text}");
             assert_eq!(saturated_count.get(), 0);
+            assert_eq!(
+                peer_limited_logs.borrow().as_slice(),
+                ["level=warn event=electrum_peer_limited peer=127.0.0.1 limit=2\n"]
+            );
 
             drop(client_a);
             for _ in 0..100 {
@@ -10684,6 +10763,107 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             assert_eq!(tracker.tracked_ip_count(), 0);
             assert!(metrics.text().contains("elo_electrum_connections 0\n"));
             drop((client_b, client_c));
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn record_peer_limit_rejection_throttles_bursts_and_reports_suppressed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let limiter = crate::rpc::DenialLogLimiter::default();
+            let limit = std::num::NonZeroUsize::MIN;
+            let tracker = std::sync::Arc::new(PeerIpTracker::new(PerIpLimits::new(
+                limit,
+                SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+                Vec::new(),
+            )));
+            let peer_v4: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+            let peer_mapped: std::net::IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+            let peer_v6: std::net::IpAddr = "2001:db8::42".parse().unwrap();
+            let _v4_guard = tracker.try_acquire_connection(peer_v4).unwrap();
+            let _v6_guard = tracker.try_acquire_connection(peer_v6).unwrap();
+            let start = tokio::time::Instant::now();
+            let burst = usize::try_from(crate::rpc::DENIAL_LOG_BURST_MAX.get()).unwrap();
+            let suppressed_in_window = 5usize;
+            let mut emitted = 0;
+
+            for _ in 0..(burst + suppressed_in_window) {
+                record_peer_limit_rejection(
+                    &limiter,
+                    &metrics,
+                    tracker.try_acquire_connection(peer_mapped).unwrap_err(),
+                    start,
+                    &mut |event| {
+                        let crate::logging::Event::ElectrumPeerLimited {
+                            peer,
+                            limit: logged_limit,
+                            suppressed,
+                        } = event
+                        else {
+                            panic!("expected a per-IP rejection");
+                        };
+                        assert_eq!(*peer, peer_v4);
+                        assert_eq!(*logged_limit, limit);
+                        assert_eq!(*suppressed, None);
+                        emitted += 1;
+                        Ok::<(), std::convert::Infallible>(())
+                    },
+                )
+                .unwrap();
+            }
+
+            assert_eq!(emitted, burst);
+            let text_during = metrics.text();
+            assert!(
+                text_during.contains(&format!(
+                    "elo_electrum_failures_total{{kind=\"ip_limit\"}} {}\n",
+                    burst + suppressed_in_window
+                )),
+                "{text_during}"
+            );
+            assert!(
+                text_during.contains("elo_electrum_failures_total{kind=\"busy\"} 0\n"),
+                "{text_during}"
+            );
+
+            let after_window = start + crate::rpc::DENIAL_LOG_WINDOW;
+            record_peer_limit_rejection(
+                &limiter,
+                &metrics,
+                tracker.try_acquire_connection(peer_v6).unwrap_err(),
+                after_window,
+                &mut |event| {
+                    let mut buf = Vec::new();
+                    event.write(&mut buf).unwrap();
+                    assert_eq!(
+                        buf,
+                        b"level=warn event=electrum_peer_limited peer=2001:db8::42 limit=1 suppressed=5\n"
+                    );
+                    emitted += 1;
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(emitted, burst + 1);
+            let text_after = metrics.text();
+            assert!(
+                text_after.contains(&format!(
+                    "elo_electrum_failures_total{{kind=\"ip_limit\"}} {}\n",
+                    burst + suppressed_in_window + 1
+                )),
+                "{text_after}"
+            );
+            assert!(
+                text_after.contains("elo_electrum_failures_total{kind=\"busy\"} 0\n"),
+                "{text_after}"
+            );
             owner.shutdown_without_flush().await.unwrap();
         });
     }
