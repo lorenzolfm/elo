@@ -144,6 +144,7 @@ impl PeerEnd {
                     ..
                 }
                 | crate::net::HandshakeError::HandshakeTimeout
+                | crate::net::HandshakeError::PartialFrameTimeout
                 | crate::net::HandshakeError::Io(_)
                 | crate::net::HandshakeError::Closed
                 | crate::net::HandshakeError::Transport(
@@ -165,6 +166,7 @@ impl PeerEnd {
             ) => true,
             PeerEnd::Run(
                 crate::net::RunError::SendTimeout
+                | crate::net::RunError::PartialFrameTimeout
                 | crate::net::RunError::Io(_)
                 | crate::net::RunError::Closed
                 | crate::net::RunError::Transport(_)
@@ -204,6 +206,9 @@ impl PeerEnd {
                     crate::net_processing::PeerError::BlockTimeout
                     | crate::net_processing::PeerError::BlockStallTimeout(_),
                 ) => crate::metrics::DisconnectCause::BlockStall,
+                crate::net::RunError::PartialFrameTimeout => {
+                    crate::metrics::DisconnectCause::Misbehavior
+                }
                 crate::net::RunError::Transport(_) | crate::net::RunError::NetProcessing(_) => {
                     if crate::misbehavior::Violation::of_run(error).is_some() {
                         crate::metrics::DisconnectCause::Misbehavior
@@ -18418,10 +18423,9 @@ mod tests {
                                 frame.payload().len(),
                                 crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize
                             );
-                            assert_eq!(
-                                node.receive_budget().peer_receive_bytes(*peer_id),
-                                frame.wire_length()
-                            );
+                            let peer_bytes = node.receive_budget().peer_receive_bytes(*peer_id);
+                            assert!(peer_bytes >= frame.wire_length());
+                            assert!(peer_bytes <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
                             assert!(held_frame.is_none());
                             held_frame = Some(message);
                             start_ping.notify_one();

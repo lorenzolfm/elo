@@ -579,15 +579,29 @@ impl ReadTarget<'_> {
     where
         S: tokio::io::AsyncRead + Unpin,
     {
+        self.read_up_to(stream, usize::MAX).await
+    }
+
+    pub(crate) async fn read_up_to<S>(
+        self,
+        stream: &mut S,
+        max_bytes: usize,
+    ) -> std::io::Result<usize>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        assert!(max_bytes > 0);
         match self {
             Self::Prefix { buf, filled } => {
                 assert!(!buf.is_empty());
-                let count = stream.read(buf).await?;
+                let limit = buf.len().min(max_bytes);
+                let count = stream.read(&mut buf[..limit]).await?;
                 *filled += count;
                 Ok(count)
             }
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
+                let allowed = remaining.min(max_bytes);
                 if buf.len() == buf.capacity() {
                     let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(remaining);
                     assert!(grow > 0);
@@ -596,7 +610,7 @@ impl ReadTarget<'_> {
                 }
                 let spare = buf.capacity() - buf.len();
                 assert!(spare > 0);
-                let limit = u64::try_from(remaining.min(spare)).unwrap_or(u64::MAX);
+                let limit = u64::try_from(allowed.min(spare)).unwrap_or(u64::MAX);
                 stream.take(limit).read_buf(buf).await
             }
         }
@@ -1159,6 +1173,16 @@ impl V2Transport {
         }
     }
 
+    pub(crate) fn buffered_wire_bytes(&self) -> Option<usize> {
+        match &self.packet {
+            PartialV2Packet::Length { .. } => None,
+            PartialV2Packet::PendingPayload { .. } => Some(crate::bip324::LENGTH_LEN),
+            PartialV2Packet::Payload { ciphertext, .. } => {
+                Some(crate::bip324::LENGTH_LEN + ciphertext.len())
+            }
+        }
+    }
+
     #[cfg(test)]
     fn next_message(&mut self) -> Result<Option<Message>, Error> {
         while self.has_unread() {
@@ -1174,6 +1198,14 @@ impl V2Transport {
     }
 
     pub(crate) fn feed_unread_step(&mut self) -> Result<Option<Message>, Error> {
+        self.feed_unread_step_up_to(usize::MAX)
+    }
+
+    pub(crate) fn feed_unread_step_up_to(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<Message>, Error> {
+        assert!(max_bytes > 0);
         let Unread::Buffered { bytes, pos } = &mut self.unread else {
             unreachable!("buffered step requires unread data");
         };
@@ -1182,7 +1214,12 @@ impl V2Transport {
             unreachable!("v2 receive cipher must be present when feeding unread data");
         };
         let remaining = &bytes[*pos..];
-        let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
+        let step_len = self
+            .packet
+            .next_read_len()
+            .min(remaining.len())
+            .min(max_bytes);
+        let mut slice = &remaining[..step_len];
         let start_len = slice.len();
         let result = feed_app(
             recv,
@@ -1273,6 +1310,20 @@ impl PartialV1Frame {
 
     pub(crate) fn at_boundary(&self) -> bool {
         matches!(self, Self::Header { filled: 0, .. })
+    }
+
+    pub(crate) fn pending_wire_length(&self) -> Option<usize> {
+        match self {
+            Self::Header { .. } => None,
+            Self::Payload { header, .. } => Some(MESSAGE_HEADER_SIZE + header.payload_length()),
+        }
+    }
+
+    pub(crate) fn buffered_wire_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Header { .. } => None,
+            Self::Payload { payload, .. } => Some(MESSAGE_HEADER_SIZE + payload.len()),
+        }
     }
 
     pub(crate) fn read_target(&mut self) -> ReadTarget<'_> {

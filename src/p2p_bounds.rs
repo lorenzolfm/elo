@@ -104,6 +104,11 @@ pub(crate) const RECEIVE_BUDGET_PEERS_MAX: usize = PEERS_COUNT_MAX + PENDING_INB
 
 pub(crate) const GLOBAL_MEMORY_BYTES_MAX: usize = 128 * 1024 * 1024;
 
+pub(crate) const OUTBOUND_RECEIVE_MEMORY_BYTES_MAX: usize = 64 * 1024 * 1024;
+
+pub(crate) const INBOUND_RECEIVE_MEMORY_BYTES_MAX: usize =
+    GLOBAL_MEMORY_BYTES_MAX - OUTBOUND_RECEIVE_MEMORY_BYTES_MAX;
+
 pub(crate) const OUTBOUND_QUEUED_BYTES_PER_PEER_MAX: usize = 8 * 1024 * 1024;
 
 pub(crate) const OUTBOUND_QUEUED_BYTES_GLOBAL_MAX: usize = 64 * 1024 * 1024;
@@ -278,6 +283,15 @@ const _: () = assert!(RECEIVE_BUDGET_PEERS_MAX > PEERS_COUNT_MAX);
 const _: () = assert!(GLOBAL_MEMORY_BYTES_MAX == 134_217_728);
 const _: () = assert!(GLOBAL_MEMORY_BYTES_MAX >= 12 * RECEIVE_BUFFER_BYTES_MAX);
 const _: () = assert!(GLOBAL_MEMORY_BYTES_MAX < PEERS_COUNT_MAX * RECEIVE_BUFFER_BYTES_MAX);
+const _: () = assert!(OUTBOUND_RECEIVE_MEMORY_BYTES_MAX == 64 * 1024 * 1024);
+const _: () = assert!(INBOUND_RECEIVE_MEMORY_BYTES_MAX == 64 * 1024 * 1024);
+const _: () = assert!(OUTBOUND_RECEIVE_MEMORY_BYTES_MAX >= RECEIVE_BUFFER_BYTES_MAX);
+const _: () = assert!(INBOUND_RECEIVE_MEMORY_BYTES_MAX >= RECEIVE_BUFFER_BYTES_MAX);
+const _: () =
+    assert!(OUTBOUND_RECEIVE_MEMORY_BYTES_MAX >= BLOCKS_IN_FLIGHT_MAX * V2_FRAME_BYTES_MAX);
+const _: () = assert!(
+    OUTBOUND_RECEIVE_MEMORY_BYTES_MAX + INBOUND_RECEIVE_MEMORY_BYTES_MAX == GLOBAL_MEMORY_BYTES_MAX
+);
 const _: () = assert!(
     GLOBAL_MEMORY_BYTES_MAX
         .checked_add(RECEIVE_BUFFER_BYTES_MAX)
@@ -313,9 +327,52 @@ impl PeerId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceivePool {
+    Outbound,
+    Inbound,
+}
+
+impl ReceivePool {
+    pub(crate) const fn of_role(role: crate::peer_manager::PeerRole) -> Self {
+        match role {
+            crate::peer_manager::PeerRole::OutboundFull
+            | crate::peer_manager::PeerRole::BlockRelayOnly
+            | crate::peer_manager::PeerRole::Manual
+            | crate::peer_manager::PeerRole::Feeler => Self::Outbound,
+            crate::peer_manager::PeerRole::Inbound => Self::Inbound,
+        }
+    }
+
+    pub(crate) const fn memory_bytes_max(self) -> usize {
+        match self {
+            Self::Outbound => OUTBOUND_RECEIVE_MEMORY_BYTES_MAX,
+            Self::Inbound => INBOUND_RECEIVE_MEMORY_BYTES_MAX,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Outbound => "outbound",
+            Self::Inbound => "inbound",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemoryBoundViolation {
-    ReceiveBuffer { used: usize, requested: usize },
-    GlobalMemory { used: usize, requested: usize },
+    ReceiveBuffer {
+        used: usize,
+        requested: usize,
+    },
+    PoolMemory {
+        pool: ReceivePool,
+        used: usize,
+        requested: usize,
+    },
+    GlobalMemory {
+        used: usize,
+        requested: usize,
+    },
 }
 
 impl std::fmt::Display for MemoryBoundViolation {
@@ -324,6 +381,16 @@ impl std::fmt::Display for MemoryBoundViolation {
             MemoryBoundViolation::ReceiveBuffer { used, requested } => write!(
                 f,
                 "receive buffer {used} + {requested} bytes exceeds {RECEIVE_BUFFER_BYTES_MAX}"
+            ),
+            MemoryBoundViolation::PoolMemory {
+                pool,
+                used,
+                requested,
+            } => write!(
+                f,
+                "{} receive pool {used} + {requested} bytes exceeds {}",
+                pool.name(),
+                pool.memory_bytes_max()
             ),
             MemoryBoundViolation::GlobalMemory { used, requested } => write!(
                 f,
@@ -568,10 +635,17 @@ impl PeerUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedPeer {
+    pool: ReceivePool,
+    usage: PeerUsage,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceTracker {
-    peers: std::collections::BTreeMap<PeerId, PeerUsage>,
-    global_memory_bytes: usize,
+    peers: std::collections::BTreeMap<PeerId, TrackedPeer>,
+    outbound_memory_bytes: usize,
+    inbound_memory_bytes: usize,
     peers_max: usize,
 }
 
@@ -590,7 +664,8 @@ impl ResourceTracker {
         assert!(peers_max > 0);
         Self {
             peers: std::collections::BTreeMap::new(),
-            global_memory_bytes: 0,
+            outbound_memory_bytes: 0,
+            inbound_memory_bytes: 0,
             peers_max,
         }
     }
@@ -599,21 +674,37 @@ impl ResourceTracker {
     fn assert_invariants(&self) {
         assert!(self.peers_max > 0);
         assert!(self.peers.len() <= self.peers_max);
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        assert!(self.outbound_memory_bytes <= OUTBOUND_RECEIVE_MEMORY_BYTES_MAX);
+        assert!(self.inbound_memory_bytes <= INBOUND_RECEIVE_MEMORY_BYTES_MAX);
+        let global_memory_bytes = self.outbound_memory_bytes + self.inbound_memory_bytes;
+        assert!(global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
         if self.peers.is_empty() {
-            assert_eq!(self.global_memory_bytes, 0);
+            assert_eq!(self.outbound_memory_bytes, 0);
+            assert_eq!(self.inbound_memory_bytes, 0);
         }
         debug_assert_eq!(
-            self.global_memory_bytes,
+            self.outbound_memory_bytes,
             self.peers
                 .values()
-                .copied()
-                .map(PeerUsage::receive_buffer_bytes)
+                .filter(|entry| entry.pool == ReceivePool::Outbound)
+                .map(|entry| entry.usage.receive_buffer_bytes())
+                .sum::<usize>()
+        );
+        debug_assert_eq!(
+            self.inbound_memory_bytes,
+            self.peers
+                .values()
+                .filter(|entry| entry.pool == ReceivePool::Inbound)
+                .map(|entry| entry.usage.receive_buffer_bytes())
                 .sum::<usize>()
         );
     }
 
-    pub(crate) fn register(&mut self, peer: PeerId) -> Result<(), RegisterError> {
+    pub(crate) fn register(
+        &mut self,
+        peer: PeerId,
+        pool: ReceivePool,
+    ) -> Result<(), RegisterError> {
         self.assert_invariants();
         if self.peers.contains_key(&peer) {
             return Err(RegisterError::AlreadyTracked(peer));
@@ -621,7 +712,13 @@ impl ResourceTracker {
         if self.peers.len() == self.peers_max {
             return Err(RegisterError::TooManyPeers);
         }
-        let previous = self.peers.insert(peer, PeerUsage::default());
+        let previous = self.peers.insert(
+            peer,
+            TrackedPeer {
+                pool,
+                usage: PeerUsage::default(),
+            },
+        );
         assert!(previous.is_none());
         assert!(self.peers.contains_key(&peer));
         self.assert_invariants();
@@ -630,18 +727,19 @@ impl ResourceTracker {
 
     pub(crate) fn remove(&mut self, peer: PeerId) -> Option<PeerUsage> {
         self.assert_invariants();
-        let usage = self.peers.remove(&peer)?;
-        let bytes = usage.receive_buffer_bytes();
-        assert!(self.global_memory_bytes >= bytes);
-        self.global_memory_bytes -= bytes;
+        let entry = self.peers.remove(&peer)?;
+        let bytes = entry.usage.receive_buffer_bytes();
+        let pool_bytes = self.pool_bytes_mut(entry.pool);
+        assert!(*pool_bytes >= bytes);
+        *pool_bytes -= bytes;
         assert!(!self.peers.contains_key(&peer));
         self.assert_invariants();
-        Some(usage)
+        Some(entry.usage)
     }
 
     pub(crate) fn peer_usage(&self, peer: PeerId) -> Option<PeerUsage> {
         self.assert_invariants();
-        self.peers.get(&peer).copied()
+        self.peers.get(&peer).map(|entry| entry.usage)
     }
 
     #[cfg(test)]
@@ -650,9 +748,26 @@ impl ResourceTracker {
         self.peers.len()
     }
 
+    pub(crate) fn pool_memory_bytes(&self, pool: ReceivePool) -> usize {
+        let bytes = match pool {
+            ReceivePool::Outbound => self.outbound_memory_bytes,
+            ReceivePool::Inbound => self.inbound_memory_bytes,
+        };
+        assert!(bytes <= pool.memory_bytes_max());
+        bytes
+    }
+
+    fn pool_bytes_mut(&mut self, pool: ReceivePool) -> &mut usize {
+        match pool {
+            ReceivePool::Outbound => &mut self.outbound_memory_bytes,
+            ReceivePool::Inbound => &mut self.inbound_memory_bytes,
+        }
+    }
+
     pub(crate) fn global_memory_bytes(&self) -> usize {
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
-        self.global_memory_bytes
+        let total = self.outbound_memory_bytes + self.inbound_memory_bytes;
+        assert!(total <= GLOBAL_MEMORY_BYTES_MAX);
+        total
     }
 
     fn cut(&mut self, peer: PeerId, violation: MemoryBoundViolation) -> Result<(), PeerBoundError> {
@@ -668,10 +783,10 @@ impl ResourceTracker {
         bytes: usize,
     ) -> Result<(), PeerBoundError> {
         self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
+        let Some(&TrackedPeer { pool, usage }) = self.peers.get(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
-        let used = slot.receive_buffer_bytes;
+        let used = usage.receive_buffer_bytes;
         assert!(used <= RECEIVE_BUFFER_BYTES_MAX);
         let Some(next_bytes) = used
             .checked_add(bytes)
@@ -685,7 +800,7 @@ impl ResourceTracker {
                 },
             );
         };
-        let global_used = self.global_memory_bytes;
+        let global_used = self.global_memory_bytes();
         let Some(next_global) = global_used
             .checked_add(bytes)
             .filter(|&total| total <= GLOBAL_MEMORY_BYTES_MAX)
@@ -698,10 +813,28 @@ impl ResourceTracker {
                 },
             );
         };
-        slot.receive_buffer_bytes = next_bytes;
-        assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
-        self.global_memory_bytes = next_global;
-        assert!(self.global_memory_bytes >= slot.receive_buffer_bytes());
+        let pool_used = self.pool_memory_bytes(pool);
+        let Some(next_pool) = pool_used
+            .checked_add(bytes)
+            .filter(|&total| total <= pool.memory_bytes_max())
+        else {
+            return self.cut(
+                peer,
+                MemoryBoundViolation::PoolMemory {
+                    pool,
+                    used: pool_used,
+                    requested: bytes,
+                },
+            );
+        };
+        let Some(entry) = self.peers.get_mut(&peer) else {
+            unreachable!("peer slot exists");
+        };
+        entry.usage.receive_buffer_bytes = next_bytes;
+        assert!(entry.usage.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
+        *self.pool_bytes_mut(pool) = next_pool;
+        assert_eq!(self.global_memory_bytes(), next_global);
+        assert!(self.pool_memory_bytes(pool) >= next_bytes);
         self.assert_invariants();
         Ok(())
     }
@@ -712,10 +845,10 @@ impl ResourceTracker {
         bytes: usize,
     ) -> Result<(), ReleaseError> {
         self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
+        let Some(&TrackedPeer { pool, usage }) = self.peers.get(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
-        let held = slot.receive_buffer_bytes;
+        let held = usage.receive_buffer_bytes;
         assert!(held <= RECEIVE_BUFFER_BYTES_MAX);
         let Some(next_bytes) = held.checked_sub(bytes) else {
             return Err(ReleaseError::Underflow {
@@ -723,11 +856,15 @@ impl ResourceTracker {
                 released: bytes,
             });
         };
-        assert!(self.global_memory_bytes >= bytes);
-        slot.receive_buffer_bytes = next_bytes;
-        assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
-        self.global_memory_bytes -= bytes;
-        assert!(self.global_memory_bytes >= slot.receive_buffer_bytes());
+        let pool_bytes = self.pool_bytes_mut(pool);
+        assert!(*pool_bytes >= bytes);
+        *pool_bytes -= bytes;
+        let Some(entry) = self.peers.get_mut(&peer) else {
+            unreachable!("peer slot exists");
+        };
+        entry.usage.receive_buffer_bytes = next_bytes;
+        assert!(entry.usage.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
+        assert!(self.pool_memory_bytes(pool) >= next_bytes);
         self.assert_invariants();
         Ok(())
     }
@@ -737,26 +874,49 @@ impl ResourceTracker {
 mod tests {
     fn tracker_with(peer: super::PeerId) -> super::ResourceTracker {
         let mut tracker = super::ResourceTracker::new();
-        tracker.register(peer).unwrap();
+        tracker
+            .register(peer, super::ReceivePool::Outbound)
+            .unwrap();
         tracker
     }
 
-    fn fill_global_leaving(tracker: &mut super::ResourceTracker, remaining: usize) -> u64 {
-        let mut target = super::GLOBAL_MEMORY_BYTES_MAX - remaining;
-        let mut id = 1_u64;
+    fn fill_pool_leaving(
+        tracker: &mut super::ResourceTracker,
+        pool: super::ReceivePool,
+        remaining: usize,
+        mut id: u64,
+    ) -> u64 {
+        let mut target = pool.memory_bytes_max() - remaining;
         while target > 0 {
             let peer = super::PeerId::new(id);
-            tracker.register(peer).unwrap();
+            tracker.register(peer, pool).unwrap();
             let recv = target.min(super::RECEIVE_BUFFER_BYTES_MAX);
             tracker.charge_receive_buffer(peer, recv).unwrap();
             target -= recv;
             id += 1;
         }
         assert_eq!(
+            tracker.pool_memory_bytes(pool),
+            pool.memory_bytes_max() - remaining
+        );
+        id
+    }
+
+    fn fill_global_leaving(tracker: &mut super::ResourceTracker, remaining: usize) -> u64 {
+        let inbound_remaining = remaining.min(super::INBOUND_RECEIVE_MEMORY_BYTES_MAX);
+        let outbound_remaining = remaining - inbound_remaining;
+        let next_id = fill_pool_leaving(tracker, super::ReceivePool::Inbound, inbound_remaining, 1);
+        let next_id = fill_pool_leaving(
+            tracker,
+            super::ReceivePool::Outbound,
+            outbound_remaining,
+            next_id,
+        );
+        assert_eq!(
             tracker.global_memory_bytes(),
             super::GLOBAL_MEMORY_BYTES_MAX - remaining
         );
-        id
+        next_id
     }
 
     #[test]
@@ -775,18 +935,19 @@ mod tests {
 
         for index in 0..super::PEERS_COUNT_MAX {
             let id = super::PeerId::new(u64::try_from(index).unwrap());
-            assert_eq!(tracker.register(id), Ok(()));
+            assert_eq!(tracker.register(id, super::ReceivePool::Outbound), Ok(()));
         }
         assert_eq!(tracker.peer_count(), super::PEERS_COUNT_MAX);
 
         assert_eq!(
-            tracker.register(super::PeerId::new(0)),
+            tracker.register(super::PeerId::new(0), super::ReceivePool::Outbound),
             Err(super::RegisterError::AlreadyTracked(super::PeerId::new(0)))
         );
         assert_eq!(
-            tracker.register(super::PeerId::new(
-                u64::try_from(super::PEERS_COUNT_MAX).unwrap()
-            )),
+            tracker.register(
+                super::PeerId::new(u64::try_from(super::PEERS_COUNT_MAX).unwrap()),
+                super::ReceivePool::Outbound
+            ),
             Err(super::RegisterError::TooManyPeers)
         );
 
@@ -801,9 +962,10 @@ mod tests {
         assert_eq!(tracker.global_memory_bytes(), 0);
 
         assert_eq!(
-            tracker.register(super::PeerId::new(
-                u64::try_from(super::PEERS_COUNT_MAX).unwrap()
-            )),
+            tracker.register(
+                super::PeerId::new(u64::try_from(super::PEERS_COUNT_MAX).unwrap()),
+                super::ReceivePool::Inbound
+            ),
             Ok(())
         );
         assert_eq!(tracker.peer_count(), super::PEERS_COUNT_MAX);
@@ -814,7 +976,9 @@ mod tests {
         let peer = super::PeerId::new(1);
         let bystander = super::PeerId::new(2);
         let mut tracker = tracker_with(peer);
-        tracker.register(bystander).unwrap();
+        tracker
+            .register(bystander, super::ReceivePool::Outbound)
+            .unwrap();
         tracker.charge_receive_buffer(bystander, 500).unwrap();
 
         tracker
@@ -969,7 +1133,9 @@ mod tests {
         let others_bytes = tracker.global_memory_bytes();
 
         let offender = super::PeerId::new(next_id);
-        tracker.register(offender).unwrap();
+        tracker
+            .register(offender, super::ReceivePool::Inbound)
+            .unwrap();
         tracker.charge_receive_buffer(offender, 1_000).unwrap();
         assert_eq!(
             tracker.global_memory_bytes(),
@@ -991,11 +1157,77 @@ mod tests {
     }
 
     #[test]
+    fn inbound_pool_saturation_does_not_block_outbound_pool() {
+        let mut tracker = super::ResourceTracker::new();
+        let next_id = fill_pool_leaving(&mut tracker, super::ReceivePool::Inbound, 0, 1);
+        assert_eq!(
+            tracker.pool_memory_bytes(super::ReceivePool::Inbound),
+            super::INBOUND_RECEIVE_MEMORY_BYTES_MAX
+        );
+        assert_eq!(tracker.pool_memory_bytes(super::ReceivePool::Outbound), 0);
+
+        let extra_inbound = super::PeerId::new(next_id);
+        tracker
+            .register(extra_inbound, super::ReceivePool::Inbound)
+            .unwrap();
+        assert_eq!(
+            tracker.charge_receive_buffer(extra_inbound, 1),
+            Err(super::PeerBoundError::Cut(
+                super::MemoryBoundViolation::PoolMemory {
+                    pool: super::ReceivePool::Inbound,
+                    used: super::INBOUND_RECEIVE_MEMORY_BYTES_MAX,
+                    requested: 1,
+                }
+            ))
+        );
+
+        let outbound = super::PeerId::new(next_id + 1);
+        tracker
+            .register(outbound, super::ReceivePool::Outbound)
+            .unwrap();
+        tracker
+            .charge_receive_buffer(outbound, super::RECEIVE_BUFFER_BYTES_MAX)
+            .unwrap();
+        assert_eq!(
+            tracker.pool_memory_bytes(super::ReceivePool::Outbound),
+            super::RECEIVE_BUFFER_BYTES_MAX
+        );
+        assert_eq!(
+            tracker.global_memory_bytes(),
+            super::INBOUND_RECEIVE_MEMORY_BYTES_MAX + super::RECEIVE_BUFFER_BYTES_MAX
+        );
+    }
+
+    #[test]
+    fn receive_pool_of_role_isolates_inbound_from_all_outbound_roles() {
+        assert_eq!(
+            super::ReceivePool::of_role(crate::peer_manager::PeerRole::OutboundFull),
+            super::ReceivePool::Outbound
+        );
+        assert_eq!(
+            super::ReceivePool::of_role(crate::peer_manager::PeerRole::BlockRelayOnly),
+            super::ReceivePool::Outbound
+        );
+        assert_eq!(
+            super::ReceivePool::of_role(crate::peer_manager::PeerRole::Manual),
+            super::ReceivePool::Outbound
+        );
+        assert_eq!(
+            super::ReceivePool::of_role(crate::peer_manager::PeerRole::Feeler),
+            super::ReceivePool::Outbound
+        );
+        assert_eq!(
+            super::ReceivePool::of_role(crate::peer_manager::PeerRole::Inbound),
+            super::ReceivePool::Inbound
+        );
+    }
+
+    #[test]
     fn zero_delta_charges_and_releases_succeed_at_saturation() {
         let mut tracker = super::ResourceTracker::new();
         let next_id = fill_global_leaving(&mut tracker, super::RECEIVE_BUFFER_BYTES_MAX);
         let peer = super::PeerId::new(next_id);
-        tracker.register(peer).unwrap();
+        tracker.register(peer, super::ReceivePool::Inbound).unwrap();
         tracker
             .charge_receive_buffer(peer, super::RECEIVE_BUFFER_BYTES_MAX)
             .unwrap();
@@ -1037,6 +1269,19 @@ mod tests {
         assert_eq!(
             super::MessageBoundViolation::Headers { count: 2001 }.to_string(),
             "2001 headers in one message exceeds 2000"
+        );
+        assert_eq!(
+            super::MemoryBoundViolation::PoolMemory {
+                pool: super::ReceivePool::Inbound,
+                used: super::INBOUND_RECEIVE_MEMORY_BYTES_MAX,
+                requested: 1,
+            }
+            .to_string(),
+            format!(
+                "inbound receive pool {} + 1 bytes exceeds {}",
+                super::INBOUND_RECEIVE_MEMORY_BYTES_MAX,
+                super::INBOUND_RECEIVE_MEMORY_BYTES_MAX
+            )
         );
         assert_eq!(
             super::MemoryBoundViolation::GlobalMemory {
