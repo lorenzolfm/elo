@@ -2973,7 +2973,8 @@ impl WarningThrottle {
 }
 
 struct RelayEvents {
-    job: Option<RelayJob>,
+    relay_job: Option<RelayJob>,
+    serve_job: Option<RelayJob>,
     announcements: tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
     wipes: tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe>,
 }
@@ -3192,7 +3193,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let synced_connected_height = initial_snapshot.block_count();
         let synced_invalidation_epoch = initial_snapshot.invalidation_epoch();
         let relay_events = RelayEvents {
-            job: None,
+            relay_job: None,
+            serve_job: None,
             announcements: chain.watch_announcements(),
             wipes: chain.watch_mempool_wipes(),
         };
@@ -4223,8 +4225,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             wake = wake.min(tokio::time::Instant::from_std(compact_wake));
         }
         let now = tokio::time::Instant::now().into_std();
-        let has_relay_job = self.relay_events.job.is_some();
-        if let Some(relay_wake) = self.relay.next_wake(now, has_relay_job) {
+        let has_relay_job = self.relay_events.relay_job.is_some();
+        let has_serve_job = self.relay_events.serve_job.is_some();
+        if let Some(relay_wake) = self.relay.next_wake(now, has_relay_job, has_serve_job) {
             wake = wake.min(tokio::time::Instant::from_std(relay_wake));
         }
         if let Some(until) = self.accept_backoff_until {
@@ -4864,17 +4867,23 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let rng = &mut self.rng;
         let outbounds = self.relay.tick(&conditions, || rng.next_u64());
         self.send_relay(outbounds, on_log).await?;
-        if self.relay_events.job.is_none() {
+        if self.relay_events.serve_job.is_none() {
             let connected = &self.connected;
             let can_serve = |peer_id| {
                 connected
                     .get(&peer_id)
                     .is_some_and(|session| session.meta.tx.capacity() >= RELAY_OUTBOX_FREE_MIN)
             };
-            if let Some(job) = self.relay.next_job(&conditions, can_serve) {
+            if let Some(job) = self.relay.next_serve_job(can_serve) {
                 let job = job.run(self.chain.clone(), crate::net::clock());
-                self.relay_events.job = Some(Box::pin(job));
+                self.relay_events.serve_job = Some(Box::pin(job));
             }
+        }
+        if self.relay_events.relay_job.is_none()
+            && let Some(job) = self.relay.next_job(&conditions)
+        {
+            let job = job.run(self.chain.clone(), crate::net::clock());
+            self.relay_events.relay_job = Some(Box::pin(job));
         }
         Ok(())
     }
@@ -11218,7 +11227,8 @@ async fn next_owner_event_with_swiftsync(
     let mut sleep = std::pin::pin!(tokio::time::sleep_until(next_wake));
     let mut bridge_changed = std::pin::pin!(next_bridge_change(bridge_watch));
     let RelayEvents {
-        job,
+        relay_job,
+        serve_job,
         announcements,
         wipes,
     } = relay_events;
@@ -11296,10 +11306,18 @@ async fn next_owner_event_with_swiftsync(
         if let std::task::Poll::Ready(event) = announced.as_mut().poll(context) {
             return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(event)));
         }
-        if let Some(running) = job.as_mut()
+        if let Some(running) = serve_job.as_mut()
             && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
         {
-            *job = None;
+            *serve_job = None;
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::JobDone(
+                done,
+            ))));
+        }
+        if let Some(running) = relay_job.as_mut()
+            && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
+        {
+            *relay_job = None;
             return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::JobDone(
                 done,
             ))));
@@ -23917,7 +23935,7 @@ mod tests {
                     .text()
                     .contains("elo_tx_relay_lagged_announcements_total 22\n")
             );
-            let job = node.relay.next_job(&node.relay_conditions(), |_| true);
+            let job = node.relay.next_job(&node.relay_conditions());
             assert!(matches!(
                 job,
                 Some(crate::tx_relay::Job::AnnounceUnbroadcast)
@@ -24020,7 +24038,7 @@ mod tests {
             for _ in 0..2 {
                 node.relay.receive_inv(peer_id, &[wtxid], now);
                 let Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) =
-                    node.relay.next_job(&conditions, |_| true)
+                    node.relay.next_job(&conditions)
                 else {
                     panic!("missing find_unknown job");
                 };
@@ -24035,7 +24053,7 @@ mod tests {
                 assert_eq!(requested.unwrap().len(), 1);
                 node.relay.receive_transaction(peer_id, tx.clone(), None);
                 let Some(crate::tx_relay::Job::Accept(received)) =
-                    node.relay.next_job(&conditions, |_| true)
+                    node.relay.next_job(&conditions)
                 else {
                     panic!("missing accept job");
                 };
@@ -25199,7 +25217,7 @@ mod tests {
             node.drive_relay(&mut on_log).await.unwrap();
             let job = node
                 .relay_events
-                .job
+                .serve_job
                 .take()
                 .expect("relaying inbound peer queues serve job");
             let done = job.await.unwrap();
@@ -25259,7 +25277,7 @@ mod tests {
             };
             let request_job = node
                 .relay
-                .next_job(&ready_conditions, |_| true)
+                .next_job(&ready_conditions)
                 .expect("inbound offer becomes requestable after non-preferred delay");
             let request_done = request_job.run(chain.handle.clone(), 0).await.unwrap();
             let request_outbounds = node
@@ -25277,7 +25295,7 @@ mod tests {
             assert_eq!(node.compact_blocks.recent_tx_count(), 1);
             assert_eq!(node.peer_manager.last_tx_at_secs(relaying_id), None);
             let Some(crate::tx_relay::Job::Accept(received)) =
-                node.relay.next_job(&ready_conditions, |_| true)
+                node.relay.next_job(&ready_conditions)
             else {
                 panic!("expected acceptance job for requested transaction");
             };
@@ -25287,6 +25305,139 @@ mod tests {
                 .unwrap();
             assert!(node.peer_manager.last_tx_at_secs(relaying_id).is_some());
             assert_eq!(node.peer_manager.last_tx_at_secs(blocks_only_id), None);
+        });
+    }
+
+    #[test]
+    fn drive_relay_splits_serve_and_relay_lanes_and_handles_disconnect() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let addrman =
+                crate::addrman::AddrMan::new([8_u8; 32], network, LoopbackOctetGroup::distinct());
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Standalone,
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(4)
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::new(false);
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(80),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let mut on_log = |_event: &crate::logging::Event<'_>| Ok(());
+
+            let peer_id = node.allocate_peer_id();
+            let addr: std::net::SocketAddr = "127.0.0.1:42011".parse().unwrap();
+            let net_sock = crate::net::NetSocketAddr::from(addr);
+            let peer_addr = crate::net::PeerAddress::from_net_socket(net_sock).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+            let handle = tokio::spawn(std::future::pending::<()>());
+            assert_eq!(
+                node.pending_inbounds.insert(
+                    peer_id,
+                    super::PendingInboundTask {
+                        addr: net_sock,
+                        group: node.peer_manager.group(addr.ip()),
+                        accepted_at: tokio::time::Instant::now(),
+                        tx,
+                        handle,
+                        origin: crate::net_permissions::NetPermissions::NONE.into(),
+                    },
+                ),
+                super::PendingInboundInsert::BelowCap
+            );
+            let version = crate::net_processing::our_version(
+                crate::net::RemoteAddr::Socket(net_sock),
+                1_700_000_000,
+                11_u64,
+                crate::tx_relay::Relay::Transactions,
+                crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                0,
+            );
+            node.handle_conn_event(
+                crate::net::ConnToOwner::Connected {
+                    peer_id,
+                    destination: crate::net::Destination::Address(peer_addr),
+                    address: crate::net::RemoteAddr::Socket(net_sock),
+                    role: crate::peer_manager::PeerRole::Inbound,
+                    version,
+                    addr_format: crate::addr_relay::AddrFormat::V2,
+                    tx_relay: crate::tx_relay::PeerProtocol::Wtxid,
+                    session_id: None,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    traffic: crate::net::ConnTraffic::default(),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let unknown_tx = bitcoin_hashes::sha256d::Hash::from_byte_array([0x77; 32]);
+            let getdata = crate::protocol::TxEntries::request(
+                [crate::protocol::TxHash::Wtxid(unknown_tx)].into_iter(),
+            );
+            let mut getdata_payload = Vec::new();
+            getdata.encode(&mut getdata_payload);
+            node.handle_peer_message(
+                peer_id,
+                test_message(crate::protocol::GETDATA, &getdata_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            node.relay
+                .schedule_unbroadcast(tokio::time::Instant::now().into_std());
+
+            node.drive_relay(&mut on_log).await.unwrap();
+            assert!(node.relay_events.serve_job.is_some());
+            assert!(node.relay_events.relay_job.is_some());
+
+            node.drop_connected_peer(
+                peer_id,
+                &super::PeerEnd::Disconnect(crate::peer_manager::DisconnectReason::Requested),
+                &mut on_log,
+            )
+            .unwrap();
+            assert!(!node.connected.contains_key(&peer_id));
+            assert!(!node.relay.has_peer(peer_id));
+            while rx.try_recv().is_ok() {}
+
+            let serve_done = node
+                .relay_events
+                .serve_job
+                .take()
+                .expect("serve job should still be running")
+                .await;
+            node.handle_relay_event(super::RelayEvent::JobDone(serve_done), &mut on_log)
+                .await
+                .unwrap();
+            assert!(rx.try_recv().is_err());
+
+            let relay_done = node
+                .relay_events
+                .relay_job
+                .take()
+                .expect("relay job should still be running")
+                .await;
+            node.handle_relay_event(super::RelayEvent::JobDone(relay_done), &mut on_log)
+                .await
+                .unwrap();
         });
     }
 

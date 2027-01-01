@@ -808,6 +808,8 @@ struct Peer {
     in_flight: std::collections::BTreeMap<crate::protocol::TxHash, Instant>,
     completed: crate::rolling_set::RollingSet<crate::protocol::TxHash, TX_COMPLETED_MAX>,
     next_overloaded_request: Option<Instant>,
+    next_rejection_request: Option<Instant>,
+    accept_queue: std::collections::VecDeque<Box<Received>>,
     known: crate::rolling_set::RollingSet<
         crate::protocol::TxHash,
         { crate::p2p_bounds::TX_KNOWN_MAX },
@@ -844,12 +846,13 @@ pub(crate) struct TxRelay {
         { crate::p2p_bounds::TX_REJECTS_MAX },
     >,
     orphanage: Orphanage,
-    accept_queue: std::collections::VecDeque<Box<Received>>,
+    orphan_accept_queue: std::collections::VecDeque<Box<Received>>,
     accept_package_queue: std::collections::VecDeque<PendingPackage>,
     fee_filter_rates: Vec<u64>,
     next_inbound_inv: Instant,
     next_unbroadcast: Instant,
     last_unbroadcast: Option<Instant>,
+    last_accepted: Option<PeerId>,
     last_served: Option<PeerId>,
     last_requested: Option<PeerId>,
 }
@@ -936,12 +939,13 @@ impl TxRelay {
             rejects: crate::rolling_set::RollingSet::default(),
             fee_rejects: crate::rolling_set::RollingSet::default(),
             orphanage: Orphanage::default(),
-            accept_queue: std::collections::VecDeque::new(),
+            orphan_accept_queue: std::collections::VecDeque::new(),
             accept_package_queue: std::collections::VecDeque::new(),
             fee_filter_rates,
             next_inbound_inv: now,
             next_unbroadcast: now + UNBROADCAST_INTERVAL,
             last_unbroadcast: None,
+            last_accepted: None,
             last_served: None,
             last_requested: None,
         }
@@ -990,6 +994,8 @@ impl TxRelay {
             in_flight: std::collections::BTreeMap::new(),
             completed: crate::rolling_set::RollingSet::default(),
             next_overloaded_request: None,
+            next_rejection_request: None,
+            accept_queue: std::collections::VecDeque::new(),
             known: crate::rolling_set::RollingSet::default(),
             announce_queue: std::collections::VecDeque::new(),
             package_info_requests: std::collections::VecDeque::new(),
@@ -1009,6 +1015,21 @@ impl TxRelay {
         };
         for &hash in peer.in_flight.keys() {
             self.release(hash, now);
+        }
+        for received in peer.accept_queue {
+            for hash in [
+                crate::protocol::TxHash::Txid(received.txid),
+                crate::protocol::TxHash::Wtxid(received.wtxid),
+            ] {
+                if self.requested.contains_key(&hash)
+                    && !self
+                        .peers
+                        .values()
+                        .any(|other| other.in_flight.contains_key(&hash))
+                {
+                    self.release(hash, now);
+                }
+            }
         }
         self.orphanage.remove_peer(id);
     }
@@ -1238,8 +1259,13 @@ impl TxRelay {
         }
         if is_requested {
             peer.remove_package_info_request(received.wtxid);
-            self.accept_queue.push_back(Box::new(received));
-            return self.accept_queue.back().map(Box::as_ref);
+            assert!(peer.accept_queue.len() < crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX);
+            peer.accept_queue.push_back(Box::new(received));
+            assert!(
+                peer.in_flight.len() + peer.accept_queue.len()
+                    <= crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX
+            );
+            return peer.accept_queue.back().map(Box::as_ref);
         }
         None
     }
@@ -1314,31 +1340,30 @@ impl TxRelay {
         );
     }
 
-    pub(crate) fn next_job(
-        &mut self,
-        conditions: &Conditions,
-        can_serve: impl Fn(PeerId) -> bool,
-    ) -> Option<Job> {
-        let now = conditions.now;
-        self.expire(now);
-        if let Some(PendingPackage {
-            parent,
-            child,
-            attempts_remaining,
-        }) = self.accept_package_queue.pop_front()
-        {
-            return Some(Job::AcceptPackage {
-                parent,
-                child,
-                attempts_remaining,
-            });
+    fn queue_orphan_accept(&mut self, received: Received) {
+        if self.orphan_accept_queue.len() < crate::p2p_bounds::TX_ORPHAN_ACCEPT_QUEUE_MAX {
+            self.orphan_accept_queue.push_back(Box::new(received));
         }
-        if let Some(received) = self.accept_queue.pop_front() {
-            return Some(Job::Accept(received));
+        assert!(self.orphan_accept_queue.len() <= crate::p2p_bounds::TX_ORPHAN_ACCEPT_QUEUE_MAX);
+    }
+
+    fn next_accept(&mut self) -> Option<Box<Received>> {
+        if let Some(received) = self.orphan_accept_queue.pop_front() {
+            return Some(received);
         }
-        if let Some(job) = self.next_request(conditions) {
-            return Some(job);
+        for id in after(&self.peers, self.last_accepted) {
+            let Some(peer) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            if let Some(received) = peer.accept_queue.pop_front() {
+                self.last_accepted = Some(id);
+                return Some(received);
+            }
         }
+        None
+    }
+
+    pub(crate) fn next_serve_job(&mut self, can_serve: impl Fn(PeerId) -> bool) -> Option<Job> {
         for id in after(&self.peers, self.last_served) {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
@@ -1360,6 +1385,30 @@ impl TxRelay {
                 entries,
                 hidden,
             });
+        }
+        None
+    }
+
+    pub(crate) fn next_job(&mut self, conditions: &Conditions) -> Option<Job> {
+        let now = conditions.now;
+        self.expire(now);
+        if let Some(PendingPackage {
+            parent,
+            child,
+            attempts_remaining,
+        }) = self.accept_package_queue.pop_front()
+        {
+            return Some(Job::AcceptPackage {
+                parent,
+                child,
+                attempts_remaining,
+            });
+        }
+        if let Some(received) = self.next_accept() {
+            return Some(Job::Accept(received));
+        }
+        if let Some(job) = self.next_request(conditions) {
+            return Some(job);
         }
         if now >= self.next_unbroadcast && !self.peers.is_empty() {
             self.last_unbroadcast = Some(now);
@@ -1410,6 +1459,8 @@ impl TxRelay {
                 continue;
             };
             if peer.in_flight.len() >= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX
+                || peer.in_flight.len() + peer.accept_queue.len()
+                    >= crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX
                 || peer.is_overloaded(now)
             {
                 continue;
@@ -1419,7 +1470,24 @@ impl TxRelay {
                 .has(crate::net_permissions::NetPermissions::RELAY);
             let offer_count = peer.offers.len();
             assert!(offer_count <= crate::p2p_bounds::TX_OFFERS_MAX);
+            let batch_limit = if peer.in_flight.is_empty() {
+                crate::p2p_bounds::TX_REQUEST_BATCH_MAX
+            } else {
+                1
+            };
+            let capacity = (crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX - peer.in_flight.len())
+                .min(
+                    crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX
+                        - (peer.in_flight.len() + peer.accept_queue.len()),
+                )
+                .min(batch_limit);
+            assert!(capacity >= 1);
+            let mut batch = Vec::with_capacity(capacity);
+            let deadline = now + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
             for _ in 0..offer_count {
+                if batch.len() >= capacity {
+                    break;
+                }
                 let Some(hash) = peer.offers.pop_ready(now) else {
                     break;
                 };
@@ -1436,19 +1504,22 @@ impl TxRelay {
                     }
                     continue;
                 }
-                if let Some(&deadline) = self.requested.get(&hash) {
-                    assert!(deadline > now);
-                    assert!(peer.queue_offer(hash, deadline));
+                if let Some(&existing_deadline) = self.requested.get(&hash) {
+                    assert!(existing_deadline > now);
+                    assert!(peer.queue_offer(hash, existing_deadline));
                     continue;
                 }
-                let deadline = now + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
                 let previous = self.requested.insert(hash, deadline);
                 assert!(previous.is_none());
                 peer.start_in_flight(hash, now, deadline);
+                batch.push(hash);
+            }
+            if !batch.is_empty() {
+                assert!(batch.len() <= crate::p2p_bounds::TX_REQUEST_BATCH_MAX);
                 self.last_requested = Some(id);
                 return Some(Job::FindUnknown {
                     peer: id,
-                    hashes: vec![hash],
+                    hashes: batch,
                 });
             }
         }
@@ -1548,7 +1619,7 @@ impl TxRelay {
                 self.forget(received.txid, received.wtxid);
                 let children = self.orphanage.take_children(received.txid);
                 for orphan in children {
-                    self.accept_queue.push_back(Box::new(orphan.received));
+                    self.queue_orphan_accept(orphan.received);
                 }
             }
             Err(Error::Reject(Reject::Rule(Rule::MissingInputs))) => {
@@ -1579,9 +1650,11 @@ impl TxRelay {
                         );
                         return Ok(());
                     }
+                    self.pace_peer_rejection(received.from, now);
                     self.reject_fee(&received);
                     return Ok(());
                 }
+                self.pace_peer_rejection(received.from, now);
                 if !may_lack_witness(&received, reject) {
                     self.reject(&received);
                 }
@@ -1614,7 +1687,7 @@ impl TxRelay {
         };
         for &txid in package.accepted_txids() {
             for orphan in self.orphanage.take_children(txid) {
-                self.accept_queue.push_back(Box::new(orphan.received));
+                self.queue_orphan_accept(orphan.received);
             }
         }
         if package.is_success() {
@@ -1697,6 +1770,12 @@ impl TxRelay {
         }
         assert!(self.accept_package_queue.len() <= crate::p2p_bounds::PACKAGE_ACCEPT_QUEUE_MAX);
         Ok(())
+    }
+
+    fn pace_peer_rejection(&mut self, id: PeerId, now: Instant) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.pace_rejection(now);
+        }
     }
 
     fn reject(&mut self, received: &Received) {
@@ -1838,7 +1917,12 @@ impl TxRelay {
         outbounds
     }
 
-    pub(crate) fn next_wake(&self, now: Instant, has_job: bool) -> Option<Instant> {
+    pub(crate) fn next_wake(
+        &self,
+        now: Instant,
+        has_relay_job: bool,
+        has_serve_job: bool,
+    ) -> Option<Instant> {
         if self.peers.is_empty() {
             return None;
         }
@@ -1850,25 +1934,30 @@ impl TxRelay {
                     .min(peer.next_inv(self.next_inbound_inv))
             }
         });
-        let next_tick = ticks.min();
-        assert!(next_tick.is_some());
-        if has_job {
-            return next_tick;
+        let mut wake = ticks.min();
+        assert!(wake.is_some());
+        if !has_serve_job && self.peers.values().any(|peer| !peer.serve_queue.is_empty()) {
+            let next_serve = now + SERVE_RETRY;
+            wake = Some(wake.map_or(next_serve, |current| current.min(next_serve)));
         }
-        let is_serving = self.peers.values().any(|peer| !peer.serve_queue.is_empty());
-        let next_serve = is_serving.then(|| now + SERVE_RETRY);
-        let peers = self.peers.values().flat_map(|peer| {
-            let next_offer = peer.next_offer_ready();
-            let next_timeout = peer.in_flight.values().min().copied();
-            [next_offer, next_timeout]
-        });
-        peers
-            .flatten()
-            .chain([self.next_unbroadcast])
-            .chain(next_tick)
-            .chain(next_serve)
-            .chain(self.orphanage.orphans.front().map(|orphan| orphan.expires))
-            .min()
+        if !has_relay_job {
+            let relay_wake = self
+                .peers
+                .values()
+                .flat_map(|peer| {
+                    let next_offer = peer.next_offer_ready();
+                    let next_timeout = peer.in_flight.values().min().copied();
+                    [next_offer, next_timeout]
+                })
+                .flatten()
+                .chain([self.next_unbroadcast])
+                .chain(self.orphanage.orphans.front().map(|orphan| orphan.expires))
+                .min();
+            if let Some(relay_wake) = relay_wake {
+                wake = Some(wake.map_or(relay_wake, |current| current.min(relay_wake)));
+            }
+        }
+        wake
     }
 }
 
@@ -1884,20 +1973,42 @@ impl Peer {
         }
     }
 
-    fn is_overloaded(&self, now: Instant) -> bool {
+    fn overload_deadline(&self) -> Option<Instant> {
         assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
-        self.next_overloaded_request
-            .is_some_and(|until| now < until)
+        match (self.next_overloaded_request, self.next_rejection_request) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn pace_rejection(&mut self, now: Instant) {
+        let until = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        self.next_rejection_request = Some(
+            self.next_rejection_request
+                .map_or(until, |current| current.max(until)),
+        );
+    }
+
+    fn is_overloaded(&self, now: Instant) -> bool {
+        self.overload_deadline().is_some_and(|until| now < until)
     }
 
     fn next_offer_ready(&self) -> Option<Instant> {
         assert!(self.in_flight.len() <= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
-        assert!(self.next_overloaded_request.is_none() || !self.in_flight.is_empty());
-        if self.in_flight.len() == crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX {
+        assert!(
+            self.in_flight.len() + self.accept_queue.len()
+                <= crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX
+        );
+        if self.in_flight.len() == crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX
+            || self.in_flight.len() + self.accept_queue.len()
+                == crate::p2p_bounds::TX_ACCEPT_QUEUE_PER_PEER_MAX
+        {
             return None;
         }
         let ready = self.offers.next_ready()?;
-        Some(match self.next_overloaded_request {
+        Some(match self.overload_deadline() {
             Some(until) => ready.max(until),
             None => ready,
         })
@@ -2159,7 +2270,7 @@ mod tests {
     }
 
     fn request(relay: &mut TxRelay, now: Instant) -> Option<(PeerId, Vec<TxHash>)> {
-        match relay.next_job(&conditions(now), |_| true) {
+        match relay.next_job(&conditions(now)) {
             Some(Job::FindUnknown { peer, hashes }) => {
                 let done = JobDone::FoundUnknown {
                     peer,
@@ -2193,7 +2304,7 @@ mod tests {
         result: Result<(), Error>,
         now: Instant,
     ) {
-        let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
+        let Some(Job::Accept(received)) = relay.next_job(&conditions(now)) else {
             panic!("no transaction to accept");
         };
         assert_eq!(received.transaction, *transaction);
@@ -2250,25 +2361,13 @@ mod tests {
         let now = Instant::now();
         let mut relay = two_peers(now);
         relay.receive_inv(A, &[wtxid(1), wtxid(2)], now);
-        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now), |_| true)
-        else {
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now)) else {
             panic!("no request");
         };
-        assert_eq!((peer, &hashes), (A, &vec![wtxid(1).hash()]));
-        let done = JobDone::FoundUnknown {
-            peer,
-            hashes,
-            unknown: Vec::new(),
-        };
-        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
-        assert!(relay.requested.is_empty());
-        assert!(relay.peers[&A].in_flight.is_empty());
-
-        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now), |_| true)
-        else {
-            panic!("no request");
-        };
-        assert_eq!((peer, &hashes), (A, &vec![wtxid(2).hash()]));
+        assert_eq!(
+            (peer, &hashes),
+            (A, &vec![wtxid(1).hash(), wtxid(2).hash()])
+        );
         let done = JobDone::FoundUnknown {
             peer,
             hashes,
@@ -2281,6 +2380,8 @@ mod tests {
         );
         assert_eq!(relay.requested.len(), 1);
         assert_eq!(relay.peers[&A].in_flight.len(), 1);
+        assert!(!relay.requested.contains_key(&wtxid(1).hash()));
+        assert!(relay.peers[&A].in_flight.contains_key(&wtxid(2).hash()));
     }
 
     #[test]
@@ -2298,18 +2399,24 @@ mod tests {
         for peer in relay.peers.values_mut() {
             peer.next_fee_filter = now + 2 * MINUTE;
         }
-        assert_eq!(relay.next_wake(now, false), Some(now));
+        assert_eq!(relay.next_wake(now, false, false), Some(now));
+        let batch_max = u32::try_from(crate::p2p_bounds::TX_REQUEST_BATCH_MAX).unwrap();
         let (_, hashes) = request(&mut relay, now).unwrap();
-        assert_eq!(hashes, [wtxid(0).hash()]);
+        let expected_first: Vec<TxHash> = (0..batch_max).map(|i| wtxid(i).hash()).collect();
+        assert_eq!(hashes, expected_first);
         assert_eq!(request(&mut relay, now), None);
         let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
-        assert_eq!(relay.next_wake(now, false), Some(paced));
+        assert_eq!(relay.next_wake(now, false, false), Some(paced));
         let (_, hashes) = request(&mut relay, paced).unwrap();
-        assert_eq!(hashes, [wtxid(1).hash()]);
+        assert_eq!(hashes, [wtxid(batch_max).hash()]);
         assert_eq!(request(&mut relay, paced), None);
-        relay.receive_not_found(A, &[wtxid(0), wtxid(1)], paced);
+        let not_found: Vec<TxEntry> = (0..=batch_max).map(wtxid).collect();
+        relay.receive_not_found(A, &not_found, paced);
         let (_, hashes) = request(&mut relay, paced).unwrap();
-        assert_eq!(hashes, [wtxid(2).hash()]);
+        let expected_next: Vec<TxHash> = (batch_max + 1..=2 * batch_max)
+            .map(|i| wtxid(i).hash())
+            .collect();
+        assert_eq!(hashes, expected_next);
         relay.receive_inv(A, &[wtxid(0)], paced);
         assert!(!relay.peers[&A].offers.keys.contains_key(&wtxid(0).hash()));
     }
@@ -2339,7 +2446,7 @@ mod tests {
             is_initial_download: true,
             ..conditions(now)
         };
-        assert!(relay.next_job(&syncing, |_| true).is_none());
+        assert!(relay.next_job(&syncing).is_none());
         assert_eq!(request(&mut relay, now), None);
         let money_max = crate::transaction::MONEY_MAX.unsigned_abs();
         let filters = relay.tick(&syncing, || 0);
@@ -2374,7 +2481,13 @@ mod tests {
         let now = Instant::now();
         let mut relay = two_peers(now);
         relay.receive_transaction(A, transaction(hash(1), 0), None);
-        assert!(relay.accept_queue.is_empty());
+        assert!(relay.orphan_accept_queue.is_empty());
+        assert!(
+            relay
+                .peers
+                .values()
+                .all(|peer| peer.accept_queue.is_empty())
+        );
     }
 
     #[test]
@@ -2565,7 +2678,7 @@ mod tests {
             parent: pkg_parent,
             child: pkg_child,
             attempts_remaining,
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_job(&conditions(now))
         else {
             panic!("expected 1p1c AcceptPackage job");
         };
@@ -2825,20 +2938,28 @@ mod tests {
         let mut wanted = vec![hidden];
         wanted.extend((2..=batch_max + 1).map(txid));
         relay.receive_get_data(A, wanted.clone());
-        assert!(relay.next_job(&conditions(now), |_| false).is_none());
+        assert!(relay.next_serve_job(|_| false).is_none());
         relay.tick(&conditions(now - MINUTE), || 0);
-        assert_eq!(relay.next_wake(now, false), Some(now));
+        assert_eq!(relay.next_wake(now, false, false), Some(now));
         for peer in relay.peers.values_mut() {
             peer.inv_schedule = super::InvSchedule::Outbound(now + MINUTE);
             peer.next_fee_filter = now + MINUTE;
         }
-        assert_eq!(relay.next_wake(now, false), Some(now + super::SERVE_RETRY));
-        assert_eq!(relay.next_wake(now, true), Some(now + MINUTE));
+        assert_eq!(
+            relay.next_wake(now, false, false),
+            Some(now + super::SERVE_RETRY)
+        );
+        assert_eq!(
+            relay.next_wake(now, true, false),
+            Some(now + super::SERVE_RETRY)
+        );
+        assert_eq!(relay.next_wake(now, false, true), Some(now + MINUTE));
+        assert_eq!(relay.next_wake(now, true, true), Some(now + MINUTE));
         let Some(Job::Serve {
             peer,
             entries,
             hidden: refused,
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_serve_job(|_| true)
         else {
             panic!("nothing to serve");
         };
@@ -2855,7 +2976,7 @@ mod tests {
         );
         invs(&mut relay, now + MINUTE);
         relay.receive_get_data(A, vec![hidden]);
-        let Some(Job::Serve { entries, .. }) = relay.next_job(&conditions(now), |_| true) else {
+        let Some(Job::Serve { entries, .. }) = relay.next_serve_job(|_| true) else {
             panic!("nothing to serve");
         };
         assert_eq!(entries, [wanted[wanted.len() - 1], hidden]);
@@ -2865,13 +2986,13 @@ mod tests {
     fn unbroadcast_transactions_are_announced_again_on_a_timer() {
         let now = Instant::now();
         let mut relay = two_peers(now);
-        assert!(relay.next_job(&conditions(now), |_| true).is_none());
+        assert!(relay.next_job(&conditions(now)).is_none());
         let due = now + super::UNBROADCAST_INTERVAL;
         for start in [now, due] {
             let due = start + super::UNBROADCAST_INTERVAL;
-            let job = relay.next_job(&conditions(due), |_| true);
+            let job = relay.next_job(&conditions(due));
             assert!(matches!(job, Some(Job::AnnounceUnbroadcast)));
-            assert!(relay.next_job(&conditions(due), |_| true).is_none());
+            assert!(relay.next_job(&conditions(due)).is_none());
         }
     }
 
@@ -2880,22 +3001,22 @@ mod tests {
         let now = Instant::now();
         let mut relay = two_peers(now);
         relay.tick(&conditions(now), || u64::MAX);
-        assert!(relay.next_job(&conditions(now), |_| true).is_none());
+        assert!(relay.next_job(&conditions(now)).is_none());
 
         relay.schedule_unbroadcast(now);
         assert!(matches!(
-            relay.next_job(&conditions(now), |_| true),
+            relay.next_job(&conditions(now)),
             Some(Job::AnnounceUnbroadcast)
         ));
 
         let soon = now + std::time::Duration::from_secs(1);
         relay.schedule_unbroadcast(soon);
         relay.schedule_unbroadcast(soon + std::time::Duration::from_millis(100));
-        assert!(relay.next_job(&conditions(soon), |_| true).is_none());
+        assert!(relay.next_job(&conditions(soon)).is_none());
         let after_cooldown = now + super::LAG_UNBROADCAST_COOLDOWN;
-        assert_eq!(relay.next_wake(soon, false), Some(after_cooldown));
+        assert_eq!(relay.next_wake(soon, false, false), Some(after_cooldown));
         assert!(matches!(
-            relay.next_job(&conditions(after_cooldown), |_| true),
+            relay.next_job(&conditions(after_cooldown)),
             Some(Job::AnnounceUnbroadcast)
         ));
     }
@@ -2914,7 +3035,7 @@ mod tests {
             relay.receive_inv(A, &[entry], now);
             assert!(request(&mut relay, now).is_some());
             relay.receive_transaction(A, transaction, None);
-            let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
+            let Some(Job::Accept(received)) = relay.next_job(&conditions(now)) else {
                 panic!("missing accept job");
             };
             let done = JobDone::Accepted(received, Err(Error::Fault(fault)));
@@ -3049,26 +3170,26 @@ mod tests {
         runtime.block_on(async {
             let child_entry = TxEntry::Wtxid(child.wtxid());
             relay.receive_inv(A, &[child_entry], now);
-            let job = relay.next_job(&conditions(now), |_| true).unwrap();
+            let job = relay.next_job(&conditions(now)).unwrap();
             let done = job.run(handle.clone(), 0).await.unwrap();
             relay.finish_job(done, now).unwrap();
 
             relay.receive_transaction(A, child.clone(), None);
-            let job = relay.next_job(&conditions(now), |_| true).unwrap();
+            let job = relay.next_job(&conditions(now)).unwrap();
             let done = job.run(handle.clone(), 0).await.unwrap();
             relay.finish_job(done, now).unwrap();
             assert_eq!(relay.orphan_count(), 1);
 
-            let job = relay.next_job(&conditions(now), |_| true).unwrap();
+            let job = relay.next_job(&conditions(now)).unwrap();
             let done = job.run(handle.clone(), 0).await.unwrap();
             relay.finish_job(done, now).unwrap();
 
             relay.receive_transaction(A, parent.clone(), None);
-            let job = relay.next_job(&conditions(now), |_| true).unwrap();
+            let job = relay.next_job(&conditions(now)).unwrap();
             let done = job.run(handle.clone(), 0).await.unwrap();
             relay.finish_job(done, now).unwrap();
 
-            let job = relay.next_job(&conditions(now), |_| true).unwrap();
+            let job = relay.next_job(&conditions(now)).unwrap();
             assert!(matches!(job, Job::AcceptPackage { .. }));
             let done = job.run(handle.clone(), 0).await.unwrap();
             relay.finish_job(done, now).unwrap();
@@ -3105,7 +3226,7 @@ mod tests {
             parent: first_parent,
             child: first_child,
             attempts_remaining,
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_job(&conditions(now))
         else {
             panic!("expected first 1p1c job");
         };
@@ -3154,7 +3275,7 @@ mod tests {
             parent: second_parent,
             child: second_child,
             attempts_remaining: second_remaining,
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_job(&conditions(now))
         else {
             panic!("expected retry 1p1c job with honest child");
         };
@@ -3281,7 +3402,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            relay.next_wake(mid, true),
+            relay.next_wake(mid, true, true),
             Some(now + expected_inbound_delay)
         );
 
@@ -3419,13 +3540,10 @@ mod tests {
         let after_delay = now + super::NONPREFERRED_REQUEST_DELAY;
         assert!(
             relay
-                .next_job(
-                    &Conditions {
-                        now: after_delay,
-                        ..syncing
-                    },
-                    |_| true,
-                )
+                .next_job(&Conditions {
+                    now: after_delay,
+                    ..syncing
+                })
                 .is_none()
         );
         let money_max = crate::transaction::MONEY_MAX.unsigned_abs();
@@ -3513,7 +3631,7 @@ mod tests {
             parent: queued_parent,
             child: queued_child,
             ..
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_job(&conditions(now))
         else {
             panic!("expected 1p1c AcceptPackage job from ancpkginfo flow");
         };
@@ -3614,8 +3732,7 @@ mod tests {
         relay.receive_ancpkginfo(A, crate::protocol::AncPkgInfo::new(known_wtxid), now);
         assert_eq!(relay.peers.get(&A).unwrap().package_info_requests.len(), 1);
 
-        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now), |_| true)
-        else {
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(now)) else {
             panic!("expected FindUnknown job");
         };
         assert_eq!(peer, A);
@@ -3767,7 +3884,9 @@ mod tests {
         assert_eq!(relay.peers[&A].package_info_requests.len(), 1);
 
         relay.fee_rejects.insert(TxHash::Wtxid(queued_wtxid));
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
         assert_eq!(request(&mut relay, now), None);
+        assert_eq!(request(&mut relay, paced), None);
         assert!(relay.peers[&A].package_info_requests.is_empty());
     }
 
@@ -3804,15 +3923,23 @@ mod tests {
 
         let child = transaction(legacy_parent.txid(), 0);
         relay.keep_orphan(super::Received::new(A, child.clone(), None), now);
-        assert_eq!(request(&mut relay, now), Some((A, vec![parent_txid_hash])));
+        assert_eq!(request(&mut relay, now), None);
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(
+            request(&mut relay, paced),
+            Some((A, vec![parent_txid_hash]))
+        );
 
         relay.receive_not_found(
             A,
             &[TxEntry::Txid(legacy_parent.txid(), TxEncoding::Witness)],
-            now,
+            paced,
         );
-        relay.receive_ancpkginfo(B, crate::protocol::AncPkgInfo::new(child.wtxid()), now);
-        assert_eq!(request(&mut relay, now), Some((B, vec![parent_txid_hash])));
+        relay.receive_ancpkginfo(B, crate::protocol::AncPkgInfo::new(child.wtxid()), paced);
+        assert_eq!(
+            request(&mut relay, paced),
+            Some((B, vec![parent_txid_hash]))
+        );
     }
 
     #[test]
@@ -3865,14 +3992,14 @@ mod tests {
     fn already_known_find_unknown_does_not_rearm_overloaded_pacing() {
         let now = Instant::now();
         let mut relay = two_peers(now);
-        relay.receive_inv(A, &[wtxid(1), wtxid(2), wtxid(3), wtxid(4)], now);
+        relay.receive_inv(A, &[wtxid(1)], now);
 
         assert_eq!(request(&mut relay, now), Some((A, vec![wtxid(1).hash()])));
+        relay.receive_inv(A, &[wtxid(2), wtxid(3), wtxid(4)], now);
         assert_eq!(request(&mut relay, now), None);
 
         let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
-        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(paced), |_| true)
-        else {
+        let Some(Job::FindUnknown { peer, hashes }) = relay.next_job(&conditions(paced)) else {
             panic!("expected FindUnknown after overloaded delay");
         };
         assert_eq!((peer, &hashes), (A, &vec![wtxid(2).hash()]));
@@ -3957,7 +4084,7 @@ mod tests {
             min_sat_per_kvb: 1_000,
             now: ibd_conditions.now + std::time::Duration::from_secs(30),
         };
-        while let Some(job) = relay.next_job(&req_conditions, |_| true) {
+        while let Some(job) = relay.next_job(&req_conditions) {
             if let Job::FindUnknown { peer, .. } = job {
                 requested_peers.push(peer);
             }
@@ -4452,13 +4579,9 @@ mod tests {
         assert!(!relay.rejects.contains(&parent_txid));
         assert!(!relay.rejects.contains(&child_txid));
         assert!(!relay.requested.contains_key(&parent_txid));
-        assert_eq!(request(&mut relay, now), Some((B, vec![child_txid])));
         assert_eq!(
-            request(
-                &mut relay,
-                now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY
-            ),
-            Some((B, vec![parent_txid]))
+            request(&mut relay, now),
+            Some((B, vec![child_txid, parent_txid]))
         );
     }
 
@@ -4505,5 +4628,141 @@ mod tests {
         let child = transaction(low_fee_tx.txid(), 0);
         relay.keep_orphan(super::Received::new(C, child, None), later);
         assert_eq!(request(&mut relay, later), Some((C, vec![txid_hash])));
+    }
+
+    #[test]
+    fn serve_job_runs_independently_of_accept_and_request_queues() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.tick(&conditions(now), || 0);
+        for peer in relay.peers.values_mut() {
+            peer.next_fee_filter = now + MINUTE;
+        }
+        let tx = transaction(hash(500), 0);
+        relay.receive_inv(A, &[TxEntry::Wtxid(tx.wtxid()), wtxid(501)], now);
+        assert!(request(&mut relay, now).is_some());
+        assert!(relay.receive_transaction(A, tx, None).is_some());
+        relay.receive_get_data(B, vec![wtxid(502)]);
+
+        assert_eq!(
+            relay.next_wake(now, true, false),
+            Some(now + super::SERVE_RETRY)
+        );
+        let Some(Job::Serve { peer, entries, .. }) = relay.next_serve_job(|_| true) else {
+            panic!("serve job should not wait behind accept or request work");
+        };
+        assert_eq!(peer, B);
+        assert_eq!(entries, vec![wtxid(502)]);
+        assert!(matches!(
+            relay.next_job(&conditions(now)),
+            Some(Job::Accept(_))
+        ));
+    }
+
+    #[test]
+    fn per_peer_accept_queues_drain_round_robin_and_release_on_disconnect() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let a_txs: Vec<Transaction> = (0..3_u32).map(|i| transaction(hash(600), i)).collect();
+        let b_txs: Vec<Transaction> = (0..2_u32).map(|i| transaction(hash(601), i)).collect();
+        let a_entries: Vec<TxEntry> = a_txs.iter().map(|tx| TxEntry::Wtxid(tx.wtxid())).collect();
+        let b_entries: Vec<TxEntry> = b_txs.iter().map(|tx| TxEntry::Wtxid(tx.wtxid())).collect();
+        relay.receive_inv(A, &a_entries, now);
+        relay.receive_inv(B, &b_entries, now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, a_entries.iter().copied().map(TxEntry::hash).collect()))
+        );
+        assert_eq!(
+            request(&mut relay, now),
+            Some((B, b_entries.iter().copied().map(TxEntry::hash).collect()))
+        );
+        for tx in &a_txs {
+            assert!(relay.receive_transaction(A, tx.clone(), None).is_some());
+        }
+        for tx in &b_txs {
+            assert!(relay.receive_transaction(B, tx.clone(), None).is_some());
+        }
+
+        let mut order = Vec::new();
+        while let Some(Job::Accept(received)) = relay.next_job(&conditions(now)) {
+            order.push(received.from);
+            relay
+                .finish_job(JobDone::Accepted(received, Ok(())), now)
+                .unwrap();
+        }
+        assert_eq!(order, vec![A, B, A, B, A]);
+
+        let orphan_tx = transaction(hash(602), 0);
+        let orphan_entry = TxEntry::Wtxid(orphan_tx.wtxid());
+        relay.receive_inv(A, &[orphan_entry], now);
+        relay.receive_inv(B, &[orphan_entry], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![orphan_entry.hash()]))
+        );
+        assert!(relay.receive_transaction(A, orphan_tx, None).is_some());
+        relay.remove_peer(A, now);
+        assert!(!relay.requested.contains_key(&orphan_entry.hash()));
+        assert_eq!(
+            request(&mut relay, now),
+            Some((B, vec![orphan_entry.hash()]))
+        );
+    }
+
+    #[test]
+    fn rejection_backoff_persists_across_empty_in_flight_and_excludes_orphans_and_known() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.tick(&conditions(now), || 0);
+        for peer in relay.peers.values_mut() {
+            peer.next_fee_filter = now + MINUTE;
+        }
+
+        let bad_tx = transaction(hash(700), 0);
+        let next_a = wtxid(701);
+        relay.receive_inv(A, &[TxEntry::Wtxid(bad_tx.wtxid())], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((A, vec![TxHash::Wtxid(bad_tx.wtxid())]))
+        );
+        deliver(&mut relay, A, &bad_tx, rule(Rule::TxSize), now);
+        assert!(relay.peers[&A].in_flight.is_empty());
+        assert!(relay.peers[&A].is_overloaded(now));
+
+        relay.receive_inv(A, &[next_a], now);
+        assert_eq!(request(&mut relay, now), None);
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(relay.next_wake(now, false, false), Some(paced));
+        assert_eq!(request(&mut relay, paced), Some((A, vec![next_a.hash()])));
+
+        let orphan_tx = transaction(hash(702), 0);
+        let known_tx = transaction(hash(703), 0);
+        let after_known = wtxid(704);
+        relay.receive_inv(B, &[TxEntry::Wtxid(orphan_tx.wtxid())], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((B, vec![TxHash::Wtxid(orphan_tx.wtxid())]))
+        );
+        deliver(&mut relay, B, &orphan_tx, rule(Rule::MissingInputs), now);
+        assert!(!relay.peers[&B].is_overloaded(now));
+        let parent_req = request(&mut relay, now).unwrap();
+        assert_eq!(parent_req, (B, vec![TxHash::Txid(hash(702))]));
+        relay.receive_not_found(B, &[TxEntry::Txid(hash(702), TxEncoding::Witness)], now);
+        assert!(relay.peers[&B].in_flight.is_empty());
+
+        relay.receive_inv(B, &[TxEntry::Wtxid(known_tx.wtxid())], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((B, vec![TxHash::Wtxid(known_tx.wtxid())]))
+        );
+        deliver(&mut relay, B, &known_tx, rule(Rule::Known), now);
+        assert!(!relay.peers[&B].is_overloaded(now));
+
+        relay.receive_inv(B, &[after_known], now);
+        assert_eq!(
+            request(&mut relay, now),
+            Some((B, vec![after_known.hash()]))
+        );
     }
 }
