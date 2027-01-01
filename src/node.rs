@@ -4553,39 +4553,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .map_err(RunStop::Stdout),
             RelayEvent::JobDone(done) => {
                 let done = done.map_err(|_| chain_closed_stop())?;
-                let mut accepted_peers: [Option<crate::peer_manager::PeerId>; 2] = [None, None];
-                match &done {
-                    crate::tx_relay::JobDone::Accepted(received, Ok(())) => {
-                        accepted_peers[0] = Some(received.from);
-                    }
-                    crate::tx_relay::JobDone::PackageAccepted {
-                        parent,
-                        child,
-                        result: Ok(package),
-                        ..
-                    } => {
-                        let accepted = package.accepted_txids();
-                        if accepted.contains(&parent.txid()) {
-                            accepted_peers[0] = Some(parent.from);
-                        }
-                        if accepted.contains(&child.txid()) && accepted_peers[0] != Some(child.from)
-                        {
-                            accepted_peers[1] = Some(child.from);
-                        }
-                    }
-                    _ => {}
-                }
+                let accepted_peers = done.accepted_peers();
                 match self.relay.finish_job(done, now.into_std()) {
                     Ok(outbounds) => {
-                        let now_secs = self.now_secs(now);
                         for peer in accepted_peers.into_iter().flatten() {
-                            let mut actions = Vec::new();
-                            self.peer_manager.handle(
-                                crate::peer_manager::PeerEvent::TxAccepted { peer, now_secs },
-                                &mut self.rng,
-                                &mut actions,
-                            );
-                            assert!(actions.is_empty());
+                            self.peer_manager
+                                .record_accepted_tx(peer, self.now_secs(now));
                         }
                         self.send_relay(outbounds, on_log).await
                     }
@@ -8124,25 +8097,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
         drop(permit);
         if msg_type == crate::protocol::PONG
+            && meta.role == crate::peer_manager::PeerRole::Inbound
             && let Ok((ref next_sync, _)) = result
         {
-            let min_rtt = match next_sync {
-                PeerSync::Waiting(state) => state.min_ping_time(),
-                PeerSync::Syncing(state) => state.min_ping_time(),
-                PeerSync::Synced(state) => state.min_ping_time(),
-            };
-            let rtt = min_rtt.expect("valid pong records minimum ping rtt");
+            let rtt = match next_sync {
+                PeerSync::Waiting(state) => state.ping_time(),
+                PeerSync::Syncing(state) => state.ping_time(),
+                PeerSync::Synced(state) => state.ping_time(),
+            }
+            .expect("valid pong records a round trip time");
             let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
-            let mut actions = Vec::new();
-            self.peer_manager.handle(
-                crate::peer_manager::PeerEvent::PingSample {
-                    peer: peer_id,
-                    rtt_us,
-                },
-                &mut self.rng,
-                &mut actions,
-            );
-            assert!(actions.is_empty());
+            self.peer_manager.record_ping_sample(peer_id, rtt_us);
         }
         self.finish_peer_message_outcome(
             peer_id,
@@ -8258,16 +8223,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
                 let chain_tip_changed = self.tip() != tip_before;
                 if chain_tip_changed {
-                    let mut actions = Vec::new();
-                    self.peer_manager.handle(
-                        crate::peer_manager::PeerEvent::NewBlock {
-                            peer: peer_id,
-                            now_secs: peer_manager_secs,
-                        },
-                        &mut self.rng,
-                        &mut actions,
-                    );
-                    assert!(actions.is_empty());
+                    self.peer_manager
+                        .record_header_tip(peer_id, peer_manager_secs);
                     self.rpc_stale_tip.set(self.peer_manager.is_stale_tip());
                 }
                 let mut tip_advanced = chain_tip_changed;
@@ -23965,6 +23922,87 @@ mod tests {
     }
 
     #[test]
+    fn inbound_eviction_credits_a_matching_pong_and_connected_block_but_not_headers() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let stale = super::RpcStaleTip::default();
+            let config = super::PeerMode::Standalone
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_inbound_slots(1)
+                .unwrap();
+            let addrman =
+                crate::addrman::AddrMan::new([6; 32], network, LoopbackOctetGroup::distinct());
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(config, addrman),
+                DetRng(77),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &stale,
+                None,
+            );
+            let peer = crate::peer_manager::PeerId::new(1);
+            let mut rx = insert_synthetic_peer(
+                &mut node,
+                peer,
+                "127.0.0.1:41001".parse().unwrap(),
+                crate::peer_manager::PeerRole::Inbound,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([1, 2], 0),
+                )),
+            );
+            node.ping_peers(&mut |_| Ok(())).await.unwrap();
+            let crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Ping(nonce), _) =
+                rx.try_recv().unwrap()
+            else {
+                panic!("expected a ping");
+            };
+            assert_eq!(node.peer_manager.min_ping_us(peer), None);
+            let pong = test_message(crate::protocol::PONG, &nonce.to_le_bytes());
+            node.handle_peer_message(peer, pong, &mut |_| Ok(()))
+                .await
+                .unwrap();
+            assert!(node.peer_manager.min_ping_us(peer).is_some());
+
+            let block = mine_regtest_block(1, network.genesis(), 42);
+            let headers = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&[block.header]),
+            );
+            node.handle_peer_message(peer, headers, &mut |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(node.tip().height(), 1);
+            assert_eq!(node.connected_height(), 0);
+            assert_eq!(
+                node.peer_manager.peer(peer).unwrap().last_block_at_secs(),
+                None
+            );
+            let message = test_message(crate::protocol::BLOCK, &encode_block_payload(&block));
+            node.handle_peer_message(peer, message, &mut |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(node.connected_height(), 1);
+            assert!(
+                node.peer_manager
+                    .peer(peer)
+                    .unwrap()
+                    .last_block_at_secs()
+                    .is_some()
+            );
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
     fn inbound_eviction_drops_victim_before_inserting_newcomer_and_caps_getdata_blocks() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -24056,16 +24094,10 @@ mod tests {
             assert_eq!(node.connected.len(), inbound_slots);
             assert_eq!(rpc_peers.borrow().len(), inbound_slots);
             assert!(node.connected.contains_key(&newcomer_id));
-            let evicted_count = (1..=inbound_slots)
-                .filter(|id| {
-                    !node
-                        .connected
-                        .contains_key(&crate::peer_manager::PeerId::new(
-                            u64::try_from(*id).unwrap(),
-                        ))
-                })
-                .count();
-            assert_eq!(evicted_count, 1);
+            let victim = crate::peer_manager::PeerId::new(u64::try_from(inbound_slots).unwrap());
+            assert!(!node.connected.contains_key(&victim));
+            assert!(!rpc_peers.borrow().contains_key(&victim));
+            assert!(node.peer_manager.peer(victim).is_none());
 
             let survivor = newcomer_id;
             let mut survivor_rx = peer_rxs.pop().unwrap().1;
@@ -24777,6 +24809,18 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(node.compact_blocks.recent_tx_count(), 1);
+            assert_eq!(node.peer_manager.last_tx_at_secs(relaying_id), None);
+            let Some(crate::tx_relay::Job::Accept(received)) =
+                node.relay.next_job(&ready_conditions, |_| true)
+            else {
+                panic!("expected acceptance job for requested transaction");
+            };
+            let accepted = crate::tx_relay::JobDone::Accepted(received, Ok(()));
+            node.handle_relay_event(super::RelayEvent::JobDone(Ok(accepted)), &mut on_log)
+                .await
+                .unwrap();
+            assert!(node.peer_manager.last_tx_at_secs(relaying_id).is_some());
+            assert_eq!(node.peer_manager.last_tx_at_secs(blocks_only_id), None);
         });
     }
 

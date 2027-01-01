@@ -549,14 +549,6 @@ pub enum PeerEvent<'a> {
         origin: crate::net_permissions::InboundOrigin,
         now_secs: u64,
     },
-    PingSample {
-        peer: PeerId,
-        rtt_us: u64,
-    },
-    TxAccepted {
-        peer: PeerId,
-        now_secs: u64,
-    },
     DialFailed {
         addr: crate::net::NetSocketAddr,
         role: PeerRole,
@@ -1007,8 +999,6 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 now_secs,
                 actions,
             ),
-            PeerEvent::PingSample { peer, rtt_us } => self.on_ping_sample(peer, rtt_us),
-            PeerEvent::TxAccepted { peer, now_secs } => self.on_tx_accepted(peer, now_secs),
             PeerEvent::DialFailed {
                 addr,
                 role,
@@ -2098,24 +2088,30 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
         let mut candidates = Vec::with_capacity(self.peers.len());
         for (&peer, active) in &self.peers {
+            let connection = match active.role {
+                ActiveRole::Inbound => crate::eviction::Connection::Inbound(active.group),
+                ActiveRole::InboundOnion => crate::eviction::Connection::InboundOnion,
+                ActiveRole::Manual | ActiveRole::NamedManual | ActiveRole::Automatic(_) => {
+                    crate::eviction::Connection::Outbound
+                }
+            };
             candidates.push(crate::eviction::EvictionCandidate {
                 peer,
                 connected_at_secs: active.connected_at_secs,
                 min_ping_us: active.min_ping_us,
                 last_block_at_secs: active.last_block_at_secs,
                 last_tx_at_secs: active.last_tx_at_secs,
-                keyed_netgroup: crate::eviction::keyed_netgroup(active.group, self.eviction_keys),
-                group: active.group,
+                connection,
                 relay_txs: active.relay_txs,
                 relevant_services: active.relevant_services,
-                is_inbound: active.role.is_inbound(),
                 eviction_exempt: active
                     .permissions
                     .has(crate::net_permissions::NetPermissions::NO_BAN),
                 prefer_evict: false,
             });
         }
-        let victim = crate::eviction::select_inbound_eviction_candidate(&candidates);
+        let victim =
+            crate::eviction::select_inbound_eviction_candidate(candidates, self.eviction_keys);
         if let Some(peer_id) = victim {
             assert!(self.peers[&peer_id].role.is_inbound());
             assert!(
@@ -2318,23 +2314,49 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         }
     }
 
-    fn on_ping_sample(&mut self, peer: PeerId, rtt_us: u64) {
+    #[cfg(test)]
+    pub(crate) fn min_ping_us(&self, peer: PeerId) -> Option<u64> {
+        self.peers.get(&peer)?.min_ping_us
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_tx_at_secs(&self, peer: PeerId) -> Option<u64> {
+        self.peers.get(&peer)?.last_tx_at_secs
+    }
+
+    pub(crate) fn record_ping_sample(&mut self, peer: PeerId, rtt_us: u64) {
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
-        if let Some(active) = self.peers.get_mut(&peer) {
+        if let Some(active) = self.peers.get_mut(&peer)
+            && active.role.is_inbound()
+        {
             let min_ping = active.min_ping_us.map_or(rtt_us, |prev| prev.min(rtt_us));
             assert!(min_ping <= rtt_us);
             active.min_ping_us = Some(min_ping);
         }
     }
 
-    fn on_tx_accepted(&mut self, peer: PeerId, now_secs: u64) {
+    pub(crate) fn record_accepted_tx(&mut self, peer: PeerId, now_secs: u64) {
         assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
-        if let Some(active) = self.peers.get_mut(&peer) {
+        if let Some(active) = self.peers.get_mut(&peer)
+            && active.role.is_inbound()
+        {
             let updated = active
                 .last_tx_at_secs
                 .map_or(now_secs, |prev| prev.max(now_secs));
             assert!(updated >= now_secs);
             active.last_tx_at_secs = Some(updated);
+        }
+    }
+
+    pub(crate) fn record_header_tip(&mut self, peer: PeerId, now_secs: u64) {
+        if self
+            .peers
+            .get(&peer)
+            .is_some_and(|active| active.role.is_inbound())
+        {
+            self.record_tip_update(now_secs);
+        } else {
+            self.on_new_block(peer, now_secs);
         }
     }
 
@@ -6539,6 +6561,14 @@ mod tests {
     }
 
     #[test]
+    fn eviction_keys_are_stable_for_replays_and_separate_between_managers() {
+        let first = super::derive_eviction_keys(&[3; 32]);
+        assert_eq!(first, super::derive_eviction_keys(&[3; 32]));
+        assert_ne!(first, super::derive_eviction_keys(&[4; 32]));
+        assert_ne!(first.0, first.1);
+    }
+
+    #[test]
     fn inbound_netgroup_eviction_targets_largest_subnet_and_preserves_outbound() {
         let mut rng = TestRng::new(91);
         let mut addrman = make_addrman(
@@ -6712,31 +6742,14 @@ mod tests {
             assert!(actions.is_empty());
         }
 
-        mgr.handle(
-            super::PeerEvent::PingSample {
-                peer: fast_ping,
-                rtt_us: 5_000,
-            },
-            &mut rng,
-            &mut actions,
-        );
-        mgr.handle(
-            super::PeerEvent::PingSample {
-                peer: fast_ping,
-                rtt_us: 20_000,
-            },
-            &mut rng,
-            &mut actions,
-        );
-        mgr.handle(
-            super::PeerEvent::TxAccepted {
-                peer: recent_tx,
-                now_secs: 6_000,
-            },
-            &mut rng,
-            &mut actions,
-        );
-        assert!(actions.is_empty());
+        mgr.record_ping_sample(fast_ping, 5_000);
+        mgr.record_ping_sample(fast_ping, 20_000);
+        assert_eq!(mgr.peers[&fast_ping].min_ping_us, Some(5_000));
+        mgr.record_ping_sample(fast_ping, 2_000);
+        assert_eq!(mgr.peers[&fast_ping].min_ping_us, Some(2_000));
+        mgr.record_accepted_tx(recent_tx, 6_000);
+        mgr.record_accepted_tx(recent_tx, 5_500);
+        assert_eq!(mgr.peers[&recent_tx].last_tx_at_secs, Some(6_000));
 
         let newcomer = super::PeerId::new(99);
         mgr.handle(

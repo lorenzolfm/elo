@@ -3526,6 +3526,16 @@ mod tests {
     }
 
     #[test]
+    fn eviction_requires_witness_and_full_or_limited_network_service() {
+        use super::ServiceFlags;
+        assert!(ServiceFlags::NETWORK_WITNESS.has_relevant_services());
+        assert!(ServiceFlags(0x0408).has_relevant_services());
+        assert!(!ServiceFlags::WITNESS.has_relevant_services());
+        assert!(!ServiceFlags::NETWORK.has_relevant_services());
+        assert!(!ServiceFlags::NETWORK_LIMITED.has_relevant_services());
+    }
+
+    #[test]
     fn service_flags_has_requires_each_bit() {
         for (flags, has) in [
             (super::ServiceFlags::NONE, false),

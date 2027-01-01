@@ -134,8 +134,14 @@ the minimum work starts again from genesis.
 
 Inbound P2P connections are off by default unless `--listen` or `--bind` is set (and `--no-listen`
 is not set). When listening with available inbound slots within `--maxconnections` (default `135`),
-elo accepts incoming connections, rejects banned, discouraged, or duplicate addresses, and evicts
-an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
+elo accepts incoming connections and rejects banned, discouraged, or duplicate addresses.
+When all inbound slots are full, elo protects peers with `noban` and selects others to keep by
+network group, minimum ping time, transaction and block relay, and connection age. It reserves
+some of the age-based protections for local and Tor peers. From the largest remaining network
+group, elo disconnects the newest peer. If every peer is protected, elo refuses the newcomer.
+This always happens with 20 or fewer inbound peers.
+
+A listening node advertises `NODE_P2P_V2`
 unless `--v1` is set, with unpruned persistent storage (`--datadir` without `--prune`) also
 advertises `NODE_NETWORK` and `NODE_WITNESS`, and with `--blockfilterindex` also advertises
 `NODE_COMPACT_FILTERS`. With `--utreexobridge` and `--listen`, elo advertises `NODE_UTREEXO`
