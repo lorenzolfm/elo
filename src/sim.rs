@@ -16328,4 +16328,154 @@ mod tests {
             assert_eq!(budget.global_receive_bytes(), 0);
         });
     }
+
+    #[test]
+    fn mempool_bounds_replacements_and_verifies_scripts_before_staging() {
+        const COIN_VALUE: i64 = 1_000_000;
+        let script = crate::mempool_accept::support::witness_script_hash(&[
+            crate::mempool_accept::support::OP_TRUE,
+        ]);
+        let confirmed = |tag: u8| crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([tag; 32]),
+            vout: 0,
+        };
+        let genesis = crate::mempool_accept::support::NETWORK.genesis().time;
+        let coins = (1..=4_u8)
+            .map(|tag| {
+                (
+                    confirmed(tag),
+                    crate::mempool_accept::support::coin(script.clone(), COIN_VALUE, 1, false),
+                )
+            })
+            .collect();
+        let mut chain =
+            crate::mempool_accept::support::chain_at(&[genesis + 1, genesis + 2], coins);
+        let mut pool =
+            crate::mempool::Mempool::new(std::num::NonZeroUsize::new(100_000_000).unwrap(), 7);
+        let build_tx =
+            |inputs: &[crate::transaction::OutPoint], stack: &[Vec<u8>], output_value: i64| {
+                let tx_inputs = inputs
+                    .iter()
+                    .map(|&previous_output| crate::transaction::TxIn {
+                        previous_output,
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::mempool_accept::support::witness(stack),
+                    })
+                    .collect();
+                let outputs = vec![crate::transaction::TxOut {
+                    value: output_value,
+                    script_pubkey: script.clone(),
+                }];
+                crate::transaction::Transaction::new(2, tx_inputs, outputs, 0).unwrap()
+            };
+        let valid_stack = [vec![crate::mempool_accept::support::OP_TRUE]];
+        let populate = |pool: &mut crate::mempool::Mempool,
+                        chain: &mut crate::chain::ChainInner,
+                        root: crate::transaction::OutPoint,
+                        count: usize| {
+            let mut prev = root;
+            let mut value = COIN_VALUE;
+            for _ in 0..count {
+                value -= 500;
+                let tx = build_tx(&[prev], &valid_stack, value);
+                assert_eq!(pool.accept(chain, tx.clone(), 0), Ok(()));
+                prev = crate::transaction::OutPoint {
+                    txid: tx.txid(),
+                    vout: 0,
+                };
+            }
+        };
+
+        populate(&mut pool, &mut chain, confirmed(1), 64);
+        populate(&mut pool, &mut chain, confirmed(2), 37);
+        populate(&mut pool, &mut chain, confirmed(3), 10);
+
+        let before_invalid = pool.staging_activity();
+        for round in 0..5_i64 {
+            let bad_rbf = build_tx(
+                &[confirmed(1), confirmed(3)],
+                &[],
+                2 * COIN_VALUE - 100_000 - round * 1_000,
+            );
+            assert!(matches!(
+                pool.accept(&mut chain, bad_rbf, 0),
+                Err(crate::mempool_accept::Error::Reject(
+                    crate::mempool_accept::Reject::PolicyScript(_)
+                        | crate::mempool_accept::Reject::ConsensusScript(_)
+                ))
+            ));
+        }
+        assert_eq!(pool.staging_activity(), before_invalid);
+
+        let over_limit_single = build_tx(
+            &[confirmed(1), confirmed(2)],
+            &valid_stack,
+            2 * COIN_VALUE - 200_000,
+        );
+        assert_eq!(
+            pool.accept(&mut chain, over_limit_single, 0),
+            Err(crate::mempool_accept::Error::Reject(
+                crate::mempool_accept::Reject::Rule(
+                    crate::mempool_accept::Rule::TooManyReplacements
+                )
+            ))
+        );
+        assert_eq!(pool.staging_activity(), before_invalid);
+
+        let over_parent = build_tx(&[confirmed(1)], &valid_stack, COIN_VALUE - 10);
+        let over_child = build_tx(
+            &[
+                crate::transaction::OutPoint {
+                    txid: over_parent.txid(),
+                    vout: 0,
+                },
+                confirmed(2),
+            ],
+            &valid_stack,
+            2 * COIN_VALUE - 10 - 200_000,
+        );
+        let over_pkg = pool
+            .accept_package(&mut chain, vec![over_parent, over_child], 0, 0)
+            .unwrap();
+        assert!(over_pkg.accepted_txids().is_empty());
+        assert_eq!(over_pkg.package_msg(), "transaction failed");
+        assert_eq!(
+            over_pkg.tx_results()[1].outcome,
+            crate::mempool_accept::PackageTxOutcome::Rejected(
+                crate::mempool_accept::PackageTxReject::Policy(
+                    crate::mempool_accept::Reject::Rule(
+                        crate::mempool_accept::Rule::TooManyReplacements
+                    )
+                )
+            )
+        );
+        assert_eq!(pool.staging_activity(), before_invalid);
+
+        let bad_pkg_parent = build_tx(&[confirmed(3)], &valid_stack, COIN_VALUE - 10);
+        let bad_pkg_child = build_tx(
+            &[crate::transaction::OutPoint {
+                txid: bad_pkg_parent.txid(),
+                vout: 0,
+            }],
+            &[],
+            COIN_VALUE - 10 - 50_000,
+        );
+        let bad_pkg = pool
+            .accept_package(&mut chain, vec![bad_pkg_parent, bad_pkg_child], 0, 0)
+            .unwrap();
+        assert!(bad_pkg.accepted_txids().is_empty());
+        assert_eq!(pool.staging_activity(), before_invalid);
+
+        let honest = build_tx(&[confirmed(4)], &valid_stack, COIN_VALUE - 1_000);
+        assert_eq!(pool.accept(&mut chain, honest.clone(), 0), Ok(()));
+        assert!(pool.get(honest.txid()).is_some());
+
+        let valid_rbf = build_tx(&[confirmed(3)], &valid_stack, COIN_VALUE - 50_000);
+        assert_eq!(pool.accept(&mut chain, valid_rbf.clone(), 0), Ok(()));
+        assert!(pool.get(valid_rbf.txid()).is_some());
+        assert!(pool.staging_activity().removes > before_invalid.removes);
+        assert!(pool.staging_activity().diagrams > before_invalid.diagrams);
+        pool.assert_consistent();
+    }
 }

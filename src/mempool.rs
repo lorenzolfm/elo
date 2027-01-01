@@ -43,6 +43,10 @@ const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
 const REPLACED_CLUSTERS_MAX: usize = 100;
 
+pub(crate) const REPLACED_TXS_MAX: usize = 100;
+
+const _: () = assert!(REPLACED_TXS_MAX == 100);
+
 const POST_CHANGE_COST: u64 = 5 * crate::txgraph::ACCEPTABLE_COST;
 
 const RATE_FRACTION_BITS: u32 = 32;
@@ -808,6 +812,16 @@ pub(crate) struct Mempool {
     pending_sequence_events: Vec<SequenceEvent>,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
+    #[cfg(test)]
+    staging_activity: StagingActivity,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StagingActivity {
+    pub(crate) removes: u64,
+    pub(crate) adds: u64,
+    pub(crate) diagrams: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -940,7 +954,7 @@ pub(crate) fn sat_per_kvb(fee_sats: i64, virtual_size: usize) -> u64 {
     u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
-fn output_coin(entry: &Entry, vout: u32) -> UnconfirmedCoin {
+pub(crate) fn output_coin(entry: &Entry, vout: u32) -> UnconfirmedCoin {
     let output = usize::try_from(vout)
         .ok()
         .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
@@ -972,7 +986,14 @@ impl Mempool {
             pending_sequence_events: Vec::new(),
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
+            #[cfg(test)]
+            staging_activity: StagingActivity::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_activity(&self) -> StagingActivity {
+        self.staging_activity
     }
 
     pub(crate) fn watch_stats(&self) -> tokio::sync::watch::Receiver<Stats> {
@@ -1915,6 +1936,7 @@ impl Mempool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConflictTotals {
     TooManyClusters,
+    TooManyTransactions,
     Replaced(Total),
 }
 
@@ -2018,13 +2040,24 @@ impl ChangeSet<'_> {
         if clusters > REPLACED_CLUSTERS_MAX {
             return Ok(ConflictTotals::TooManyClusters);
         }
-        let replaced = self.pool.graph.descendants(&ids, main)?;
+        let Some(replaced) = self
+            .pool
+            .graph
+            .descendants_bounded(&ids, main, REPLACED_TXS_MAX)?
+        else {
+            return Ok(ConflictTotals::TooManyTransactions);
+        };
+        assert!(replaced.len() <= REPLACED_TXS_MAX);
         Ok(ConflictTotals::Replaced(
             self.pool.modified_total(&replaced),
         ))
     }
 
     pub(crate) fn improves_diagram(&mut self) -> Result<bool, Error> {
+        #[cfg(test)]
+        {
+            self.pool.staging_activity.diagrams += 1;
+        }
         let diagrams = self.pool.graph.diagrams()?;
         Ok(
             crate::cluster_linearize::compare_chunks(&diagrams.staging, &diagrams.main)
@@ -2033,6 +2066,10 @@ impl ChangeSet<'_> {
     }
 
     pub(crate) fn remove(&mut self, txid: Hash) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.pool.staging_activity.removes += 1;
+        }
         let id = self.pool.entries.id(txid).ok_or(Error::Unknown)?;
         let ids = self
             .pool
@@ -2056,6 +2093,10 @@ impl ChangeSet<'_> {
     }
 
     pub(crate) fn add(&mut self, entry: Entry) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.pool.staging_activity.adds += 1;
+        }
         let txid = entry.transaction.txid();
         let pool = &self.pool.entries;
         if self.added.id(txid).is_some() || self.kept(pool.id(txid)).is_some() {
@@ -4045,5 +4086,59 @@ mod tests {
         };
         assert_eq!(total.count, 2);
         assert_eq!(total.fee_sats, 4_500);
+    }
+
+    #[test]
+    fn conflict_totals_bounds_replaced_transactions_and_clusters() {
+        let mut two_clusters = pool(100_000_000);
+        let mut cluster_a = Vec::with_capacity(64);
+        let mut prev = (txid(1), 0);
+        for index in 0..64 {
+            let tx = spend(&[prev], 1, u32::try_from(index).unwrap());
+            add(&mut two_clusters, &tx, 1_000);
+            prev = (tx.txid(), 0);
+            cluster_a.push(tx.txid());
+        }
+        let mut cluster_b = Vec::with_capacity(37);
+        let mut prev = (txid(2), 0);
+        for index in 0..37 {
+            let tx = spend(&[prev], 1, u32::try_from(index).unwrap());
+            add(&mut two_clusters, &tx, 1_000);
+            prev = (tx.txid(), 0);
+            cluster_b.push(tx.txid());
+        }
+
+        let mut changes = two_clusters.change_set().unwrap();
+        assert_eq!(
+            changes.conflict_totals(&[cluster_a[0], cluster_b[0]]),
+            Ok(super::ConflictTotals::TooManyTransactions)
+        );
+        let super::ConflictTotals::Replaced(total) = changes
+            .conflict_totals(&[cluster_a[0], cluster_b[1]])
+            .unwrap()
+        else {
+            panic!("expected 100 replaced transactions to fit");
+        };
+        assert_eq!(total.count, super::REPLACED_TXS_MAX);
+        drop(changes);
+
+        let mut many_clusters = pool(100_000_000);
+        let mut roots = Vec::with_capacity(101);
+        for index in 0..101_u8 {
+            let tx = spend(&[(txid(index + 10), 0)], 1, 0);
+            add(&mut many_clusters, &tx, 1_000);
+            roots.push(tx.txid());
+        }
+        let mut changes = many_clusters.change_set().unwrap();
+        assert_eq!(
+            changes.conflict_totals(&roots),
+            Ok(super::ConflictTotals::TooManyClusters)
+        );
+        let super::ConflictTotals::Replaced(total) =
+            changes.conflict_totals(&roots[..100]).unwrap()
+        else {
+            panic!("expected 100 clusters to fit");
+        };
+        assert_eq!(total.count, 100);
     }
 }
