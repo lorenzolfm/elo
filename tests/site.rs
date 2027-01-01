@@ -4820,3 +4820,57 @@ fn site_live_canvas_density_and_pace_detects_drift() {
         );
     }
 }
+
+fn check_no_smooth_scroll_behavior(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+
+    scan_live_css_declarations(css, |_scope, selector_list, name, value| {
+        if !css_property_matches(name, "scroll-behavior") {
+            return Ok(());
+        }
+        if !value.is_empty() {
+            let keyword = strip_css_important(value);
+            if !keyword.is_empty()
+                && (keyword.eq_ignore_ascii_case("auto") || is_css_wide_keyword(keyword))
+            {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "site/styles.css {selector_list} scroll-behavior must be 'auto' or a CSS-wide keyword, got '{value}'"
+        ))
+    })
+}
+
+#[test]
+fn site_css_disallows_smooth_scroll_behavior() {
+    let css = manifest_file("site/styles.css");
+    check_no_smooth_scroll_behavior(&css).unwrap();
+}
+
+#[test]
+fn site_css_smooth_scroll_behavior_detects_drift() {
+    for css in [
+        ".live { scroll-behavior: smooth; }",
+        "html { scroll-behavior: smooth; }",
+        "@media (min-width: 1px) { .live { scroll-behavior: smooth; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live { scroll-behavior: smooth; } }",
+        ".live { SCROLL-BEHAVIOR: SMOOTH !important; }",
+        "html { scroll-behavior: smooth!important; }",
+        ".live { --motion: smooth; scroll-behavior: var(--motion); }",
+        "html { scroll-behavior: var(--motion, smooth); }",
+        "html { scroll-behavior: ; }",
+        "html { scroll-behavior: !important; }",
+        "html { scroll-behavior: auto !invalid; }",
+    ] {
+        assert!(
+            check_no_smooth_scroll_behavior(css).is_err(),
+            "expected scroll-behavior drift detection for '{css}'"
+        );
+    }
+
+    check_no_smooth_scroll_behavior(".live { scroll-behavior: auto; }").unwrap();
+    check_no_smooth_scroll_behavior("html { SCROLL-BEHAVIOR: AUTO !IMPORTANT; }").unwrap();
+    check_no_smooth_scroll_behavior(":root { --motion: smooth; scroll-behavior: initial; }")
+        .unwrap();
+}

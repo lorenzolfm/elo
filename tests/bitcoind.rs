@@ -887,6 +887,7 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     }
     assert!(metrics.contains("elo_reconnects_total 0\n"), "{metrics}");
 
+    elo.block_at(bitcoind.peer, 2001);
     settle(&bitcoind, &elo, 0);
     let metrics = scrape(address);
     for (direction, field) in [
@@ -975,6 +976,7 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
             best.trim_end()
         )]
     );
+    elo.block_at(bitcoind.peer, 2002);
     settle(&bitcoind, &elo, 0);
     let metrics = scrape(address);
     for line in [

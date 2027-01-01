@@ -27,7 +27,6 @@
 * { box-sizing: border-box; margin: 0; }
 
 html { -webkit-text-size-adjust: 100%; }
-.live { scroll-behavior: smooth; }
 
 body {
   background: var(--orange);
