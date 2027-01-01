@@ -8372,6 +8372,75 @@ impl ChainInner {
         Ok(())
     }
 
+    pub(crate) fn record_invalid_unconnected_block_and_rollback(
+        &mut self,
+        position: BlockPosition,
+    ) -> Result<Option<usize>, crate::storage::StorageError> {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
+        let invalid_hash = position.hash();
+        let height = position.height().get();
+        let connected_height = self.connected_height();
+        assert!(height > connected_height || self.header_at(height).hash() != invalid_hash);
+        let on_active_chain = height > connected_height
+            && height <= self.below_tip.len()
+            && self.header_at(height).hash() == invalid_hash;
+        let adding_invalid_hash = !self.invalidated_blocks.contains(&invalid_hash);
+        if !on_active_chain && !adding_invalid_hash {
+            return Ok(None);
+        }
+        let (mut next_order, evicted) = if adding_invalid_hash {
+            let mut next_order = self.invalidated_order.clone();
+            let evicted = if next_order.len() == INVALIDATED_BLOCKS_MAX {
+                next_order.pop_front()
+            } else {
+                None
+            };
+            next_order.push_back(invalid_hash);
+            (Some(next_order), evicted)
+        } else {
+            (None, None)
+        };
+        let fork_height = on_active_chain.then(|| height - 1);
+        if let StoreState::Persistent(store) = &self.store {
+            let mut store = lock_header_store(store);
+            if let Some(order) = next_order.as_mut() {
+                store.write_invalid_blocks(order.make_contiguous())?;
+            }
+            if let Some(fork_height) = fork_height {
+                self.commit_header_truncation(&mut store, fork_height)?;
+            }
+        }
+        if let Some(fork_height) = fork_height {
+            self.truncate_headers_to(fork_height);
+            self.invalidation_epoch = self
+                .invalidation_epoch
+                .checked_add(1)
+                .expect("invalidation epoch fits in u64");
+        }
+        if let Some(next_order) = next_order {
+            self.invalidated_order = next_order;
+            if let Some(hash) = evicted {
+                assert!(self.invalidated_blocks.remove(&hash));
+            }
+            assert!(self.invalidated_blocks.insert(invalid_hash));
+            if self
+                .precious_block
+                .is_some_and(|precious| self.is_block_invalid(precious))
+            {
+                self.precious_block = None;
+            }
+        }
+        assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
+        assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
+        if let Some(fork_height) = fork_height {
+            assert_eq!(self.below_tip.len(), fork_height);
+            assert!(self.below_tip.len() >= self.connected_height());
+            self.publish_snapshot();
+        }
+        Ok(fork_height)
+    }
+
     pub(crate) fn invalidate_block(
         &mut self,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -25893,5 +25962,122 @@ mod tests {
         assert_eq!(full.last_height, 5);
         assert_eq!(full.checkpoint_hash, expected_hashes[5]);
         assert_eq!(full.hashes, expected_hashes);
+    }
+
+    #[test]
+    fn record_invalid_unconnected_block_and_rollback_persists_truncates_preserves_prefix_and_is_idempotent()
+     {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_blocks(network, 6);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let dir = std::env::temp_dir().join(format!(
+            "elo-record-invalid-unconnected-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut chain = super::Chain::open(
+            network,
+            &dir,
+            clock,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        let checked1 = decode_checked(&chain, 1, &blocks[0]);
+        chain.connect_blocks(&checked1, &[]).unwrap();
+
+        let pos4 = chain
+            .block_position(std::num::NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        let pos5 = chain
+            .block_position(std::num::NonZeroUsize::new(5).unwrap())
+            .unwrap();
+
+        let rolled_back = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos4)
+            .unwrap();
+        assert_eq!(rolled_back, Some(3));
+        assert_eq!(chain.tip().height(), 3);
+        assert_eq!(chain.tip().hash(), headers[2].hash());
+        assert_eq!(chain.connected_height(), 1);
+        assert_eq!(
+            chain
+                .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                .unwrap()
+                .hash(),
+            headers[1].hash()
+        );
+        assert_eq!(
+            chain
+                .block_position(std::num::NonZeroUsize::new(3).unwrap())
+                .unwrap()
+                .hash(),
+            headers[2].hash()
+        );
+        assert!(
+            chain
+                .inner
+                .borrow()
+                .invalidated_blocks
+                .contains(&pos4.hash())
+        );
+        assert_eq!(
+            chain.inner.borrow().invalidated_blocks.len(),
+            chain.inner.borrow().invalidated_order.len()
+        );
+
+        let repeat = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos4)
+            .unwrap();
+        assert_eq!(repeat, None);
+        assert_eq!(chain.tip().height(), 3);
+        assert_eq!(chain.inner.borrow().invalidated_blocks.len(), 1);
+
+        let stale = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos5)
+            .unwrap();
+        assert_eq!(stale, None);
+        assert_eq!(chain.tip().height(), 3);
+        assert!(
+            chain
+                .inner
+                .borrow()
+                .invalidated_blocks
+                .contains(&pos5.hash())
+        );
+        assert_eq!(chain.inner.borrow().invalidated_blocks.len(), 2);
+
+        assert_eq!(
+            chain.extend(crate::fixtures::headers_batch(&headers[3..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+        chain.flush().unwrap();
+        drop(chain);
+
+        let mut reopened = super::Chain::open(
+            network,
+            &dir,
+            clock,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reopened.tip().height(), 3);
+        assert_eq!(reopened.tip().hash(), headers[2].hash());
+        assert_eq!(reopened.connected_height(), 1);
+        assert_eq!(
+            reopened.extend(crate::fixtures::headers_batch(&headers[3..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

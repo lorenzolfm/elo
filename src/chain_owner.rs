@@ -333,6 +333,10 @@ enum ChainCommand {
         reply:
             tokio::sync::oneshot::Sender<Result<Option<usize>, crate::chain::InvalidateBlockError>>,
     },
+    RecordInvalidUnconnectedBlock {
+        position: crate::chain::BlockPosition,
+        reply: tokio::sync::oneshot::Sender<Result<Option<usize>, crate::storage::StorageError>>,
+    },
     ReconsiderBlock {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::ReconsiderBlockError>>,
@@ -763,6 +767,7 @@ impl ChainCommand {
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
             | ChainCommand::InvalidateBlock { .. }
+            | ChainCommand::RecordInvalidUnconnectedBlock { .. }
             | ChainCommand::ReconsiderBlock { .. }
             | ChainCommand::PreciousBlock { .. }
             | ChainCommand::LoadTxOutSet { .. }
@@ -1493,6 +1498,14 @@ impl ChainHandle {
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Result<Option<usize>, crate::chain::InvalidateBlockError>, ChainCallError> {
         self.call(|reply| ChainCommand::InvalidateBlock { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn record_invalid_unconnected_block(
+        &self,
+        position: crate::chain::BlockPosition,
+    ) -> Result<Result<Option<usize>, crate::storage::StorageError>, ChainCallError> {
+        self.call(|reply| ChainCommand::RecordInvalidUnconnectedBlock { position, reply })
             .await
     }
 
@@ -3748,6 +3761,10 @@ impl Owner {
                 if rewound {
                     self.advance_utxo_jobs(Ok(()));
                 }
+            }
+            ChainCommand::RecordInvalidUnconnectedBlock { position, reply } => {
+                let result = inner.record_invalid_unconnected_block_and_rollback(position);
+                let _ = reply.send(result);
             }
             ChainCommand::ReconsiderBlock { hash, reply } => {
                 let result = inner.reconsider_block(hash);

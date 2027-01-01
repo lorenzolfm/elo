@@ -856,7 +856,7 @@ impl Metrics {
         progress.forest().assert_monotonic_since(before.forest());
         assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
         assert!(progress.tip().work() <= before.tip().work());
-        assert_eq!(progress.tip().height(), progress.utxo().height());
+        assert!(progress.tip().height() >= progress.utxo().height());
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
         assert!(next_height >= before_height);
