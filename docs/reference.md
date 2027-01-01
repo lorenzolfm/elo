@@ -1380,9 +1380,13 @@ transaction arrives makes the mempool refuse it, unless the delta is zero. `getp
 transaction is currently in the mempool. Deltas are cleared when their transaction confirms.
 
 `getmininginfo` returns chain height, difficulty, target, network hash rate, mempool size, next
-block target parameters, and warnings. `getnetworkhashps` estimates network hashes per second over
-the last `nblocks` blocks (default 120, or `-1` since the last difficulty adjustment) at `height`
-(default `-1` for the current tip).
+block target parameters, and warnings. Its `blockmintxfee` field gives the minimum fee rate for
+block templates in BTC per kvB (`0.00000001`, or 1 satoshi per 1,000 virtual bytes).
+`getblocktemplate` calculates the fee rate of each package from its total modified fees and
+adjusted weight, so a child can pay for a parent. Only actual fees count toward the coinbase value.
+
+`getnetworkhashps` estimates network hashes per second over the last `nblocks` blocks (default 120,
+or `-1` since the last difficulty adjustment) at `height` (default `-1` for the current tip).
 
 ## REST
 

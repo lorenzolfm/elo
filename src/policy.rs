@@ -27,6 +27,8 @@ pub(crate) const INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
 pub(crate) const MIN_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
+pub(crate) const BLOCK_MIN_TX_FEE_SAT_PER_KVB: u64 = 1;
+
 pub(crate) const VBYTES_PER_KVB: u64 = 1_000;
 
 const DUST_RELAY_FEE_SAT_PER_KVB: i64 = 3_000;
@@ -75,6 +77,9 @@ const _: () = assert!(STANDARD_MULTISIG_KEYS_MAX <= MULTISIG_KEYS_MAX);
 const _: () = assert!(MULTISIG_KEYS_MAX as usize == crate::script::MULTISIG_PUBKEYS_COUNT_MAX);
 const _: () = assert!(SMALL_NUMBER_MAX == 16);
 const _: () = assert!(SMALL_NUMBER_MAX < MULTISIG_KEYS_MAX);
+const _: () = assert!(BLOCK_MIN_TX_FEE_SAT_PER_KVB > 0);
+const _: () = assert!(BLOCK_MIN_TX_FEE_SAT_PER_KVB <= MIN_RELAY_FEE_SAT_PER_KVB);
+const _: () = assert!(BLOCK_MIN_TX_FEE_SAT_PER_KVB <= i64::MAX as u64);
 const _: () = assert!(DUST_RELAY_FEE_SAT_PER_KVB % 1_000 == 0);
 const _: () = assert!(SPEND_SIZE_NON_WITNESS == 148);
 const _: () = assert!(SPEND_SIZE_WITNESS == 67);

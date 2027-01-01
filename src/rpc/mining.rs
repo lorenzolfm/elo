@@ -131,6 +131,7 @@ pub(super) const GET_MINING_INFO_HELP: super::HelpEntry = super::HelpEntry {
   \"target\": \"hex\",                (string) The current target
   \"networkhashps\": n,               (numeric) The network hashes per second
   \"pooledtx\": n,                    (numeric) The size of the mempool
+  \"blockmintxfee\": n,               (numeric) Minimum fee rate for transaction packages in block templates, in BTC per kvB
   \"chain\": \"str\",                 (string) Current network name (main, testnet4, signet, regtest)
   \"signet_challenge\": \"hex\",      (string, optional) The block challenge (aka. block script), in hexadecimal (only present if the current network is a signet)
   \"next\": {                         (json object) The next block
@@ -527,6 +528,10 @@ impl super::Server {
             (
                 String::from("pooledtx"),
                 crate::json::Value::unsigned(super::usize_to_u64(pooledtx)),
+            ),
+            (
+                String::from("blockmintxfee"),
+                super::mempool::rate_value(crate::policy::BLOCK_MIN_TX_FEE_SAT_PER_KVB),
             ),
             (
                 String::from("chain"),
@@ -1519,6 +1524,10 @@ mod tests {
         assert!(has_field(&mining_before, "target"));
         assert!(has_field(&mining_before, "networkhashps"));
         assert!(has_field(&mining_before, "pooledtx"));
+        assert_eq!(
+            field(&mining_before, "blockmintxfee").to_json(),
+            "0.00000001"
+        );
         assert!(has_field(&mining_before, "next"));
         assert!(has_field(&mining_before, "warnings"));
 
@@ -1526,6 +1535,10 @@ mod tests {
         let mining_after = rpc_result(&server, "getmininginfo", "[]");
         assert!(has_field(&mining_after, "currentblockweight"));
         assert_eq!(field(&mining_after, "currentblocktx").as_i64(), Some(0));
+        assert_eq!(
+            field(&mining_after, "blockmintxfee").to_json(),
+            "0.00000001"
+        );
 
         let hashps = rpc_result(&server, "getnetworkhashps", "[120, -1]");
         assert!(hashps.to_json().parse::<f64>().unwrap() >= 0.0);
