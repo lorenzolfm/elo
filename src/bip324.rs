@@ -10,6 +10,7 @@ pub const SESSION_ID_LEN: usize = 32;
 pub const GARBAGE_TERMINATOR_LEN: usize = 16;
 pub const LENGTH_LEN: usize = 3;
 pub const HEADER_LEN: usize = 1;
+pub(crate) const SEND_PREFIX_LEN_MAX: usize = 13;
 pub const PACKET_EXPANSION: usize = LENGTH_LEN + HEADER_LEN + TAG_LEN;
 pub const PACKET_CONTENTS_MAX: usize = (1 << 24) - 1;
 const IGNORE_BIT: u8 = 0x80;
@@ -46,6 +47,7 @@ const _: () = assert!(
 const _: () = assert!(AEAD_STITCH_CHUNK_LEN.is_multiple_of(CHACHA20_PARALLEL_LEN));
 const _: () = assert!(AEAD_STITCH_CHUNK_LEN.is_multiple_of(POLY1305_PARALLEL_LEN));
 const _: () = assert!(PACKET_EXPANSION == 20);
+const _: () = assert!(SEND_PREFIX_LEN_MAX == 13);
 const _: () = assert!(PACKET_CONTENTS_MAX == 0x00ff_ffff);
 const _: () = assert!(REKEY_INTERVAL.get() == 224);
 const _: () = assert!(GARBAGE_TERMINATOR_LEN * 2 == KEY_LEN);
@@ -1554,14 +1556,34 @@ impl Bip324SendCipher {
         kind: PacketKind,
         output: &mut [u8],
     ) -> Result<(), Error> {
+        self.encrypt_split(&[], contents, aad, kind, output)
+    }
+
+    pub(crate) fn encrypt_split(
+        &mut self,
+        prefix: &[u8],
+        payload: &[u8],
+        aad: &[u8],
+        kind: PacketKind,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
         assert_eq!(self.send_l.chunk_counter, self.send_p.packet_counter);
         assert_eq!(self.send_l.rekey_counter, self.send_p.rekey_counter);
-        if contents.len() > PACKET_CONTENTS_MAX {
-            return Err(Error::ContentsTooLong {
-                length: contents.len(),
+        if prefix.len() > SEND_PREFIX_LEN_MAX {
+            return Err(Error::LengthMismatch {
+                expected: SEND_PREFIX_LEN_MAX,
+                actual: prefix.len(),
             });
         }
-        let expected_len = contents.len().saturating_add(PACKET_EXPANSION);
+        let Some(contents_len) = prefix.len().checked_add(payload.len()) else {
+            return Err(Error::ContentsTooLong { length: usize::MAX });
+        };
+        if contents_len > PACKET_CONTENTS_MAX {
+            return Err(Error::ContentsTooLong {
+                length: contents_len,
+            });
+        }
+        let expected_len = contents_len.saturating_add(PACKET_EXPANSION);
         if output.len() != expected_len {
             return Err(Error::LengthMismatch {
                 expected: expected_len,
@@ -1569,18 +1591,25 @@ impl Bip324SendCipher {
             });
         }
         let (len_out, aead_out) = output.split_at_mut(LENGTH_LEN);
-        let [l0, l1, l2, l3] = u32::try_from(contents.len())
+        let [l0, l1, l2, l3] = u32::try_from(contents_len)
             .expect("PACKET_CONTENTS_MAX fits in u32")
             .to_le_bytes();
         assert_eq!(l3, 0);
         let enc_len = self.send_l.crypt_array(&[l0, l1, l2]);
         len_out.copy_from_slice(&enc_len);
-        let header = [match kind {
+        let mut header_and_prefix = [0u8; HEADER_LEN + SEND_PREFIX_LEN_MAX];
+        header_and_prefix[0] = match kind {
             PacketKind::Genuine => 0,
             PacketKind::Decoy => IGNORE_BIT,
-        }];
+        };
+        header_and_prefix[HEADER_LEN..HEADER_LEN + prefix.len()].copy_from_slice(prefix);
         self.send_p
-            .encrypt_split(&header, contents, aad, aead_out)
+            .encrypt_split(
+                &header_and_prefix[..HEADER_LEN + prefix.len()],
+                payload,
+                aad,
+                aead_out,
+            )
             .expect("output length was checked");
         assert_eq!(self.send_l.chunk_counter, self.send_p.packet_counter);
         assert_eq!(self.send_l.rekey_counter, self.send_p.rekey_counter);
@@ -4685,5 +4714,139 @@ mod tests {
                 assert_eq!(tampered, snapshot);
             }
         }
+    }
+
+    #[test]
+    fn bip324_send_cipher_encrypt_split_matches_encrypt_across_boundaries() {
+        let shared = [0x5au8; super::KEY_LEN];
+        let network = crate::chainparams::Network::Regtest;
+        let (mut send_ref, _) =
+            super::Bip324Cipher::from_shared_secret(&shared, network, super::Role::Initiator)
+                .split();
+        let (mut send_split, _) =
+            super::Bip324Cipher::from_shared_secret(&shared, network, super::Role::Initiator)
+                .split();
+        let (_, mut recv) =
+            super::Bip324Cipher::from_shared_secret(&shared, network, super::Role::Responder)
+                .split();
+
+        let short_prefix = [2u8];
+        let mut long_prefix = [0u8; super::SEND_PREFIX_LEN_MAX];
+        long_prefix[1..].copy_from_slice(crate::protocol::VERSION.as_bytes());
+        let prefixes: [&[u8]; 3] = [&[], &short_prefix, &long_prefix];
+        let lengths = [0usize, 1, 63, 64, 4095, 4096, 4097];
+
+        for prefix in prefixes {
+            for &payload_len in &lengths {
+                let payload: Vec<u8> = (0..payload_len)
+                    .map(|i| (i.wrapping_mul(37) + prefix.len()) as u8)
+                    .collect();
+                let mut combined = Vec::with_capacity(prefix.len() + payload.len());
+                combined.extend_from_slice(prefix);
+                combined.extend_from_slice(&payload);
+
+                for kind in [super::PacketKind::Genuine, super::PacketKind::Decoy] {
+                    let aad = if payload_len == 0 {
+                        &b"handshake-aad"[..]
+                    } else {
+                        &[][..]
+                    };
+                    let out_len = combined.len() + super::PACKET_EXPANSION;
+                    let mut ref_out = vec![0u8; out_len];
+                    let mut split_out = vec![0u8; out_len];
+
+                    assert_eq!(send_ref.encrypt(&combined, aad, kind, &mut ref_out), Ok(()));
+                    assert_eq!(
+                        send_split.encrypt_split(prefix, &payload, aad, kind, &mut split_out),
+                        Ok(())
+                    );
+                    assert_eq!(split_out, ref_out);
+
+                    let enc_len: [u8; super::LENGTH_LEN] =
+                        split_out[..super::LENGTH_LEN].try_into().unwrap();
+                    assert_eq!(recv.decrypt_length(&enc_len), combined.len());
+                    let mut body = split_out[super::LENGTH_LEN..].to_vec();
+                    let got_kind = recv.decrypt_in_place(&mut body, aad).unwrap();
+                    assert_eq!(got_kind, kind);
+                    assert_eq!(
+                        &body[super::HEADER_LEN..super::HEADER_LEN + combined.len()],
+                        combined.as_slice()
+                    );
+                }
+            }
+        }
+
+        for prefix in [&short_prefix[..], &long_prefix[..]] {
+            let max_payload = vec![0xab; super::PACKET_CONTENTS_MAX - prefix.len()];
+            let mut split_out = vec![0u8; super::PACKET_CONTENTS_MAX + super::PACKET_EXPANSION];
+            assert_eq!(
+                send_split.encrypt_split(
+                    prefix,
+                    &max_payload,
+                    &[],
+                    super::PacketKind::Genuine,
+                    &mut split_out,
+                ),
+                Ok(())
+            );
+            let mut combined = Vec::with_capacity(super::PACKET_CONTENTS_MAX);
+            combined.extend_from_slice(prefix);
+            combined.extend_from_slice(&max_payload);
+            let mut ref_out = vec![0u8; super::PACKET_CONTENTS_MAX + super::PACKET_EXPANSION];
+            assert_eq!(
+                send_ref.encrypt(&combined, &[], super::PacketKind::Genuine, &mut ref_out),
+                Ok(())
+            );
+            assert_eq!(split_out, ref_out);
+        }
+
+        let too_long_prefix = [0u8; super::SEND_PREFIX_LEN_MAX + 1];
+        let mut dummy = vec![0u8; too_long_prefix.len() + super::PACKET_EXPANSION];
+        assert_eq!(
+            send_split.encrypt_split(
+                &too_long_prefix,
+                &[],
+                &[],
+                super::PacketKind::Genuine,
+                &mut dummy,
+            ),
+            Err(super::Error::LengthMismatch {
+                expected: super::SEND_PREFIX_LEN_MAX,
+                actual: super::SEND_PREFIX_LEN_MAX + 1,
+            })
+        );
+
+        let overflow_payload = vec![0u8; super::PACKET_CONTENTS_MAX];
+        let mut overflow_out = vec![0u8; super::PACKET_CONTENTS_MAX + super::PACKET_EXPANSION];
+        assert_eq!(
+            send_split.encrypt_split(
+                &short_prefix,
+                &overflow_payload,
+                &[],
+                super::PacketKind::Genuine,
+                &mut overflow_out,
+            ),
+            Err(super::Error::ContentsTooLong {
+                length: super::PACKET_CONTENTS_MAX + 1,
+            })
+        );
+
+        let mut follow_ref = vec![0u8; 4 + super::PACKET_EXPANSION];
+        let mut follow_split = vec![0u8; 4 + super::PACKET_EXPANSION];
+        assert_eq!(
+            send_ref.encrypt(b"sync", &[], super::PacketKind::Genuine, &mut follow_ref),
+            Ok(())
+        );
+        assert_eq!(
+            send_split.encrypt_split(
+                b"s",
+                b"ync",
+                &[],
+                super::PacketKind::Genuine,
+                &mut follow_split,
+            ),
+            Ok(())
+        );
+        assert_eq!(follow_split, follow_ref);
     }
 }
