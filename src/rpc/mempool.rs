@@ -2531,64 +2531,9 @@ pub(super) mod tests {
         );
         assert!(tests.ends_with(&refused), "{tests}");
 
-        let dusty_free = super::Transaction::new(
-            3,
-            vec![crate::transaction::TxIn {
-                previous_output: coin(2),
-                script_sig: Vec::new(),
-                sequence: u32::MAX,
-                witness: witness(&[vec![OP_TRUE]]),
-            }],
-            vec![
-                output(COIN_VALUE),
-                crate::transaction::TxOut {
-                    value: 0,
-                    script_pubkey: vec![crate::script::OP_1, 0x02, 0x4e, 0x73],
-                },
-            ],
-            0,
-        )
-        .unwrap();
-        let skips_dust = super::Transaction::new(
-            3,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: dusty_free.txid(),
-                    vout: 0,
-                },
-                script_sig: Vec::new(),
-                sequence: u32::MAX,
-                witness: witness(&[vec![OP_TRUE]]),
-            }],
-            vec![output(COIN_VALUE - 2_000)],
-            0,
-        )
-        .unwrap();
-        let missing_dust_details = format!(
-            "missing-ephemeral-spends, unspent ephemeral dust output {}:1",
-            txid(&dusty_free)
-        );
-        let submitted = rpc.result(
-            "submitpackage",
-            &format!(r#"[["{}","{}"]]"#, hex(&dusty_free), hex(&skips_dust)),
-        );
-        assert!(
-            submitted.contains(&format!(r#""error":"{missing_dust_details}""#)),
-            "{submitted}"
-        );
-
         let policy_script = format!("mempool-script-verify-flag-failed ({SCRIPT_ERROR})");
         let consensus_script = format!("block-script-verify-flag-failed ({SCRIPT_ERROR})");
-        let missing_dust_outpoint =
-            crate::transaction::NonNullOutPoint::from_txid_vout(dusty_free.txid(), 1);
         for (reject, reason, details) in [
-            (
-                Reject::Detailed(RejectDetail::MissingEphemeralSpend {
-                    outpoint: missing_dust_outpoint,
-                }),
-                "missing-ephemeral-spends",
-                missing_dust_details.as_str(),
-            ),
             (
                 Reject::Detailed(RejectDetail::BelowMempoolMinFee {
                     fee_sats: 100,
@@ -2619,9 +2564,7 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn testmempoolaccept_rejects_zero_fee_ephemeral_dust_parent_with_min_relay_fee() {
-        let rpc = Rpc::new();
+    fn anchor_pair(lock_time: u32, child_fee: i64) -> (super::Transaction, super::Transaction) {
         let dusty = super::Transaction::new(
             3,
             vec![crate::transaction::TxIn {
@@ -2637,7 +2580,7 @@ pub(super) mod tests {
                     script_pubkey: vec![crate::script::OP_1, 0x02, 0x4e, 0x73],
                 },
             ],
-            0,
+            lock_time,
         )
         .unwrap();
         let sweep = super::Transaction::new(
@@ -2662,10 +2605,17 @@ pub(super) mod tests {
                     witness: witness(&[]),
                 },
             ],
-            vec![output(COIN_VALUE - 5_000)],
+            vec![output(COIN_VALUE - child_fee)],
             0,
         )
         .unwrap();
+        (dusty, sweep)
+    }
+
+    #[test]
+    fn testmempoolaccept_checks_the_parent_fee_even_when_the_child_pays_for_both() {
+        let rpc = Rpc::new();
+        let (dusty, sweep) = anchor_pair(0, 5_000);
         let dusty_min_fee = crate::policy::min_relay_fee(dusty.weight().div_ceil(4));
         let details = format!("min relay fee not met, 0 < {dusty_min_fee}");
         let tests = rpc.result(
@@ -2681,6 +2631,71 @@ pub(super) mod tests {
         );
         assert_eq!(tests, expected);
         assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+    }
+
+    #[test]
+    fn a_replacement_must_spend_the_mempool_parents_dust() {
+        let rpc = Rpc::new();
+        let (dusty, sweep) = anchor_pair(0, 5_000);
+        let skips_dust = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: dusty.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![output(COIN_VALUE - 10_000)],
+            0,
+        )
+        .unwrap();
+        let missing_dust_details = format!(
+            "missing-ephemeral-spends, unspent ephemeral dust output {}:1",
+            txid(&dusty)
+        );
+        let reply = rpc.reply(
+            "submitpackage",
+            &format!(r#"[["{}","{}"]]"#, hex(&dusty), hex(&skips_dust)),
+        );
+        let results = field(field(&reply, "result"), "tx-results");
+        let child = crate::chain::hash_display(skips_dust.wtxid()).to_string();
+        assert_eq!(
+            field(field(results, &child), "error").as_str(),
+            Some(missing_dust_details.as_str())
+        );
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+
+        let reply = rpc.reply(
+            "submitpackage",
+            &format!(r#"[["{}","{}"]]"#, hex(&dusty), hex(&sweep)),
+        );
+        assert_eq!(
+            field(field(&reply, "result"), "package_msg").as_str(),
+            Some("success")
+        );
+        let before = rpc.result("getrawmempool", "[false,true]");
+        let other = spend(&[coin(1)], vec![output(COIN_VALUE - 1_000)]);
+        let package = rpc.result(
+            "testmempoolaccept",
+            &format!(r#"[["{}","{}"]]"#, hex(&skips_dust), hex(&other)),
+        );
+        assert!(
+            package.contains(r#""reject-reason":"bip125-replacement-disallowed""#),
+            "{package}"
+        );
+        assert_eq!(package.matches(r#""allowed""#).count(), 1);
+        let tests = rpc.result(
+            "testmempoolaccept",
+            &format!(r#"[["{}"]]"#, hex(&skips_dust)),
+        );
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"missing-ephemeral-spends","reject-details":"{missing_dust_details}"}}]"#
+        );
+        assert!(tests.ends_with(&refused), "{tests}");
+        assert_eq!(rpc.result("getrawmempool", "[false,true]"), before);
     }
 
     #[test]
@@ -3044,54 +3059,7 @@ pub(super) mod tests {
     #[test]
     fn submitpackage_accepts_1p1c_ephemeral_dust_and_rbf_and_enforces_limits() {
         let rpc = Rpc::new();
-        let make_anchor_pair = |lock_time: u32, child_fee: i64| {
-            let parent = super::Transaction::new(
-                3,
-                vec![crate::transaction::TxIn {
-                    previous_output: coin(0),
-                    script_sig: Vec::new(),
-                    sequence: u32::MAX,
-                    witness: witness(&[vec![OP_TRUE]]),
-                }],
-                vec![
-                    output(COIN_VALUE),
-                    crate::transaction::TxOut {
-                        value: 0,
-                        script_pubkey: vec![0x51, 0x02, 0x4e, 0x73],
-                    },
-                ],
-                lock_time,
-            )
-            .unwrap();
-            let child = super::Transaction::new(
-                3,
-                vec![
-                    crate::transaction::TxIn {
-                        previous_output: crate::transaction::OutPoint {
-                            txid: parent.txid(),
-                            vout: 0,
-                        },
-                        script_sig: Vec::new(),
-                        sequence: u32::MAX,
-                        witness: witness(&[vec![OP_TRUE]]),
-                    },
-                    crate::transaction::TxIn {
-                        previous_output: crate::transaction::OutPoint {
-                            txid: parent.txid(),
-                            vout: 1,
-                        },
-                        script_sig: Vec::new(),
-                        sequence: u32::MAX,
-                        witness: witness(&[]),
-                    },
-                ],
-                vec![output(COIN_VALUE - child_fee)],
-                0,
-            )
-            .unwrap();
-            (parent, child)
-        };
-        let (parent, child) = make_anchor_pair(0, 5_000);
+        let (parent, child) = anchor_pair(0, 5_000);
 
         let reply = rpc.reply(
             "submitpackage",
@@ -3115,7 +3083,7 @@ pub(super) mod tests {
                 .contains(&crate::chain::hash_display(child.txid()).to_string())
         );
 
-        let (rival_parent, rival_child) = make_anchor_pair(1, 20_000);
+        let (rival_parent, rival_child) = anchor_pair(1, 20_000);
         let rbf_reply = rpc.reply(
             "submitpackage",
             &format!(r#"[["{}","{}"]]"#, hex(&rival_parent), hex(&rival_child)),

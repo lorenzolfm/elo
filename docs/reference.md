@@ -1310,10 +1310,10 @@ reasons. A transaction with a spent or unknown input gives error `-25`, and a co
 `vsize` and `fees`, or a `reject-reason`, and never changes the mempool. `reject-details` is the
 reason with the same details as in the error `-26`. A transaction with a spent or unknown input has no
 `reject-details`. Above `maxfeerate`, elo gives the two rates there, where Bitcoin Core gives
-nothing. After the first refusal, the later results have only their ids. A parent without a fee that
-has dust is allowed when a later transaction in the list spends the dust and pays the minimum fee for
-both. Bitcoin Core refuses that parent with `min relay fee not met`. `sendrawtransaction` refuses it
-too.
+nothing. After the first refusal, the later results have only their ids. Each transaction must meet
+the mempool and relay minimum fees on its own. A zero-fee parent with dust gets `min relay fee not met`
+even when its child spends the dust and pays for both. If eviction has raised the mempool minimum,
+the reason is `mempool min fee not met`. `submitpackage` can accept the pair using their combined fee.
 
 `getrawmempool` supports `mempool_sequence` when `verbose` is `false`, returning `{"txids": [...], "mempool_sequence": n}` so ZMQ `sequence` subscribers can reconcile snapshots; setting both `verbose` and `mempool_sequence` to `true` returns error `-8`. `savemempool` writes elo's checksummed `ELOMEMP1` `mempool.dat` under `--datadir` and returns `{"filename": "..."}`. `importmempool` loads an `ELOMEMP1` mempool file confined to `--datadir` with `use_current_time`, `apply_unbroadcast_set`, and `broadcast_transactions` options; it rejects `apply_fee_delta_priority: true` and unknown or duplicate option keys with error `-8`. `getmempoolancestors`, `getmempooldescendants`
 and `getmempoolcluster` return error `-5` when the transaction is not in the mempool, and

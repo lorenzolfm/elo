@@ -7226,6 +7226,34 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
         "{free_test}"
     );
 
+    let coin = pair.coins[2];
+    let output = OutputKind::Spendable(SpendableKind::P2wsh);
+    let (dusty_hex, txid_little_endian) =
+        build_raw_tx(&[coin], &[(coin.value, output), (0, output)]);
+    let regular = SpendableCoin {
+        txid_little_endian,
+        vout: 0,
+        value: coin.value,
+        kind: SpendableKind::P2wsh,
+    };
+    let dust = SpendableCoin {
+        vout: 1,
+        value: 0,
+        ..regular
+    };
+    let (sweep_hex, _, _) = pair.spend(&[regular, dust], 5_000);
+    let args = [
+        "testmempoolaccept",
+        &format!(r#"["{dusty_hex}","{sweep_hex}"]"#),
+    ];
+    let package_test = pair.elo_cli(&args);
+    assert_eq!(package_test, pair.bitcoind.cli(&args));
+    assert!(
+        package_test.contains("min relay fee not met, 0 < "),
+        "{package_test}"
+    );
+    assert_eq!(package_test.matches(r#""allowed""#).count(), 1);
+
     let (signed_hex, _, _) = pair.spend(&[pair.coins[2]], 1_000);
     let unsigned_hex = signed_hex.strip_suffix("01015100000000").unwrap();
     let wrong_script_hex = format!("{unsigned_hex}01015200000000");
