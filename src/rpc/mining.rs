@@ -69,6 +69,14 @@ const PRIORITISE_TRANSACTION_ARGS: [super::HelpArg; 3] = [
     },
 ];
 
+const SUBMIT_HEADER_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "hexdata",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Required,
+    description: "the hex-encoded block header data",
+}];
+
 pub(super) const GET_BLOCK_TEMPLATE_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Mining,
     name: "getblocktemplate",
@@ -177,6 +185,15 @@ pub(super) const PRIORITISE_TRANSACTION_HELP: super::HelpEntry = super::HelpEntr
     description: "Accepts the transaction into mined blocks at a higher (or lower) priority.",
     args: &PRIORITISE_TRANSACTION_ARGS,
     result: "true    (boolean) Returns true",
+};
+
+pub(super) const SUBMIT_HEADER_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "submitheader",
+    synopsis: "submitheader \"hexdata\"",
+    description: "Decode the given hexdata as a header and submit it as a candidate chain tip if valid. Throws when the header is invalid.",
+    args: &SUBMIT_HEADER_ARGS,
+    result: "null    (json null)",
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -665,6 +682,29 @@ impl super::Server {
                 crate::mempool::PrioritiseError::Graph(error) => prioritise_graph_error(&error),
             })?;
         Ok(crate::json::Value::Bool(true))
+    }
+
+    pub(super) async fn submit_header(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [hex_value] = super::take_params(params, &SUBMIT_HEADER_ARGS)?;
+        let hex = super::require_str_param(hex_value.as_ref(), "hexdata")?;
+        let header = super::hex_bytes(hex)
+            .and_then(|raw| crate::block::BlockHeader::decode_exact(&raw))
+            .ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_DESERIALIZATION_ERROR,
+                    "Block header decode failed",
+                )
+            })?;
+        let clock = crate::net::clock();
+        self.chain
+            .submit_header(header, clock)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|reject| super::RpcError::new(super::RPC_VERIFY_ERROR, reject.to_string()))?;
+        Ok(crate::json::Value::Null)
     }
 
     pub(super) async fn get_prioritised_transactions(
@@ -2681,5 +2721,84 @@ mod tests {
         let pre_segwit = super::format_block_template(pre_segwit_base, empty_selection);
         assert!(!has_field(&pre_segwit, "default_witness_commitment"));
         assert_eq!(field(&pre_segwit, "rules").to_json(), "[]");
+    }
+
+    #[test]
+    fn submitheader_extends_tip_accepts_duplicates_and_rejects_invalid_headers() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("submitheader-rpc")).unwrap();
+
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let genesis_hex = super::hex_lower(&genesis.to_bytes());
+        assert_eq!(
+            rpc_result(&server, "submitheader", &format!(r#"["{genesis_hex}"]"#)),
+            crate::json::Value::Null
+        );
+
+        let template = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        let next_height = field(&template, "height").as_i64().unwrap();
+        let valid_header = build_block_from_template(&template, true).header;
+        let valid_hex = super::hex_lower(&valid_header.to_bytes());
+        let valid_hash = crate::chain::hash_display(valid_header.hash()).to_string();
+
+        assert_eq!(
+            rpc_result(&server, "submitheader", &format!(r#"["{valid_hex}"]"#)),
+            crate::json::Value::Null
+        );
+        assert_eq!(
+            rpc_result(&server, "submitheader", &format!(r#"["{valid_hex}"]"#)),
+            crate::json::Value::Null
+        );
+
+        let header_info = rpc_result(&server, "getblockheader", &format!(r#"["{valid_hash}"]"#));
+        assert_eq!(field(&header_info, "height").as_i64(), Some(next_height));
+        assert_eq!(
+            field(&header_info, "hash").as_str(),
+            Some(valid_hash.as_str())
+        );
+
+        for bad_hex in [
+            String::new(),
+            String::from("0"),
+            String::from("zz"),
+            super::hex_lower(&valid_header.to_bytes()[..79]),
+            format!("{valid_hex}00"),
+        ] {
+            let (code, message) = rpc_error(&server, "submitheader", &format!(r#"["{bad_hex}"]"#));
+            assert_eq!(code, super::super::RPC_DESERIALIZATION_ERROR);
+            assert_eq!(message, "Block header decode failed");
+        }
+
+        let (missing_code, missing_message) = rpc_error(&server, "submitheader", "[]");
+        assert_eq!(missing_code, super::super::RPC_MISC_ERROR);
+        assert_eq!(missing_message, "Missing parameter: hexdata");
+
+        let (type_code, _) = rpc_error(&server, "submitheader", "[123]");
+        assert_eq!(type_code, super::super::RPC_TYPE_ERROR);
+
+        let mut orphan_header = valid_header;
+        orphan_header.prev = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+        let orphan_hex = super::hex_lower(&orphan_header.to_bytes());
+        let (orphan_code, orphan_message) =
+            rpc_error(&server, "submitheader", &format!(r#"["{orphan_hex}"]"#));
+        assert_eq!(orphan_code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(orphan_message, "prev-blk-not-found");
+
+        let mut bad_pow_header = valid_header;
+        bad_pow_header.prev = valid_header.hash();
+        bad_pow_header.time = valid_header.time + 1;
+        for nonce in 0..=u32::MAX {
+            bad_pow_header.nonce = nonce;
+            if crate::pow::proven(&bad_pow_header, crate::chainparams::Network::Regtest).is_none() {
+                break;
+            }
+        }
+        let bad_pow_hex = super::hex_lower(&bad_pow_header.to_bytes());
+        let (pow_code, pow_message) =
+            rpc_error(&server, "submitheader", &format!(r#"["{bad_pow_hex}"]"#));
+        assert_eq!(pow_code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(pow_message, "high-hash");
     }
 }

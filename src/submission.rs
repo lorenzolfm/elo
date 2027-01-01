@@ -37,6 +37,21 @@ impl std::fmt::Display for Reject {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderReject {
+    Inconclusive,
+    Extend(crate::chain::ExtendError, i32),
+}
+
+impl std::fmt::Display for HeaderReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeaderReject::Inconclusive => f.write_str("inconclusive"),
+            HeaderReject::Extend(error, version) => write_header_reject(f, *error, *version),
+        }
+    }
+}
+
 fn write_header_reject(
     f: &mut std::fmt::Formatter<'_>,
     error: crate::chain::ExtendError,

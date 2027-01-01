@@ -208,6 +208,7 @@ enum RpcMethod {
     GetPrioritisedTransactions,
     PrioritiseTransaction,
     SubmitBlock,
+    SubmitHeader,
     AddNode,
     ClearBanned,
     DisconnectNode,
@@ -611,6 +612,7 @@ impl RpcMethod {
         RpcMethod::GetPrioritisedTransactions,
         RpcMethod::PrioritiseTransaction,
         RpcMethod::SubmitBlock,
+        RpcMethod::SubmitHeader,
         RpcMethod::AddNode,
         RpcMethod::ClearBanned,
         RpcMethod::DisconnectNode,
@@ -1068,6 +1070,7 @@ For verbose = true:
                 args: &SUBMIT_BLOCK_ARGS,
                 result: "null or \"str\"    (string) null when the block is connected, or the reason why it is not",
             },
+            RpcMethod::SubmitHeader => mining::SUBMIT_HEADER_HELP,
             RpcMethod::GetConnectionCount => HelpEntry {
                 category: HelpCategory::Network,
                 name: "getconnectioncount",
@@ -3277,6 +3280,7 @@ impl Server {
             }
             RpcMethod::PrioritiseTransaction => self.prioritise_transaction(params).await?,
             RpcMethod::SubmitBlock => self.submit_block(params).await?,
+            RpcMethod::SubmitHeader => self.submit_header(params).await?,
             RpcMethod::AddNode => self.add_node(params).await?,
             RpcMethod::ClearBanned => {
                 require_no_params(params)?;
