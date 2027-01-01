@@ -1260,9 +1260,15 @@ impl Mempool {
                 .inputs()
                 .filter_map(|input| self.entries.spender(input.previous_output().outpoint()))
                 .collect();
+            let conflict_txids = self.txids(conflicts.iter().copied());
             let evicted = self.evict_with_descendants(&conflicts)?;
             if evicted > 0 {
                 changed = true;
+            }
+            for conflict_txid in conflict_txids {
+                if self.fee_deltas.remove(&conflict_txid).is_some() {
+                    changed = true;
+                }
             }
             self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
         }
@@ -3897,6 +3903,47 @@ mod tests {
         ];
         pool.connect_block(101, &confirmed, 1_700_000_100).unwrap();
         assert!(pool.prioritised_transactions().is_empty());
+    }
+
+    #[test]
+    fn connect_block_clears_direct_conflict_fee_deltas_and_keeps_descendants() {
+        let mut pool = pool(10_000_000);
+        let parent = spend(&[(txid(1), 0), (txid(2), 0)], 1, 0);
+        let child = spend(&[(parent.txid(), 0)], 1, 0);
+
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 2_000);
+        pool.prioritise_transaction(parent.txid(), 50_000).unwrap();
+        pool.prioritise_transaction(child.txid(), 25_000).unwrap();
+
+        let conflicting = spend(&[(txid(1), 0), (txid(2), 0)], 2, 0);
+        let block_txs = vec![
+            crate::transaction::HashedTransaction::new(conflicting)
+                .into_checked_regular(&mut std::collections::HashSet::new())
+                .unwrap(),
+        ];
+        pool.connect_block(101, &block_txs, 1_700_000_100).unwrap();
+
+        assert_eq!(has(&pool, &[&parent, &child]), [false, false]);
+        assert_eq!(
+            pool.prioritised_transactions(),
+            vec![super::PrioritisedTransaction {
+                txid: child.txid(),
+                fee_delta: 25_000,
+                modified_fee: None,
+            }]
+        );
+
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 2_000);
+
+        let described_parent = pool.describe(parent.txid()).unwrap().unwrap();
+        assert_eq!(described_parent.fee_sats, 1_000);
+        assert_eq!(described_parent.modified_fee_sats, 1_000);
+
+        let described_child = pool.describe(child.txid()).unwrap().unwrap();
+        assert_eq!(described_child.fee_sats, 2_000);
+        assert_eq!(described_child.modified_fee_sats, 27_000);
     }
 
     #[test]
