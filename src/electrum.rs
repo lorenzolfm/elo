@@ -455,17 +455,16 @@ fn record_accept_error<E>(
 fn record_peer_limit_rejection<E>(
     limiter: &crate::rpc::DenialLogLimiter,
     metrics: &crate::metrics::Metrics,
-    peer: std::net::IpAddr,
-    limit: std::num::NonZeroUsize,
+    rejection: PeerLimitRejection,
     now: tokio::time::Instant,
     on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
+    let PeerLimitRejection { peer, limit } = rejection;
     assert!(limit.get() <= CONNECTIONS_MAX);
-    let canonical = peer.to_canonical();
     metrics.electrum_failed(Failure::IpLimit);
     if let crate::rpc::DenialLogDecision::Emit { suppressed } = limiter.check(now) {
         on_log(&crate::logging::Event::ElectrumPeerLimited {
-            peer: canonical,
+            peer,
             limit,
             suppressed,
         })?;
@@ -941,6 +940,12 @@ struct PeerIpTracker {
     counts: std::sync::Mutex<std::collections::BTreeMap<std::net::IpAddr, PeerIpCounts>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PeerLimitRejection {
+    peer: std::net::IpAddr,
+    limit: std::num::NonZeroUsize,
+}
+
 impl PeerIpTracker {
     fn new(limits: PerIpLimits) -> Self {
         Self {
@@ -952,26 +957,29 @@ impl PeerIpTracker {
     fn try_acquire_connection(
         self: &std::sync::Arc<Self>,
         peer_ip: std::net::IpAddr,
-    ) -> Option<PeerConnectionGuard> {
+    ) -> Result<PeerConnectionGuard, PeerLimitRejection> {
         let canonical = peer_ip.to_canonical();
         if self.limits.is_excluded(canonical) {
-            return Some(PeerConnectionGuard::Excluded);
+            return Ok(PeerConnectionGuard::Excluded);
         }
         let mut counts = self
             .counts
             .lock()
             .expect("electrum peer IP tracker mutex poisoned");
         assert!(counts.len() <= CONNECTIONS_MAX);
-        let max_connections = self.limits.max_connections_per_ip.get();
+        let limit = self.limits.max_connections_per_ip;
         let entry = counts.entry(canonical).or_default();
-        if entry.connections >= max_connections {
-            assert_eq!(entry.connections, max_connections);
-            return None;
+        if entry.connections >= limit.get() {
+            assert_eq!(entry.connections, limit.get());
+            return Err(PeerLimitRejection {
+                peer: canonical,
+                limit,
+            });
         }
         entry.connections += 1;
-        assert!(entry.connections <= max_connections);
+        assert!(entry.connections <= limit.get());
         assert!(counts.len() <= CONNECTIONS_MAX);
-        Some(PeerConnectionGuard::Tracked(TrackedPeerGuard {
+        Ok(PeerConnectionGuard::Tracked(TrackedPeerGuard {
             tracker: std::sync::Arc::clone(self),
             ip: canonical,
             subscriptions: 0,
@@ -1154,12 +1162,11 @@ impl Server {
         self
     }
 
-    fn try_acquire_peer(&self, peer_ip: std::net::IpAddr) -> Option<PeerConnectionGuard> {
+    fn try_acquire_peer(
+        &self,
+        peer_ip: std::net::IpAddr,
+    ) -> Result<PeerConnectionGuard, PeerLimitRejection> {
         self.peer_tracker.try_acquire_connection(peer_ip)
-    }
-
-    fn max_connections_per_ip(&self) -> std::num::NonZeroUsize {
-        self.peer_tracker.limits.max_connections_per_ip()
     }
 
     #[cfg(test)]
@@ -1329,17 +1336,18 @@ impl ActiveRunner {
         self.reap_completed(metrics);
         if self.active.len() < CONNECTIONS_MAX {
             assert!(!self.is_saturated);
-            let Some(peer_guard) = self.server.try_acquire_peer(peer.ip()) else {
-                drop(stream);
-                record_peer_limit_rejection(
-                    &self.peer_limit_log_limiter,
-                    metrics,
-                    peer.ip(),
-                    self.server.max_connections_per_ip(),
-                    tokio::time::Instant::now(),
-                    on_log,
-                )?;
-                return Ok(());
+            let peer_guard = match self.server.try_acquire_peer(peer.ip()) {
+                Ok(guard) => guard,
+                Err(rejection) => {
+                    drop(stream);
+                    return record_peer_limit_rejection(
+                        &self.peer_limit_log_limiter,
+                        metrics,
+                        rejection,
+                        tokio::time::Instant::now(),
+                        on_log,
+                    );
+                }
             };
             let server = self.server.clone();
             let conn_shutdown = self.shutdown_rx.clone();
@@ -7603,7 +7611,12 @@ mod tests {
             let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
             let (listener, bound) = listen(addr).unwrap();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let server = Server::new(handle.clone(), test_clock);
+            let server =
+                Server::new(handle.clone(), test_clock).with_per_ip_limits(PerIpLimits::new(
+                    CONNECTIONS_MAX_NON_ZERO,
+                    SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+                    Vec::new(),
+                ));
 
             let serve_metrics = std::rc::Rc::clone(&metrics);
             let serve_logs = std::rc::Rc::clone(&logs);
@@ -7661,6 +7674,10 @@ mod tests {
             assert!(text.contains("elo_electrum_connections 64\n"), "{text}");
             assert!(
                 text.contains("elo_electrum_failures_total{kind=\"busy\"} 2\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"ip_limit\"} 0\n"),
                 "{text}"
             );
             assert_eq!(
@@ -10563,8 +10580,15 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         let v4_mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
         let mut guard_a = tracker.try_acquire_connection(v4).unwrap();
         let mut guard_b = tracker.try_acquire_connection(v4_mapped).unwrap();
-        assert!(tracker.try_acquire_connection(v4).is_none());
-        assert!(tracker.try_acquire_connection(v4_mapped).is_none());
+        let rejection = PeerLimitRejection {
+            peer: v4,
+            limit: std::num::NonZeroUsize::new(2).unwrap(),
+        };
+        assert_eq!(tracker.try_acquire_connection(v4).unwrap_err(), rejection);
+        assert_eq!(
+            tracker.try_acquire_connection(v4_mapped).unwrap_err(),
+            rejection
+        );
         assert_eq!(tracker.tracked_ip_count(), 1);
         assert_eq!(
             tracker.snapshot(v4),
@@ -10753,38 +10777,48 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let (owner, handle) = spawn_tls_test_chain_owner();
             let metrics = crate::metrics::Metrics::from_handle(&handle);
             let limiter = crate::rpc::DenialLogLimiter::default();
-            let limit = std::num::NonZeroUsize::new(12).unwrap();
+            let limit = std::num::NonZeroUsize::MIN;
+            let tracker = std::sync::Arc::new(PeerIpTracker::new(PerIpLimits::new(
+                limit,
+                SUBSCRIPTIONS_PER_IP_MAX_DEFAULT_NON_ZERO,
+                Vec::new(),
+            )));
+            let peer_v4: std::net::IpAddr = "198.51.100.7".parse().unwrap();
             let peer_mapped: std::net::IpAddr = "::ffff:198.51.100.7".parse().unwrap();
             let peer_v6: std::net::IpAddr = "2001:db8::42".parse().unwrap();
+            let _v4_guard = tracker.try_acquire_connection(peer_v4).unwrap();
+            let _v6_guard = tracker.try_acquire_connection(peer_v6).unwrap();
             let start = tokio::time::Instant::now();
             let burst = usize::try_from(crate::rpc::DENIAL_LOG_BURST_MAX.get()).unwrap();
             let suppressed_in_window = 5usize;
-            let mut emitted = Vec::new();
+            let mut emitted = 0;
 
             for _ in 0..(burst + suppressed_in_window) {
                 record_peer_limit_rejection(
                     &limiter,
                     &metrics,
-                    peer_mapped,
-                    limit,
+                    tracker.try_acquire_connection(peer_mapped).unwrap_err(),
                     start,
                     &mut |event| {
-                        let mut buf = Vec::new();
-                        event.write(&mut buf).unwrap();
-                        emitted.push(String::from_utf8(buf).unwrap());
+                        let crate::logging::Event::ElectrumPeerLimited {
+                            peer,
+                            limit: logged_limit,
+                            suppressed,
+                        } = event
+                        else {
+                            panic!("expected a per-IP rejection");
+                        };
+                        assert_eq!(*peer, peer_v4);
+                        assert_eq!(*logged_limit, limit);
+                        assert_eq!(*suppressed, None);
+                        emitted += 1;
                         Ok::<(), std::convert::Infallible>(())
                     },
                 )
                 .unwrap();
             }
 
-            assert_eq!(emitted.len(), burst);
-            for line in &emitted {
-                assert_eq!(
-                    line,
-                    "level=warn event=electrum_peer_limited peer=198.51.100.7 limit=12\n"
-                );
-            }
+            assert_eq!(emitted, burst);
             let text_during = metrics.text();
             assert!(
                 text_during.contains(&format!(
@@ -10802,23 +10836,22 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             record_peer_limit_rejection(
                 &limiter,
                 &metrics,
-                peer_v6,
-                limit,
+                tracker.try_acquire_connection(peer_v6).unwrap_err(),
                 after_window,
                 &mut |event| {
                     let mut buf = Vec::new();
                     event.write(&mut buf).unwrap();
-                    emitted.push(String::from_utf8(buf).unwrap());
+                    assert_eq!(
+                        buf,
+                        b"level=warn event=electrum_peer_limited peer=2001:db8::42 limit=1 suppressed=5\n"
+                    );
+                    emitted += 1;
                     Ok::<(), std::convert::Infallible>(())
                 },
             )
             .unwrap();
 
-            assert_eq!(emitted.len(), burst + 1);
-            assert_eq!(
-                emitted.last().unwrap(),
-                "level=warn event=electrum_peer_limited peer=2001:db8::42 limit=12 suppressed=5\n"
-            );
+            assert_eq!(emitted, burst + 1);
             let text_after = metrics.text();
             assert!(
                 text_after.contains(&format!(
