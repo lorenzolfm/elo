@@ -347,6 +347,7 @@ impl std::fmt::Display for InvalidateBlockError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReconsiderBlockError {
     NotFound,
+    Storage(crate::storage::StorageError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1357,7 +1358,10 @@ impl InvalidatedHeaders {
             .any(|&hash| self.is_descendant_of(hash, ancestor))
     }
 
-    fn reconsider(&mut self, target: bitcoin_hashes::sha256d::Hash) -> usize {
+    fn collect_reconsider_targets(
+        &self,
+        target: bitcoin_hashes::sha256d::Hash,
+    ) -> Vec<bitcoin_hashes::sha256d::Hash> {
         let mut to_remove = Vec::new();
         if let Some(mut entry) = self.entries.get(&target).copied() {
             to_remove.push(target);
@@ -1375,8 +1379,16 @@ impl InvalidatedHeaders {
                 to_remove.push(hash);
             }
         }
+        to_remove
+    }
+
+    fn remove_reconsider_targets(
+        &mut self,
+        target: bitcoin_hashes::sha256d::Hash,
+        hashes: &[bitcoin_hashes::sha256d::Hash],
+    ) -> usize {
         let mut removed = 0usize;
-        for hash in to_remove {
+        for &hash in hashes {
             if self.entries.remove(&hash).is_some() {
                 removed += 1;
             }
@@ -8406,7 +8418,7 @@ impl ChainInner {
     ) -> Result<Option<usize>, InvalidateBlockError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
-        if self.invalidated.contains(hash) {
+        if self.is_block_invalid(hash) {
             return Ok(None);
         }
         let Some(height) = self.header_height(hash) else {
@@ -8429,6 +8441,11 @@ impl ChainInner {
         if !self
             .invalidated
             .can_insert_branch(branch_len.get(), tip_hash)
+            || self
+                .invalidated_order
+                .len()
+                .saturating_add(branch_len.get())
+                > INVALIDATED_BLOCKS_MAX
         {
             return Err(InvalidateBlockError::CapacityReached);
         }
@@ -8621,10 +8638,39 @@ impl ChainInner {
             Vec::new()
         };
 
+        let mut next_order = self.invalidated_order.clone();
+        for &(branch_hash, _) in &branch_entries {
+            assert!(!self.is_block_invalid(branch_hash));
+            next_order.push_back(branch_hash);
+        }
+        assert!(next_order.len() <= INVALIDATED_BLOCKS_MAX);
+
+        self.truncate_headers_to(fork_height);
+        if should_compact_after_reorg {
+            self.utxo_io = UtxoIo::CompactionReady;
+        }
+        if let StoreState::Persistent(store) = &self.store {
+            let persist_result =
+                lock_header_store(store).write_invalid_blocks(next_order.make_contiguous());
+            if let Err(error) = persist_result {
+                self.publish_snapshot();
+                if !disconnected_hashes.is_empty() {
+                    self.publish_zmq_block_disconnects(&disconnected_hashes, was_initial_download);
+                }
+                return Err(InvalidateBlockError::Storage(error));
+            }
+        }
+
         self.invalidated.insert_branch(&branch_entries);
+        self.invalidated_order = next_order;
+        for &(branch_hash, _) in &branch_entries {
+            assert!(self.invalidated_blocks.insert(branch_hash));
+        }
+        assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
+        assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
         if self
             .precious_block
-            .is_some_and(|precious| self.invalidated.contains(precious))
+            .is_some_and(|precious| self.is_block_invalid(precious))
         {
             self.precious_block = None;
         }
@@ -8633,10 +8679,7 @@ impl ChainInner {
             .checked_add(1)
             .expect("invalidation epoch overflow");
 
-        self.truncate_headers_to(fork_height);
-        if should_compact_after_reorg {
-            self.utxo_io = UtxoIo::CompactionReady;
-        }
+        assert!(self.is_block_invalid(hash));
         assert!(self.invalidated.contains(hash));
         assert_eq!(self.tip.hash(), fork_hash);
         assert_eq!(self.work, fork_work);
@@ -8655,15 +8698,54 @@ impl ChainInner {
         &mut self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<(), ReconsiderBlockError> {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         let known_active = self.header_height(hash).is_some();
-        let known_invalid = self.invalidated.contains(hash);
+        let known_invalid = self.is_block_invalid(hash);
         if !known_active && !known_invalid {
             return Err(ReconsiderBlockError::NotFound);
         }
-        let _removed = self.invalidated.reconsider(hash);
-        assert!(!self.invalidated.contains(hash));
+        let mut to_remove = self.invalidated.collect_reconsider_targets(hash);
+        if self.invalidated_blocks.contains(&hash) && !self.invalidated.contains(hash) {
+            to_remove.push(hash);
+        }
+        let remove_set: std::collections::HashSet<_, HeaderHashBuildHasher> =
+            to_remove.iter().copied().collect();
+        let mut next_order =
+            std::collections::VecDeque::with_capacity(self.invalidated_order.len());
+        let mut persisted_removed = 0usize;
+        for &entry in &self.invalidated_order {
+            if remove_set.contains(&entry) {
+                persisted_removed += 1;
+            } else {
+                next_order.push_back(entry);
+            }
+        }
+        if persisted_removed > 0
+            && let StoreState::Persistent(store) = &self.store
+        {
+            lock_header_store(store)
+                .write_invalid_blocks(next_order.make_contiguous())
+                .map_err(ReconsiderBlockError::Storage)?;
+        }
+        let memory_removed = self.invalidated.remove_reconsider_targets(hash, &to_remove);
+        if persisted_removed > 0 {
+            self.invalidated_order = next_order;
+            for &removed_hash in &remove_set {
+                self.invalidated_blocks.remove(&removed_hash);
+            }
+        }
+        assert!(!self.is_block_invalid(hash));
         assert!(!self.invalidated.has_descendant(hash));
-        self.publish_snapshot();
+        assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
+        assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
+        if persisted_removed > 0 || memory_removed > 0 {
+            self.invalidation_epoch = self
+                .invalidation_epoch
+                .checked_add(1)
+                .expect("invalidation epoch overflow");
+            self.publish_snapshot();
+        }
         Ok(())
     }
 
@@ -25687,6 +25769,345 @@ mod tests {
             Err(super::InvalidateBlockError::BelowMinimumChainWork)
         ));
         assert_eq!(chain.tip().hash(), block_3_hash);
+    }
+
+    #[test]
+    fn manual_invalidate_block_persists_across_restart_for_connected_and_header_only_blocks() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mut blocks = Vec::new();
+        let mut prev = genesis;
+        for height in 1..=3usize {
+            let block = mined_coinbase_block(network, height, prev, prev.time + 1);
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let block_2_hash = headers[1].hash();
+        let block_3_hash = headers[2].hash();
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..=2usize).zip(&blocks[..2]) {
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.flush().unwrap();
+
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_3_hash)
+                .unwrap(),
+            Some(2)
+        );
+        let invalid_tips: Vec<_> = chain
+            .inner
+            .borrow()
+            .snapshot()
+            .chain_tips()
+            .invalid
+            .iter()
+            .collect();
+        assert_eq!(invalid_tips.len(), 1);
+        assert_eq!(invalid_tips[0].hash, block_3_hash);
+        assert_eq!(invalid_tips[0].height, 3);
+        assert_eq!(invalid_tips[0].branch_len.get(), 1);
+        drop(chain);
+
+        let mut restarted =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        assert_eq!(restarted.tip().height(), 2);
+        assert_eq!(restarted.connected_height(), 2);
+        assert!(restarted.inner.borrow().is_block_invalid(block_3_hash));
+        assert_eq!(
+            restarted.extend(crate::fixtures::headers_batch(&headers[2..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+
+        assert_eq!(
+            restarted
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_2_hash)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(restarted.tip().height(), 1);
+        assert_eq!(restarted.connected_height(), 1);
+        drop(restarted);
+
+        let mut restarted_again =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        assert_eq!(restarted_again.tip().height(), 1);
+        assert_eq!(restarted_again.connected_height(), 1);
+        assert!(
+            restarted_again
+                .inner
+                .borrow()
+                .is_block_invalid(block_2_hash)
+        );
+        assert!(
+            restarted_again
+                .inner
+                .borrow()
+                .is_block_invalid(block_3_hash)
+        );
+        assert_eq!(
+            restarted_again
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_2_hash)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            restarted_again.extend(crate::fixtures::headers_batch(&headers[1..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+
+        let epoch_before = restarted_again.inner.borrow().invalidation_epoch();
+        restarted_again
+            .inner
+            .borrow_mut()
+            .reconsider_block(block_2_hash)
+            .unwrap();
+        assert_eq!(
+            restarted_again.inner.borrow().invalidation_epoch(),
+            epoch_before + 1
+        );
+        restarted_again
+            .inner
+            .borrow_mut()
+            .reconsider_block(block_3_hash)
+            .unwrap();
+        assert_eq!(
+            restarted_again.inner.borrow().invalidation_epoch(),
+            epoch_before + 2
+        );
+        drop(restarted_again);
+
+        let mut recovered =
+            super::Chain::open_with_storage(network, Box::new(shared), clock).unwrap();
+        assert!(!recovered.inner.borrow().is_block_invalid(block_2_hash));
+        assert!(!recovered.inner.borrow().is_block_invalid(block_3_hash));
+        recovered
+            .extend(crate::fixtures::headers_batch(&headers[1..]), clock)
+            .unwrap();
+        for (height, block) in (2..=3usize).zip(&blocks[1..]) {
+            let checked = decode_checked(&recovered, height, block);
+            recovered.connect_blocks(&checked, &[]).unwrap();
+        }
+        assert_eq!(recovered.tip().height(), 3);
+        assert_eq!(recovered.connected_height(), 3);
+        assert_eq!(recovered.tip().hash(), block_3_hash);
+    }
+
+    #[test]
+    fn invalidate_and_reconsider_persisted_consensus_invalid_block() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let good_1 = mined_coinbase_block_with_tag(network, 1, genesis, genesis.time + 1, 1);
+        let bad_2 = mined_invalid_spend_block(network, 2, good_1.header, good_1.header.time + 1);
+        let bad_2_hash = bad_2.header.hash();
+        let clock = u64::from(bad_2.header.time + 10);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[good_1.header, bad_2.header]),
+                clock,
+            )
+            .unwrap();
+        let checked_1 = decode_checked(&chain, 1, &good_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+        chain.flush().unwrap();
+        chain
+            .inner
+            .borrow_mut()
+            .record_invalid_block_and_rollback()
+            .unwrap();
+        drop(chain);
+
+        let restarted =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        assert!(restarted.inner.borrow().is_block_invalid(bad_2_hash));
+        assert_eq!(
+            restarted
+                .inner
+                .borrow_mut()
+                .invalidate_block(bad_2_hash)
+                .unwrap(),
+            None
+        );
+
+        let epoch_before = restarted.inner.borrow().invalidation_epoch();
+        restarted
+            .inner
+            .borrow_mut()
+            .reconsider_block(bad_2_hash)
+            .unwrap();
+        assert_eq!(
+            restarted.inner.borrow().invalidation_epoch(),
+            epoch_before + 1
+        );
+        assert!(!restarted.inner.borrow().is_block_invalid(bad_2_hash));
+        drop(restarted);
+
+        let mut after_restart =
+            super::Chain::open_with_storage(network, Box::new(shared), clock).unwrap();
+        assert!(!after_restart.inner.borrow().is_block_invalid(bad_2_hash));
+        after_restart
+            .extend(crate::fixtures::headers_batch(&[bad_2.header]), clock)
+            .unwrap();
+        assert_eq!(after_restart.tip().hash(), bad_2_hash);
+    }
+
+    #[test]
+    fn invalidate_block_enforces_shared_invalidated_blocks_max_before_rewind() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let block_1 = mined_coinbase_block(network, 1, genesis, genesis.time + 1);
+        let block_2 = mined_coinbase_block(network, 2, block_1.header, block_1.header.time + 1);
+        let headers = [block_1.header, block_2.header];
+        let clock = u64::from(block_2.header.time);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        let prefilled: Vec<bitcoin_hashes::sha256d::Hash> = (0..(super::INVALIDATED_BLOCKS_MAX
+            - 1))
+            .map(|index| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                bytes[31] = 0x7f;
+                bitcoin_hashes::Hash::from_byte_array(bytes)
+            })
+            .collect();
+        store.write_invalid_blocks(&prefilled).unwrap();
+        drop(store);
+
+        let mut chain = super::Chain::open_with_storage(network, Box::new(shared), clock).unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        let checked_1 = decode_checked(&chain, 1, &block_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+        let checked_2 = decode_checked(&chain, 2, &block_2);
+        chain.connect_blocks(&checked_2, &[]).unwrap();
+        chain.flush().unwrap();
+
+        assert!(matches!(
+            chain
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_1.header.hash()),
+            Err(super::InvalidateBlockError::CapacityReached)
+        ));
+        assert_eq!(chain.tip().height(), 2);
+        assert_eq!(chain.connected_height(), 2);
+
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_2.header.hash())
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(chain.tip().height(), 1);
+        assert_eq!(chain.connected_height(), 1);
+    }
+
+    #[test]
+    fn reconsider_block_write_failure_is_atomic_and_preserves_state() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let block_1 = mined_coinbase_block(network, 1, genesis, genesis.time + 1);
+        let block_2 = mined_coinbase_block(network, 2, block_1.header, block_1.header.time + 1);
+        let block_2_hash = block_2.header.hash();
+        let clock = u64::from(block_2.header.time);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, block_2.header]),
+                clock,
+            )
+            .unwrap();
+        let checked_1 = decode_checked(&chain, 1, &block_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+        let checked_2 = decode_checked(&chain, 2, &block_2);
+        chain.connect_blocks(&checked_2, &[]).unwrap();
+        chain.flush().unwrap();
+
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .invalidate_block(block_2_hash)
+                .unwrap(),
+            Some(1)
+        );
+        let epoch_before = chain.inner.borrow().invalidation_epoch();
+
+        shared
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            chain.inner.borrow_mut().reconsider_block(block_2_hash),
+            Err(super::ReconsiderBlockError::Storage(_))
+        ));
+        assert!(chain.inner.borrow().is_block_invalid(block_2_hash));
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), epoch_before);
+        assert_eq!(
+            chain
+                .inner
+                .borrow()
+                .snapshot()
+                .chain_tips()
+                .invalid
+                .iter()
+                .count(),
+            1
+        );
+
+        chain
+            .inner
+            .borrow_mut()
+            .reconsider_block(block_2_hash)
+            .unwrap();
+        assert!(!chain.inner.borrow().is_block_invalid(block_2_hash));
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), epoch_before + 1);
+        assert_eq!(
+            chain
+                .inner
+                .borrow()
+                .snapshot()
+                .chain_tips()
+                .invalid
+                .iter()
+                .count(),
+            0
+        );
     }
 
     #[test]

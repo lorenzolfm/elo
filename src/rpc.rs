@@ -3573,8 +3573,13 @@ impl Server {
             .reconsider_block(hash)
             .await
             .map_err(chain_unavailable)?
-            .map_err(|crate::chain::ReconsiderBlockError::NotFound| {
-                RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+            .map_err(|error| match error {
+                crate::chain::ReconsiderBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                }
+                crate::chain::ReconsiderBlockError::Storage(_) => {
+                    RpcError::new(RPC_INTERNAL_ERROR, "Failed to reconsider block")
+                }
             })?;
         Ok(crate::json::Value::Null)
     }
@@ -17718,6 +17723,104 @@ mod tests {
 
         drop(server);
         peer_responder.join().unwrap();
+    }
+
+    #[test]
+    fn invalidateblock_and_reconsiderblock_rpcs_handle_persisted_invalid_and_storage_errors() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let block_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x41; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let block_1_hash = block_1.hash();
+        let clock = u64::from(block_1.time);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared.clone()), regtest).unwrap();
+        store.write_invalid_blocks(&[block_1_hash]).unwrap();
+        drop(store);
+
+        let raw_chain =
+            crate::chain::Chain::open_with_storage(regtest, Box::new(shared.clone()), clock)
+                .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("persisted-invalid-rpcs"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let block_1_hex = crate::chain::hash_display(block_1_hash).to_string();
+
+        let inv_persisted = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&inv_persisted, "result"), &crate::json::Value::Null);
+
+        shared
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::StorageFull);
+        let recon_err = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"reconsiderblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&recon_err, "error"), "code").as_i64(),
+            Some(super::RPC_INTERNAL_ERROR)
+        );
+
+        let inv_still_invalid = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&inv_still_invalid, "result"),
+            &crate::json::Value::Null
+        );
+
+        let recon_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"reconsiderblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&recon_ok, "result"), &crate::json::Value::Null);
+
+        let inv_after_reconsider = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&inv_after_reconsider, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
     }
 
     #[test]
