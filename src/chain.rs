@@ -9241,40 +9241,38 @@ impl ChainInner {
         height: HashRateHeight,
     ) -> Option<f64> {
         let tip_height = self.connected_height();
-        let pb_height = match height {
+        let height = match height {
             HashRateHeight::Tip => tip_height,
             HashRateHeight::At(target) if target <= tip_height => target,
             HashRateHeight::At(_) => return None,
         };
-        Some(self.network_hash_ps_at(window, pb_height))
+        Some(self.network_hash_ps_at(window, height))
     }
 
-    fn network_hash_ps_at(&self, window: HashRateWindow, pb_height: usize) -> f64 {
-        assert!(pb_height <= self.connected_height());
-        if pb_height == 0 {
+    fn network_hash_ps_at(&self, window: HashRateWindow, height: usize) -> f64 {
+        assert!(height <= self.utxo.height());
+        if height == 0 {
             return 0.0;
         }
         let lookup = match window {
-            HashRateWindow::SinceRetarget => (pb_height % crate::pow::PERIOD_HEADERS_COUNT) + 1,
+            HashRateWindow::SinceRetarget => (height % crate::pow::PERIOD_HEADERS_COUNT) + 1,
             HashRateWindow::Blocks(blocks) => blocks.get(),
         }
-        .min(pb_height);
+        .min(height);
         assert!(lookup >= 1);
-        assert!(lookup <= pb_height);
+        assert!(lookup <= height);
 
-        let mut min_time = i64::from(self.header_at(pb_height).time);
+        let mut min_time = i64::from(self.header_at(height).time);
         let mut max_time = min_time;
         for step in 1..=lookup {
-            let block_time = i64::from(self.header_at(pb_height - step).time);
+            let block_time = i64::from(self.header_at(height - step).time);
             min_time = min_time.min(block_time);
             max_time = max_time.max(block_time);
         }
         if min_time == max_time {
             return 0.0;
         }
-        let work_diff = self
-            .work_at(pb_height)
-            .minus(self.work_at(pb_height - lookup));
+        let work_diff = self.work_at(height).minus(self.work_at(height - lookup));
         let time_diff = (max_time - min_time) as f64;
         assert!(time_diff > 0.0);
         let hash_ps = work_diff.to_f64() / time_diff;
