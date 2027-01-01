@@ -712,6 +712,7 @@ level=info event=stop signal=SIGTERM
 | `electrum_exposed` | `warn` | `address` `reason`: Electrum is bound to a non-loopback address with unauthenticated cleartext Electrum protocol |
 | `electrum_failure` | `warn` | `kind`: an Electrum listener `accept` error occurred, at most one line each 5 s |
 | `electrum_saturated` | `warn` | `connections` `limit`: an Electrum connection was rejected because open client connections reached the cap, once per saturation episode |
+| `electrum_peer_limited` | `warn` | `peer` `limit` `suppressed`: an Electrum connection from canonical IP `peer` was rejected because it reached the per-IP connection `limit` (`--electrum-max-connections-per-ip`), at most 8 lines each 5 s (`suppressed` is emitted when lines were coalesced); exclude trusted proxies with `--electrum-limit-exclude` |
 | `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `tor_onion` | `info` | `address` `target`: Tor forwards the onion service `address` to the onion listener at `target`. When Tor has a SOCKS listener, also `socks` |
 | `tor_failure` | `warn` | `reason` `wait_ms`: the Tor ControlPort session failed or could not start, and elo tries again after `wait_ms`, one line each time that the reason changes |
@@ -841,7 +842,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
 | `elo_electrum_connections` | gauge | The open Electrum client connections, at most 64 |
-| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, or `busy` for a connection dropped at the global 64-connection cap or a per-IP connection cap. A clean client disconnect does not count |
+| `elo_electrum_failures_total` | counter | The connections to the Electrum server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for an idle or write timeout, `busy` for a connection dropped at the global 64-connection cap, or `ip_limit` for a connection dropped at a per-IP connection cap. A clean client disconnect does not count |
 | `elo_p2p_inbound_failures_total` | counter | The inbound P2P connections that failed before handshake completion. The `kind` label is `accept` for a non-transient accept error, `banned` for a connection dropped because the peer IP is banned or discouraged, or `handshake` for a failed inbound handshake |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
@@ -1502,9 +1503,11 @@ Per-IP connection and subscription limits are configurable (`--electrum-max-conn
 default `12`, up to `64`; `--electrum-max-subscriptions-per-ip`, default `16,384`, up to `262,144`)
 and apply per canonical remote IP address (IPv4-mapped IPv6 addresses share limits with their IPv4
 address). Loopback subnets (`127.0.0.0/8` and `::1/128`) are excluded by default so local wallets
-and Tor proxies are unaffected; override exclusions with `--electrum-limit-exclude <ip|cidr>`.
-Rejected connections increment `elo_electrum_failures_total{kind="busy"}` without triggering global
-`electrum_saturated` warnings.
+and Tor proxies are unaffected; reverse proxies on container bridge or LAN addresses are subject to
+the per-IP cap unless excluded with `--electrum-limit-exclude <ip|cidr>`. Connections rejected at
+the per-IP cap increment `elo_electrum_failures_total{kind="ip_limit"}` and emit throttled
+`electrum_peer_limited` warnings (at most 8 lines each 5 s, with a `suppressed` count when
+coalesced) without incrementing `kind="busy"` or triggering global `electrum_saturated` warnings.
 
 These operational limits are fixed at compile time:
 

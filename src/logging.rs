@@ -259,6 +259,11 @@ pub enum Event<'a> {
     ElectrumSaturated {
         limit: std::num::NonZeroUsize,
     },
+    ElectrumPeerLimited {
+        peer: std::net::IpAddr,
+        limit: std::num::NonZeroUsize,
+        suppressed: Option<std::num::NonZeroU64>,
+    },
     P2pListen {
         address: std::net::SocketAddr,
         inbound_slots: std::num::NonZeroUsize,
@@ -427,6 +432,7 @@ impl Event<'_> {
             Event::ElectrumExposed { .. } => "electrum_exposed",
             Event::ElectrumFailure { .. } => "electrum_failure",
             Event::ElectrumSaturated { .. } => "electrum_saturated",
+            Event::ElectrumPeerLimited { .. } => "electrum_peer_limited",
             Event::P2pListen { .. } => "p2p_listen",
             Event::TorOnion { .. } => "tor_onion",
             Event::TorFailure { .. } => "tor_failure",
@@ -501,6 +507,7 @@ impl Event<'_> {
             | Event::ElectrumExposed { .. }
             | Event::ElectrumFailure { .. }
             | Event::ElectrumSaturated { .. }
+            | Event::ElectrumPeerLimited { .. }
             | Event::TorFailure { .. }
             | Event::P2pFailure { .. }
             | Event::P2pSaturated { .. }
@@ -797,6 +804,18 @@ impl Event<'_> {
             Event::ElectrumSaturated { limit } => {
                 line.field("connections", limit);
                 line.field("limit", limit);
+            }
+            Event::ElectrumPeerLimited {
+                peer,
+                limit,
+                suppressed,
+            } => {
+                assert!(limit.get() <= crate::electrum::CONNECTIONS_MAX);
+                line.field("peer", peer.to_canonical());
+                line.field("limit", limit);
+                if let Some(suppressed) = suppressed {
+                    line.field("suppressed", suppressed);
+                }
             }
             Event::P2pListen {
                 address,
@@ -1787,10 +1806,40 @@ mod tests {
                 "level=warn event=electrum_failure kind=busy",
             ),
             (
+                super::Event::ElectrumFailure {
+                    kind: crate::electrum::Failure::IpLimit,
+                },
+                "level=warn event=electrum_failure kind=ip_limit",
+            ),
+            (
                 super::Event::ElectrumSaturated {
                     limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=electrum_saturated connections=64 limit=64",
+            ),
+            (
+                super::Event::ElectrumPeerLimited {
+                    peer: "198.51.100.7".parse().unwrap(),
+                    limit: std::num::NonZeroUsize::new(12).unwrap(),
+                    suppressed: None,
+                },
+                "level=warn event=electrum_peer_limited peer=198.51.100.7 limit=12",
+            ),
+            (
+                super::Event::ElectrumPeerLimited {
+                    peer: "::ffff:198.51.100.7".parse().unwrap(),
+                    limit: std::num::NonZeroUsize::new(12).unwrap(),
+                    suppressed: std::num::NonZeroU64::new(9),
+                },
+                "level=warn event=electrum_peer_limited peer=198.51.100.7 limit=12 suppressed=9",
+            ),
+            (
+                super::Event::ElectrumPeerLimited {
+                    peer: "2001:db8::42".parse().unwrap(),
+                    limit: std::num::NonZeroUsize::new(64).unwrap(),
+                    suppressed: std::num::NonZeroU64::new(u64::MAX),
+                },
+                "level=warn event=electrum_peer_limited peer=2001:db8::42 limit=64 suppressed=18446744073709551615",
             ),
             (
                 super::Event::P2pFailure {
