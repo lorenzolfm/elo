@@ -1,6 +1,11 @@
+const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
+
 const RPC_VERIFY_REJECTED: i64 = -26;
 
 const RPC_VERIFY_ALREADY_IN_UTXO_SET: i64 = -27;
+
+const IMPORT_MEMPOOL_IN_IBD_MESSAGE: &str =
+    "Can only import the mempool after the block download and sync is done.";
 
 const FEE_RATE_SAT_PER_KVB_MAX_DEFAULT: i64 = crate::transaction::COIN / 10;
 
@@ -1248,6 +1253,23 @@ fn parse_raw_mempool_mode(
     }
 }
 
+fn import_mempool_ibd_error() -> super::RpcError {
+    super::RpcError::new(
+        RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+        IMPORT_MEMPOOL_IN_IBD_MESSAGE,
+    )
+}
+
+fn map_import_mempool_error(error: crate::mempool_desk::ImportError) -> super::RpcError {
+    match error {
+        crate::mempool_desk::ImportError::InitialBlockDownload => import_mempool_ibd_error(),
+        crate::mempool_desk::ImportError::Storage(error) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Failed to import mempool: {error}"),
+        ),
+    }
+}
+
 fn parse_import_mempool_options(
     value: Option<&crate::json::Value>,
 ) -> Result<crate::mempool_accept::ImportOptions, super::RpcError> {
@@ -1593,6 +1615,13 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [filepath_value, options_value] = super::take_params(params, &IMPORT_MEMPOOL_ARGS)?;
+        if self
+            .chain
+            .snapshot()
+            .is_initial_download(crate::net::clock())
+        {
+            return Err(import_mempool_ibd_error());
+        }
         let path_request = super::utxo::parse_datadir_path_request(
             self.snapshot_dir.as_deref(),
             filepath_value.as_ref(),
@@ -1638,12 +1667,7 @@ impl super::Server {
             .import_mempool(entries, crate::net::clock(), options)
             .await
             .map_err(super::chain_unavailable)?
-            .map_err(|error| {
-                super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    format!("Failed to import mempool: {error}"),
-                )
-            })?;
+            .map_err(map_import_mempool_error)?;
         drop(import_guard);
         assert_eq!(
             report.loaded + report.expired + report.rejected + report.errors,
@@ -1777,6 +1801,20 @@ pub(super) mod tests {
             Rpc::on(crate::chain_owner::test_support::TestChain::from_inner(
                 crate::mempool_accept::support::core_chain(),
             ))
+        }
+
+        fn synced() -> Rpc {
+            let now = u32::try_from(crate::net::clock()).unwrap();
+            let rpc = Rpc::on(crate::chain_owner::test_support::TestChain::from_inner(
+                crate::mempool_accept::support::core_chain_at(now),
+            ));
+            assert!(
+                !rpc.chain
+                    .handle
+                    .snapshot()
+                    .is_initial_download(crate::net::clock())
+            );
+            rpc
         }
 
         fn on(chain: crate::chain_owner::test_support::TestChain) -> Rpc {
@@ -3612,7 +3650,7 @@ pub(super) mod tests {
 
     #[test]
     fn savemempool_and_importmempool_round_trip_with_options_and_sequence() {
-        let no_datadir = Rpc::new();
+        let no_datadir = Rpc::synced();
         assert_eq!(
             no_datadir.error("savemempool", "[]"),
             error(-8, "savemempool requires --datadir")
@@ -3623,7 +3661,7 @@ pub(super) mod tests {
         );
 
         let datadir = temp_datadir("roundtrip");
-        let mut source = Rpc::new();
+        let mut source = Rpc::synced();
         source.server = source.server.with_snapshot_dir(datadir.clone());
 
         let parent = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
@@ -3651,7 +3689,7 @@ pub(super) mod tests {
         assert_eq!(saved_filename, expected_path.to_string_lossy().into_owned());
         assert!(expected_path.is_file());
 
-        let mut target = Rpc::new();
+        let mut target = Rpc::synced();
         target.server = target.server.with_snapshot_dir(datadir.clone());
         let mut target_announcements = target.chain.handle.watch_announcements();
         assert_eq!(
@@ -3681,7 +3719,7 @@ pub(super) mod tests {
             Some(false)
         );
 
-        let mut broadcast_target = Rpc::new();
+        let mut broadcast_target = Rpc::synced();
         broadcast_target.server = broadcast_target.server.with_snapshot_dir(datadir.clone());
         let mut broadcast_rx = broadcast_target.chain.handle.watch_announcements();
         let relative = format!(
@@ -3727,7 +3765,7 @@ pub(super) mod tests {
         )
         .unwrap();
 
-        let mut expiry_target = Rpc::new();
+        let mut expiry_target = Rpc::synced();
         expiry_target.server = expiry_target.server.with_snapshot_dir(datadir.clone());
         assert_eq!(
             expiry_target.result(
@@ -3779,7 +3817,7 @@ pub(super) mod tests {
         let corrupt_path = datadir.join("corrupt.dat");
         std::fs::write(&corrupt_path, b"corrupt").unwrap();
 
-        let mut rpc = Rpc::new();
+        let mut rpc = Rpc::synced();
         rpc.server = rpc.server.with_snapshot_dir(datadir.clone());
 
         assert_eq!(
@@ -3937,7 +3975,7 @@ pub(super) mod tests {
             );
         }
 
-        let mut target = Rpc::new();
+        let mut target = Rpc::synced();
         target.server = target.server.with_snapshot_dir(relative_datadir);
         assert_eq!(
             target.result("importmempool", &format!(r#"["{expected_str}"]"#)),
@@ -3946,6 +3984,74 @@ pub(super) mod tests {
         assert_eq!(
             target.result("getrawmempool", "[]"),
             format!(r#"["{tx_id}"]"#)
+        );
+
+        std::fs::remove_dir_all(&datadir).unwrap();
+    }
+
+    #[test]
+    fn importmempool_rejects_during_ibd_before_disk_io() {
+        let datadir = temp_datadir("ibd-reject");
+        let tx = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let valid_dir = datadir.join("valid");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        crate::mempool_persist::save(
+            &valid_dir,
+            crate::chainparams::Network::Regtest,
+            &[crate::mempool_persist::SavedEntry {
+                transaction: tx,
+                time: crate::net::clock(),
+                unbroadcast: true,
+            }],
+        )
+        .unwrap();
+
+        let fifo_path = datadir.join("pipe.dat");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut rpc = Rpc::new();
+        assert!(
+            rpc.chain
+                .handle
+                .snapshot()
+                .is_initial_download(crate::net::clock())
+        );
+        rpc.server = rpc.server.with_snapshot_dir(datadir.clone());
+        let mut announcements = rpc.chain.handle.watch_announcements();
+
+        let expected = error(
+            super::RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            super::IMPORT_MEMPOOL_IN_IBD_MESSAGE,
+        );
+        assert_eq!(
+            rpc.error("importmempool", r#"["valid/mempool.dat"]"#),
+            expected
+        );
+        assert_eq!(rpc.error("importmempool", r#"["missing.dat"]"#), expected);
+        assert_eq!(rpc.error("importmempool", r#"["pipe.dat"]"#), expected);
+        assert_eq!(
+            rpc.result("getrawmempool", "[false, true]"),
+            r#"{"txids":[],"mempool_sequence":1}"#
+        );
+        assert!(announcements.try_recv().is_err());
+
+        let mapped_ibd =
+            super::map_import_mempool_error(crate::mempool_desk::ImportError::InitialBlockDownload);
+        assert_eq!(mapped_ibd.code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+        assert_eq!(mapped_ibd.message, super::IMPORT_MEMPOOL_IN_IBD_MESSAGE);
+
+        let mapped_storage = super::map_import_mempool_error(
+            crate::mempool_desk::ImportError::Storage(crate::storage::StorageError::NeedsRecovery),
+        );
+        assert_eq!(mapped_storage.code, super::super::RPC_INTERNAL_ERROR);
+        assert!(
+            mapped_storage
+                .message
+                .starts_with("Failed to import mempool: ")
         );
 
         std::fs::remove_dir_all(&datadir).unwrap();
