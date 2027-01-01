@@ -1975,6 +1975,11 @@ impl UtxoSet {
         u64::try_from(self.nursery().bytes_used()).expect("usize fits in u64")
     }
 
+    pub(crate) fn coins_tip_cache_bytes(&self) -> u64 {
+        const { assert!(usize::BITS <= u64::BITS) };
+        u64::try_from(self.nursery().bytes_used()).expect("usize fits in u64")
+    }
+
     pub(crate) fn from_snapshot_nursery(
         network: crate::chainparams::Network,
         height: usize,

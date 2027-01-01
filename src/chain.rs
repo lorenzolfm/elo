@@ -626,8 +626,8 @@ pub(crate) struct ChainStateInfo {
     pub(crate) target: [u8; 32],
     pub(crate) difficulty: f64,
     pub(crate) verification_progress: f64,
-    pub(crate) coins_tip_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) coins_db_cache_bytes: u64,
+    pub(crate) coins_tip_cache_bytes: u64,
     pub(crate) snapshot_blockhash: Option<bitcoin_hashes::sha256d::Hash>,
     pub(crate) validated: bool,
 }
@@ -6604,8 +6604,8 @@ impl ChainInner {
                 target,
                 difficulty,
                 verification_progress: progress,
-                coins_tip_hash: utxo.best_block(),
                 coins_db_cache_bytes: utxo.coins_db_cache_bytes(),
+                coins_tip_cache_bytes: utxo.coins_tip_cache_bytes(),
                 snapshot_blockhash,
                 validated,
             }
@@ -23474,6 +23474,8 @@ mod tests {
         assert_eq!(before.chainstates.len(), 1);
         assert!(before.chainstates[0].validated);
         assert_eq!(before.chainstates[0].blocks, 0);
+        assert_eq!(before.chainstates[0].coins_db_cache_bytes, 0);
+        assert_eq!(before.chainstates[0].coins_tip_cache_bytes, 0);
 
         let load_info = target
             .inner
@@ -23488,8 +23490,12 @@ mod tests {
         assert_eq!(loaded.chainstates.len(), 2);
         assert!(loaded.chainstates[0].validated);
         assert_eq!(loaded.chainstates[0].blocks, 0);
+        assert_eq!(loaded.chainstates[0].coins_db_cache_bytes, 0);
+        assert_eq!(loaded.chainstates[0].coins_tip_cache_bytes, 0);
         assert!(!loaded.chainstates[1].validated);
         assert_eq!(loaded.chainstates[1].blocks, 10);
+        assert_eq!(loaded.chainstates[1].coins_db_cache_bytes, 0);
+        assert_eq!(loaded.chainstates[1].coins_tip_cache_bytes, 0);
         assert_eq!(
             loaded.chainstates[1].snapshot_blockhash,
             Some(blocks[9].header.hash())
@@ -23600,6 +23606,10 @@ mod tests {
                 super::BackgroundValidationStep::Progress { .. }
             ));
         }
+        let mid_unflushed = target.inner.borrow().chain_states(clock);
+        assert_eq!(mid_unflushed.chainstates.len(), 2);
+        assert!(mid_unflushed.chainstates[0].coins_tip_cache_bytes > 0);
+        assert_eq!(mid_unflushed.chainstates[1].coins_tip_cache_bytes, 0);
         target.inner.borrow_mut().flush_background().unwrap();
         let mid = target.inner.borrow().chain_states(clock);
         assert_eq!(mid.chainstates.len(), 2);
