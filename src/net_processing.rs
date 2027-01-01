@@ -598,7 +598,7 @@ pub(crate) enum PeerOutbound {
     Inv(crate::protocol::BlockInv),
     GetData(crate::protocol::GetData),
     Block(Vec<u8>),
-    CmpctBlock(Box<crate::protocol::CmpctBlock>),
+    CmpctBlock(std::sync::Arc<crate::protocol::CmpctBlock>),
     NotFound(crate::protocol::NotFound),
     UProof(crate::net::QueuedUProof),
     GetBlockSpent(crate::protocol::GetBlockSpent),
