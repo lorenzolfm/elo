@@ -2579,58 +2579,90 @@ fn find_sig_for_pubkey_hash<'a>(
         .map(|(pk, sig)| (pk.as_slice(), sig.as_slice()))
 }
 
-fn try_satisfy_script(
-    script: &[u8],
+#[derive(Debug, PartialEq, Eq)]
+enum ScriptTemplate<'a> {
+    P2pkh([u8; 20]),
+    P2pk(&'a [u8]),
+    Multisig {
+        required: usize,
+        keys: Vec<&'a [u8]>,
+    },
+}
+
+impl<'a> ScriptTemplate<'a> {
+    fn parse(script: &'a [u8]) -> Option<Self> {
+        use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+        match script {
+            [
+                OP_DUP,
+                OP_HASH160,
+                20,
+                hash @ ..,
+                OP_EQUALVERIFY,
+                OP_CHECKSIG,
+            ] => Some(Self::P2pkh(hash.try_into().ok()?)),
+            [size, key @ .., OP_CHECKSIG]
+                if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) =>
+            {
+                Some(Self::P2pk(key))
+            }
+            [body @ .., OP_CHECKMULTISIG] => {
+                let (required, keys) = super::multisig(body)?;
+                Some(Self::Multisig { required, keys })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn try_satisfy_template(
+    template: &ScriptTemplate<'_>,
     input: &PsbtInput,
     require_compressed: bool,
 ) -> Option<Vec<Vec<u8>>> {
-    use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
-    match script {
-        [
-            OP_DUP,
-            OP_HASH160,
-            20,
-            hash @ ..,
-            OP_EQUALVERIFY,
-            OP_CHECKSIG,
-        ] if hash.len() == 20 => {
-            let expected: [u8; 20] = hash.try_into().expect("20 bytes");
-            let (pk, sig) = find_sig_for_pubkey_hash(input, &expected, require_compressed)?;
+    match template {
+        ScriptTemplate::P2pkh(expected) => {
+            let (pk, sig) = find_sig_for_pubkey_hash(input, expected, require_compressed)?;
             Some(vec![sig.to_vec(), pk.to_vec()])
         }
-        [size, key @ .., OP_CHECKSIG]
-            if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) =>
-        {
+        ScriptTemplate::P2pk(key) => {
             if require_compressed && key.len() != 33 {
                 return None;
             }
-            let sig = input.partial_sigs.get(key)?;
+            let sig = input.partial_sigs.get(*key)?;
             if !ecdsa_sig_matches_sighash(sig, input.sighash_type) {
                 return None;
             }
             Some(vec![sig.clone()])
         }
-        [body @ .., OP_CHECKMULTISIG] => {
-            let (required, keys) = super::multisig(body)?;
-            let mut stack = Vec::with_capacity(required + 1);
+        ScriptTemplate::Multisig { required, keys } => {
+            let mut stack = Vec::with_capacity(*required + 1);
             stack.push(Vec::new());
             for key in keys {
                 if require_compressed && key.len() != 33 {
                     continue;
                 }
-                if let Some(sig) = input.partial_sigs.get(key)
+                if let Some(sig) = input.partial_sigs.get(*key)
                     && ecdsa_sig_matches_sighash(sig, input.sighash_type)
                 {
                     stack.push(sig.clone());
-                    if stack.len() == required + 1 {
+                    if stack.len() == *required + 1 {
                         return Some(stack);
                     }
                 }
             }
             None
         }
-        _ => None,
     }
+}
+
+fn try_satisfy_script(
+    script: &[u8],
+    input: &PsbtInput,
+    require_compressed: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let template = ScriptTemplate::parse(script)?;
+    try_satisfy_template(&template, input, require_compressed)
 }
 
 enum TapscriptTemplate {
@@ -3103,88 +3135,61 @@ fn try_finalize_input(input: &mut PsbtInput, vout: u32) -> bool {
         return false;
     };
     let spk = prevout.script_pubkey.as_slice();
-    let finalized = match spk {
-        [0x76, 0xa9, 20, hash @ .., 0x88, 0xac] if hash.len() == 20 => {
-            if input.non_witness_utxo.is_none() {
-                return false;
-            }
-            let expected: [u8; 20] = hash.try_into().expect("20 bytes");
-            if let Some((pk, sig)) = find_sig_for_pubkey_hash(input, &expected, false) {
-                let mut script_sig = Vec::new();
-                push_script_data(&mut script_sig, sig);
-                push_script_data(&mut script_sig, pk);
-                input.final_script_sig = Some(script_sig);
-                true
-            } else {
-                false
-            }
+    let finalized = if let Some(template) = ScriptTemplate::parse(spk) {
+        if input.non_witness_utxo.is_none() {
+            return false;
         }
-        [size, key @ .., 0xac] if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) => {
-            if input.non_witness_utxo.is_none() {
-                return false;
-            }
-            if let Some(sig) = input.partial_sigs.get(key)
-                && ecdsa_sig_matches_sighash(sig, input.sighash_type)
-            {
-                let mut script_sig = Vec::new();
-                push_script_data(&mut script_sig, sig);
-                input.final_script_sig = Some(script_sig);
-                true
-            } else {
-                false
-            }
+        if let Some(pushes) = try_satisfy_template(&template, input, false) {
+            input.final_script_sig = Some(encode_script_sig_from_pushes(&pushes));
+            true
+        } else {
+            false
         }
-        [body @ .., 0xae] if super::multisig(body).is_some() => {
-            if input.non_witness_utxo.is_none() {
-                return false;
-            }
-            if let Some(pushes) = try_satisfy_script(spk, input, false) {
-                input.final_script_sig = Some(encode_script_sig_from_pushes(&pushes));
-                true
-            } else {
-                false
-            }
-        }
-        [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => {
-            let expected: [u8; 20] = hash.try_into().expect("20 bytes");
-            let Some(redeem_script) = input.redeem_script.as_deref() else {
-                return false;
-            };
-            if hash160(redeem_script) != expected {
-                return false;
-            }
-            if let Some(program) = SegwitV0Program::from_script(redeem_script) {
-                try_finalize_segwit_v0(program, SegwitV0Wrapping::P2sh, input)
-            } else {
-                if input.non_witness_utxo.is_none() {
+    } else {
+        match spk {
+            [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => {
+                let expected: [u8; 20] = hash.try_into().expect("20 bytes");
+                let Some(redeem_script) = input.redeem_script.as_deref() else {
+                    return false;
+                };
+                if hash160(redeem_script) != expected {
                     return false;
                 }
-                if let Some(mut pushes) = try_satisfy_script(redeem_script, input, false) {
-                    pushes.push(redeem_script.to_vec());
-                    input.final_script_sig = Some(encode_script_sig_from_pushes(&pushes));
-                    true
+                if let Some(program) = SegwitV0Program::from_script(redeem_script) {
+                    try_finalize_segwit_v0(program, SegwitV0Wrapping::P2sh, input)
                 } else {
-                    false
+                    if input.non_witness_utxo.is_none() {
+                        return false;
+                    }
+                    if let Some(mut pushes) = try_satisfy_script(redeem_script, input, false) {
+                        pushes.push(redeem_script.to_vec());
+                        input.final_script_sig = Some(encode_script_sig_from_pushes(&pushes));
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
+            _ => match WitnessProgramKind::from_script(spk) {
+                Some(WitnessProgramKind::V0(program)) => {
+                    try_finalize_segwit_v0(program, SegwitV0Wrapping::Native, input)
+                }
+                Some(WitnessProgramKind::Taproot(output_key)) => {
+                    if let Some(sig) = input.matching_tap_key_sig().map(<[u8]>::to_vec) {
+                        input.final_script_witness = Some(build_witness(&[sig]));
+                        true
+                    } else if let Some(witness) =
+                        try_finalize_taproot_script_path(input, output_key)
+                    {
+                        input.final_script_witness = Some(witness);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(WitnessProgramKind::Unsupported) | None => false,
+            },
         }
-        _ => match WitnessProgramKind::from_script(spk) {
-            Some(WitnessProgramKind::V0(program)) => {
-                try_finalize_segwit_v0(program, SegwitV0Wrapping::Native, input)
-            }
-            Some(WitnessProgramKind::Taproot(output_key)) => {
-                if let Some(sig) = input.matching_tap_key_sig().map(<[u8]>::to_vec) {
-                    input.final_script_witness = Some(build_witness(&[sig]));
-                    true
-                } else if let Some(witness) = try_finalize_taproot_script_path(input, output_key) {
-                    input.final_script_witness = Some(witness);
-                    true
-                } else {
-                    false
-                }
-            }
-            Some(WitnessProgramKind::Unsupported) | None => false,
-        },
     };
     if finalized {
         input.clear_non_final_fields();
@@ -3271,8 +3276,7 @@ struct InputWeightEstimate {
     has_witness: bool,
 }
 
-fn estimate_script_satisfaction_size(script: &[u8], is_witness: bool) -> Option<usize> {
-    use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+fn estimate_template_satisfaction_size(template: &ScriptTemplate<'_>, is_witness: bool) -> usize {
     let sig_len = 72_usize;
     let pk_len = 33_usize;
     let item_len = |len: usize| {
@@ -3282,26 +3286,16 @@ fn estimate_script_satisfaction_size(script: &[u8], is_witness: bool) -> Option<
             1 + len
         }
     };
-    match script {
-        [
-            OP_DUP,
-            OP_HASH160,
-            20,
-            hash @ ..,
-            OP_EQUALVERIFY,
-            OP_CHECKSIG,
-        ] if hash.len() == 20 => Some(item_len(sig_len) + item_len(pk_len)),
-        [size, key @ .., OP_CHECKSIG]
-            if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) =>
-        {
-            Some(item_len(sig_len))
-        }
-        [body @ .., OP_CHECKMULTISIG] => {
-            let (required, _) = super::multisig(body)?;
-            Some(1 + required * item_len(sig_len))
-        }
-        _ => None,
+    match template {
+        ScriptTemplate::P2pkh(_) => item_len(sig_len) + item_len(pk_len),
+        ScriptTemplate::P2pk(_) => item_len(sig_len),
+        ScriptTemplate::Multisig { required, .. } => 1 + required * item_len(sig_len),
     }
+}
+
+fn estimate_script_satisfaction_size(script: &[u8], is_witness: bool) -> Option<usize> {
+    let template = ScriptTemplate::parse(script)?;
+    Some(estimate_template_satisfaction_size(&template, is_witness))
 }
 
 fn analyze_script_missing(
@@ -3310,7 +3304,9 @@ fn analyze_script_missing(
     require_compressed: bool,
     missing: &mut MissingInfo,
 ) {
-    use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+    let Some(template) = ScriptTemplate::parse(script) else {
+        return;
+    };
     let has_sig_for = |key: &[u8]| {
         (!require_compressed || key.len() == 33)
             && input
@@ -3318,16 +3314,8 @@ fn analyze_script_missing(
                 .get(key)
                 .is_some_and(|sig| ecdsa_sig_matches_sighash(sig, input.sighash_type))
     };
-    match script {
-        [
-            OP_DUP,
-            OP_HASH160,
-            20,
-            hash @ ..,
-            OP_EQUALVERIFY,
-            OP_CHECKSIG,
-        ] if hash.len() == 20 => {
-            let expected: [u8; 20] = hash.try_into().expect("20 bytes");
+    match template {
+        ScriptTemplate::P2pkh(expected) => {
             if find_sig_for_pubkey_hash(input, &expected, require_compressed).is_none() {
                 if !input.bip32_derivs.keys().any(|pk| {
                     (!require_compressed || pk.is_compressed())
@@ -3338,26 +3326,21 @@ fn analyze_script_missing(
                 missing.push_signature(MissingSignatureKey::KeyHash(expected));
             }
         }
-        [size, key @ .., OP_CHECKSIG]
-            if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) =>
-        {
+        ScriptTemplate::P2pk(key) => {
             if !has_sig_for(key) {
                 missing.push_signature(MissingSignatureKey::KeyHash(hash160(key)));
             }
         }
-        [body @ .., OP_CHECKMULTISIG] => {
-            if let Some((required, keys)) = super::multisig(body) {
-                let have_count = keys.iter().filter(|key| has_sig_for(key)).count();
-                if have_count < required {
-                    for key in keys {
-                        if !has_sig_for(key) {
-                            missing.push_signature(MissingSignatureKey::KeyHash(hash160(key)));
-                        }
+        ScriptTemplate::Multisig { required, keys } => {
+            let have_count = keys.iter().filter(|key| has_sig_for(key)).count();
+            if have_count < required {
+                for key in keys {
+                    if !has_sig_for(key) {
+                        missing.push_signature(MissingSignatureKey::KeyHash(hash160(key)));
                     }
                 }
             }
         }
-        _ => {}
     }
 }
 
@@ -3531,31 +3514,14 @@ fn estimate_input_weight(input: &PsbtInput, vout: u32) -> Option<InputWeightEsti
         return None;
     }
     let spk = prevout.script_pubkey.as_slice();
+    if let Some(template) = ScriptTemplate::parse(spk) {
+        return Some(InputWeightEstimate {
+            script_sig_len: estimate_template_satisfaction_size(&template, false),
+            witness_bytes: 1,
+            has_witness: false,
+        });
+    }
     match spk {
-        [0x76, 0xa9, 20, hash @ .., 0x88, 0xac] if hash.len() == 20 => {
-            let sig_len = estimate_script_satisfaction_size(spk, false)?;
-            Some(InputWeightEstimate {
-                script_sig_len: sig_len,
-                witness_bytes: 1,
-                has_witness: false,
-            })
-        }
-        [size, key @ .., 0xac] if usize::from(*size) == key.len() && is_valid_pubkey_bytes(key) => {
-            let sig_len = estimate_script_satisfaction_size(spk, false)?;
-            Some(InputWeightEstimate {
-                script_sig_len: sig_len,
-                witness_bytes: 1,
-                has_witness: false,
-            })
-        }
-        [body @ .., 0xae] if super::multisig(body).is_some() => {
-            let sig_len = estimate_script_satisfaction_size(spk, false)?;
-            Some(InputWeightEstimate {
-                script_sig_len: sig_len,
-                witness_bytes: 1,
-                has_witness: false,
-            })
-        }
         [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => {
             let expected: [u8; 20] = hash.try_into().expect("20 bytes");
             let redeem = input.redeem_script.as_deref()?;
@@ -4926,26 +4892,16 @@ impl EcdsaSigner<'_> {
     }
 
     fn satisfy(&self) -> Option<Vec<Vec<u8>>> {
-        use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
-        match self.script {
-            [
-                OP_DUP,
-                OP_HASH160,
-                20,
-                hash @ ..,
-                OP_EQUALVERIFY,
-                OP_CHECKSIG,
-            ] if hash.len() == 20 => {
-                let key = self.keys.by_hash160.get(hash)?;
+        match ScriptTemplate::parse(self.script)? {
+            ScriptTemplate::P2pkh(hash) => {
+                let key = self.keys.by_hash160.get(&hash)?;
                 Some(vec![self.sign(key)?, key.public_key.clone()])
             }
-            [size, public_key @ .., OP_CHECKSIG]
-                if usize::from(*size) == public_key.len() && is_valid_pubkey_bytes(public_key) =>
-            {
-                Some(vec![self.signature_of(public_key)?])
-            }
-            [body @ .., OP_CHECKMULTISIG] => {
-                let (required, public_keys) = super::multisig(body)?;
+            ScriptTemplate::P2pk(public_key) => Some(vec![self.signature_of(public_key)?]),
+            ScriptTemplate::Multisig {
+                required,
+                keys: public_keys,
+            } => {
                 assert!(required >= 1);
                 assert!(required <= public_keys.len());
                 let mut stack = vec![Vec::new()];
@@ -4958,7 +4914,6 @@ impl EcdsaSigner<'_> {
                 stack.resize(required + 1, Vec::new());
                 Some(stack)
             }
-            _ => None,
         }
     }
 }
@@ -8916,6 +8871,84 @@ mod tests {
         assert_eq!(
             json_field(&mixed, "next").and_then(crate::json::Value::as_str),
             Some("updater")
+        );
+    }
+
+    #[test]
+    fn script_template_parse_classifies_p2pkh_p2pk_multisig_and_rejects_invalid() {
+        let compressed_pk = sample_pubkey(1);
+        let p2pkh = p2pkh_script(&compressed_pk);
+        assert_eq!(
+            ScriptTemplate::parse(&p2pkh),
+            Some(ScriptTemplate::P2pkh(hash160(&compressed_pk)))
+        );
+
+        let mut short_p2pkh = vec![0x76, 0xa9, 20];
+        short_p2pkh.extend_from_slice(&[0x11; 19]);
+        short_p2pkh.extend_from_slice(&[0x88, 0xac]);
+        assert_eq!(ScriptTemplate::parse(&short_p2pkh), None);
+
+        let mut long_p2pkh = vec![0x76, 0xa9, 20];
+        long_p2pkh.extend_from_slice(&[0x11; 21]);
+        long_p2pkh.extend_from_slice(&[0x88, 0xac]);
+        assert_eq!(ScriptTemplate::parse(&long_p2pkh), None);
+
+        let mut p2pk_compressed = Vec::new();
+        push_script_data(&mut p2pk_compressed, &compressed_pk);
+        p2pk_compressed.push(crate::script::OP_CHECKSIG);
+        assert_eq!(
+            ScriptTemplate::parse(&p2pk_compressed),
+            Some(ScriptTemplate::P2pk(compressed_pk.as_slice()))
+        );
+
+        let mut uncompressed_pk = vec![0x04];
+        uncompressed_pk.extend_from_slice(&[0x22; 64]);
+        let mut p2pk_uncompressed = Vec::new();
+        push_script_data(&mut p2pk_uncompressed, &uncompressed_pk);
+        p2pk_uncompressed.push(crate::script::OP_CHECKSIG);
+        assert_eq!(
+            ScriptTemplate::parse(&p2pk_uncompressed),
+            Some(ScriptTemplate::P2pk(uncompressed_pk.as_slice()))
+        );
+
+        let pk2 = sample_pubkey(2);
+        let multisig = multisig_2_of_2(&compressed_pk, &pk2);
+        assert_eq!(
+            ScriptTemplate::parse(&multisig),
+            Some(ScriptTemplate::Multisig {
+                required: 2,
+                keys: vec![compressed_pk.as_slice(), pk2.as_slice()],
+            })
+        );
+
+        let mut bad_prefix_pk = vec![0x05];
+        bad_prefix_pk.extend_from_slice(&[0x33; 32]);
+        let mut p2pk_bad_prefix = Vec::new();
+        push_script_data(&mut p2pk_bad_prefix, &bad_prefix_pk);
+        p2pk_bad_prefix.push(crate::script::OP_CHECKSIG);
+        assert_eq!(ScriptTemplate::parse(&p2pk_bad_prefix), None);
+
+        let mut bad_len_pk = vec![0x02];
+        bad_len_pk.extend_from_slice(&[0x44; 31]);
+        let mut p2pk_bad_len = Vec::new();
+        push_script_data(&mut p2pk_bad_len, &bad_len_pk);
+        p2pk_bad_len.push(crate::script::OP_CHECKSIG);
+        assert_eq!(ScriptTemplate::parse(&p2pk_bad_len), None);
+
+        let mut mismatched_size_p2pk = vec![34];
+        mismatched_size_p2pk.extend_from_slice(&compressed_pk);
+        mismatched_size_p2pk.push(crate::script::OP_CHECKSIG);
+        assert_eq!(ScriptTemplate::parse(&mismatched_size_p2pk), None);
+
+        assert_eq!(ScriptTemplate::parse(&[]), None);
+        assert_eq!(ScriptTemplate::parse(&p2sh_script(&multisig)), None);
+        assert_eq!(ScriptTemplate::parse(&p2wpkh_script(&compressed_pk)), None);
+        assert_eq!(ScriptTemplate::parse(&p2wsh_script(&multisig)), None);
+        assert_eq!(ScriptTemplate::parse(&p2tr_script([0x55; 32])), None);
+        assert_eq!(ScriptTemplate::parse(&[0x6a, 0x04, 1, 2, 3, 4]), None);
+        assert_eq!(
+            ScriptTemplate::parse(&[crate::script::OP_CHECKMULTISIG]),
+            None
         );
     }
 }
