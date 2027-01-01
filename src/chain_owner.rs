@@ -847,17 +847,15 @@ enum UtxoScanAttempt<T, E> {
     Stale,
 }
 
-#[derive(Clone)]
 struct UtxoScanSlot(std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>);
 
 impl UtxoScanSlot {
     async fn run<T: Send + 'static, E: Send + 'static>(
-        &self,
+        self,
         scan: impl FnOnce() -> Result<T, E> + Send + 'static,
     ) -> Result<Result<T, E>, crate::chain::ReadUtxoError> {
-        let slot = std::sync::Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _slot = self.0;
             scan()
         })
         .await
@@ -1627,14 +1625,13 @@ impl ChainHandle {
         E: From<crate::chain::ReadUtxoError>,
         Fut: std::future::Future<Output = Result<UtxoScanAttempt<T, E>, ChainCallError>>,
     {
-        let slot = UtxoScanSlot(std::sync::Arc::new(
-            std::sync::Arc::clone(&self.utxo_scans).lock_owned().await,
-        ));
+        let guard = std::sync::Arc::new(std::sync::Arc::clone(&self.utxo_scans).lock_owned().await);
         let cancel_guard = StopOnDrop(stop);
         for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
-            match attempt(std::sync::Arc::clone(&cancel_guard.0), slot.clone()).await? {
+            let slot = UtxoScanSlot(std::sync::Arc::clone(&guard));
+            match attempt(std::sync::Arc::clone(&cancel_guard.0), slot).await? {
                 UtxoScanAttempt::Settled(result) => return Ok(result),
-                UtxoScanAttempt::Stale => {}
+                UtxoScanAttempt::Stale => assert_eq!(std::sync::Arc::strong_count(&guard), 1),
             }
         }
         Ok(Err(E::from(crate::chain::ReadUtxoError::ChangedDuringScan)))
@@ -5230,6 +5227,41 @@ mod tests {
             let filter_8_b = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
             assert_eq!(filter_8_b.block_hash, fork_blocks[3].header.hash());
             assert_ne!(filter_8_b.block_hash, filter_8_a.block_hash);
+            assert_eq!(
+                handle
+                    .read_filter_headers(8, filter_8_a.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(None)
+            );
+            let headers = handle
+                .read_filter_headers(8, filter_8_b.block_hash, ())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(headers.filter_hashes, [filter_8_b.filter_hash]);
+            assert_eq!(
+                handle
+                    .read_filter_checkpoints(filter_8_a.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(None)
+            );
+            assert_eq!(
+                handle
+                    .read_filter_checkpoints(filter_8_b.block_hash, ())
+                    .await
+                    .unwrap(),
+                Ok(Some(Vec::new()))
+            );
+            assert_eq!(
+                handle
+                    .read_connected_filter_headers(filter_8_b.block_hash, 1, ())
+                    .await
+                    .unwrap(),
+                Ok(vec![filter_8_b.filter_header])
+            );
             let filter_10 = handle
                 .read_block_filter(10)
                 .await
