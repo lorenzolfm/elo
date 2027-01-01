@@ -10052,6 +10052,49 @@ impl ChainInner {
         headers
     }
 
+    pub(crate) fn headers_for_locator_capped(
+        &self,
+        locator: &[bitcoin_hashes::sha256d::Hash],
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
+    ) -> Vec<crate::block::BlockHeader> {
+        let mut headers = self.headers_for_locator(locator, hash_stop, count_max);
+        let Some((committed_height, committed_hash)) = committed_tip else {
+            return headers;
+        };
+        if headers.is_empty() {
+            return headers;
+        }
+        if committed_height == 0 {
+            headers.clear();
+            return headers;
+        }
+        let active_height = |hash| {
+            self.height_of(hash)
+                .filter(|&height| height > 0 && height <= self.connected_height())
+                .and_then(|height| u32::try_from(height).ok())
+        };
+        if active_height(committed_hash) != Some(committed_height) {
+            headers.clear();
+            return headers;
+        }
+        match active_height(headers[0].hash()) {
+            Some(first_h) if committed_height >= first_h && first_h > 0 => {
+                let max_len = usize::try_from(u64::from(committed_height - first_h) + 1)
+                    .unwrap_or(usize::MAX);
+                if headers.len() >= max_len {
+                    headers.truncate(max_len);
+                    if headers.last().map(crate::block::BlockHeader::hash) != Some(committed_hash) {
+                        headers.clear();
+                    }
+                }
+            }
+            _ => headers.clear(),
+        }
+        headers
+    }
+
     pub(crate) fn connected_headers(
         &self,
         first: bitcoin_hashes::sha256d::Hash,

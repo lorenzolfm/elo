@@ -280,6 +280,13 @@ enum ChainCommand {
         count_max: usize,
         reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
     },
+    HeadersForLocatorCapped {
+        locator: Vec<bitcoin_hashes::sha256d::Hash>,
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
+    },
     ConnectedTipHeader {
         reply: tokio::sync::oneshot::Sender<(usize, crate::block::BlockHeader)>,
     },
@@ -707,6 +714,7 @@ impl ChainCommand {
             | ChainCommand::ConnectedHeaderInfoByHeight { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
+            | ChainCommand::HeadersForLocatorCapped { .. }
             | ChainCommand::ConnectedTipHeader { .. }
             | ChainCommand::HeadersRange { .. }
             | ChainCommand::CheckpointHeadersProbe { .. }
@@ -1438,6 +1446,23 @@ impl ChainHandle {
             locator,
             hash_stop,
             count_max,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn headers_for_locator_capped(
+        &self,
+        locator: Vec<bitcoin_hashes::sha256d::Hash>,
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
+    ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeadersForLocatorCapped {
+            locator,
+            hash_stop,
+            count_max,
+            committed_tip,
             reply,
         })
         .await
@@ -3644,6 +3669,20 @@ impl Owner {
                 reply,
             } => {
                 let _ = reply.send(inner.headers_for_locator(&locator, hash_stop, count_max));
+            }
+            ChainCommand::HeadersForLocatorCapped {
+                locator,
+                hash_stop,
+                count_max,
+                committed_tip,
+                reply,
+            } => {
+                let _ = reply.send(inner.headers_for_locator_capped(
+                    &locator,
+                    hash_stop,
+                    count_max,
+                    committed_tip,
+                ));
             }
             ChainCommand::ConnectedTipHeader { reply } => {
                 let _ = reply.send(inner.connected_tip_header());

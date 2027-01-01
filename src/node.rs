@@ -19,6 +19,11 @@ const GETDATA_BLOCKS_PER_MESSAGE_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGH
 const GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX: usize = crate::net::PEER_OUTBOX_CAPACITY / 2;
 const BLOCK_SERVE_QUEUE_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 const BLOCK_SERVE_CONCURRENCY_MAX: usize = 4;
+const HEADER_SERVE_QUEUE_MAX: usize = 4;
+const HEADER_SERVE_CONCURRENCY_MAX: usize = 4;
+const HEADER_SERVE_RATE_BURST: u32 = 4;
+const HEADER_SERVE_RATE_REFILL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
 const FILTER_SERVE_QUEUE_MAX: usize = 4;
 const FILTER_SERVE_QUEUE_MAX_NONZERO: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(FILTER_SERVE_QUEUE_MAX).unwrap();
@@ -50,6 +55,10 @@ const _: () = assert!(GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX <= crate::protocol
 const _: () = assert!(BLOCK_SERVE_QUEUE_MAX >= 1);
 const _: () = assert!(BLOCK_SERVE_QUEUE_MAX <= crate::net::PEER_OUTBOX_CAPACITY);
 const _: () = assert!(BLOCK_SERVE_CONCURRENCY_MAX >= 1);
+const _: () = assert!(HEADER_SERVE_QUEUE_MAX >= 1);
+const _: () = assert!(HEADER_SERVE_CONCURRENCY_MAX >= 1);
+const _: () = assert!(HEADER_SERVE_RATE_BURST >= 1);
+const _: () = assert!(!HEADER_SERVE_RATE_REFILL_INTERVAL.is_zero());
 const _: () = assert!(FILTER_SERVE_QUEUE_MAX >= 1);
 const _: () = assert!(FILTER_SERVE_CONCURRENCY_MAX >= 1);
 const _: () = assert!(FILTER_SERVE_ERRORS_MAX >= 1);
@@ -1048,15 +1057,16 @@ impl PeerSync {
 }
 
 enum FilterServeJob {
-    Filters(crate::chain::FilterRangeReadPlan),
+    Filters {
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    },
     Headers {
         start_height: u32,
         stop_hash: bitcoin_hashes::sha256d::Hash,
-        plan: crate::chain::FilterHeadersReadPlan,
     },
     Checkpoints {
         stop_hash: bitcoin_hashes::sha256d::Hash,
-        plan: crate::chain::FilterCheckpointsReadPlan,
     },
 }
 
@@ -1068,6 +1078,75 @@ struct FilterServeWorker {
 impl Drop for FilterServeWorker {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+struct HeaderServeJob {
+    locator: Vec<bitcoin_hashes::sha256d::Hash>,
+    hash_stop: bitcoin_hashes::sha256d::Hash,
+    is_utreexo_peer: bool,
+    has_p2p_listeners: bool,
+    is_inbound: bool,
+}
+
+struct HeaderServeWorker {
+    tx: tokio::sync::mpsc::Sender<HeaderServeJob>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HeaderServeWorker {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+struct HeaderServeRateLimiter {
+    tokens: u32,
+    last_refill: Option<tokio::time::Instant>,
+}
+
+impl Default for HeaderServeRateLimiter {
+    fn default() -> Self {
+        Self {
+            tokens: HEADER_SERVE_RATE_BURST,
+            last_refill: None,
+        }
+    }
+}
+
+impl HeaderServeRateLimiter {
+    fn try_take(&mut self, now: tokio::time::Instant) -> bool {
+        let interval_ms = HEADER_SERVE_RATE_REFILL_INTERVAL.as_millis();
+        match self.last_refill {
+            None => {
+                self.last_refill = Some(now);
+            }
+            Some(last) => {
+                let elapsed_ms = now.saturating_duration_since(last).as_millis();
+                let refilled = elapsed_ms / interval_ms;
+                if refilled > 0 {
+                    let refilled_u32 = u32::try_from(refilled).unwrap_or(u32::MAX);
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(refilled_u32)
+                        .min(HEADER_SERVE_RATE_BURST);
+                    if self.tokens == HEADER_SERVE_RATE_BURST {
+                        self.last_refill = Some(now);
+                    } else {
+                        let advance_ms = refilled.saturating_mul(interval_ms);
+                        let advance = std::time::Duration::from_millis(
+                            u64::try_from(advance_ms).unwrap_or(u64::MAX),
+                        );
+                        self.last_refill = Some(last.checked_add(advance).unwrap_or(now));
+                    }
+                }
+            }
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
     }
 }
 
@@ -1170,6 +1249,34 @@ enum FilterRangeKind {
     Headers,
 }
 
+fn block_filter_error_from_range(
+    error: crate::chain::FilterRangeError,
+    kind: FilterRangeKind,
+) -> crate::protocol::BlockFilterError {
+    match error {
+        crate::chain::FilterRangeError::StartAfterStop {
+            start_height,
+            stop_height,
+        } => {
+            assert!(start_height > stop_height);
+            crate::protocol::BlockFilterError::StartHeightExceedsStop {
+                start_height,
+                stop_height,
+            }
+        }
+        crate::chain::FilterRangeError::TooMany { count } => match kind {
+            FilterRangeKind::Filters => {
+                assert!(count > crate::p2p_bounds::CFILTERS_COUNT_MAX);
+                crate::protocol::BlockFilterError::TooManyFilters(count)
+            }
+            FilterRangeKind::Headers => {
+                assert!(count > crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+                crate::protocol::BlockFilterError::TooManyFilterHeaders(count)
+            }
+        },
+    }
+}
+
 struct FilterReadContext<'a> {
     chain: &'a crate::chain_owner::ChainHandle,
     read_slots: &'a std::sync::Arc<tokio::sync::Semaphore>,
@@ -1177,8 +1284,9 @@ struct FilterReadContext<'a> {
     error_tx: &'a tokio::sync::mpsc::Sender<FilterServeFault>,
 }
 
-async fn read_filter_with_state_retry<T: Send + 'static, S: Send + 'static, F>(
+async fn read_filter_with_permit<T: Send + 'static, S: Send + 'static, F>(
     context: &FilterReadContext<'_>,
+    permit: tokio::sync::OwnedSemaphorePermit,
     epoch: crate::storage::FilterReadEpoch,
     task: FilterReadTask,
     state: S,
@@ -1193,15 +1301,6 @@ where
             >,
         >,
 {
-    let Ok(permit) = std::sync::Arc::clone(context.read_slots)
-        .acquire_owned()
-        .await
-    else {
-        return FilterStateRead {
-            outcome: FilterReadOutcome::Shutdown,
-            state,
-        };
-    };
     let read_slot = std::sync::Arc::new(permit);
     let slot_for_task = std::sync::Arc::clone(&read_slot);
     let panic_message = task.panic_message();
@@ -1244,6 +1343,35 @@ where
     FilterStateRead { outcome, state }
 }
 
+async fn read_filter_with_state_retry<T: Send + 'static, S: Send + 'static, F>(
+    context: &FilterReadContext<'_>,
+    epoch: crate::storage::FilterReadEpoch,
+    task: FilterReadTask,
+    state: S,
+    blocking_read: impl FnOnce(S) -> (S, Result<Option<T>, crate::index::IndexError>) + Send + 'static,
+    fallback: impl FnOnce(std::sync::Arc<tokio::sync::OwnedSemaphorePermit>) -> F,
+) -> FilterStateRead<T, S>
+where
+    F: std::future::Future<
+            Output = Result<
+                Result<Option<T>, crate::index::IndexError>,
+                crate::chain_owner::ChainCallError,
+            >,
+        >,
+{
+    let Ok(permit) = std::sync::Arc::clone(context.read_slots)
+        .acquire_owned()
+        .await
+    else {
+        return FilterStateRead {
+            outcome: FilterReadOutcome::Shutdown,
+            state,
+        };
+    };
+    read_filter_with_permit(context, permit, epoch, task, state, blocking_read, fallback).await
+}
+
+#[cfg(test)]
 async fn read_filter_with_retry<T: Send + 'static, F>(
     context: &FilterReadContext<'_>,
     epoch: crate::storage::FilterReadEpoch,
@@ -1261,6 +1389,35 @@ where
 {
     read_filter_with_state_retry(
         context,
+        epoch,
+        task,
+        (),
+        move |()| ((), blocking_read()),
+        fallback,
+    )
+    .await
+    .outcome
+}
+
+async fn read_filter_with_retry_permit<T: Send + 'static, F>(
+    context: &FilterReadContext<'_>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    epoch: crate::storage::FilterReadEpoch,
+    task: FilterReadTask,
+    blocking_read: impl FnOnce() -> Result<Option<T>, crate::index::IndexError> + Send + 'static,
+    fallback: impl FnOnce(std::sync::Arc<tokio::sync::OwnedSemaphorePermit>) -> F,
+) -> FilterReadOutcome<T>
+where
+    F: std::future::Future<
+            Output = Result<
+                Result<Option<T>, crate::index::IndexError>,
+                crate::chain_owner::ChainCallError,
+            >,
+        >,
+{
+    read_filter_with_permit(
+        context,
+        permit,
         epoch,
         task,
         (),
@@ -2004,24 +2161,200 @@ struct FilterServeWorkerConfig {
     peer_id: crate::peer_manager::PeerId,
     chain: crate::chain_owner::ChainHandle,
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
+    inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     send_budget: crate::net::OutboundSendBudget,
     counters: std::sync::Arc<crate::metrics::FilterServeCounters>,
     error_tx: tokio::sync::mpsc::Sender<FilterServeFault>,
 }
 
+async fn report_filter_range_error_to_owner(
+    peer_id: crate::peer_manager::PeerId,
+    inbox_tx: &tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
+    error: crate::chain::FilterRangeError,
+    kind: FilterRangeKind,
+) {
+    let block_filter_error = block_filter_error_from_range(error, kind);
+    let _ = inbox_tx
+        .send(crate::net::ConnToOwner::Disconnected {
+            peer_id,
+            error: crate::net::RunError::from(crate::net_processing::PeerError::BlockFilter(
+                block_filter_error,
+            )),
+        })
+        .await;
+}
+
+struct FilterServeContext<'a> {
+    peer_id: crate::peer_manager::PeerId,
+    peer_tx: &'a tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
+    send_budget: &'a crate::net::OutboundSendBudget,
+    read_context: &'a FilterReadContext<'a>,
+}
+
+async fn serve_filter_range_plan(
+    serve: &FilterServeContext<'_>,
+    range_plan: crate::chain::FilterRangeReadPlan,
+) -> WorkerSendOutcome {
+    use crate::net_processing::PeerOutbound;
+    use crate::protocol::{BlockFilterType, CFilter};
+    use FilterReadOutcome::{Ready, Shutdown, Skip};
+
+    let plans = range_plan.into_plans();
+    assert!(!plans.is_empty());
+    assert!(plans.len() <= crate::p2p_bounds::CFILTERS_COUNT_MAX);
+    let mut meta_cache = crate::storage::StoredFilterMetaSectorCache::default();
+    for plan in plans {
+        if serve.peer_tx.is_closed() {
+            return WorkerSendOutcome::Closed;
+        }
+        let expected_hash = plan.expected_hash();
+        let FilterStateRead { outcome, state } = read_filter_with_state_retry(
+            serve.read_context,
+            plan.epoch(),
+            FilterReadTask::Filter,
+            meta_cache,
+            move |mut cache| {
+                let read = plan
+                    .read_cached(&mut cache)
+                    .map(|stored| stored.map(|filter| filter.bytes));
+                (cache, read)
+            },
+            |slot| async {
+                serve
+                    .read_context
+                    .chain
+                    .read_filter_by_hash(expected_hash, slot, |stored| stored.bytes)
+                    .await
+                    .map(|result| match result {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(crate::chain::ReadIndexError::Index(index_error)) => Err(index_error),
+                        Err(_) => Ok(None),
+                    })
+            },
+        )
+        .await;
+        meta_cache = state;
+        let bytes = match outcome {
+            Ready(bytes) => bytes,
+            Skip => break,
+            Shutdown => return WorkerSendOutcome::Closed,
+        };
+        let Ok(cfilter) = CFilter::new(BlockFilterType::Basic, expected_hash, bytes) else {
+            break;
+        };
+        if send_worker_outbound(
+            serve.peer_id,
+            serve.peer_tx,
+            serve.send_budget,
+            PeerOutbound::CFilter(cfilter),
+        )
+        .await
+            == WorkerSendOutcome::Closed
+        {
+            return WorkerSendOutcome::Closed;
+        }
+    }
+    WorkerSendOutcome::Sent
+}
+
+async fn serve_filter_headers_plan(
+    serve: &FilterServeContext<'_>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    start_height: u32,
+    stop_hash: bitcoin_hashes::sha256d::Hash,
+    plan: crate::chain::FilterHeadersReadPlan,
+) -> WorkerSendOutcome {
+    use crate::net_processing::PeerOutbound;
+    use crate::protocol::{BlockFilterType, CFHeaders};
+    use FilterReadOutcome::{Ready, Shutdown, Skip};
+
+    let result = match read_filter_with_retry_permit(
+        serve.read_context,
+        permit,
+        plan.epoch(),
+        FilterReadTask::Headers,
+        move || plan.read(),
+        |slot| {
+            serve
+                .read_context
+                .chain
+                .read_filter_headers(start_height, stop_hash, slot)
+        },
+    )
+    .await
+    {
+        Ready(result) => result,
+        Skip => return WorkerSendOutcome::Sent,
+        Shutdown => return WorkerSendOutcome::Closed,
+    };
+    assert!(!result.filter_hashes.is_empty());
+    assert!(result.filter_hashes.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
+    let cfheaders = CFHeaders::new(
+        BlockFilterType::Basic,
+        stop_hash,
+        result.previous_filter_header,
+        result.filter_hashes,
+    )
+    .expect("filter headers within BIP157 limit");
+    send_worker_outbound(
+        serve.peer_id,
+        serve.peer_tx,
+        serve.send_budget,
+        PeerOutbound::CFHeaders(cfheaders),
+    )
+    .await
+}
+
+async fn serve_filter_checkpoints_plan(
+    serve: &FilterServeContext<'_>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    stop_hash: bitcoin_hashes::sha256d::Hash,
+    plan: crate::chain::FilterCheckpointsReadPlan,
+) -> WorkerSendOutcome {
+    use crate::net_processing::PeerOutbound;
+    use crate::protocol::{BlockFilterType, CFCheckPt};
+    use FilterReadOutcome::{Ready, Shutdown, Skip};
+
+    let filter_headers = match read_filter_with_retry_permit(
+        serve.read_context,
+        permit,
+        plan.epoch(),
+        FilterReadTask::Checkpoints,
+        move || plan.read(),
+        |slot| {
+            serve
+                .read_context
+                .chain
+                .read_filter_checkpoints(stop_hash, slot)
+        },
+    )
+    .await
+    {
+        Ready(filter_headers) => filter_headers,
+        Skip => return WorkerSendOutcome::Sent,
+        Shutdown => return WorkerSendOutcome::Closed,
+    };
+    let cfcheckpt = CFCheckPt::new(BlockFilterType::Basic, stop_hash, filter_headers)
+        .expect("filter checkpoints within BIP157 limit");
+    send_worker_outbound(
+        serve.peer_id,
+        serve.peer_tx,
+        serve.send_budget,
+        PeerOutbound::CFCheckPt(cfcheckpt),
+    )
+    .await
+}
+
 async fn run_filter_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<FilterServeJob>,
     config: FilterServeWorkerConfig,
 ) {
-    use crate::net_processing::PeerOutbound;
-    use crate::protocol::{BlockFilterType, CFCheckPt, CFHeaders, CFilter};
-    use FilterReadOutcome::{Ready, Shutdown, Skip};
-
     let FilterServeWorkerConfig {
         peer_id,
         chain,
         peer_tx,
+        inbox_tx,
         read_slots,
         send_budget,
         counters,
@@ -2034,102 +2367,78 @@ async fn run_filter_serve_worker(
         counters: &counters,
         error_tx: &error_tx,
     };
+    let serve_context = FilterServeContext {
+        peer_id,
+        peer_tx: &peer_tx,
+        send_budget: &send_budget,
+        read_context: &read_context,
+    };
 
     while let Some(job) = rx.recv().await {
         if peer_tx.is_closed() {
             return;
         }
+        let Some(read_permit) = acquire_block_read_slot(&read_slots, &peer_tx).await else {
+            return;
+        };
         match job {
-            FilterServeJob::Filters(range_plan) => {
-                let plans = range_plan.into_plans();
-                assert!(!plans.is_empty());
-                assert!(plans.len() <= crate::p2p_bounds::CFILTERS_COUNT_MAX);
-                let mut meta_cache = crate::storage::StoredFilterMetaSectorCache::default();
-                for plan in plans {
-                    if peer_tx.is_closed() {
+            FilterServeJob::Filters {
+                start_height,
+                stop_hash,
+            } => {
+                let range_plan = match chain.filter_read_plans_range(start_height, stop_hash).await
+                {
+                    Ok(Ok(Some(range_plan))) => range_plan,
+                    Ok(Ok(None)) => continue,
+                    Ok(Err(error)) => {
+                        drop(read_permit);
+                        report_filter_range_error_to_owner(
+                            peer_id,
+                            &inbox_tx,
+                            error,
+                            FilterRangeKind::Filters,
+                        )
+                        .await;
                         return;
                     }
-                    let expected_hash = plan.expected_hash();
-                    let FilterStateRead { outcome, state } = read_filter_with_state_retry(
-                        &read_context,
-                        plan.epoch(),
-                        FilterReadTask::Filter,
-                        meta_cache,
-                        move |mut cache| {
-                            let read = plan
-                                .read_cached(&mut cache)
-                                .map(|stored| stored.map(|filter| filter.bytes));
-                            (cache, read)
-                        },
-                        |slot| async {
-                            chain
-                                .read_filter_by_hash(expected_hash, slot, |stored| stored.bytes)
-                                .await
-                                .map(|result| match result {
-                                    Ok(bytes) => Ok(Some(bytes)),
-                                    Err(crate::chain::ReadIndexError::Index(index_error)) => {
-                                        Err(index_error)
-                                    }
-                                    Err(_) => Ok(None),
-                                })
-                        },
-                    )
-                    .await;
-                    meta_cache = state;
-                    let bytes = match outcome {
-                        Ready(bytes) => bytes,
-                        Skip => break,
-                        Shutdown => return,
-                    };
-                    let Ok(cfilter) = CFilter::new(BlockFilterType::Basic, expected_hash, bytes)
-                    else {
-                        break;
-                    };
-                    if send_worker_outbound(
-                        peer_id,
-                        &peer_tx,
-                        &send_budget,
-                        PeerOutbound::CFilter(cfilter),
-                    )
-                    .await
-                        == WorkerSendOutcome::Closed
-                    {
-                        return;
-                    }
+                    Err(crate::chain_owner::ChainCallError::Closed) => return,
+                };
+                drop(read_permit);
+                if serve_filter_range_plan(&serve_context, range_plan).await
+                    == WorkerSendOutcome::Closed
+                {
+                    return;
                 }
             }
             FilterServeJob::Headers {
                 start_height,
                 stop_hash,
-                plan,
             } => {
-                let result = match read_filter_with_retry(
-                    &read_context,
-                    plan.epoch(),
-                    FilterReadTask::Headers,
-                    move || plan.read(),
-                    |slot| chain.read_filter_headers(start_height, stop_hash, slot),
-                )
-                .await
+                let plan = match chain
+                    .filter_headers_read_plan(start_height, stop_hash)
+                    .await
                 {
-                    Ready(result) => result,
-                    Skip => continue,
-                    Shutdown => return,
+                    Ok(Ok(Some(plan))) => plan,
+                    Ok(Ok(None)) => continue,
+                    Ok(Err(error)) => {
+                        drop(read_permit);
+                        report_filter_range_error_to_owner(
+                            peer_id,
+                            &inbox_tx,
+                            error,
+                            FilterRangeKind::Headers,
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(crate::chain_owner::ChainCallError::Closed) => return,
                 };
-                assert!(!result.filter_hashes.is_empty());
-                assert!(result.filter_hashes.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
-                let cfheaders = CFHeaders::new(
-                    BlockFilterType::Basic,
+                if serve_filter_headers_plan(
+                    &serve_context,
+                    read_permit,
+                    start_height,
                     stop_hash,
-                    result.previous_filter_header,
-                    result.filter_hashes,
-                )
-                .expect("filter headers within BIP157 limit");
-                if send_worker_outbound(
-                    peer_id,
-                    &peer_tx,
-                    &send_budget,
-                    PeerOutbound::CFHeaders(cfheaders),
+                    plan,
                 )
                 .await
                     == WorkerSendOutcome::Closed
@@ -2137,34 +2446,123 @@ async fn run_filter_serve_worker(
                     return;
                 }
             }
-            FilterServeJob::Checkpoints { stop_hash, plan } => {
-                let filter_headers = match read_filter_with_retry(
-                    &read_context,
-                    plan.epoch(),
-                    FilterReadTask::Checkpoints,
-                    move || plan.read(),
-                    |slot| chain.read_filter_checkpoints(stop_hash, slot),
-                )
-                .await
-                {
-                    Ready(filter_headers) => filter_headers,
-                    Skip => continue,
-                    Shutdown => return,
+            FilterServeJob::Checkpoints { stop_hash } => {
+                let plan = match chain.filter_checkpoints_read_plan(stop_hash).await {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => continue,
+                    Err(crate::chain_owner::ChainCallError::Closed) => return,
                 };
-                let cfcheckpt = CFCheckPt::new(BlockFilterType::Basic, stop_hash, filter_headers)
-                    .expect("filter checkpoints within BIP157 limit");
-                if send_worker_outbound(
-                    peer_id,
-                    &peer_tx,
-                    &send_budget,
-                    PeerOutbound::CFCheckPt(cfcheckpt),
-                )
-                .await
+                if serve_filter_checkpoints_plan(&serve_context, read_permit, stop_hash, plan).await
                     == WorkerSendOutcome::Closed
                 {
                     return;
                 }
             }
+        }
+    }
+}
+
+struct HeaderServeWorkerConfig {
+    peer_id: crate::peer_manager::PeerId,
+    chain: crate::chain_owner::ChainHandle,
+    utreexo_bridge: Option<crate::utreexo_bridge::UtreexoBridgeHandle>,
+    peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
+    inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
+    read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    send_budget: crate::net::OutboundSendBudget,
+}
+
+async fn run_header_serve_worker(
+    mut rx: tokio::sync::mpsc::Receiver<HeaderServeJob>,
+    config: HeaderServeWorkerConfig,
+) {
+    let HeaderServeWorkerConfig {
+        peer_id,
+        chain,
+        utreexo_bridge,
+        peer_tx,
+        inbox_tx,
+        read_slots,
+        send_budget,
+    } = config;
+
+    while let Some(job) = rx.recv().await {
+        if peer_tx.is_closed() {
+            return;
+        }
+        let Some(read_permit) = acquire_block_read_slot(&read_slots, &peer_tx).await else {
+            return;
+        };
+        let bridge_running_reader = if job.is_utreexo_peer
+            && job.has_p2p_listeners
+            && let Some(bridge) = &utreexo_bridge
+            && bridge.snapshot().status == crate::utreexo_bridge::UtreexoBridgeStatus::Running
+        {
+            bridge.proof_reader()
+        } else {
+            None
+        };
+        let headers = match bridge_running_reader {
+            Some(reader) => match reader.committed_tip() {
+                Some((committed_height, committed_hash)) if committed_height > 0 => match chain
+                    .headers_for_locator_capped(
+                        job.locator,
+                        job.hash_stop,
+                        crate::protocol::HEADERS_COUNT_MAX,
+                        Some((committed_height, committed_hash)),
+                    )
+                    .await
+                {
+                    Ok(headers) => headers,
+                    Err(crate::chain_owner::ChainCallError::Closed) => return,
+                },
+                _ => Vec::new(),
+            },
+            None => {
+                match chain
+                    .headers_for_locator_capped(
+                        job.locator,
+                        job.hash_stop,
+                        crate::protocol::HEADERS_COUNT_MAX,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(headers) => headers,
+                    Err(crate::chain_owner::ChainCallError::Closed) => return,
+                }
+            }
+        };
+        drop(read_permit);
+        if peer_tx.is_closed() {
+            return;
+        }
+        let last_hash = headers.last().map(crate::block::BlockHeader::hash);
+        let outbound =
+            crate::net_processing::PeerOutbound::Headers(crate::protocol::Headers::new(headers));
+        let permit = match outbound.budgeted_bytes() {
+            Some(bytes) => {
+                let Some(permit) = send_budget.try_acquire(peer_id, bytes.get()) else {
+                    continue;
+                };
+                Some(permit)
+            }
+            None => None,
+        };
+        if peer_tx
+            .send(crate::net::OwnerToConn::Send(outbound, permit))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if job.is_inbound
+            && utreexo_bridge.is_some()
+            && let Some(last_hash) = last_hash
+        {
+            let _ = inbox_tx
+                .send(crate::net::ConnToOwner::HeaderTipServed { peer_id, last_hash })
+                .await;
         }
     }
 }
@@ -2590,6 +2988,8 @@ struct SessionMeta {
     tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     handle: tokio::task::JoinHandle<()>,
     block_worker: Option<BlockServeWorker>,
+    header_worker: Option<HeaderServeWorker>,
+    header_rate_limiter: HeaderServeRateLimiter,
     filter_worker: Option<FilterServeWorker>,
     proof_worker: Option<ProofServeWorker>,
     bspent_worker: Option<BspentServeWorker>,
@@ -2788,6 +3188,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     receive_budget: crate::net::ReceiveBudget,
     upload_target: UploadTargetPolicy,
     block_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    header_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     filter_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     filter_serve_error_tx: tokio::sync::mpsc::Sender<FilterServeFault>,
     filter_serve_error_rx: tokio::sync::mpsc::Receiver<FilterServeFault>,
@@ -2958,6 +3359,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             ),
             block_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 BLOCK_SERVE_CONCURRENCY_MAX,
+            )),
+            header_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                HEADER_SERVE_CONCURRENCY_MAX,
             )),
             filter_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 FILTER_SERVE_CONCURRENCY_MAX,
@@ -3328,6 +3732,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     tx,
                     handle,
                     block_worker: None,
+                    header_worker: None,
+                    header_rate_limiter: HeaderServeRateLimiter::default(),
                     filter_worker: None,
                     proof_worker: None,
                     bspent_worker: None,
@@ -4737,14 +5143,45 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
-    fn enqueue_filter_serve_job(
+    fn reserve_header_serve_slot(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
-        job: FilterServeJob,
+    ) -> Option<tokio::sync::mpsc::Permit<'_, HeaderServeJob>> {
+        let session = self.connected.get_mut(&peer_id)?;
+        if session
+            .meta
+            .header_worker
+            .as_ref()
+            .is_some_and(|worker| worker.tx.is_closed())
+        {
+            session.meta.header_worker = None;
+        }
+        let worker = session.meta.header_worker.get_or_insert_with(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(HEADER_SERVE_QUEUE_MAX);
+            let handle = tokio::spawn(run_header_serve_worker(
+                rx,
+                HeaderServeWorkerConfig {
+                    peer_id,
+                    chain: self.chain.clone(),
+                    utreexo_bridge: self.utreexo_bridge.clone(),
+                    peer_tx: session.meta.tx.clone(),
+                    inbox_tx: self.inbox_tx.clone(),
+                    read_slots: std::sync::Arc::clone(&self.header_read_slots),
+                    send_budget: self.outbound_send_budget.clone(),
+                },
+            ));
+            HeaderServeWorker { tx, handle }
+        });
+        worker.tx.try_reserve().ok()
+    }
+
+    fn reserve_filter_serve_slot(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
-    ) -> Result<(), RunStop> {
+    ) -> Result<Option<tokio::sync::mpsc::Permit<'_, FilterServeJob>>, RunStop> {
         let Some(session) = self.connected.get_mut(&peer_id) else {
-            return Ok(());
+            return Ok(None);
         };
         if session
             .meta
@@ -4762,6 +5199,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_id,
                     chain: self.chain.clone(),
                     peer_tx: session.meta.tx.clone(),
+                    inbox_tx: self.inbox_tx.clone(),
                     read_slots: std::sync::Arc::clone(&self.filter_read_slots),
                     send_budget: self.outbound_send_budget.clone(),
                     counters: self.metrics.filter_serve_counters(),
@@ -4771,9 +5209,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             FilterServeWorker { tx, handle }
         });
         let peer = session.meta.address.as_ref();
-        match worker.tx.try_send(job) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+        match worker.tx.try_reserve() {
+            Ok(permit) => Ok(Some(permit)),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
                 self.metrics.record_filter_serve_dropped();
                 let now = tokio::time::Instant::now();
                 if self.filter_serve_drop_throttle.should_emit(now) {
@@ -4783,12 +5221,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     })
                     .map_err(RunStop::Stdout)?;
                 }
+                Ok(None)
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                session.meta.filter_worker = None;
-            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => Ok(None),
         }
-        Ok(())
     }
 
     async fn reject_block_filter_peer(
@@ -4828,41 +5264,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
-    async fn reject_filter_range_error(
-        &mut self,
-        peer_id: crate::peer_manager::PeerId,
-        error: crate::chain::FilterRangeError,
-        kind: FilterRangeKind,
-        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
-    ) -> Result<(), RunStop> {
-        let block_filter_error = match error {
-            crate::chain::FilterRangeError::StartAfterStop {
-                start_height,
-                stop_height,
-            } => {
-                assert!(start_height > stop_height);
-                crate::protocol::BlockFilterError::StartHeightExceedsStop {
-                    start_height,
-                    stop_height,
-                }
-            }
-            crate::chain::FilterRangeError::TooMany { count } => match kind {
-                FilterRangeKind::Filters => {
-                    assert!(count > crate::p2p_bounds::CFILTERS_COUNT_MAX);
-                    crate::protocol::BlockFilterError::TooManyFilters(count)
-                }
-                FilterRangeKind::Headers => {
-                    assert!(count > crate::p2p_bounds::CFHEADERS_COUNT_MAX);
-                    crate::protocol::BlockFilterError::TooManyFilterHeaders(count)
-                }
-            },
-        };
-        self.reject_block_filter_peer(peer_id, block_filter_error, on_log)
-            .await?;
-        assert!(!self.connected.contains_key(&peer_id));
-        Ok(())
-    }
-
     async fn handle_getcfilters(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
@@ -4877,21 +5278,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         else {
             return Ok(());
         };
-        let range_plan = match self
-            .chain
-            .filter_read_plans_range(request.start_height(), request.stop_hash())
-            .await
-            .map_err(|_| chain_closed_stop())?
-        {
-            Ok(Some(range_plan)) => range_plan,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                return self
-                    .reject_filter_range_error(peer_id, error, FilterRangeKind::Filters, on_log)
-                    .await;
-            }
-        };
-        self.enqueue_filter_serve_job(peer_id, FilterServeJob::Filters(range_plan), on_log)
+        if let Some(slot) = self.reserve_filter_serve_slot(peer_id, on_log)? {
+            slot.send(FilterServeJob::Filters {
+                start_height: request.start_height(),
+                stop_hash: request.stop_hash(),
+            });
+        }
+        Ok(())
     }
 
     async fn handle_getcfheaders(
@@ -4908,29 +5301,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         else {
             return Ok(());
         };
-        let plan = match self
-            .chain
-            .filter_headers_read_plan(request.start_height(), request.stop_hash())
-            .await
-            .map_err(|_| chain_closed_stop())?
-        {
-            Ok(Some(plan)) => plan,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                return self
-                    .reject_filter_range_error(peer_id, error, FilterRangeKind::Headers, on_log)
-                    .await;
-            }
-        };
-        self.enqueue_filter_serve_job(
-            peer_id,
-            FilterServeJob::Headers {
+        if let Some(slot) = self.reserve_filter_serve_slot(peer_id, on_log)? {
+            slot.send(FilterServeJob::Headers {
                 start_height: request.start_height(),
                 stop_hash: request.stop_hash(),
-                plan,
-            },
-            on_log,
-        )
+            });
+        }
+        Ok(())
     }
 
     async fn handle_getcfcheckpt(
@@ -4947,22 +5324,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         else {
             return Ok(());
         };
-        let Some(plan) = self
-            .chain
-            .filter_checkpoints_read_plan(request.stop_hash())
-            .await
-            .map_err(|_| chain_closed_stop())?
-        else {
-            return Ok(());
-        };
-        self.enqueue_filter_serve_job(
-            peer_id,
-            FilterServeJob::Checkpoints {
+        if let Some(slot) = self.reserve_filter_serve_slot(peer_id, on_log)? {
+            slot.send(FilterServeJob::Checkpoints {
                 stop_hash: request.stop_hash(),
-                plan,
-            },
-            on_log,
-        )
+            });
+        }
+        Ok(())
     }
 
     async fn send_bspent_notfound(
@@ -6231,6 +6598,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             tx: pending_tx,
                             handle: pending_handle,
                             block_worker: None,
+                            header_worker: None,
+                            header_rate_limiter: HeaderServeRateLimiter::default(),
                             filter_worker: None,
                             proof_worker: None,
                             bspent_worker: None,
@@ -6346,6 +6715,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 self.drop_connected_peer(peer_id, &PeerEnd::Disconnect(reason), on_log)?;
                 self.recover_after_peer_drop(on_log).await?;
+            }
+            crate::net::ConnToOwner::HeaderTipServed { peer_id, last_hash } => {
+                if let Some(announced) = self.current_announced_bridge_tip()
+                    && last_hash == announced.hash
+                    && let Some(session) = self.connected.get_mut(&peer_id)
+                    && session.meta.role == crate::peer_manager::PeerRole::Inbound
+                {
+                    session.meta.last_announced_block = Some(announced);
+                }
             }
             crate::net::ConnToOwner::SeedLookup { seed, result } => {
                 let in_flight = self.seed.as_mut().and_then(SeedCoordinator::take_in_flight);
@@ -7583,7 +7961,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if message.msg_type() == crate::protocol::GETHEADERS {
             let now_tokio = tokio::time::Instant::now();
             self.update_rpc_stats(peer_id, now_tokio.into_std());
-            if !self.peer_has_permission(peer_id, crate::net_permissions::NetPermissions::DOWNLOAD)
+            let has_download =
+                self.peer_has_permission(peer_id, crate::net_permissions::NetPermissions::DOWNLOAD);
+            if !has_download
                 && self
                     .chain
                     .snapshot()
@@ -7595,86 +7975,27 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let Ok(request) = crate::protocol::GetHeaders::decode(&mut input) else {
                 return Ok(());
             };
-            let mut headers = self
-                .chain
-                .headers_for_locator(
-                    request.locator().to_vec(),
-                    request.hash_stop(),
-                    crate::protocol::HEADERS_COUNT_MAX,
+            let (is_utreexo_peer, is_inbound) = {
+                let Some(session) = self.connected.get_mut(&peer_id) else {
+                    return Ok(());
+                };
+                if !has_download && !session.meta.header_rate_limiter.try_take(now_tokio) {
+                    return Ok(());
+                }
+                (
+                    session.meta.is_utreexo_peer,
+                    session.meta.role == crate::peer_manager::PeerRole::Inbound,
                 )
-                .await
-                .map_err(|_| chain_closed_stop())?;
-            let is_utreexo_peer = self
-                .connected
-                .get(&peer_id)
-                .is_some_and(|session| session.meta.is_utreexo_peer);
-            if is_utreexo_peer
-                && !headers.is_empty()
-                && !self.p2p_listeners.is_empty()
-                && let Some(bridge) = &self.utreexo_bridge
-                && bridge.snapshot().status == crate::utreexo_bridge::UtreexoBridgeStatus::Running
-                && let Some(reader) = bridge.proof_reader()
-            {
-                match reader.committed_tip() {
-                    Some((committed_height, committed_hash)) if committed_height > 0 => {
-                        let committed_active = self
-                            .chain
-                            .active_block_height(committed_hash)
-                            .await
-                            .map_err(|_| chain_closed_stop())?;
-                        if committed_active != Some(committed_height) {
-                            headers.clear();
-                        } else {
-                            let first_height = self
-                                .chain
-                                .active_block_height(headers[0].hash())
-                                .await
-                                .map_err(|_| chain_closed_stop())?;
-                            match first_height {
-                                Some(first_h) if committed_height >= first_h && first_h > 0 => {
-                                    let max_len =
-                                        usize::try_from(u64::from(committed_height - first_h) + 1)
-                                            .unwrap_or(usize::MAX);
-                                    if headers.len() >= max_len {
-                                        headers.truncate(max_len);
-                                        if headers.last().map(crate::block::BlockHeader::hash)
-                                            != Some(committed_hash)
-                                        {
-                                            headers.clear();
-                                        }
-                                    }
-                                }
-                                _ => headers.clear(),
-                            }
-                        }
-                    }
-                    _ => headers.clear(),
-                }
-            }
-            if !self.connected.contains_key(&peer_id) {
-                return Ok(());
-            }
-            let last_hash = headers.last().map(crate::block::BlockHeader::hash);
-            match self.send_to_peer(
-                peer_id,
-                crate::net_processing::PeerOutbound::Headers(crate::protocol::Headers::new(
-                    headers,
-                )),
-            ) {
-                Ok(SendOutcome::Sent) => {
-                    if let Some(announced) = self.current_announced_bridge_tip()
-                        && last_hash == Some(announced.hash)
-                        && let Some(session) = self.connected.get_mut(&peer_id)
-                        && session.meta.role == crate::peer_manager::PeerRole::Inbound
-                    {
-                        session.meta.last_announced_block = Some(announced);
-                    }
-                }
-                Ok(SendOutcome::BudgetFull) => {}
-                Err(error) => {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
-                    return self.recover_after_peer_drop(on_log).await;
-                }
+            };
+            let has_p2p_listeners = !self.p2p_listeners.is_empty();
+            if let Some(slot) = self.reserve_header_serve_slot(peer_id) {
+                slot.send(HeaderServeJob {
+                    locator: request.locator().to_vec(),
+                    hash_stop: request.hash_stop(),
+                    is_utreexo_peer,
+                    has_p2p_listeners,
+                    is_inbound,
+                });
             }
             return Ok(());
         }
@@ -12614,6 +12935,8 @@ mod tests {
                     tx,
                     handle,
                     block_worker: None,
+                    header_worker: None,
+                    header_rate_limiter: super::HeaderServeRateLimiter::default(),
                     filter_worker: None,
                     proof_worker: None,
                     bspent_worker: None,
@@ -15182,6 +15505,8 @@ mod tests {
                         tx: mis_tx,
                         handle: tokio::spawn(std::future::pending::<()>()),
                         block_worker: None,
+                        header_worker: None,
+                        header_rate_limiter: super::HeaderServeRateLimiter::default(),
                         filter_worker: None,
                         proof_worker: None,
                         bspent_worker: None,
@@ -25323,13 +25648,24 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut got_headers = None;
-            while let Ok(crate::net::OwnerToConn::Send(outbound, _)) = rx_b.try_recv() {
-                if let crate::net_processing::PeerOutbound::Headers(headers) = outbound {
-                    got_headers = Some(headers.into_vec());
+            let got_headers = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let msg = rx_b
+                        .recv()
+                        .await
+                        .expect("peer B outbox closed unexpectedly");
+                    if let crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::Headers(headers),
+                        _,
+                    ) = msg
+                    {
+                        break headers.into_vec();
+                    }
                 }
-            }
-            assert_eq!(got_headers, Some(vec![block1.header]));
+            })
+            .await
+            .expect("peer B headers response timed out");
+            assert_eq!(got_headers, vec![block1.header]);
 
             assert_eq!(node.rpc_peers.borrow().len(), 2);
             assert_eq!(chain.handle.snapshot().block_count(), 1);
@@ -26057,6 +26393,14 @@ mod tests {
             )
             .await
             .unwrap();
+            let disconnect_event =
+                tokio::time::timeout(std::time::Duration::from_secs(5), node.inbox_rx.recv())
+                    .await
+                    .expect("bad range disconnect event timed out")
+                    .expect("inbox closed unexpectedly");
+            node.handle_conn_event(disconnect_event, &mut on_log)
+                .await
+                .unwrap();
             assert!(!node.connected.contains_key(&bad_range_peer));
             assert!(
                 node.peer_manager
@@ -26733,15 +27077,32 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .into_checkpoints_plan_for_test();
-            node.enqueue_filter_serve_job(
-                peer_id,
-                super::FilterServeJob::Checkpoints {
-                    stop_hash: tip_hash,
-                    plan: corrupt_checkpt_plan,
-                },
-                &mut on_log,
-            )
-            .unwrap();
+            let checkpt_counters = metrics.filter_serve_counters();
+            {
+                let checkpt_context = super::FilterReadContext {
+                    chain: &node.chain,
+                    read_slots: &node.filter_read_slots,
+                    counters: &checkpt_counters,
+                    error_tx: &node.filter_serve_error_tx,
+                };
+                let checkpt_serve = super::FilterServeContext {
+                    peer_id,
+                    peer_tx: &node.connected[&peer_id].meta.tx,
+                    send_budget: &node.outbound_send_budget,
+                    read_context: &checkpt_context,
+                };
+                let checkpt_permit = std::sync::Arc::clone(&node.filter_read_slots)
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let _ = super::serve_filter_checkpoints_plan(
+                    &checkpt_serve,
+                    checkpt_permit,
+                    tip_hash,
+                    corrupt_checkpt_plan,
+                )
+                .await;
+            }
             let fault = node
                 .filter_serve_error_rx
                 .recv()
@@ -26798,15 +27159,31 @@ mod tests {
             storage
                 .disk()
                 .set_fail_at(0, std::io::ErrorKind::PermissionDenied);
-            node.enqueue_filter_serve_job(
-                peer_id,
-                super::FilterServeJob::Checkpoints {
-                    stop_hash: tip_hash,
-                    plan: io_checkpt_plan,
-                },
-                &mut on_log,
-            )
-            .unwrap();
+            {
+                let checkpt_context = super::FilterReadContext {
+                    chain: &node.chain,
+                    read_slots: &node.filter_read_slots,
+                    counters: &checkpt_counters,
+                    error_tx: &node.filter_serve_error_tx,
+                };
+                let checkpt_serve = super::FilterServeContext {
+                    peer_id,
+                    peer_tx: &node.connected[&peer_id].meta.tx,
+                    send_budget: &node.outbound_send_budget,
+                    read_context: &checkpt_context,
+                };
+                let checkpt_permit = std::sync::Arc::clone(&node.filter_read_slots)
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let _ = super::serve_filter_checkpoints_plan(
+                    &checkpt_serve,
+                    checkpt_permit,
+                    tip_hash,
+                    io_checkpt_plan,
+                )
+                .await;
+            }
             let fault = node
                 .filter_serve_error_rx
                 .recv()
@@ -26966,52 +27343,57 @@ mod tests {
             }
 
             let metrics = crate::metrics::Metrics::from_handle(&test_chain.handle);
-            let (job_tx, job_rx) = tokio::sync::mpsc::channel(super::FILTER_SERVE_QUEUE_MAX);
             let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(16);
             let (error_tx, mut error_rx) =
                 tokio::sync::mpsc::channel(super::FILTER_SERVE_ERRORS_MAX);
             let read_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
                 super::FILTER_SERVE_CONCURRENCY_MAX,
             ));
+            let send_budget = crate::net::OutboundSendBudget::new();
+            let counters = metrics.filter_serve_counters();
+            let read_context = super::FilterReadContext {
+                chain: &test_chain.handle,
+                read_slots: &read_slots,
+                counters: &counters,
+                error_tx: &error_tx,
+            };
+            let peer_id = crate::peer_manager::PeerId::new(1);
 
-            let worker = tokio::spawn(super::run_filter_serve_worker(
-                job_rx,
-                super::FilterServeWorkerConfig {
-                    peer_id: crate::peer_manager::PeerId::new(1),
-                    chain: test_chain.handle.clone(),
-                    peer_tx,
-                    read_slots,
-                    send_budget: crate::net::OutboundSendBudget::new(),
-                    counters: metrics.filter_serve_counters(),
-                    error_tx,
-                },
-            ));
+            let serve_context = super::FilterServeContext {
+                peer_id,
+                peer_tx: &peer_tx,
+                send_budget: &send_budget,
+                read_context: &read_context,
+            };
 
-            job_tx
-                .send(super::FilterServeJob::Filters(stale_filters))
-                .await
-                .unwrap();
-            job_tx
-                .send(super::FilterServeJob::Headers {
-                    start_height: 0,
-                    stop_hash: tip_hash,
-                    plan: stale_headers,
-                })
-                .await
-                .unwrap();
-            job_tx
-                .send(super::FilterServeJob::Checkpoints {
-                    stop_hash: tip_hash,
-                    plan: stale_checkpts,
-                })
-                .await
-                .unwrap();
-            drop(job_tx);
-
-            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
-                .await
-                .expect("worker timed out")
-                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = super::serve_filter_range_plan(&serve_context, stale_filters).await;
+                let permit = std::sync::Arc::clone(&read_slots)
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let _ = super::serve_filter_headers_plan(
+                    &serve_context,
+                    permit,
+                    0,
+                    tip_hash,
+                    stale_headers,
+                )
+                .await;
+                let permit = std::sync::Arc::clone(&read_slots)
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                let _ = super::serve_filter_checkpoints_plan(
+                    &serve_context,
+                    permit,
+                    tip_hash,
+                    stale_checkpts,
+                )
+                .await;
+            })
+            .await
+            .expect("filter serve timed out");
 
             while peer_rx.try_recv().is_ok() {}
             assert!(
@@ -27974,6 +28356,7 @@ mod tests {
             )
             .await
             .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             assert!(rx.try_recv().is_err());
             assert_eq!(node.connected[&peer_id].meta.last_announced_block, None);
 
@@ -27986,12 +28369,23 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(
-                rx.try_recv(),
-                Ok(crate::net::OwnerToConn::Send(
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("expected headers reply")
+                    .expect("peer outbox closed unexpectedly"),
+                crate::net::OwnerToConn::Send(
                     crate::net_processing::PeerOutbound::Headers(headers),
                     Some(_),
-                )) if headers.as_slice() == [blocks[1].header]
+                ) if headers.as_slice() == [blocks[1].header]
             ));
+            let announced_event =
+                tokio::time::timeout(std::time::Duration::from_secs(5), node.inbox_rx.recv())
+                    .await
+                    .expect("expected header tip served event")
+                    .expect("inbox closed unexpectedly");
+            node.handle_conn_event(announced_event, &mut on_log)
+                .await
+                .unwrap();
             assert_eq!(
                 node.connected[&peer_id].meta.last_announced_block,
                 Some(announced)
@@ -29177,7 +29571,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let received = honest_rx.try_recv().unwrap();
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(5), honest_rx.recv())
+                    .await
+                    .expect("expected headers reply for honest peer")
+                    .expect("honest peer outbox closed");
             assert!(matches!(
                 received,
                 crate::net::OwnerToConn::Send(
@@ -29885,7 +30283,10 @@ mod tests {
             let crate::net::OwnerToConn::Send(
                 crate::net_processing::PeerOutbound::Headers(headers),
                 _,
-            ) = rx.try_recv().expect("expected headers reply after IBD")
+            ) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("expected headers reply after IBD")
+                .expect("peer outbox closed unexpectedly")
             else {
                 panic!("expected PeerOutbound::Headers");
             };
@@ -33083,6 +33484,8 @@ mod tests {
                         tx: download_tx,
                         handle: download_handle,
                         block_worker: None,
+                        header_worker: None,
+                        header_rate_limiter: super::HeaderServeRateLimiter::default(),
                         filter_worker: None,
                         proof_worker: None,
                         bspent_worker: None,
