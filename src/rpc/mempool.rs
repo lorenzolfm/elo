@@ -3467,6 +3467,152 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn submitpackage_accepts_multi_parent_cpfp_and_rejects_multi_parent_rbf() {
+        let rpc = Rpc::new();
+        let parent1 = spend(&[coin(0)], vec![output(COIN_VALUE)]);
+        let parent2 = spend(&[coin(1)], vec![output(COIN_VALUE)]);
+        let child_fee = 20_000;
+        let child = spend(
+            &[
+                crate::transaction::OutPoint {
+                    txid: parent1.txid(),
+                    vout: 0,
+                },
+                crate::transaction::OutPoint {
+                    txid: parent2.txid(),
+                    vout: 0,
+                },
+            ],
+            vec![output(COIN_VALUE * 2 - child_fee)],
+        );
+
+        let reply = rpc.reply(
+            "submitpackage",
+            &format!(
+                r#"[["{}","{}","{}"]]"#,
+                hex(&parent1),
+                hex(&parent2),
+                hex(&child)
+            ),
+        );
+        let result = field(&reply, "result");
+        assert_eq!(field(result, "package_msg").as_str(), Some("success"));
+        let tx_results = field(result, "tx-results");
+        let parent1_wtxid = crate::chain::hash_display(parent1.wtxid()).to_string();
+        let parent2_wtxid = crate::chain::hash_display(parent2.wtxid()).to_string();
+        let child_wtxid = crate::chain::hash_display(child.wtxid()).to_string();
+        let expected_vsize = parent1.weight().div_ceil(4)
+            + parent2.weight().div_ceil(4)
+            + child.weight().div_ceil(4);
+        let expected_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(child_fee, expected_vsize)).to_json();
+        let expected_includes =
+            super::hashes_value([parent1.wtxid(), parent2.wtxid(), child.wtxid()]).to_json();
+        for wtxid in [&parent1_wtxid, &parent2_wtxid, &child_wtxid] {
+            let fees = field(field(tx_results, wtxid), "fees");
+            assert_eq!(field(fees, "effective-feerate").to_json(), expected_rate);
+            assert_eq!(
+                field(fees, "effective-includes").to_json(),
+                expected_includes
+            );
+        }
+
+        let in_mempool = spend(&[coin(2)], vec![output(COIN_VALUE - 5_000)]);
+        rpc.result(
+            "sendrawtransaction",
+            &format!(r#"["{}"]"#, hex(&in_mempool)),
+        );
+        let deferred1 = spend(&[coin(3)], vec![output(COIN_VALUE)]);
+        let deferred2 = spend(&[coin(4)], vec![output(COIN_VALUE)]);
+        let mixed_child_fee = 25_000;
+        let mixed_child = spend(
+            &[
+                crate::transaction::OutPoint {
+                    txid: in_mempool.txid(),
+                    vout: 0,
+                },
+                crate::transaction::OutPoint {
+                    txid: deferred1.txid(),
+                    vout: 0,
+                },
+                crate::transaction::OutPoint {
+                    txid: deferred2.txid(),
+                    vout: 0,
+                },
+            ],
+            vec![output(COIN_VALUE * 3 - 5_000 - mixed_child_fee)],
+        );
+        let mixed_reply = rpc.reply(
+            "submitpackage",
+            &format!(
+                r#"[["{}","{}","{}","{}"]]"#,
+                hex(&in_mempool),
+                hex(&deferred1),
+                hex(&deferred2),
+                hex(&mixed_child)
+            ),
+        );
+        let mixed_result = field(&mixed_reply, "result");
+        assert_eq!(field(mixed_result, "package_msg").as_str(), Some("success"));
+        let mixed_tx_results = field(mixed_result, "tx-results");
+        let deferred1_wtxid = crate::chain::hash_display(deferred1.wtxid()).to_string();
+        let deferred2_wtxid = crate::chain::hash_display(deferred2.wtxid()).to_string();
+        let mixed_child_wtxid = crate::chain::hash_display(mixed_child.wtxid()).to_string();
+        let mixed_vsize = deferred1.weight().div_ceil(4)
+            + deferred2.weight().div_ceil(4)
+            + mixed_child.weight().div_ceil(4);
+        let mixed_rate =
+            super::rate_value(crate::mempool::sat_per_kvb(mixed_child_fee, mixed_vsize)).to_json();
+        let expected_mixed_includes =
+            super::hashes_value([deferred1.wtxid(), deferred2.wtxid(), mixed_child.wtxid()])
+                .to_json();
+        for wtxid in [&deferred1_wtxid, &deferred2_wtxid, &mixed_child_wtxid] {
+            let fees = field(field(mixed_tx_results, wtxid), "fees");
+            assert_eq!(field(fees, "effective-feerate").to_json(), mixed_rate);
+            assert_eq!(
+                field(fees, "effective-includes").to_json(),
+                expected_mixed_includes
+            );
+        }
+
+        let rbf_parent1 = spend(&[coin(2)], vec![output(COIN_VALUE)]);
+        let rbf_parent2 = spend(&[coin(5)], vec![output(COIN_VALUE)]);
+        let rbf_child = spend(
+            &[
+                crate::transaction::OutPoint {
+                    txid: rbf_parent1.txid(),
+                    vout: 0,
+                },
+                crate::transaction::OutPoint {
+                    txid: rbf_parent2.txid(),
+                    vout: 0,
+                },
+            ],
+            vec![output(COIN_VALUE * 2 - 50_000)],
+        );
+        let rbf_reply = rpc.reply(
+            "submitpackage",
+            &format!(
+                r#"[["{}","{}","{}"]]"#,
+                hex(&rbf_parent1),
+                hex(&rbf_parent2),
+                hex(&rbf_child)
+            ),
+        );
+        let rbf_result = field(&rbf_reply, "result");
+        assert_eq!(
+            field(rbf_result, "package_msg").as_str(),
+            Some("transaction failed")
+        );
+        let rbf_tx_results = field(rbf_result, "tx-results");
+        let rbf_child_wtxid = crate::chain::hash_display(rbf_child.wtxid()).to_string();
+        assert_eq!(
+            field(field(rbf_tx_results, &rbf_child_wtxid), "error").as_str(),
+            Some("replacement-failed, package RBF requires 1 parent, got 2")
+        );
+    }
+
+    #[test]
     fn getorphantxs_supports_verbosity_0_1_2_and_validates_params() {
         let rpc = Rpc::new();
         assert_eq!(rpc.result("getorphantxs", "[]"), "[]");

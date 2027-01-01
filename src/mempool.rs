@@ -1983,16 +1983,22 @@ impl ChangeSet<'_> {
             .collect()
     }
 
-    fn entry_with_parent<'a>(&'a self, txid: Hash, parent: Option<&'a Entry>) -> Option<&'a Entry> {
-        parent
-            .filter(|entry| entry.transaction.txid() == txid)
+    fn entry_with_parents<'a>(
+        &'a self,
+        txid: Hash,
+        extra_parents: &[&'a Entry],
+    ) -> Option<&'a Entry> {
+        extra_parents
+            .iter()
+            .copied()
+            .find(|entry| entry.transaction.txid() == txid)
             .or_else(|| self.entry(txid))
     }
 
     pub(crate) fn unconfirmed_parents<'a>(
         &'a self,
         transaction: &crate::transaction::CheckedRegularTransaction,
-        parent: Option<&'a Entry>,
+        extra_parents: &[&'a Entry],
     ) -> Vec<&'a Entry> {
         let txids: std::collections::BTreeSet<Hash> = transaction
             .inputs()
@@ -2000,7 +2006,7 @@ impl ChangeSet<'_> {
             .collect();
         txids
             .into_iter()
-            .filter_map(|txid| self.entry_with_parent(txid, parent))
+            .filter_map(|txid| self.entry_with_parents(txid, extra_parents))
             .collect()
     }
 
@@ -2024,10 +2030,10 @@ impl ChangeSet<'_> {
     pub(crate) fn unconfirmed_coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
-        parent: Option<&Entry>,
+        extra_parents: &[&Entry],
     ) -> UnconfirmedCoin {
         let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
-        self.entry_with_parent(txid, parent)
+        self.entry_with_parents(txid, extra_parents)
             .map_or(UnconfirmedCoin::NotInMempool, |entry| {
                 output_coin(entry, vout)
             })
@@ -3480,7 +3486,7 @@ mod tests {
         };
         let mut changes = pool.change_set().unwrap();
         let parents = |changes: &super::ChangeSet<'_>| {
-            txids(changes.unconfirmed_parents(both.transaction.checked(), None))
+            txids(changes.unconfirmed_parents(both.transaction.checked(), &[]))
         };
         let children =
             |changes: &super::ChangeSet<'_>| txids(changes.unconfirmed_children(root.txid()));
