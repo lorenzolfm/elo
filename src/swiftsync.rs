@@ -2166,7 +2166,6 @@ struct BlockOutputsBuilder<'a> {
     hints_iter: std::iter::Peekable<EliasFanoIter<'a>>,
     coins: std::collections::HashMap<crate::transaction::NonNullOutPoint, BlockCoinSlot>,
     hinted_coins: Vec<HintedCoin>,
-    unhinted_created: Vec<crate::transaction::NonNullOutPoint>,
 }
 
 impl<'a> BlockOutputsBuilder<'a> {
@@ -2187,7 +2186,6 @@ impl<'a> BlockOutputsBuilder<'a> {
             hints_iter: hints.iter().peekable(),
             coins: std::collections::HashMap::with_capacity(outputs_count + inputs_count),
             hinted_coins: Vec::with_capacity(hints.len()),
-            unhinted_created: Vec::with_capacity(outputs_count - hints.len()),
         }
     }
 
@@ -2233,10 +2231,7 @@ impl<'a> BlockOutputsBuilder<'a> {
                     });
                     BlockCoinSlot::Hinted { index }
                 }
-                None => {
-                    self.unhinted_created.push(outpoint);
-                    BlockCoinSlot::Unspent(coin)
-                }
+                None => BlockCoinSlot::Unspent(coin),
             };
             let previous = self.coins.insert(outpoint, slot);
             assert!(previous.is_none());
@@ -2591,26 +2586,16 @@ impl SwiftSyncAccumulator {
         let fees = validation
             .finish()
             .map_err(SwiftSyncBlockError::Consensus)?;
-        session.finish().map_err(|failure| {
-            assert_eq!(failure.block_index, 0);
-            SwiftSyncBlockError::Consensus(crate::utxo::ConnectError::Script(failure.error))
-        })?;
 
         let mut block_acc = self.fork_empty();
-        for outpoint in builder.unhinted_created {
-            match builder.coins.get(&outpoint) {
-                Some(BlockCoinSlot::Unspent(coin)) => {
-                    block_acc.add_coin_parts(
-                        outpoint,
-                        coin.height(),
-                        coin.is_coinbase(),
-                        coin.output(),
-                    );
-                }
-                Some(BlockCoinSlot::Spent) => {}
-                Some(BlockCoinSlot::Hinted { .. }) | None => {
-                    unreachable!("unhinted created output must be unspent or spent");
-                }
+        for (outpoint, slot) in builder.coins {
+            if let BlockCoinSlot::Unspent(coin) = slot {
+                block_acc.add_coin_parts(
+                    outpoint,
+                    coin.height(),
+                    coin.is_coinbase(),
+                    coin.output(),
+                );
             }
         }
         let mut external_spend_outpoints = Vec::with_capacity(external_spends.len());
@@ -2628,6 +2613,11 @@ impl SwiftSyncAccumulator {
             }
         }
         assert_eq!(external_spend_outpoints.len(), spent_coins.len());
+
+        session.finish().map_err(|failure| {
+            assert_eq!(failure.block_index, 0);
+            SwiftSyncBlockError::Consensus(crate::utxo::ConnectError::Script(failure.error))
+        })?;
 
         Ok((
             CheckedSwiftSyncBlock {
@@ -9253,5 +9243,233 @@ mod tests {
         assert!(v0_err.contains("version 0"), "{v0_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_block_delta_parallel_script_pool_matches_single_thread_and_reports_script_error() {
+        let network = crate::chainparams::Network::Regtest;
+        let height = std::num::NonZeroUsize::new(100).unwrap();
+        let height_u32 = std::num::NonZeroU32::new(100).unwrap();
+        let prev_hash = test_hash(0x61);
+        let prev_mtp = 1_700_000_000u32;
+        let p2wpkh_spk = crate::utxo::fuzz::ScriptKind::P2wpkh.script_pubkey();
+        let coin_value = crate::transaction::Amount::from_satoshis(100_000).unwrap();
+        let external_count = 16usize;
+        let mut txs = Vec::with_capacity(external_count + 1);
+        let mut spent_coins = Vec::with_capacity(external_count);
+        let mut expected_external_outpoints = Vec::with_capacity(external_count);
+        for i in 0..external_count {
+            let mut txid_bytes = [0u8; 32];
+            txid_bytes[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let prev_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+            let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(prev_txid, 0);
+            expected_external_outpoints.push(outpoint);
+            spent_coins.push(
+                super::SpentCoin::from_raw(coin_value.satoshis(), p2wpkh_spk.clone(), 10, false)
+                    .unwrap(),
+            );
+            let tx = build_signed_tx(
+                2,
+                &[crate::utxo::fuzz::InputPlan {
+                    outpoint,
+                    coin_value,
+                    script_kind: crate::utxo::fuzz::ScriptKind::P2wpkh,
+                    sequence: u32::MAX,
+                    bad_script: false,
+                }],
+                vec![
+                    crate::transaction::TxOut {
+                        value: 40_000,
+                        script_pubkey: p2wpkh_spk.clone(),
+                    },
+                    crate::transaction::TxOut {
+                        value: 59_000,
+                        script_pubkey: p2wpkh_spk.clone(),
+                    },
+                    crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: vec![crate::script::OP_RETURN, 0x01, i as u8],
+                    },
+                ],
+                true,
+            );
+            txs.push(tx);
+        }
+
+        let intra_parent_txid = txs[0].txid();
+        let intra_outpoint =
+            crate::transaction::NonNullOutPoint::from_txid_vout(intra_parent_txid, 0);
+        let intra_tx = build_signed_tx(
+            2,
+            &[crate::utxo::fuzz::InputPlan {
+                outpoint: intra_outpoint,
+                coin_value: crate::transaction::Amount::from_satoshis(40_000).unwrap(),
+                script_kind: crate::utxo::fuzz::ScriptKind::P2wpkh,
+                sequence: u32::MAX,
+                bad_script: false,
+            }],
+            vec![crate::transaction::TxOut {
+                value: 39_000,
+                script_pubkey: p2wpkh_spk.clone(),
+            }],
+            true,
+        );
+        txs.push(intra_tx);
+
+        let block = build_block_with_txs(TestBlockSpec {
+            network,
+            height,
+            prev_hash,
+            prev_mtp,
+            block_time: prev_mtp + 600,
+            nonce: 1,
+            coinbase_value: 5_000_000_000,
+            coinbase_script_pubkey: p2wpkh_spk.clone(),
+            extra_coinbase_outputs: vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: p2wpkh_spk.clone(),
+            }],
+            rest: txs.clone(),
+        });
+        let hints = super::EliasFano::from_sorted(&[1, 4, 10]).unwrap();
+        let hinted_set: std::collections::BTreeSet<u64> = hints.iter().collect();
+
+        let salt = super::SwiftSyncSalt::from_bytes([0x77; 32]);
+        let mut expected_acc = super::SwiftSyncAccumulator::new(salt);
+        let mut output_index = 0u64;
+        for (vout, output) in (0u32..).zip(block.coinbase().outputs().iter()) {
+            let idx = output_index;
+            output_index += 1;
+            if let crate::transaction::CheckedOutput::Spendable(spendable) = output
+                && !hinted_set.contains(&idx)
+            {
+                let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(
+                    block.coinbase().txid(),
+                    vout,
+                );
+                expected_acc.add_coin_parts(outpoint, height_u32, true, spendable);
+            }
+        }
+        for tx in block.rest() {
+            for (vout, output) in (0u32..).zip(tx.outputs().iter()) {
+                let idx = output_index;
+                output_index += 1;
+                if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
+                    let outpoint =
+                        crate::transaction::NonNullOutPoint::from_txid_vout(tx.txid(), vout);
+                    if !hinted_set.contains(&idx) && outpoint != intra_outpoint {
+                        expected_acc.add_coin_parts(outpoint, height_u32, false, spendable);
+                    }
+                }
+            }
+        }
+        for (&outpoint, coin) in expected_external_outpoints.iter().zip(spent_coins.iter()) {
+            expected_acc.sub_coin_parts(outpoint, coin.height(), coin.is_coinbase(), coin.output());
+        }
+
+        let acc = super::SwiftSyncAccumulator::new(salt);
+        let mut single_pool =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap();
+        let (single_checked, single_delta) = acc
+            .check_block_delta(&block, &spent_coins, &hints, |_| prev_mtp, &mut single_pool)
+            .unwrap();
+        assert_eq!(single_delta.limbs(), expected_acc.limbs());
+        assert_eq!(
+            single_checked.external_spend_outpoints.as_slice(),
+            expected_external_outpoints.as_slice()
+        );
+
+        for threads in [2usize, 4] {
+            let mut parallel_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(threads).unwrap(),
+            )
+            .unwrap();
+            let (parallel_checked, parallel_delta) = acc
+                .check_block_delta(
+                    &block,
+                    &spent_coins,
+                    &hints,
+                    |_| prev_mtp,
+                    &mut parallel_pool,
+                )
+                .unwrap();
+            assert_eq!(parallel_delta.limbs(), single_delta.limbs());
+            assert_eq!(parallel_delta.limbs(), expected_acc.limbs());
+            assert_eq!(
+                parallel_checked.external_spend_outpoints.as_slice(),
+                expected_external_outpoints.as_slice()
+            );
+            assert_eq!(parallel_checked.fees(), single_checked.fees());
+            assert_eq!(
+                parallel_checked.hinted_coins(),
+                single_checked.hinted_coins()
+            );
+        }
+
+        let mut bad_txs = txs;
+        let bad_index = external_count / 2;
+        bad_txs[bad_index] = build_signed_tx(
+            2,
+            &[crate::utxo::fuzz::InputPlan {
+                outpoint: expected_external_outpoints[bad_index],
+                coin_value,
+                script_kind: crate::utxo::fuzz::ScriptKind::P2wpkh,
+                sequence: u32::MAX,
+                bad_script: true,
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 40_000,
+                    script_pubkey: p2wpkh_spk.clone(),
+                },
+                crate::transaction::TxOut {
+                    value: 59_000,
+                    script_pubkey: p2wpkh_spk.clone(),
+                },
+            ],
+            true,
+        );
+        let bad_block = build_block_with_txs(TestBlockSpec {
+            network,
+            height,
+            prev_hash,
+            prev_mtp,
+            block_time: prev_mtp + 600,
+            nonce: 2,
+            coinbase_value: 5_000_000_000,
+            coinbase_script_pubkey: p2wpkh_spk.clone(),
+            extra_coinbase_outputs: vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: p2wpkh_spk,
+            }],
+            rest: bad_txs,
+        });
+        let bad_hints = super::EliasFano::from_sorted(&[1, 4]).unwrap();
+
+        for threads in [2usize, 4] {
+            let mut parallel_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(threads).unwrap(),
+            )
+            .unwrap();
+            let mut caller_acc = expected_acc;
+            let before_limbs = caller_acc.limbs();
+            let err = caller_acc
+                .check_block(
+                    &bad_block,
+                    &spent_coins,
+                    &bad_hints,
+                    |_| prev_mtp,
+                    &mut parallel_pool,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                super::SwiftSyncBlockError::Consensus(crate::utxo::ConnectError::Script(
+                    crate::script::ScriptError::EvalFalse
+                ))
+            );
+            assert_eq!(caller_acc.limbs(), before_limbs);
+        }
     }
 }
