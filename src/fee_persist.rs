@@ -38,7 +38,6 @@ const fn confirmed_file_bytes(buckets_count: usize) -> usize {
 
 const TRACKING_FILE_BYTES: usize = tracking_file_bytes(BUCKETS_COUNT);
 const FILE_BYTES_MAX: usize = confirmed_file_bytes(BUCKETS_COUNT);
-const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
 const _: () = assert!(HORIZON_ROWS_TOTAL == 162);
 const _: () = assert!(TRACKING_HEADER_BYTES == 13);
@@ -46,9 +45,7 @@ const _: () = assert!(CONFIRMED_HEADER_BYTES == 21);
 const _: () = assert!(EMPTY_FILE_BYTES == 45);
 const _: () = assert!(TRACKING_FILE_BYTES == 307_209);
 const _: () = assert!(FILE_BYTES_MAX == 307_217);
-const _: () = assert!(READ_BYTES_MAX == 307_218);
 const _: () = assert!(FILE_BYTES_MAX <= u32::MAX as usize);
-const _: () = assert!(READ_BYTES_MAX > FILE_BYTES_MAX as u64);
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::fee_estimator::STALE_GAP_MAX <= u16::MAX as usize);
@@ -171,25 +168,17 @@ pub(crate) fn load(
     network: crate::chainparams::Network,
 ) -> std::io::Result<LoadResult> {
     let path = dir.join(FILENAME);
-    let bytes = match read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LoadResult::Missing);
+    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+        crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+        crate::peer_file::BoundedRead::Missing => return Ok(LoadResult::Missing),
+        crate::peer_file::BoundedRead::TooLarge => {
+            return Ok(LoadResult::Corrupt(DecodeError::TooLarge));
         }
-        Err(error) => return Err(error),
     };
     Ok(match decode(network, &bytes) {
         Ok(saved) => LoadResult::Loaded(saved),
         Err(error) => LoadResult::Corrupt(error),
     })
-}
-
-fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
-    assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
-    Ok(bytes)
 }
 
 fn encode(network: crate::chainparams::Network, saved: &SavedFeeEstimator) -> Vec<u8> {
@@ -272,15 +261,7 @@ fn encode_f64_slice(values: &[f64], out: &mut Vec<u8>) {
     }
 }
 
-fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
-    match error {
-        crate::peer_file::DecodeError::TooShort => DecodeError::TooShort,
-        crate::peer_file::DecodeError::TooLarge => DecodeError::TooLarge,
-        crate::peer_file::DecodeError::ChecksumMismatch => DecodeError::ChecksumMismatch,
-        crate::peer_file::DecodeError::BadMagic => DecodeError::BadMagic,
-        crate::peer_file::DecodeError::WrongNetwork => DecodeError::WrongNetwork,
-    }
-}
+crate::peer_file::impl_envelope_error_mapper!(DecodeError);
 
 fn take<T: crate::serialize::Decode>(cursor: &mut &[u8]) -> Result<T, DecodeError> {
     T::decode(cursor).map_err(|_| DecodeError::TooShort)
