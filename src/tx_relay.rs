@@ -14,11 +14,6 @@ const INV_COUNT_TARGET: usize = 70;
 
 const TXID_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[cfg(test)]
-pub(crate) const NONPREFERRED_REQUEST_DELAY: std::time::Duration =
-    std::time::Duration::from_secs(2);
-
-#[cfg(not(test))]
 const NONPREFERRED_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 const FEE_FILTER_INTERVAL_MEAN: std::time::Duration = std::time::Duration::from_mins(10);
@@ -54,6 +49,13 @@ const _: () = assert!(ORPHAN_LATENCY_INPUTS_DIVISOR >= 1);
 const _: () = assert!(PACKAGE_1P1C_ATTEMPTS_MAX >= 1);
 const _: () = assert!(TX_COMPLETED_MAX >= crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
 const _: () = assert!(TX_COMPLETED_MAX <= crate::p2p_bounds::TX_KNOWN_MAX);
+const _: () =
+    assert!(crate::policy::STANDARD_TX_WEIGHT_MAX < crate::mempool_accept::PACKAGE_WEIGHT_MAX);
+
+#[cfg(test)]
+pub(crate) const fn nonpreferred_request_delay() -> std::time::Duration {
+    NONPREFERRED_REQUEST_DELAY
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -462,7 +464,18 @@ fn orphan_latency_score(transaction: &crate::transaction::Transaction) -> usize 
     score
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+fn unique_parent_txids(transaction: &crate::transaction::Transaction) -> Vec<Hash> {
+    let mut parents: Vec<Hash> = transaction
+        .inputs()
+        .iter()
+        .map(|input| input.previous_output.txid)
+        .collect();
+    parents.sort_unstable();
+    parents.dedup();
+    parents
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct OrphanId(u64);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -489,15 +502,27 @@ struct Orphanage {
     by_parent_txid: std::collections::BTreeMap<Hash, std::collections::BTreeSet<OrphanId>>,
     peer_usage: std::collections::BTreeMap<PeerId, PeerOrphanUsage>,
     total_latency_score: usize,
-    #[cfg(test)]
-    needs_parent_steps: std::sync::atomic::AtomicUsize,
 }
 
 impl Orphanage {
     #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         assert!(self.total_latency_score <= crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX);
+        assert!(self.by_id.len() <= crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX);
         assert_eq!(self.by_id.len(), self.by_wtxid.len());
+        assert!(self.by_txid.len() <= self.by_id.len());
+        if self.by_id.is_empty() {
+            assert!(self.by_txid.is_empty());
+            assert!(self.by_parent_txid.is_empty());
+            assert!(self.peer_usage.is_empty());
+            assert_eq!(self.total_latency_score, 0);
+        } else {
+            let (&last_id, _) = self
+                .by_id
+                .last_key_value()
+                .expect("non-empty orphanage has last id");
+            assert!(last_id.0 < self.next_id);
+        }
         let mut total_score = 0_usize;
         for usage in self.peer_usage.values() {
             assert!(usage.weight <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER);
@@ -505,61 +530,53 @@ impl Orphanage {
             total_score = total_score.saturating_add(usage.latency_score);
         }
         assert_eq!(self.total_latency_score, total_score);
-        debug_assert!({
+        #[cfg(debug_assertions)]
+        {
             let mut expected_parent_edges = 0_usize;
-            let forward_ok = self.by_id.iter().all(|(&id, orphan)| {
-                if orphan.announcers.is_empty()
-                    || !orphan.announcers.contains(&orphan.received.from)
-                {
-                    return false;
-                }
-                if self.by_wtxid.get(&orphan.received.wtxid) != Some(&id) {
-                    return false;
-                }
-                if !self
-                    .by_txid
-                    .get(&orphan.received.txid)
-                    .is_some_and(|ids| ids.contains(&id))
-                {
-                    return false;
-                }
-                let unique_parents: std::collections::BTreeSet<Hash> = orphan
-                    .received
-                    .transaction
-                    .inputs()
-                    .iter()
-                    .map(|input| input.previous_output.txid)
-                    .collect();
-                expected_parent_edges = expected_parent_edges.saturating_add(unique_parents.len());
-                unique_parents.iter().all(|parent_txid| {
-                    self.by_parent_txid
-                        .get(parent_txid)
+            for (&id, orphan) in &self.by_id {
+                debug_assert!(!orphan.announcers.is_empty());
+                debug_assert!(orphan.announcers.contains(&orphan.received.from));
+                debug_assert_eq!(self.by_wtxid.get(&orphan.received.wtxid), Some(&id));
+                debug_assert!(
+                    self.by_txid
+                        .get(&orphan.received.txid)
                         .is_some_and(|ids| ids.contains(&id))
-                })
-            });
-            let txid_non_empty = self.by_txid.values().all(|ids| !ids.is_empty());
-            let txid_count_matches = self
-                .by_txid
-                .values()
-                .map(std::collections::BTreeSet::len)
-                .sum::<usize>()
-                == self.by_id.len();
-            let parent_non_empty = self.by_parent_txid.values().all(|ids| !ids.is_empty());
-            let parent_count_matches = self
-                .by_parent_txid
-                .values()
-                .map(std::collections::BTreeSet::len)
-                .sum::<usize>()
-                == expected_parent_edges;
-            forward_ok
-                && txid_non_empty
-                && txid_count_matches
-                && parent_non_empty
-                && parent_count_matches
-        });
+                );
+                let unique_parents = unique_parent_txids(&orphan.received.transaction);
+                expected_parent_edges = expected_parent_edges.saturating_add(unique_parents.len());
+                for parent_txid in unique_parents {
+                    debug_assert!(
+                        self.by_parent_txid
+                            .get(&parent_txid)
+                            .is_some_and(|ids| ids.contains(&id))
+                    );
+                }
+            }
+            debug_assert!(self.by_txid.values().all(|ids| !ids.is_empty()));
+            debug_assert_eq!(
+                self.by_txid
+                    .values()
+                    .map(std::collections::BTreeSet::len)
+                    .sum::<usize>(),
+                self.by_id.len()
+            );
+            debug_assert!(self.by_parent_txid.values().all(|ids| !ids.is_empty()));
+            debug_assert_eq!(
+                self.by_parent_txid
+                    .values()
+                    .map(std::collections::BTreeSet::len)
+                    .sum::<usize>(),
+                expected_parent_edges
+            );
+        }
     }
 
     fn insert_orphan(&mut self, orphan: Orphan) -> OrphanId {
+        assert!(orphan.weight > 0);
+        assert!(orphan.weight <= crate::policy::STANDARD_TX_WEIGHT_MAX);
+        assert!(orphan.latency_score >= 1);
+        assert!(!orphan.announcers.is_empty());
+        assert!(orphan.announcers.contains(&orphan.received.from));
         let id = OrphanId(self.next_id);
         self.next_id = self.next_id.checked_add(1).expect("orphan id overflow");
         let wtxid = orphan.received.wtxid;
@@ -568,11 +585,13 @@ impl Orphanage {
         assert!(previous_wtxid.is_none());
         let inserted_txid = self.by_txid.entry(txid).or_default().insert(id);
         assert!(inserted_txid);
-        for input in orphan.received.transaction.inputs() {
-            self.by_parent_txid
-                .entry(input.previous_output.txid)
+        for parent_txid in unique_parent_txids(&orphan.received.transaction) {
+            let inserted_parent = self
+                .by_parent_txid
+                .entry(parent_txid)
                 .or_default()
                 .insert(id);
+            assert!(inserted_parent);
         }
         let previous = self.by_id.insert(id, orphan);
         assert!(previous.is_none());
@@ -591,13 +610,14 @@ impl Orphanage {
         if txid_ids.is_empty() {
             self.by_txid.remove(&orphan.received.txid);
         }
-        for input in orphan.received.transaction.inputs() {
-            let parent_txid = input.previous_output.txid;
-            if let Some(children) = self.by_parent_txid.get_mut(&parent_txid) {
-                children.remove(&id);
-                if children.is_empty() {
-                    self.by_parent_txid.remove(&parent_txid);
-                }
+        for parent_txid in unique_parent_txids(&orphan.received.transaction) {
+            let children = self
+                .by_parent_txid
+                .get_mut(&parent_txid)
+                .expect("orphan parent txid must be indexed");
+            assert!(children.remove(&id));
+            if children.is_empty() {
+                self.by_parent_txid.remove(&parent_txid);
             }
         }
         orphan
@@ -639,6 +659,7 @@ impl Orphanage {
     fn missing_parent_txids(&self, wtxid: Hash) -> Option<std::collections::BTreeSet<Hash>> {
         let id = self.by_wtxid.get(&wtxid)?;
         let orphan = self.by_id.get(id).expect("indexed wtxid must exist");
+        assert_eq!(orphan.received.wtxid, wtxid);
         Some(
             orphan
                 .received
@@ -654,22 +675,7 @@ impl Orphanage {
         let crate::protocol::TxHash::Txid(txid) = hash else {
             return false;
         };
-        #[cfg(test)]
-        self.needs_parent_steps
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.by_parent_txid.contains_key(&txid)
-    }
-
-    #[cfg(test)]
-    fn needs_parent_steps(&self) -> usize {
-        self.needs_parent_steps
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    fn reset_needs_parent_steps(&self) {
-        self.needs_parent_steps
-            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn peer_weight(&self, peer: PeerId) -> usize {
@@ -750,7 +756,7 @@ impl Orphanage {
         }
         let from = received.from;
         let wtxid = received.wtxid;
-        if let Some(&id) = self.by_wtxid.get(&wtxid) {
+        let id = if let Some(&id) = self.by_wtxid.get(&wtxid) {
             let existing = self.by_id.get_mut(&id).expect("indexed wtxid must exist");
             if !existing.announcers.insert(from) {
                 return false;
@@ -758,10 +764,11 @@ impl Orphanage {
             let existing_weight = existing.weight;
             let existing_score = existing.latency_score;
             self.charge_peer(from, existing_weight, existing_score);
+            id
         } else {
             let mut announcers = std::collections::BTreeSet::new();
             announcers.insert(from);
-            self.insert_orphan(Orphan {
+            let id = self.insert_orphan(Orphan {
                 received: Received {
                     _permit: None,
                     ..received
@@ -773,7 +780,8 @@ impl Orphanage {
                 announcers,
             });
             self.charge_peer(from, weight, latency_score);
-        }
+            id
+        };
 
         for _ in 0..=crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX {
             if self.peer_weight(from) <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER {
@@ -791,9 +799,8 @@ impl Orphanage {
             assert!(self.evict_oldest_of_peer(victim));
         }
         self.assert_invariants();
-        self.by_wtxid
-            .get(&wtxid)
-            .and_then(|id| self.by_id.get(id))
+        self.by_id
+            .get(&id)
             .is_some_and(|orphan| orphan.announcers.contains(&from))
     }
 
@@ -823,12 +830,7 @@ impl Orphanage {
         self.assert_invariants();
     }
 
-    fn take_if(&mut self, mut is_taken: impl FnMut(&Orphan) -> bool) -> Vec<Orphan> {
-        let ids: Vec<OrphanId> = self
-            .by_id
-            .iter()
-            .filter_map(|(&id, orphan)| is_taken(orphan).then_some(id))
-            .collect();
+    fn take_by_ids(&mut self, ids: Vec<OrphanId>) -> Vec<Orphan> {
         let mut taken = Vec::with_capacity(ids.len());
         for id in ids {
             let orphan = self.remove_orphan_by_id(id);
@@ -841,19 +843,25 @@ impl Orphanage {
         taken
     }
 
+    fn take_if(&mut self, mut is_taken: impl FnMut(&Orphan) -> bool) -> Vec<Orphan> {
+        let ids: Vec<OrphanId> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, orphan)| is_taken(orphan).then_some(id))
+            .collect();
+        self.take_by_ids(ids)
+    }
+
     fn take_children(&mut self, parent: Hash) -> Vec<Orphan> {
-        let Some(ids) = self.by_parent_txid.get(&parent).cloned() else {
+        let Some(ids) = self
+            .by_parent_txid
+            .get(&parent)
+            .map(|ids| ids.iter().copied().collect::<Vec<OrphanId>>())
+        else {
             return Vec::new();
         };
-        let mut taken = Vec::with_capacity(ids.len());
-        for id in ids {
-            let orphan = self.remove_orphan_by_id(id);
-            for &peer in &orphan.announcers {
-                self.release_peer(peer, orphan.weight, orphan.latency_score);
-            }
-            taken.push(orphan);
-        }
-        self.assert_invariants();
+        let taken = self.take_by_ids(ids);
+        assert!(!self.by_parent_txid.contains_key(&parent));
         taken
     }
 
@@ -863,24 +871,33 @@ impl Orphanage {
         parent_weight: usize,
         preferred_peer: PeerId,
     ) -> Option<Orphan> {
+        assert!(parent_weight > 0);
         let ids = self.by_parent_txid.get(&parent)?;
-        let chosen = ids
-            .iter()
-            .copied()
-            .find(|id| {
-                let orphan = self.by_id.get(id).expect("indexed parent child must exist");
-                orphan.announcers.contains(&preferred_peer)
-                    && parent_weight.saturating_add(orphan.weight)
-                        <= crate::mempool_accept::PACKAGE_WEIGHT_MAX
-            })
-            .or_else(|| {
-                ids.iter().copied().find(|id| {
-                    let orphan = self.by_id.get(id).expect("indexed parent child must exist");
-                    parent_weight.saturating_add(orphan.weight)
-                        <= crate::mempool_accept::PACKAGE_WEIGHT_MAX
-                })
-            })?;
-        let orphan = self.remove_orphan_by_id(chosen);
+        let mut chosen = None;
+        let mut fallback = None;
+        for &id in ids {
+            let orphan = self
+                .by_id
+                .get(&id)
+                .expect("indexed parent child must exist");
+            if parent_weight.saturating_add(orphan.weight)
+                > crate::mempool_accept::PACKAGE_WEIGHT_MAX
+            {
+                continue;
+            }
+            if orphan.announcers.contains(&preferred_peer) {
+                chosen = Some(id);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(id);
+            }
+        }
+        let orphan = self.remove_orphan_by_id(chosen.or(fallback)?);
+        assert!(
+            parent_weight.saturating_add(orphan.weight)
+                <= crate::mempool_accept::PACKAGE_WEIGHT_MAX
+        );
         for &peer in &orphan.announcers {
             self.release_peer(peer, orphan.weight, orphan.latency_score);
         }
@@ -1280,16 +1297,6 @@ impl TxRelay {
     #[cfg(test)]
     pub(crate) fn orphan_count(&self) -> usize {
         self.orphanage.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn needs_parent_steps(&self) -> usize {
-        self.orphanage.needs_parent_steps()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_needs_parent_steps(&self) {
-        self.orphanage.reset_needs_parent_steps();
     }
 
     #[cfg(test)]
@@ -2075,7 +2082,6 @@ impl TxRelay {
         if !self.peers.contains_key(&from) {
             return;
         }
-        let orphan_weight = received.transaction.weight();
         if !self.orphanage.add(received, now) {
             return;
         }
@@ -2083,17 +2089,18 @@ impl TxRelay {
             .iter()
             .filter(|parent| self.fee_rejects.contains(parent))
             .count();
-        let allow_fee_rejected_parent =
-            orphan_weight < crate::mempool_accept::PACKAGE_WEIGHT_MAX && fee_rejected_parents <= 1;
-        let Some(peer) = self.peers.get_mut(&from) else {
-            return;
-        };
+        let allow_fee_rejected_parent = fee_rejected_parents <= 1;
+        let peer = self.peers.get_mut(&from).expect("checked peer must exist");
         let ready_at = if peer.is_inbound() {
             now + NONPREFERRED_REQUEST_DELAY
         } else {
             now
         };
-        assert!(ready_at >= now);
+        if peer.is_inbound() {
+            assert_eq!(ready_at, now + NONPREFERRED_REQUEST_DELAY);
+        } else {
+            assert_eq!(ready_at, now);
+        }
         for parent in parents {
             if !allow_fee_rejected_parent && self.fee_rejects.contains(&parent) {
                 continue;
@@ -5068,6 +5075,59 @@ mod tests {
         assert!(relay.orphanage.is_empty());
         assert!(!relay.orphanage.contains(TxHash::Txid(variant_two.txid())));
         assert!(!relay.orphanage.needs_parent(TxHash::Txid(parent_txid)));
+
+        let duplicate_parent = hash(511);
+        let duplicate_inputs_child = Transaction::new(
+            2,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: duplicate_parent,
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[vec![1]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: duplicate_parent,
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[vec![2]]),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        relay.keep_orphan(
+            super::Received::new(B, duplicate_inputs_child.clone(), None),
+            now,
+        );
+        assert_eq!(relay.orphanage.len(), 1);
+        assert!(relay.orphanage.needs_parent(TxHash::Txid(duplicate_parent)));
+        let taken_duplicate = relay.orphanage.take_children(duplicate_parent);
+        assert_eq!(taken_duplicate.len(), 1);
+        assert_eq!(
+            taken_duplicate[0].received.wtxid,
+            duplicate_inputs_child.wtxid()
+        );
+        assert!(relay.orphanage.is_empty());
+        assert!(!relay.orphanage.needs_parent(TxHash::Txid(duplicate_parent)));
+
+        let disconnected = PeerId::new(99);
+        let disconnected_child = transaction(hash(512), 0);
+        relay.keep_orphan(
+            super::Received::new(disconnected, disconnected_child, None),
+            now,
+        );
+        assert!(relay.orphanage.is_empty());
     }
 
     #[test]

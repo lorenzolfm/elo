@@ -13214,16 +13214,17 @@ mod tests {
             )));
         }
 
+        let delay = crate::tx_relay::nonpreferred_request_delay();
         let after_delay = crate::tx_relay::Conditions {
-            now: now + crate::tx_relay::NONPREFERRED_REQUEST_DELAY,
+            now: now + delay,
             is_initial_download: false,
             min_sat_per_kvb: 0,
         };
-        relay.reset_needs_parent_steps();
         let job = relay.next_job(&after_delay);
-        let steps = relay.needs_parent_steps();
-        assert_eq!(steps, inputs_per_orphan);
-        assert!(steps <= crate::p2p_bounds::TX_OFFERS_MAX);
+        assert_eq!(
+            relay.peer_offer_count(first_peer),
+            inputs_per_orphan - crate::p2p_bounds::TX_REQUEST_BATCH_MAX
+        );
 
         let Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) = job else {
             panic!("expected retained orphan parent request after evicted fee-rejected offers");
@@ -13243,11 +13244,7 @@ mod tests {
 
         let fee_rejected_orphan = make_many_input_orphan(100);
         let offers_before = relay.peer_offer_count(first_peer);
-        relay.keep_orphan_for_test(
-            first_peer,
-            fee_rejected_orphan,
-            now + crate::tx_relay::NONPREFERRED_REQUEST_DELAY,
-        );
+        relay.keep_orphan_for_test(first_peer, fee_rejected_orphan, now + delay);
         assert_eq!(relay.peer_offer_count(first_peer), offers_before);
     }
 
