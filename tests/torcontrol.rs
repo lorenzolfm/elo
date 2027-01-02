@@ -317,16 +317,15 @@ fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
         .unwrap();
 
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            for mode in 0..2u8 {
+        let spawn_hashed_password_server = |expect_authenticate: bool| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let control_addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (reader, mut writer) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(reader);
                 let mut line = String::new();
-                loop {
+                for _ in 0..8 {
                     line.clear();
                     if reader.read_line(&mut line).await.unwrap() == 0 {
                         break;
@@ -339,7 +338,7 @@ fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
                             )
                             .await
                             .unwrap();
-                        if mode == 0 {
+                        if !expect_authenticate {
                             break;
                         }
                     } else if cmd.starts_with("AUTHENTICATE ") {
@@ -352,8 +351,9 @@ fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
                         break;
                     }
                 }
-            }
-        });
+            });
+            (control_addr, server)
+        };
 
         let run_until_failure = |endpoint: elo::torcontrol::TorControlEndpoint,
                                  password: Option<elo::torcontrol::TorPassword>| async move {
@@ -389,16 +389,22 @@ fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
             reason
         };
 
+        let (missing_addr, missing_server) = spawn_hashed_password_server(false).await;
         let missing_password_reason =
-            run_until_failure(elo::torcontrol::TorControlEndpoint::Tcp(control_addr), None).await;
+            run_until_failure(elo::torcontrol::TorControlEndpoint::Tcp(missing_addr), None).await;
         assert!(
             missing_password_reason.contains("--torpassword"),
             "{missing_password_reason}"
         );
+        tokio::time::timeout(std::time::Duration::from_secs(5), missing_server)
+            .await
+            .unwrap()
+            .unwrap();
 
+        let (rejected_addr, rejected_server) = spawn_hashed_password_server(true).await;
         let rejected_reason = run_until_failure(
-            elo::torcontrol::TorControlEndpoint::Tcp(control_addr),
-            elo::torcontrol::TorPassword::new("super-secret-password".to_owned()),
+            elo::torcontrol::TorControlEndpoint::Tcp(rejected_addr),
+            Some(elo::torcontrol::TorPassword::new("super-secret-password".to_owned()).unwrap()),
         )
         .await;
         assert!(
@@ -412,8 +418,7 @@ fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
                 && !rejected_reason.contains("7375706572"),
             "{rejected_reason}"
         );
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        tokio::time::timeout(std::time::Duration::from_secs(5), rejected_server)
             .await
             .unwrap()
             .unwrap();
