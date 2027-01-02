@@ -13521,8 +13521,8 @@ mod tests {
                             }
                         }
                     }
-                    for r in 0..6usize {
-                        row_slot_bufs[r].extend_from_slice(&subtree.rows[r]);
+                    for (buf, row) in row_slot_bufs.iter_mut().zip(&subtree.rows[..6]) {
+                        buf.extend_from_slice(row);
                     }
                     row6_hashes.push(Some(subtree.root));
                     cur_idx += 1;

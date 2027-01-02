@@ -2131,7 +2131,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn read_blocks_pooled(
         &self,
         pointers: &[BlockPointer],
