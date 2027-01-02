@@ -27,6 +27,12 @@ pub(crate) const INV_COUNT_MAX: usize = 50_000;
 
 pub(crate) const TX_REQUESTS_IN_FLIGHT_MAX: usize = 100;
 
+pub(crate) const TX_REQUEST_BATCH_MAX: usize = 4;
+
+pub(crate) const TX_ACCEPT_QUEUE_PER_PEER_MAX: usize = TX_REQUESTS_IN_FLIGHT_MAX;
+
+pub(crate) const TX_ORPHAN_ACCEPT_QUEUE_MAX: usize = ORPHAN_LATENCY_SCORE_MAX;
+
 pub(crate) const TX_OFFERS_MAX: usize = 5_000;
 
 pub(crate) const TX_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
@@ -186,6 +192,13 @@ const _: () = assert!(3 + INV_COUNT_MAX * INV_ENTRY_BYTES <= PAYLOAD_LENGTH_MAX 
 
 const _: () = assert!(TX_REQUESTS_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(TX_REQUESTS_IN_FLIGHT_MAX <= TX_OFFERS_MAX);
+const _: () = assert!(TX_REQUEST_BATCH_MAX >= 2);
+const _: () = assert!(TX_REQUEST_BATCH_MAX <= TX_REQUESTS_IN_FLIGHT_MAX);
+const _: () = assert!(TX_ACCEPT_QUEUE_PER_PEER_MAX >= 1);
+const _: () = assert!(TX_ACCEPT_QUEUE_PER_PEER_MAX <= TX_REQUESTS_IN_FLIGHT_MAX);
+const _: () = assert!(TX_REQUEST_BATCH_MAX <= TX_ACCEPT_QUEUE_PER_PEER_MAX);
+const _: () = assert!(TX_ORPHAN_ACCEPT_QUEUE_MAX >= 1);
+const _: () = assert!(TX_ORPHAN_ACCEPT_QUEUE_MAX <= ORPHAN_LATENCY_SCORE_MAX);
 const _: () = assert!(TX_OFFERS_MAX <= INV_COUNT_MAX);
 const _: () = assert!(OVERLOADED_PEER_TX_DELAY.as_secs() == 2);
 const _: () = assert!(OVERLOADED_PEER_TX_DELAY.as_secs() >= 1);
