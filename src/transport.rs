@@ -477,28 +477,27 @@ const V2_MESSAGE_HEADER_LEN_MAX: usize = 1 + crate::protocol::MESSAGE_TYPE_SIZE;
 const _: () = assert!(V2_MESSAGE_HEADER_LEN_MAX == 13);
 const _: () = assert!(V2_MESSAGE_HEADER_LEN_MAX <= crate::bip324::SEND_PREFIX_LEN_MAX);
 
-struct V2MessageHeader {
-    bytes: [u8; V2_MESSAGE_HEADER_LEN_MAX],
-    len: usize,
+enum V2MessageHeader {
+    Short([u8; 1]),
+    Long([u8; V2_MESSAGE_HEADER_LEN_MAX]),
 }
 
 impl V2MessageHeader {
     fn encode(msg_type: crate::protocol::MessageType) -> Self {
+        if let Some(id) = short_id(msg_type) {
+            assert_ne!(id, 0);
+            return Self::Short([id]);
+        }
         let mut bytes = [0u8; V2_MESSAGE_HEADER_LEN_MAX];
-        let len = if let Some(id) = short_id(msg_type) {
-            bytes[0] = id;
-            1
-        } else {
-            bytes[0] = 0;
-            bytes[1..V2_MESSAGE_HEADER_LEN_MAX].copy_from_slice(msg_type.as_bytes());
-            V2_MESSAGE_HEADER_LEN_MAX
-        };
-        assert!(len == 1 || len == V2_MESSAGE_HEADER_LEN_MAX);
-        Self { bytes, len }
+        bytes[1..].copy_from_slice(msg_type.as_bytes());
+        Self::Long(bytes)
     }
 
     fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match self {
+            Self::Short(bytes) => bytes,
+            Self::Long(bytes) => bytes,
+        }
     }
 }
 
