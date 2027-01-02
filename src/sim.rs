@@ -13261,7 +13261,8 @@ mod tests {
                         if clock >= now + crate::p2p_bounds::TX_REQUEST_TIMEOUT {
                             relay.receive_inv(hostile, &entries, clock);
                         }
-                        let Some(next) = relay.next_wake(clock, false, false) else {
+                        let Some(next) = relay.next_wake(clock, crate::tx_relay::ActiveJobs::NONE)
+                        else {
                             break;
                         };
                         if next > end {
@@ -13378,7 +13379,8 @@ mod tests {
                         if accepted.len() == txs.len() {
                             break;
                         }
-                        let Some(next) = relay.next_wake(clock, false, false) else {
+                        let Some(next) = relay.next_wake(clock, crate::tx_relay::ActiveJobs::NONE)
+                        else {
                             break;
                         };
                         if next > end {
@@ -13510,24 +13512,19 @@ mod tests {
         let mut first_honest_after_invalid = None;
 
         for _ in 0..5_000 {
-            if let Some(crate::tx_relay::Job::Serve {
-                peer,
-                entries,
-                hidden,
-            }) = relay.next_serve_job(|_| true)
-            {
-                assert_eq!(peer, honest_requester);
-                assert!(hidden.is_empty());
-                let transactions = entries
+            if let Some(serve) = relay.next_serve_job(|_| true) {
+                assert_eq!(serve.peer, honest_requester);
+                assert!(serve.hidden.is_empty());
+                let transactions = serve
+                    .entries
                     .into_iter()
                     .map(|entry| (entry, Some(vec![1_u8])))
                     .collect();
-                let outbounds = relay
-                    .finish_job(
-                        crate::tx_relay::JobDone::Served { peer, transactions },
-                        clock,
-                    )
-                    .unwrap();
+                let outbounds = crate::tx_relay::ServeDone {
+                    peer: serve.peer,
+                    transactions,
+                }
+                .into_outbounds();
                 served_count += outbounds.len();
                 last_served_at = clock;
             }
@@ -13602,7 +13599,8 @@ mod tests {
                     {
                         break;
                     }
-                    let Some(next) = relay.next_wake(clock, false, false) else {
+                    let Some(next) = relay.next_wake(clock, crate::tx_relay::ActiveJobs::NONE)
+                    else {
                         break;
                     };
                     if next > window_end {

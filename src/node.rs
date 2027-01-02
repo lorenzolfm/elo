@@ -2951,6 +2951,13 @@ type RelayJob = std::pin::Pin<
     >,
 >;
 
+type ServeJobFuture = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<crate::tx_relay::ServeDone, crate::chain_owner::ChainCallError>>
+            + Send,
+    >,
+>;
+
 const WARNING_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const _: () = assert!(!WARNING_LOG_INTERVAL.is_zero());
@@ -2974,7 +2981,7 @@ impl WarningThrottle {
 
 struct RelayEvents {
     relay_job: Option<RelayJob>,
-    serve_job: Option<RelayJob>,
+    serve_job: Option<ServeJobFuture>,
     announcements: tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
     wipes: tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe>,
 }
@@ -4225,9 +4232,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             wake = wake.min(tokio::time::Instant::from_std(compact_wake));
         }
         let now = tokio::time::Instant::now().into_std();
-        let has_relay_job = self.relay_events.relay_job.is_some();
-        let has_serve_job = self.relay_events.serve_job.is_some();
-        if let Some(relay_wake) = self.relay.next_wake(now, has_relay_job, has_serve_job) {
+        let active_jobs = crate::tx_relay::ActiveJobs {
+            relay: self.relay_events.relay_job.is_some(),
+            serve: self.relay_events.serve_job.is_some(),
+        };
+        if let Some(relay_wake) = self.relay.next_wake(now, active_jobs) {
             wake = wake.min(tokio::time::Instant::from_std(relay_wake));
         }
         if let Some(until) = self.accept_backoff_until {
@@ -4875,7 +4884,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .is_some_and(|session| session.meta.tx.capacity() >= RELAY_OUTBOX_FREE_MIN)
             };
             if let Some(job) = self.relay.next_serve_job(can_serve) {
-                let job = job.run(self.chain.clone(), crate::net::clock());
+                let job = job.run(self.chain.clone());
                 self.relay_events.serve_job = Some(Box::pin(job));
             }
         }
@@ -4914,6 +4923,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 reason: &wipe.fault,
             })
             .map_err(RunStop::Stdout),
+            RelayEvent::ServeDone(done) => {
+                let done = done.map_err(|_| chain_closed_stop())?;
+                self.send_relay(done.into_outbounds(), on_log).await
+            }
             RelayEvent::JobDone(done) => {
                 let done = done.map_err(|_| chain_closed_stop())?;
                 let accepted_peers = done.accepted_peers();
@@ -11105,6 +11118,7 @@ enum RelayEvent {
     AnnouncementsLagged(u64),
     MempoolWiped(crate::mempool_follow::Wipe),
     JobDone(Result<crate::tx_relay::JobDone, crate::chain_owner::ChainCallError>),
+    ServeDone(Result<crate::tx_relay::ServeDone, crate::chain_owner::ChainCallError>),
 }
 
 fn chain_closed_stop() -> RunStop {
@@ -11310,7 +11324,7 @@ async fn next_owner_event_with_swiftsync(
             && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
         {
             *serve_job = None;
-            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::JobDone(
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::ServeDone(
                 done,
             ))));
         }
@@ -25221,10 +25235,7 @@ mod tests {
                 .take()
                 .expect("relaying inbound peer queues serve job");
             let done = job.await.unwrap();
-            let outbounds = node
-                .relay
-                .finish_job(done, tokio::time::Instant::now().into_std())
-                .unwrap();
+            let outbounds = done.into_outbounds();
             assert_eq!(
                 outbounds,
                 vec![(
@@ -25424,7 +25435,7 @@ mod tests {
                 .take()
                 .expect("serve job should still be running")
                 .await;
-            node.handle_relay_event(super::RelayEvent::JobDone(serve_done), &mut on_log)
+            node.handle_relay_event(super::RelayEvent::ServeDone(serve_done), &mut on_log)
                 .await
                 .unwrap();
             assert!(rx.try_recv().is_err());
