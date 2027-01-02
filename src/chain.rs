@@ -10500,6 +10500,29 @@ impl BlockReadPlan {
         self.info
     }
 
+    fn genesis_raw_len(network: crate::chainparams::Network) -> std::num::NonZeroUsize {
+        let len = network.genesis_block_bytes().len();
+        assert!(len >= crate::storage::BLOCK_RAW_SIZE_MIN as usize);
+        assert!(len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        std::num::NonZeroUsize::new(len).expect("genesis block length is non-zero")
+    }
+
+    pub(crate) fn inline_raw_len(&self) -> Option<std::num::NonZeroUsize> {
+        match &self.source {
+            BlockReadSource::Genesis(network) => Some(Self::genesis_raw_len(*network)),
+            BlockReadSource::Stored(plan) => plan.inline_block_len(),
+        }
+    }
+
+    pub(crate) fn raw_len(&mut self) -> Result<std::num::NonZeroUsize, ReadStoredBlockError> {
+        match &mut self.source {
+            BlockReadSource::Genesis(network) => Ok(Self::genesis_raw_len(*network)),
+            BlockReadSource::Stored(plan) => plan
+                .block_len()
+                .map_err(|_| ReadStoredBlockError::ReadFailed),
+        }
+    }
+
     pub(crate) fn read_raw(&self) -> Result<Vec<u8>, ReadStoredBlockError> {
         match &self.source {
             BlockReadSource::Genesis(network) => {
@@ -19046,8 +19069,16 @@ mod tests {
             .unwrap();
         let mem_checked_1 = checked_block_in(&mem_chain, 1, &block_1);
         mem_chain.connect_blocks(&mem_checked_1, &[]).unwrap();
-        let mem_genesis = mem_chain.block_read_plan(genesis.hash()).unwrap();
+        let mut mem_genesis = mem_chain.block_read_plan(genesis.hash()).unwrap();
         assert_eq!(mem_genesis.info().height, 0);
+        assert_eq!(
+            mem_genesis.inline_raw_len().unwrap().get(),
+            regtest.genesis_block_bytes().len()
+        );
+        assert_eq!(
+            mem_genesis.raw_len().unwrap().get(),
+            regtest.genesis_block_bytes().len()
+        );
         assert_eq!(
             mem_genesis.read_raw().unwrap(),
             regtest.genesis_block_bytes()
@@ -19081,13 +19112,15 @@ mod tests {
         let checked_1 = checked_block_in(&chain, 1, &block_1);
         chain.connect_blocks(&checked_1, &[]).unwrap();
 
-        let plan_1 = chain.block_read_plan(block_1.header.hash()).unwrap();
+        let mut plan_1 = chain.block_read_plan(block_1.header.hash()).unwrap();
         let mut expected_raw = Vec::new();
         crate::serialize::Encode::encode(&block_1, &mut expected_raw);
         assert_eq!(
             plan_1.info(),
             chain.header_info(block_1.header.hash()).unwrap()
         );
+        assert_eq!(plan_1.inline_raw_len().unwrap().get(), expected_raw.len());
+        assert_eq!(plan_1.raw_len().unwrap().get(), expected_raw.len());
         assert_eq!(plan_1.read_raw(), Ok(expected_raw));
         assert_eq!(
             chain.block_read_plan(header_2.hash()).unwrap_err(),

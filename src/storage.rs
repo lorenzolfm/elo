@@ -11502,6 +11502,26 @@ impl StoredBlockReadPlan {
         }
     }
 
+    fn validated_block_len(meta: &BlockMeta) -> std::num::NonZeroUsize {
+        let len = usize::try_from(meta.blk_len).expect("u32 block length fits in usize");
+        assert!(len >= BLOCK_RAW_SIZE_MIN as usize);
+        assert!(len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        std::num::NonZeroUsize::new(len).expect("stored block length is non-zero")
+    }
+
+    pub(crate) fn inline_block_len(&self) -> Option<std::num::NonZeroUsize> {
+        match &self.meta {
+            StoredBlockMetaSource::Inline(meta) => Some(Self::validated_block_len(meta)),
+            StoredBlockMetaSource::MetaSector { .. } => None,
+        }
+    }
+
+    pub(crate) fn block_len(&mut self) -> Result<std::num::NonZeroUsize, ReadBlockError> {
+        let meta = self.resolve_meta()?;
+        self.meta = StoredBlockMetaSource::Inline(meta);
+        Ok(Self::validated_block_len(&meta))
+    }
+
     pub(crate) fn read(&self) -> Result<Vec<u8>, ReadBlockError> {
         let meta = self.resolve_meta()?;
         let payload = self.reader.read_block_payload(&meta)?;
@@ -33825,6 +33845,11 @@ mod tests {
             .set_fail_once_at(0, std::io::ErrorKind::PermissionDenied);
         let full = store.block_read_plan(first);
         let tail = store.block_read_plan(last);
+        assert!(full.inline_block_len().is_none());
+        assert_eq!(
+            tail.inline_block_len().unwrap().get(),
+            records[0].raw_block.len()
+        );
         let super::ReadBlockError::Io(error) = full.read().unwrap_err() else {
             panic!("expected metadata read error");
         };
@@ -33842,6 +33867,16 @@ mod tests {
         assert_eq!(full.read(), Err(super::ReadBlockError::Corrupt));
         assert_eq!(full.read().unwrap(), records[0].raw_block);
         assert_eq!(tail.read().unwrap(), records[0].raw_block);
+        let mut full_cached = store.block_read_plan(first);
+        assert!(full_cached.inline_block_len().is_none());
+        assert_eq!(
+            full_cached.block_len().unwrap().get(),
+            records[0].raw_block.len()
+        );
+        assert_eq!(
+            full_cached.inline_block_len().unwrap().get(),
+            records[0].raw_block.len()
+        );
 
         store.truncate_blocks_to(0).unwrap();
         records[0].raw_block = &[0x22; 128];
