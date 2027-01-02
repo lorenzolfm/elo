@@ -2188,7 +2188,11 @@ enum PreparedSignature<'a> {
 
 impl<'a> PreparedSignature<'a> {
     fn new(element: &'a element::Element, flags: ScriptFlags) -> Result<Self, ScriptError> {
-        let Some((&hash_type, der)) = element.as_slice().split_last() else {
+        Self::from_slice(element.as_slice(), flags)
+    }
+
+    fn from_slice(bytes: &'a [u8], flags: ScriptFlags) -> Result<Self, ScriptError> {
+        let Some((&hash_type, der)) = bytes.split_last() else {
             return Ok(Self::Invalid);
         };
         let strict_der = flags.eval.dersig || flags.policy.low_s || flags.policy.strictenc;
@@ -2257,6 +2261,12 @@ impl SighashCache {
         self.len += 1;
         digest
     }
+}
+
+pub(crate) fn standard_ecdsa_signature(bytes: &[u8]) -> Option<(secp256k1::ecdsa::Signature, u8)> {
+    PreparedSignature::from_slice(bytes, ScriptFlags::STANDARD)
+        .ok()?
+        .resolve()
 }
 
 pub(crate) fn is_ecdsa_signature_of(
