@@ -10242,6 +10242,7 @@ mod tests {
                 let (msg_type, _) = send.await.unwrap();
                 assert_eq!(msg_type, expected_type);
             }
+            drop(socket);
             reader.await.unwrap();
             assert_eq!(budget.peer_queued_bytes(peer_id), 0);
             assert_eq!(budget.global_queued_bytes(), 0);
