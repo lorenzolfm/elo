@@ -81,6 +81,10 @@ const _: () = {
     let peers = crate::peer_manager::PEERS_COUNT_MAX;
     let messages = peers * crate::net::PEER_INBOX_MESSAGES_MAX;
     assert!(DEFERRED_CHAIN_WORK_MAX - messages - DEFERRED_INVALID_BLOCKS_MAX == peers);
+    assert!(
+        DEFERRED_INVALID_BLOCKS_MAX - crate::block_decode_pool::DECODE_QUEUE_BLOCKS_MAX
+            == crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
+    );
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34066,6 +34070,71 @@ mod tests {
     #[test]
     fn deferred_invalid_block_restarts_header_sync_below_minimum_work() {
         check_deferred_invalid_block(work_u128(10));
+    }
+
+    #[test]
+    fn deferred_invalid_blocks_queue_once_and_run_first_unless_compacting() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let headers: Vec<_> = mine_regtest_chain(network.genesis(), 1, 2, 10)
+                .iter()
+                .map(|block| block.header)
+                .collect();
+            let clock = u64::from(headers.last().unwrap().time).max(crate::net::clock());
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            chain
+                .handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            let positions = chain
+                .handle
+                .node_window_positions(std::num::NonZeroUsize::MIN, 2)
+                .await
+                .unwrap();
+            assert_eq!(positions.len(), 2);
+
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let state = ControlState::default();
+            let mut node = controlled_node(
+                &chain,
+                &metrics,
+                &state,
+                &mode,
+                crate::net::Transport::V1Only,
+            );
+            assert_eq!(node.deferred_invalid_unconnected_block_count(), 0);
+            for position in [positions[0], positions[0], positions[1], positions[0]] {
+                node.enqueue_deferred_invalid_unconnected_block(position);
+            }
+            assert_eq!(node.deferred_invalid_unconnected_block_count(), 2);
+            assert_eq!(node.deferred_chain_work.len(), 2);
+
+            node.deferred_chain_work.clear();
+            let peer = crate::peer_manager::PeerId::new(1);
+            node.enqueue_deferred_locator_tick(peer);
+            node.enqueue_deferred_invalid_unconnected_block(positions[0]);
+            node.enqueue_deferred_invalid_unconnected_block(positions[1]);
+            assert!(matches!(
+                node.next_ready_chain_work(),
+                Some(super::DeferredChainWork::InvalidUnconnectedBlock { position })
+                    if position == positions[0]
+            ));
+            node.compaction.is_running = true;
+            assert!(matches!(
+                node.next_ready_chain_work(),
+                Some(super::DeferredChainWork::PeerLocatorTick { peer_id }) if peer_id == peer
+            ));
+            assert!(node.next_ready_chain_work().is_none());
+            assert_eq!(node.deferred_invalid_unconnected_block_count(), 1);
+            node.compaction.is_running = false;
+            node.deferred_chain_work.clear();
+            node.abort_all_tasks();
+        });
     }
 
     #[test]
