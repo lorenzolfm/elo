@@ -1098,6 +1098,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `decodepsbt "psbt"` | Return a JSON object representing the serialized, base64-encoded partially signed Bitcoin transaction. |
 | `Rawtransactions` | `decoderawtransaction "hexstring" ( iswitness )` | Return a JSON object representing the serialized, hex-encoded transaction. |
 | `Rawtransactions` | `decodescript "hexstring"` | Decode a hex-encoded script. |
+| `Rawtransactions` | `descriptorprocesspsbt "psbt" ["",{"desc":"str","range":n or [n,n]},...] ( "sighashtype" bip32derivs finalize )` | Update a PSBT from descriptors, the UTXO set and the mempool. Sign legacy, SegWit and Taproot inputs with the supplied keys and optionally finalize them. |
 | `Rawtransactions` | `finalizepsbt "psbt" ( extract )` | Finalize the inputs of a PSBT, supporting legacy, SegWit v0, Taproot key-path, and standard Tapscript script-path spends. If the transaction is fully signed, it will produce a network serialized transaction which can be broadcast with sendrawtransaction. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `joinpsbts ["psbt",...]` | Joins multiple distinct PSBTs with different inputs and outputs into one PSBT with inputs and outputs from all of the PSBTs. |
@@ -1324,6 +1325,15 @@ and `getmempoolcluster` return error `-5` when the transaction is not in the mem
 `estimatesmartfee` learns from the blocks that confirm transactions of the mempool and persists its
 statistics to `fee_estimates.dat` across clean restarts. It gives `errors` in place of `feerate`
 until it has seen enough confirmations.
+
+`descriptorprocesspsbt` accepts public descriptors for updates and private descriptors for
+signing. Use a trusted connection when sending private keys. The default sighash is `DEFAULT`
+for Taproot and `ALL` for other inputs. Specify any other sighash explicitly. A conflict with
+an input's sighash or existing partial signatures returns error `-22`. Set `bip32derivs` to
+`false` to omit new key paths or `finalize` to `false` to keep partial signatures. The response
+includes `psbt` and `complete`, plus `hex` when finalization is enabled and all inputs are final.
+Expansion is limited to 250,000 scripts and 250,000 keys per request, counting both public
+and private keys.
 
 ### Mining
 

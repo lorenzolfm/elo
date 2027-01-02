@@ -12,6 +12,8 @@ pub(crate) const DESCRIPTOR_DEFAULT_RANGE_END: u32 = 1_000;
 
 pub(crate) const DESCRIPTOR_SCRIPTS_TOTAL_MAX: usize = 250_000;
 
+pub(crate) const DESCRIPTOR_KEYS_TOTAL_MAX: usize = 250_000;
+
 pub(crate) const DERIVATION_PATH_DEPTH_MAX: usize = 128;
 
 pub(crate) const MULTISIG_KEYS_MAX: usize = 20;
@@ -205,6 +207,8 @@ pub(crate) struct KeyOriginInfo {
     pub(crate) path: Vec<u32>,
 }
 
+type TapBip32Derivation = ([u8; 32], Vec<[u8; 32]>, KeyOriginInfo);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExpandedScript {
     pub(crate) script_pubkey: Vec<u8>,
@@ -216,7 +220,33 @@ pub(crate) struct ExpandedScript {
     pub(crate) tap_merkle_root: Option<[u8; 32]>,
     pub(crate) tap_tree: Option<Vec<(u8, u8, Vec<u8>)>>,
     pub(crate) tap_leaf_scripts: Vec<(Vec<u8>, Vec<u8>, u8)>,
-    pub(crate) tap_bip32_derivations: Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)>,
+    pub(crate) tap_bip32_derivations: Vec<TapBip32Derivation>,
+}
+
+impl ExpandedScript {
+    pub(crate) fn merge_solving_data(&mut self, other: Self) {
+        assert_eq!(self.script_pubkey, other.script_pubkey);
+        if self.tap_internal_key.is_none() && other.tap_internal_key.is_some() {
+            *self = other;
+            return;
+        }
+        if self.redeem_script.is_none() {
+            self.redeem_script = other.redeem_script;
+        }
+        if self.witness_script.is_none() {
+            self.witness_script = other.witness_script;
+        }
+        for (key, origin) in other.bip32_derivations {
+            if !self
+                .bip32_derivations
+                .iter()
+                .any(|(known, _)| *known == key)
+            {
+                self.bip32_derivations.push((key, origin));
+            }
+        }
+        merge_tap_bip32_derivations(&mut self.tap_bip32_derivations, other.tap_bip32_derivations);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,11 +306,25 @@ struct ExtendedPrivKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum SingleKey {
+    Public(secp256k1::PublicKey),
+    Private(secp256k1::SecretKey),
+}
+
+impl SingleKey {
+    fn public_key(&self) -> secp256k1::PublicKey {
+        match self {
+            Self::Public(key) => *key,
+            Self::Private(secret) => secp256k1::PublicKey::from_secret_key(secret),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum KeyMaterial {
-    PubKey {
-        key: secp256k1::PublicKey,
+    Single {
+        key: SingleKey,
         compressed: bool,
-        from_private: bool,
     },
     XOnlyPubKey {
         key: secp256k1::XOnlyPublicKey,
@@ -982,10 +1026,9 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                 })?;
                 return Ok(KeyExpression {
                     origin,
-                    material: KeyMaterial::PubKey {
-                        key,
+                    material: KeyMaterial::Single {
+                        key: SingleKey::Public(key),
                         compressed: true,
-                        from_private: false,
                     },
                 });
             }
@@ -1005,10 +1048,9 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                 })?;
                 return Ok(KeyExpression {
                     origin,
-                    material: KeyMaterial::PubKey {
-                        key,
+                    material: KeyMaterial::Single {
+                        key: SingleKey::Public(key),
                         compressed: false,
-                        from_private: false,
                     },
                 });
             }
@@ -1106,13 +1148,11 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
                 secp256k1::SecretKey::from_secret_bytes(secret_bytes).map_err(|_| {
                     DescriptorError::InvalidKey(String::from("Invalid WIF private key"))
                 })?;
-            let key = secp256k1::PublicKey::from_secret_key(&secret_key);
             return Ok(KeyExpression {
                 origin,
-                material: KeyMaterial::PubKey {
-                    key,
+                material: KeyMaterial::Single {
+                    key: SingleKey::Private(secret_key),
                     compressed,
-                    from_private: true,
                 },
             });
         }
@@ -1121,6 +1161,42 @@ fn parse_key_expression(text: &str, context: KeyContext) -> Result<KeyExpression
     Err(DescriptorError::InvalidKey(String::from(
         "Key is not valid",
     )))
+}
+
+pub(crate) struct DerivedPrivateKey {
+    pub(crate) secret_key: secp256k1::SecretKey,
+    pub(crate) compressed: bool,
+}
+
+enum KeyExport<'a> {
+    PublicOnly,
+    Collect {
+        remaining: usize,
+        keys: &'a mut Vec<DerivedPrivateKey>,
+    },
+}
+
+impl KeyExport<'_> {
+    fn reserve_key(&mut self) -> Result<(), DescriptorError> {
+        if let Self::Collect { remaining, .. } = self {
+            *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                DescriptorError::InvalidRange(format!(
+                    "Descriptor expansion exceeds the limit of {DESCRIPTOR_KEYS_TOTAL_MAX} keys"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, secret_key: secp256k1::SecretKey, compressed: bool) {
+        if let Self::Collect { remaining, keys } = self {
+            assert!(keys.len() < DESCRIPTOR_KEYS_TOTAL_MAX - *remaining);
+            keys.push(DerivedPrivateKey {
+                secret_key,
+                compressed,
+            });
+        }
+    }
 }
 
 impl KeyExpression {
@@ -1140,8 +1216,8 @@ impl KeyExpression {
     fn has_private_key(&self) -> bool {
         matches!(
             self.material,
-            KeyMaterial::PubKey {
-                from_private: true,
+            KeyMaterial::Single {
+                key: SingleKey::Private(_),
                 ..
             } | KeyMaterial::ExtendedPriv { .. }
         )
@@ -1149,7 +1225,7 @@ impl KeyExpression {
 
     fn is_compressed(&self) -> bool {
         match &self.material {
-            KeyMaterial::PubKey { compressed, .. } => *compressed,
+            KeyMaterial::Single { compressed, .. } => *compressed,
             KeyMaterial::XOnlyPubKey { .. }
             | KeyMaterial::ExtendedPub { .. }
             | KeyMaterial::ExtendedPriv { .. } => true,
@@ -1159,9 +1235,8 @@ impl KeyExpression {
     fn canonical_public(&self) -> Result<String, DescriptorError> {
         let mut out = String::new();
         match &self.material {
-            KeyMaterial::PubKey {
-                key, compressed, ..
-            } => {
+            KeyMaterial::Single { key, compressed } => {
+                let key = key.public_key();
                 if let Some(origin) = &self.origin {
                     out.push_str(&format_origin(origin));
                 }
@@ -1233,12 +1308,16 @@ impl KeyExpression {
     fn derive(
         &self,
         index: u32,
+        export: &mut KeyExport<'_>,
     ) -> Result<(DerivedKey, Option<KeyOriginInfo>, String), DescriptorError> {
+        export.reserve_key()?;
         let mut derived_origin = self.origin.clone();
         match &self.material {
-            KeyMaterial::PubKey {
-                key, compressed, ..
-            } => {
+            KeyMaterial::Single { key, compressed } => {
+                if let SingleKey::Private(secret) = key {
+                    export.record(*secret, *compressed);
+                }
+                let key = key.public_key();
                 let (xonly, _) = key.x_only_public_key();
                 let derived = if *compressed {
                     DerivedKey::Compressed(key.serialize(), xonly.to_byte_array())
@@ -1332,6 +1411,7 @@ impl KeyExpression {
                 }
                 assert!(full_steps.len() <= DERIVATION_PATH_DEPTH_MAX);
                 let child = key.derive_path(&full_steps)?;
+                export.record(child.secret_key, true);
                 let pubkey = secp256k1::PublicKey::from_secret_key(&child.secret_key);
                 let origin = match derived_origin.take() {
                     Some(mut orig) => {
@@ -1986,18 +2066,25 @@ fn tap_branch_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
+pub(crate) fn taproot_tweak_bytes(
+    internal_key: [u8; 32],
+    merkle_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let mut engine = bitcoin_hashes::sha256::HashEngine::from_midstate(TAP_TWEAK_TAG);
+    engine.input(&internal_key);
+    if let Some(root) = merkle_root {
+        engine.input(&root);
+    }
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
 pub(crate) fn taproot_tweak_pubkey_with_parity(
     internal_key: [u8; 32],
     merkle_root: Option<[u8; 32]>,
 ) -> Result<([u8; 32], secp256k1::Parity), DescriptorError> {
     let internal = secp256k1::XOnlyPublicKey::from_byte_array(internal_key)
         .map_err(|_| DescriptorError::InvalidKey(String::from("Invalid Taproot internal key")))?;
-    let mut engine = bitcoin_hashes::sha256::HashEngine::from_midstate(TAP_TWEAK_TAG);
-    engine.input(&internal_key);
-    if let Some(root) = merkle_root {
-        engine.input(&root);
-    }
-    let tweak_bytes = bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array();
+    let tweak_bytes = taproot_tweak_bytes(internal_key, merkle_root);
     let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes)
         .map_err(|_| DescriptorError::DerivationFailed)?;
     let (output_key, parity) = internal
@@ -2023,8 +2110,9 @@ struct DerivedScriptInner {
 fn derive_pk_inner(
     key_expr: &KeyExpression,
     index: u32,
+    export: &mut KeyExport<'_>,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, origin, canonical_key) = key_expr.derive(index, export)?;
     let script = build_pk_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2040,8 +2128,9 @@ fn derive_pk_inner(
 fn derive_pkh_inner(
     key_expr: &KeyExpression,
     index: u32,
+    export: &mut KeyExport<'_>,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, origin, canonical_key) = key_expr.derive(index, export)?;
     let script = build_pkh_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2057,8 +2146,9 @@ fn derive_pkh_inner(
 fn derive_wpkh_inner(
     key_expr: &KeyExpression,
     index: u32,
+    export: &mut KeyExport<'_>,
 ) -> Result<DerivedScriptInner, DescriptorError> {
-    let (key, origin, canonical_key) = key_expr.derive(index)?;
+    let (key, origin, canonical_key) = key_expr.derive(index, export)?;
     let script = build_wpkh_script(key.as_bytes());
     let mut bip32 = Vec::new();
     if let Some(origin) = origin {
@@ -2074,6 +2164,7 @@ fn derive_wpkh_inner(
 fn derive_multisig_inner(
     spec: &MultiSpec,
     index: u32,
+    export: &mut KeyExport<'_>,
 ) -> Result<DerivedScriptInner, DescriptorError> {
     assert!((1..=MULTISIG_KEYS_MAX).contains(&spec.keys.len()));
     assert!(spec.threshold.get() <= spec.keys.len());
@@ -2081,7 +2172,7 @@ fn derive_multisig_inner(
     let mut canonical_keys = Vec::with_capacity(spec.keys.len());
     let mut bip32 = Vec::new();
     for key_expr in &spec.keys {
-        let (key, origin, canonical_key) = key_expr.derive(index)?;
+        let (key, origin, canonical_key) = key_expr.derive(index, export)?;
         let bytes = key.as_bytes().to_vec();
         if let Some(origin) = origin {
             bip32.push((bytes.clone(), origin));
@@ -2109,11 +2200,15 @@ fn derive_multisig_inner(
     })
 }
 
-fn derive_wsh_inner(inner: &WshInner, index: u32) -> Result<DerivedScriptInner, DescriptorError> {
+fn derive_wsh_inner(
+    inner: &WshInner,
+    index: u32,
+    export: &mut KeyExport<'_>,
+) -> Result<DerivedScriptInner, DescriptorError> {
     match inner {
-        WshInner::Pk(key) => derive_pk_inner(key, index),
-        WshInner::Pkh(key) => derive_pkh_inner(key, index),
-        WshInner::Multi(spec) => derive_multisig_inner(spec, index),
+        WshInner::Pk(key) => derive_pk_inner(key, index, export),
+        WshInner::Pkh(key) => derive_pkh_inner(key, index, export),
+        WshInner::Multi(spec) => derive_multisig_inner(spec, index, export),
     }
 }
 
@@ -2128,11 +2223,15 @@ struct DerivedTapLeaf {
 struct DerivedTapTree {
     merkle_root: [u8; 32],
     leaves: Vec<DerivedTapLeaf>,
-    tap_bip32: Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)>,
+    tap_bip32: Vec<TapBip32Derivation>,
     canonical: String,
 }
 
-fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, DescriptorError> {
+fn derive_tap_tree(
+    tree: &TapTree,
+    index: u32,
+    export: &mut KeyExport<'_>,
+) -> Result<DerivedTapTree, DescriptorError> {
     enum Frame {
         Visit { node: usize, depth: u8 },
         Combine,
@@ -2148,7 +2247,7 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
         match frame {
             Frame::Visit { node, depth } => match &tree.nodes[node] {
                 TapTreeNode::Leaf(key_expr) => {
-                    let (key, origin, canonical_key) = key_expr.derive(index)?;
+                    let (key, origin, canonical_key) = key_expr.derive(index, export)?;
                     let xonly = key.xonly();
                     let script = build_pk_script(&xonly);
                     let leaf_hash = tap_leaf_hash(TAPROOT_LEAF_VERSION, &script);
@@ -2217,9 +2316,9 @@ fn derive_tap_tree(tree: &TapTree, index: u32) -> Result<DerivedTapTree, Descrip
 }
 
 fn merge_tap_bip32_derivations(
-    entries: Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)>,
-) -> Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)> {
-    let mut merged: Vec<([u8; 32], Vec<[u8; 32]>, KeyOriginInfo)> = Vec::new();
+    merged: &mut Vec<TapBip32Derivation>,
+    entries: Vec<TapBip32Derivation>,
+) {
     for (xonly, leaf_hashes, origin) in entries {
         if let Some((_, existing_hashes, _)) = merged.iter_mut().find(|(k, _, _)| *k == xonly) {
             for leaf_hash in leaf_hashes {
@@ -2237,7 +2336,6 @@ fn merge_tap_bip32_derivations(
             merged.push((xonly, deduped, origin));
         }
     }
-    merged
 }
 
 impl Descriptor {
@@ -2275,10 +2373,14 @@ impl Descriptor {
         })
     }
 
-    pub(crate) fn expand_single(&self, index: u32) -> Result<Vec<ExpandedScript>, DescriptorError> {
+    fn expand_single(
+        &self,
+        index: u32,
+        export: &mut KeyExport<'_>,
+    ) -> Result<Vec<ExpandedScript>, DescriptorError> {
         match &self.expr {
             TopDescriptor::Pk(key) => {
-                let inner = derive_pk_inner(key, index)?;
+                let inner = derive_pk_inner(key, index, export)?;
                 Ok(vec![ExpandedScript {
                     script_pubkey: inner.script,
                     descriptor: with_checksum(inner.canonical),
@@ -2293,7 +2395,7 @@ impl Descriptor {
                 }])
             }
             TopDescriptor::Pkh(key) => {
-                let inner = derive_pkh_inner(key, index)?;
+                let inner = derive_pkh_inner(key, index, export)?;
                 Ok(vec![ExpandedScript {
                     script_pubkey: inner.script,
                     descriptor: with_checksum(inner.canonical),
@@ -2308,7 +2410,7 @@ impl Descriptor {
                 }])
             }
             TopDescriptor::Wpkh(key) => {
-                let inner = derive_wpkh_inner(key, index)?;
+                let inner = derive_wpkh_inner(key, index, export)?;
                 Ok(vec![ExpandedScript {
                     script_pubkey: inner.script,
                     descriptor: with_checksum(inner.canonical),
@@ -2323,7 +2425,7 @@ impl Descriptor {
                 }])
             }
             TopDescriptor::Multi(spec) => {
-                let inner = derive_multisig_inner(spec, index)?;
+                let inner = derive_multisig_inner(spec, index, export)?;
                 Ok(vec![ExpandedScript {
                     script_pubkey: inner.script,
                     descriptor: with_checksum(inner.canonical),
@@ -2338,7 +2440,7 @@ impl Descriptor {
                 }])
             }
             TopDescriptor::Wsh(child) => {
-                let inner = derive_wsh_inner(child, index)?;
+                let inner = derive_wsh_inner(child, index, export)?;
                 let script_pubkey = build_wsh_script(&inner.script);
                 Ok(vec![ExpandedScript {
                     script_pubkey,
@@ -2355,7 +2457,7 @@ impl Descriptor {
             }
             TopDescriptor::Sh(child) => match child {
                 ShInner::Wsh(grandchild) => {
-                    let inner = derive_wsh_inner(grandchild, index)?;
+                    let inner = derive_wsh_inner(grandchild, index, export)?;
                     let redeem_script = build_wsh_script(&inner.script);
                     let script_pubkey = build_sh_script(&redeem_script);
                     Ok(vec![ExpandedScript {
@@ -2372,7 +2474,7 @@ impl Descriptor {
                     }])
                 }
                 ShInner::Pk(key) => {
-                    let inner = derive_pk_inner(key, index)?;
+                    let inner = derive_pk_inner(key, index, export)?;
                     let script_pubkey = build_sh_script(&inner.script);
                     Ok(vec![ExpandedScript {
                         script_pubkey,
@@ -2388,7 +2490,7 @@ impl Descriptor {
                     }])
                 }
                 ShInner::Pkh(key) => {
-                    let inner = derive_pkh_inner(key, index)?;
+                    let inner = derive_pkh_inner(key, index, export)?;
                     let script_pubkey = build_sh_script(&inner.script);
                     Ok(vec![ExpandedScript {
                         script_pubkey,
@@ -2404,7 +2506,7 @@ impl Descriptor {
                     }])
                 }
                 ShInner::Wpkh(key) => {
-                    let inner = derive_wpkh_inner(key, index)?;
+                    let inner = derive_wpkh_inner(key, index, export)?;
                     let script_pubkey = build_sh_script(&inner.script);
                     Ok(vec![ExpandedScript {
                         script_pubkey,
@@ -2420,7 +2522,7 @@ impl Descriptor {
                     }])
                 }
                 ShInner::Multi(spec) => {
-                    let inner = derive_multisig_inner(spec, index)?;
+                    let inner = derive_multisig_inner(spec, index, export)?;
                     let script_pubkey = build_sh_script(&inner.script);
                     Ok(vec![ExpandedScript {
                         script_pubkey,
@@ -2437,18 +2539,14 @@ impl Descriptor {
                 }
             },
             TopDescriptor::Tr { internal_key, tree } => {
-                let (key, origin, canonical_key) = internal_key.derive(index)?;
+                let (key, origin, canonical_key) = internal_key.derive(index, export)?;
                 let internal_xonly = key.xonly();
-                let mut raw_tap_bip32 = Vec::new();
+                let mut tap_bip32_derivations = Vec::new();
                 if let Some(origin) = origin {
-                    raw_tap_bip32.push((internal_xonly, Vec::new(), origin));
+                    tap_bip32_derivations.push((internal_xonly, Vec::new(), origin));
                 }
                 let derived_tree = match tree {
-                    Some(tree) => {
-                        let derived = derive_tap_tree(tree, index)?;
-                        raw_tap_bip32.extend(derived.tap_bip32.clone());
-                        Some(derived)
-                    }
+                    Some(tree) => Some(derive_tap_tree(tree, index, export)?),
                     None => None,
                 };
                 let merkle_root = derived_tree.as_ref().map(|derived| derived.merkle_root);
@@ -2457,6 +2555,7 @@ impl Descriptor {
                 let parity_bit = u8::from(parity == secp256k1::Parity::Odd);
                 let (tap_tree, tap_leaf_scripts, canonical) = match derived_tree {
                     Some(derived) => {
+                        merge_tap_bip32_derivations(&mut tap_bip32_derivations, derived.tap_bip32);
                         let mut tap_tree = Vec::with_capacity(derived.leaves.len());
                         let mut tap_leaf_scripts = Vec::with_capacity(derived.leaves.len());
                         for leaf in derived.leaves {
@@ -2498,7 +2597,7 @@ impl Descriptor {
                     tap_merkle_root: merkle_root,
                     tap_tree,
                     tap_leaf_scripts,
-                    tap_bip32_derivations: merge_tap_bip32_derivations(raw_tap_bip32),
+                    tap_bip32_derivations,
                 }])
             }
             TopDescriptor::Addr {
@@ -2529,7 +2628,7 @@ impl Descriptor {
                 tap_bip32_derivations: Vec::new(),
             }]),
             TopDescriptor::Combo(key_expr) => {
-                let (key, origin, canonical_key) = key_expr.derive(index)?;
+                let (key, origin, canonical_key) = key_expr.derive(index, export)?;
                 let bip32 = origin
                     .map(|orig| vec![(key.as_bytes().to_vec(), orig)])
                     .unwrap_or_default();
@@ -2596,6 +2695,15 @@ impl Descriptor {
         range: Option<DerivationRange>,
         max_scripts: usize,
     ) -> Result<Vec<ExpandedScript>, DescriptorError> {
+        self.expand_range_with_export(range, max_scripts, &mut KeyExport::PublicOnly)
+    }
+
+    fn expand_range_with_export(
+        &self,
+        range: Option<DerivationRange>,
+        max_scripts: usize,
+        export: &mut KeyExport<'_>,
+    ) -> Result<Vec<ExpandedScript>, DescriptorError> {
         assert!(max_scripts <= DESCRIPTOR_SCRIPTS_TOTAL_MAX);
         if self.is_range() {
             let range = range.ok_or_else(|| {
@@ -2614,7 +2722,7 @@ impl Descriptor {
             }
             let mut out = Vec::with_capacity(estimated);
             for index in range.start()..=range.end() {
-                out.extend(self.expand_single(index)?);
+                out.extend(self.expand_single(index, export)?);
             }
             assert!(out.len() <= max_scripts);
             Ok(out)
@@ -2631,7 +2739,7 @@ impl Descriptor {
                     max: max_scripts,
                 });
             }
-            let out = self.expand_single(0)?;
+            let out = self.expand_single(0, export)?;
             assert!(out.len() <= max_scripts);
             Ok(out)
         }
@@ -2699,6 +2807,31 @@ pub(crate) fn expand_scan_objects(
     items: &[crate::json::Value],
     network: crate::chainparams::Network,
 ) -> Result<Vec<ExpandedScript>, DescriptorError> {
+    expand_scan_objects_with_export(items, network, &mut KeyExport::PublicOnly)
+}
+
+pub(crate) fn expand_scan_objects_with_keys(
+    items: &[crate::json::Value],
+    network: crate::chainparams::Network,
+) -> Result<(Vec<ExpandedScript>, Vec<DerivedPrivateKey>), DescriptorError> {
+    let mut keys = Vec::new();
+    let scripts = expand_scan_objects_with_export(
+        items,
+        network,
+        &mut KeyExport::Collect {
+            remaining: DESCRIPTOR_KEYS_TOTAL_MAX,
+            keys: &mut keys,
+        },
+    )?;
+    assert!(keys.len() <= DESCRIPTOR_KEYS_TOTAL_MAX);
+    Ok((scripts, keys))
+}
+
+fn expand_scan_objects_with_export(
+    items: &[crate::json::Value],
+    network: crate::chainparams::Network,
+    export: &mut KeyExport<'_>,
+) -> Result<Vec<ExpandedScript>, DescriptorError> {
     if items.len() > DESCRIPTOR_SCRIPTS_TOTAL_MAX {
         return Err(DescriptorError::TooManyScanObjects {
             count: items.len(),
@@ -2759,7 +2892,7 @@ pub(crate) fn expand_scan_objects(
         let remaining = DESCRIPTOR_SCRIPTS_TOTAL_MAX
             .checked_sub(expanded.len())
             .expect("expanded len stays within budget");
-        let scripts = descriptor.expand_range_bounded(range, remaining)?;
+        let scripts = descriptor.expand_range_with_export(range, remaining, export)?;
         expanded.extend(scripts);
         assert!(expanded.len() <= DESCRIPTOR_SCRIPTS_TOTAL_MAX);
     }
@@ -2917,7 +3050,13 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(combo_uncompressed.expand_range(None).unwrap().len(), 2);
+        assert_eq!(
+            combo_uncompressed
+                .expand_range_bounded(None, 2)
+                .unwrap()
+                .len(),
+            2
+        );
 
         let tr_key =
             Descriptor::parse(&format!("tr({SAMPLE_XONLY})"), Network::Mainnet, false).unwrap();
@@ -3363,5 +3502,65 @@ mod tests {
         let scan_objects_msg = scan_objects_err.to_string();
         assert!(scan_objects_msg.contains(&(DESCRIPTOR_SCRIPTS_TOTAL_MAX + 1).to_string()));
         assert!(scan_objects_msg.contains(&DESCRIPTOR_SCRIPTS_TOTAL_MAX.to_string()));
+    }
+
+    #[test]
+    fn descriptor_signing_budget_counts_public_and_private_keys_across_scripts() {
+        let wif = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+        let item =
+            crate::json::Value::String(format!("wsh(multi(2,{SAMPLE_PUBKEY_COMPRESSED},{wif}))"));
+        let mut keys = Vec::new();
+        let mut export = KeyExport::Collect {
+            remaining: 2,
+            keys: &mut keys,
+        };
+        let items = [item];
+        let scripts =
+            expand_scan_objects_with_export(&items, Network::Regtest, &mut export).unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(matches!(
+            expand_scan_objects_with_export(&items, Network::Regtest, &mut export),
+            Err(DescriptorError::InvalidRange(_))
+        ));
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[test]
+    fn expand_scan_objects_with_keys_exports_wif_and_ranged_xprv_private_keys() {
+        let wif = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
+        let items = vec![
+            crate::json::Value::String(format!("wpkh({wif})")),
+            crate::json::Value::Object(vec![
+                (
+                    String::from("desc"),
+                    crate::json::Value::String(format!("wpkh({BIP32_VECTOR1_XPRV}/0/*)")),
+                ),
+                (String::from("range"), crate::json::Value::unsigned(2)),
+            ]),
+            crate::json::Value::String(format!("wpkh({SAMPLE_PUBKEY_COMPRESSED})")),
+        ];
+
+        let (scripts, keys) = expand_scan_objects_with_keys(&items, Network::Regtest).unwrap();
+        assert_eq!(
+            scripts,
+            expand_scan_objects(&items, Network::Regtest).unwrap()
+        );
+        assert_eq!(scripts.len(), 5);
+        assert_eq!(keys.len(), 4);
+        for entry in &scripts {
+            assert!(!entry.descriptor.contains(wif));
+            assert!(!entry.descriptor.contains(BIP32_VECTOR1_XPRV));
+        }
+        for (entry, key) in scripts.iter().zip(&keys) {
+            assert!(key.compressed);
+            let public = secp256k1::PublicKey::from_secret_key(&key.secret_key).serialize();
+            assert_eq!(entry.script_pubkey, build_wpkh_script(&public));
+        }
+        assert_ne!(keys[1].secret_key, keys[2].secret_key);
+
+        let combo = [crate::json::Value::String(format!("combo({wif})"))];
+        let (scripts, keys) = expand_scan_objects_with_keys(&combo, Network::Regtest).unwrap();
+        assert_eq!(scripts.len(), 4);
+        assert_eq!(keys.len(), 1);
     }
 }
