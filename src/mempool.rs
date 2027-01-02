@@ -1256,15 +1256,19 @@ impl Mempool {
                 changed = true;
                 continue;
             }
-            let conflicts: Vec<TxId> = transaction
-                .inputs()
-                .filter_map(|input| self.entries.spender(input.previous_output().outpoint()))
-                .collect();
-            let evicted = self.evict_with_descendants(&conflicts)?;
-            if evicted > 0 {
+            for input in transaction.inputs() {
+                let Some(id) = self.entries.spender(input.previous_output().outpoint()) else {
+                    continue;
+                };
+                let conflict = self.entry(id).expect("indexed spender exists in mempool");
+                let conflict_txid = conflict.transaction.txid();
+                let evicted = self.evict_with_descendants(&[id])?;
+                assert!(evicted > 0);
+                assert!(self.entry(id).is_none());
+                self.fee_deltas.remove(&conflict_txid);
+                self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
                 changed = true;
             }
-            self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
         }
         if changed {
             self.updates = self.updates.saturating_add(1);
@@ -3897,6 +3901,49 @@ mod tests {
         ];
         pool.connect_block(101, &confirmed, 1_700_000_100).unwrap();
         assert!(pool.prioritised_transactions().is_empty());
+    }
+
+    #[test]
+    fn connect_block_clears_direct_conflict_deltas_and_keeps_descendant_deltas() {
+        let mut pool = pool(10_000_000);
+        let parent = spend(&[(txid(1), 0), (txid(2), 0)], 1, 0);
+        let child = spend(&[(parent.txid(), 0)], 1, 0);
+
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 2_000);
+        pool.prioritise_transaction(parent.txid(), 50_000).unwrap();
+        pool.prioritise_transaction(child.txid(), 25_000).unwrap();
+
+        let conflicting = spend(&[(txid(1), 0), (txid(2), 0)], 2, 0);
+        let conflicting = crate::transaction::HashedTransaction::new(conflicting)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let updates = pool.updates;
+        pool.connect_block(101, &[conflicting], 1_700_000_100)
+            .unwrap();
+
+        assert_eq!(has(&pool, &[&parent, &child]), [false, false]);
+        assert_eq!(pool.evictions.conflict, 2);
+        assert_eq!(pool.updates, updates + 1);
+        assert_eq!(
+            pool.prioritised_transactions(),
+            vec![super::PrioritisedTransaction {
+                txid: child.txid(),
+                fee_delta: 25_000,
+                modified_fee: None,
+            }]
+        );
+
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 2_000);
+
+        let described_parent = pool.describe(parent.txid()).unwrap().unwrap();
+        assert_eq!(described_parent.fee_sats, 1_000);
+        assert_eq!(described_parent.modified_fee_sats, 1_000);
+
+        let described_child = pool.describe(child.txid()).unwrap().unwrap();
+        assert_eq!(described_child.fee_sats, 2_000);
+        assert_eq!(described_child.modified_fee_sats, 27_000);
     }
 
     #[test]
