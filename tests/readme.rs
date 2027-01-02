@@ -735,6 +735,8 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-signetseednode",
 ];
 
+const CONFIG_ONLY_KEYS: &[&str] = &["includeconf"];
+
 const RESET_SETTINGS: &[&str] = &[
     "no-asmap = false",
     "no-metrics = true",
@@ -771,7 +773,7 @@ fn check_config_parity(
             ));
         }
     }
-    let expected_keys: std::collections::BTreeSet<String> = parse_flags
+    let mut expected_keys: std::collections::BTreeSet<String> = parse_flags
         .iter()
         .filter(|flag| !allowlist.contains(flag.as_str()))
         .map(|flag| {
@@ -780,6 +782,19 @@ fn check_config_parity(
                 .to_owned()
         })
         .collect();
+    for key in CONFIG_ONLY_KEYS {
+        if parse_flags.contains(&format!("--{key}")) {
+            return Err(format!(
+                "CONFIG_ONLY_KEYS allowlist entry '{key}' also exists as a CLI flag in src/main.rs"
+            ));
+        }
+        if !code_keys.contains(*key) {
+            return Err(format!(
+                "CONFIG_ONLY_KEYS allowlist entry '{key}' does not exist in src/config.rs"
+            ));
+        }
+        expected_keys.insert((*key).to_owned());
+    }
     if expected_keys != code_keys {
         let missing: Vec<&String> = expected_keys.difference(&code_keys).collect();
         let extra: Vec<&String> = code_keys.difference(&expected_keys).collect();

@@ -511,7 +511,7 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 79 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 79 runtime flags plus `includeconf` (`includeconf`, `datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `utreexobridge`, `utreexoproofsfrom`, `serve-bspent`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `no-metrics`, `rpc`, `no-rpc`,
 `rpc-cookie`, `no-rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `electrum-tls`, `no-electrum-tls`, `electrum-tls-cert`, `electrum-tls-key`, `electrum-ws`, `no-electrum-ws`, `electrum-wss`, `no-electrum-wss`, `electrum-wss-cert`, `electrum-wss-key`, `electrum-public-host`, `no-electrum-public-host`, `electrum-max-connections-per-ip`, `electrum-max-subscriptions-per-ip`, `electrum-limit-exclude`, `zmqpubrawblock`, `no-zmqpubrawblock`, `zmqpubrawblockhwm`,
@@ -630,12 +630,21 @@ IP/CIDR/netmask entries in the format of `--electrum-limit-exclude`; `electrum-l
 clears inherited entries and restores loopback-only exclusions (the TOML equivalent of
 `--no-electrum-limit-exclude`) and is allowed when Electrum is not set.
 
-Keep the configuration file separate from the RPC cookie and its `.tmp` file.
-elo checks for collisions only with a loaded configuration. With `--no-conf`,
+Keep the configuration file (and any files loaded via `includeconf`) separate
+from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration and its included
+files. With `--no-conf`,
 pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
 and deletes it on clean shutdown.
 Only use trusted data directories because an auto-loaded file can change
 listener addresses, file paths, and outbound peers.
+
+`includeconf` takes a non-empty path string or a non-empty array of up to 16
+path strings (each up to 64 KiB, resolved relative to the primary configuration
+file's directory). Included files cannot contain `includeconf` (maximum depth
+1), and files included from a network section cannot contain table headers.
+Primary keys override earlier included files, which override later included
+files, with the same cross-option suppression rules as section overrides.
 
 ## Signals and exit codes
 

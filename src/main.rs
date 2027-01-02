@@ -432,22 +432,27 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, electrumindex, utreexobridge,
-utreexoproofsfrom, serve-bspent, nursery-bytes, prune, mempool-bytes, metrics,
-no-metrics, rpc, no-rpc, rpc-cookie, no-rpc-cookie, rpc-auth, no-rpc-auth,
-rpc-allowip, rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum,
-electrum-tls, no-electrum-tls, electrum-tls-cert, electrum-tls-key,
-electrum-ws, no-electrum-ws, electrum-wss, no-electrum-wss, electrum-wss-cert,
+flags plus includeconf (includeconf, datadir, blockfilterindex, txindex,
+electrumindex, utreexobridge, utreexoproofsfrom, serve-bspent, nursery-bytes,
+prune, mempool-bytes, metrics, no-metrics, rpc, no-rpc, rpc-cookie,
+no-rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip, rpc-whitelist,
+rpc-whitelist-default, rest, electrum, no-electrum, electrum-tls,
+no-electrum-tls, electrum-tls-cert, electrum-tls-key, electrum-ws,
+no-electrum-ws, electrum-wss, no-electrum-wss, electrum-wss-cert,
 electrum-wss-key, electrum-public-host, no-electrum-public-host,
 electrum-max-connections-per-ip, electrum-max-subscriptions-per-ip,
 electrum-limit-exclude, zmqpubrawblock, no-zmqpubrawblock, zmqpubrawblockhwm,
 zmqpubhashblock, no-zmqpubhashblock, zmqpubhashblockhwm, zmqpubrawtx,
-no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx, no-zmqpubhashtx, zmqpubhashtxhwm,
-zmqpubsequence, no-zmqpubsequence, zmqpubsequencehwm, v1, blocksonly, listen,
-listenonion, torcontrol, torpassword, externalip, bind, port, maxconnections,
-maxuploadtarget, whitelist, whitebind,
-script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
-peer, connect, signetchallenge, signetseednode). Set no-asmap = false to restore
+no-zmqpubrawtx, zmqpubrawtxhwm, zmqpubhashtx, no-zmqpubhashtx,
+zmqpubhashtxhwm, zmqpubsequence, no-zmqpubsequence, zmqpubsequencehwm, v1,
+blocksonly, listen, listenonion, torcontrol, torpassword, externalip, bind,
+port, maxconnections, maxuploadtarget, whitelist, whitebind, script-threads,
+asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet, peer, connect,
+signetchallenge, signetseednode). includeconf takes a non-empty path string or
+non-empty array of up to 16 paths resolved relative to the primary file's
+directory; included files cannot contain includeconf, section-scoped includes
+cannot contain table headers, and primary keys override earlier then later
+includes. Set no-asmap = false to restore
 the embedded ASMap (the TOML equivalent of --embedded-asmap). Set no-metrics = true,
 no-rpc = true, no-rpc-cookie = true, no-proxy = true, no-onion = true,
 no-rpc-auth = true, no-electrum = true, no-electrum-tls = true,
@@ -3223,7 +3228,7 @@ enum ConfOption {
 #[derive(Clone, Copy)]
 enum OptionSource<'a> {
     Cli,
-    Config(&'a elo::config::Config, std::num::NonZeroUsize),
+    Config(&'a elo::config::Config, elo::config::SourceSpan),
 }
 
 impl OptionSource<'_> {
@@ -3237,8 +3242,8 @@ impl OptionSource<'_> {
     fn setting_error(self, error: elo::config::SettingError) -> ParseError {
         match self {
             Self::Cli => ParseError::Setting(error),
-            Self::Config(config, line) => {
-                ParseError::Config(config.error(line, elo::config::ConfigErrorKind::Setting(error)))
+            Self::Config(config, span) => {
+                ParseError::Config(config.error(span, elo::config::ConfigErrorKind::Setting(error)))
             }
         }
     }
@@ -4564,7 +4569,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut config_peers = None;
     if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
-        let source = |line| OptionSource::Config(config, line);
+        let source = |span| OptionSource::Config(config, span);
         signet_seed_nodes = signet_seed_nodes.or_else(|| {
             match &signet_challenge {
                 Some((SignetChallengeOption::Challenge(signet), _)) => {
@@ -4573,72 +4578,79 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 Some((SignetChallengeOption::Default, _)) => section.seed_nodes_for(None),
                 None => section.signet_seed_nodes.clone(),
             }
-            .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            .map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
         signet_challenge = signet_challenge.or_else(|| {
             section.signet.map(|entry| {
-                (
-                    SignetChallengeOption::Challenge(entry.value),
-                    source(entry.line),
-                )
+                let span = entry.span();
+                (SignetChallengeOption::Challenge(entry.value), source(span))
             })
         });
         datadir = datadir.or_else(|| {
-            section
-                .datadir
-                .map(|entry| (entry.value.into(), source(entry.line)))
+            section.datadir.map(|entry| {
+                let span = entry.span();
+                (entry.value.into(), source(span))
+            })
         });
         blockfilterindex = blockfilterindex.or_else(|| {
             section
                 .blockfilterindex
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         txindex = txindex.or_else(|| {
             section
                 .txindex
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrumindex = electrumindex.or_else(|| {
             section
                 .electrumindex
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         utreexobridge = utreexobridge.or_else(|| {
             section
                 .utreexobridge
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         utreexoproofsfrom = utreexoproofsfrom.or_else(|| {
             section
                 .utreexoproofsfrom
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         serve_bspent = serve_bspent.or_else(|| {
             section
                 .serve_bspent
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         nursery_bytes = nursery_bytes.or_else(|| {
             section
                 .nursery_bytes
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
-        prune = prune.or_else(|| section.prune.map(|entry| (entry.value, source(entry.line))));
+        prune = prune.or_else(|| {
+            section
+                .prune
+                .map(|entry| (entry.value, source(entry.span())))
+        });
         mempool_bytes = mempool_bytes.or_else(|| section.mempool_bytes.map(|entry| entry.value));
         metrics = metrics.or_else(|| section.metrics.map(|entry| entry.value));
         rpc_address =
-            rpc_address.or_else(|| section.rpc.map(|entry| (entry.value, source(entry.line))));
+            rpc_address.or_else(|| section.rpc.map(|entry| (entry.value, source(entry.span()))));
         let cli_rpc_cookie = rpc_cookie.as_ref().map(|(setting, _)| match setting {
             RpcCookieOption::Path(_) => RpcCookieOverride::Path,
             RpcCookieOption::Disabled => RpcCookieOverride::Disabled,
         });
         rpc_cookie = rpc_cookie.or_else(|| {
             section.rpc_cookie.map(|entry| {
+                let span = entry.span();
                 let setting = match entry.value {
                     RpcCookieSetting::Path(path) => RpcCookieOption::Path(path.into()),
                     RpcCookieSetting::Disabled => RpcCookieOption::Disabled,
                 };
-                (setting, source(entry.line))
+                (setting, source(span))
             })
         });
         rpc_whitelist = rpc_whitelist.or_else(|| {
@@ -4648,83 +4660,98 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     rpc_auth.as_ref().map(|(setting, _)| setting),
                     cli_rpc_cookie,
                 )
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+                .map(|entry| {
+                    let span = entry.span();
+                    (ListOption::from_entries(entry.value), source(span))
+                })
         });
         rpc_auth = rpc_auth.or_else(|| {
-            section
-                .rpc_auth
-                .map(|entry| (entry.value, source(entry.line)))
+            section.rpc_auth.map(|entry| {
+                let span = entry.span();
+                (entry.value, source(span))
+            })
         });
         rpc_allowip = rpc_allowip.or_else(|| {
-            section
-                .rpc_allowip
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            section.rpc_allowip.map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
         rpc_whitelist_default = rpc_whitelist_default.or_else(|| {
             section
                 .rpc_whitelist_default
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
-        rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
+        rest = rest.or_else(|| {
+            section
+                .rest
+                .map(|entry| (entry.value, source(entry.span())))
+        });
         electrum = electrum.or_else(|| {
             section
                 .electrum
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_tls = electrum_tls.or_else(|| {
             section
                 .electrum_tls
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_tls_cert = electrum_tls_cert.or_else(|| {
-            section
-                .electrum_tls_cert
-                .map(|entry| (entry.value.into(), source(entry.line)))
+            section.electrum_tls_cert.map(|entry| {
+                let span = entry.span();
+                (entry.value.into(), source(span))
+            })
         });
         electrum_tls_key = electrum_tls_key.or_else(|| {
-            section
-                .electrum_tls_key
-                .map(|entry| (entry.value.into(), source(entry.line)))
+            section.electrum_tls_key.map(|entry| {
+                let span = entry.span();
+                (entry.value.into(), source(span))
+            })
         });
         electrum_ws = electrum_ws.or_else(|| {
             section
                 .electrum_ws
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_wss = electrum_wss.or_else(|| {
             section
                 .electrum_wss
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_wss_cert = electrum_wss_cert.or_else(|| {
-            section
-                .electrum_wss_cert
-                .map(|entry| (entry.value.into(), source(entry.line)))
+            section.electrum_wss_cert.map(|entry| {
+                let span = entry.span();
+                (entry.value.into(), source(span))
+            })
         });
         electrum_wss_key = electrum_wss_key.or_else(|| {
-            section
-                .electrum_wss_key
-                .map(|entry| (entry.value.into(), source(entry.line)))
+            section.electrum_wss_key.map(|entry| {
+                let span = entry.span();
+                (entry.value.into(), source(span))
+            })
         });
         electrum_public_host = electrum_public_host.or_else(|| {
-            section
-                .electrum_public_host
-                .map(|entry| (entry.value, source(entry.line)))
+            section.electrum_public_host.map(|entry| {
+                let span = entry.span();
+                (entry.value, source(span))
+            })
         });
         electrum_max_connections_per_ip = electrum_max_connections_per_ip.or_else(|| {
             section
                 .electrum_max_connections_per_ip
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_max_subscriptions_per_ip = electrum_max_subscriptions_per_ip.or_else(|| {
             section
                 .electrum_max_subscriptions_per_ip
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         electrum_limit_exclude = electrum_limit_exclude.or_else(|| {
-            section
-                .electrum_limit_exclude
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            section.electrum_limit_exclude.map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
         zmqpubrawblock = zmqpubrawblock.or_else(|| section.zmqpubrawblock.map(|entry| entry.value));
         zmqpubhashblock =
@@ -4746,50 +4773,59 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         listen = listen.or_else(|| {
             section
                 .listen
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         listenonion = listenonion.or_else(|| {
             section
                 .listenonion
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         torcontrol = torcontrol.or_else(|| {
-            section
-                .torcontrol
-                .map(|entry| (entry.value, source(entry.line)))
+            section.torcontrol.map(|entry| {
+                let span = entry.span();
+                (entry.value, source(span))
+            })
         });
         torpassword = torpassword.or_else(|| {
-            section
-                .torpassword
-                .map(|entry| (entry.value, source(entry.line)))
+            section.torpassword.map(|entry| {
+                let span = entry.span();
+                (entry.value, source(span))
+            })
         });
         externalip = externalip.or_else(|| {
-            section
-                .externalip
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            section.externalip.map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
         if let Some(entry) = section.bind {
             if entry.value.onion {
-                onion_bind = onion_bind.or_else(|| Some((entry.value, source(entry.line))));
+                onion_bind = onion_bind.or_else(|| Some((entry.value, source(entry.span()))));
             } else {
-                bind = bind.or_else(|| Some((entry.value, source(entry.line))));
+                bind = bind.or_else(|| Some((entry.value, source(entry.span()))));
             }
         }
         whitelist = whitelist.or_else(|| {
-            section
-                .whitelist
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            section.whitelist.map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
         whitebind = whitebind.or_else(|| {
-            section
-                .whitebind
-                .map(|entry| (ListOption::from_entries(entry.value), source(entry.line)))
+            section.whitebind.map(|entry| {
+                let span = entry.span();
+                (ListOption::from_entries(entry.value), source(span))
+            })
         });
-        port = port.or_else(|| section.port.map(|entry| (entry.value, source(entry.line))));
+        port = port.or_else(|| {
+            section
+                .port
+                .map(|entry| (entry.value, source(entry.span())))
+        });
         maxconnections = maxconnections.or_else(|| {
             section
                 .maxconnections
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         maxuploadtarget =
             maxuploadtarget.or_else(|| section.maxuploadtarget.map(|entry| entry.value));
@@ -4806,7 +4842,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         onlynet = onlynet.or_else(|| {
             section
                 .onlynet
-                .map(|entry| (entry.value, source(entry.line)))
+                .map(|entry| (entry.value, source(entry.span())))
         });
         config_peers = section.peers.map(|entry| (config, entry));
     }
@@ -4957,14 +4993,19 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             };
             if let Some((config, _)) = &loaded
                 && let Some((cookie, source, key)) = &cookie
-                && cookie_overwrites_config(&config.path, cookie)?
             {
-                return Err(match source {
-                    OptionSource::Cli => ParseError::CookieOverwritesConfig(config.path.clone()),
-                    OptionSource::Config(config, line) => ParseError::Config(
-                        config.error(*line, ConfigErrorKind::CookieOverwritesConfig(key)),
-                    ),
-                });
+                for config_path in config.loaded_paths() {
+                    if cookie_overwrites_config(config_path, cookie)? {
+                        return Err(match source {
+                            OptionSource::Cli => {
+                                ParseError::CookieOverwritesConfig(config_path.to_path_buf())
+                            }
+                            OptionSource::Config(config, span) => ParseError::Config(
+                                config.error(*span, ConfigErrorKind::CookieOverwritesConfig(key)),
+                            ),
+                        });
+                    }
+                }
             }
             let Some(auth) = elo::rpc::AuthConfig::new(
                 cookie.map(|(path, _, _)| path),
@@ -5287,11 +5328,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         None => {
             if let Some((config, entry)) = config_peers {
+                let span = entry.span();
                 let mode = entry
                     .value
                     .into_mode(network)
-                    .map_err(|err| ParseError::Config(config.error(err.line, err.value)))?;
-                (mode, OptionSource::Config(config, entry.line))
+                    .map_err(|err| ParseError::Config(config.error(err.span(), err.value)))?;
+                (mode, OptionSource::Config(config, span))
             } else {
                 let mode = if network == elo::chainparams::Network::Regtest {
                     elo::node::PeerMode::Standalone
@@ -13448,5 +13490,87 @@ electrum-limit-exclude = ['10.0.0.0/24']
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn includeconf_reports_included_file_spans_and_protects_cookie_overwrites() {
+        let dir = temp_dir("includeconf-cli");
+        let primary = dir.join("elo.toml");
+        let included = dir.join("included.toml");
+
+        std::fs::write(&included, "v1 = true\nblocksonly = true\ntxindex = true\n").unwrap();
+        std::fs::write(&primary, "includeconf = \"included.toml\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", primary.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: included.clone(),
+                line: Some(3),
+                kind: elo::config::ConfigErrorKind::Setting(
+                    elo::config::SettingError::RequiresDatadir("txindex")
+                ),
+            }))
+        );
+
+        std::fs::write(
+            &included,
+            "v1 = true\npeer = [\n  \"1.2.3.4:8333\",\n  \"1.2.3.4\",\n]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", primary.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: included.clone(),
+                line: Some(4),
+                kind: elo::config::ConfigErrorKind::Setting(
+                    elo::config::SettingError::DuplicatePeer {
+                        setting: "peer",
+                        value: String::from("1.2.3.4"),
+                    }
+                ),
+            }))
+        );
+
+        let secrets = dir.join("secrets.toml");
+        std::fs::write(
+            &secrets,
+            "rpc = 8332\nrpc-auth = [\"alice:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]\nrest = true\n",
+        )
+        .unwrap();
+        std::fs::write(&primary, "includeconf = \"secrets.toml\"\n").unwrap();
+        assert_eq!(
+            parse_result(&[
+                "--conf",
+                primary.to_str().unwrap(),
+                "--rpc-cookie",
+                secrets.to_str().unwrap(),
+                "mainnet",
+            ]),
+            Err(super::ParseError::CookieOverwritesConfig(secrets.clone()))
+        );
+
+        std::fs::write(
+            &secrets,
+            format!("rpc = 8332\nrpc-cookie = \"{}\"\n", secrets.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", primary.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: secrets.clone(),
+                line: Some(2),
+                kind: elo::config::ConfigErrorKind::CookieOverwritesConfig("rpc-cookie"),
+            }))
+        );
+
+        std::fs::write(
+            &secrets,
+            "rpc = 8332\nrpc-auth = [\"alice:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]\nrest = true\n",
+        )
+        .unwrap();
+        std::fs::write(&primary, "includeconf = \"secrets.toml\"\nno-rpc = true\n").unwrap();
+        let disabled = parse_options(&["--conf", primary.to_str().unwrap(), "mainnet"]).unwrap();
+        assert!(disabled.rpc.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
