@@ -1304,6 +1304,31 @@ fn read_block_sectors<S: crate::storage::Storage + ?Sized>(
     Ok(buf)
 }
 
+fn contiguous_run_len(
+    pointers: &[BlockPointer],
+    start_index: usize,
+    block_count_max: u64,
+) -> usize {
+    assert!(start_index < pointers.len());
+    let start_address = pointers[start_index].address;
+    let mut run_len = 1usize;
+    while run_len < GRID_IO_BATCH_BLOCKS_MAX && start_index + run_len < pointers.len() {
+        let expected_next = start_address
+            .get()
+            .checked_add(u64::try_from(run_len).expect("run_len fits in u64"));
+        let next_address = pointers[start_index + run_len].address.get();
+        if expected_next == Some(next_address) && next_address <= block_count_max {
+            run_len += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(run_len >= 1);
+    assert!(run_len <= GRID_IO_BATCH_BLOCKS_MAX);
+    assert!(start_index + run_len <= pointers.len());
+    run_len
+}
+
 fn read_blocks_into_with(
     block_count_max: u64,
     pointers: &[BlockPointer],
@@ -1324,26 +1349,15 @@ fn read_blocks_into_with(
     let mut payloads = Vec::with_capacity(pointers.len());
     let mut index = 0usize;
     while index < pointers.len() {
-        let start_address = pointers[index].address;
-        let mut run_len = 1usize;
-        while run_len < GRID_IO_BATCH_BLOCKS_MAX && index + run_len < pointers.len() {
-            let expected_next = start_address
-                .get()
-                .checked_add(u64::try_from(run_len).expect("run_len fits in u64"));
-            let next_address = pointers[index + run_len].address.get();
-            if expected_next == Some(next_address) && next_address <= block_count_max {
-                run_len += 1;
-            } else {
-                break;
-            }
-        }
+        let run_len = contiguous_run_len(pointers, index, block_count_max);
         let blocks = read_run_into_with(
             block_count_max,
-            start_address,
+            pointers[index].address,
             run_len,
             &mut scratch.0,
             &mut read_fn,
         )?;
+        assert_eq!(blocks.len(), run_len);
         for (block, &pointer) in blocks.iter().zip(&pointers[index..index + run_len]) {
             payloads.push(verified_user_payload(block, pointer, expected_kind)?.to_vec());
         }
@@ -1351,6 +1365,93 @@ fn read_blocks_into_with(
     }
     assert_eq!(payloads.len(), pointers.len());
     Ok(payloads)
+}
+
+fn recycle_tail_bufs(
+    out: &mut std::collections::VecDeque<Vec<u8>>,
+    initial_len: usize,
+    free_bufs: &mut Vec<Vec<u8>>,
+) {
+    assert!(initial_len <= out.len());
+    let to_recycle = out.len() - initial_len;
+    let initial_free_len = free_bufs.len();
+    for _ in 0..to_recycle {
+        let mut buf = out.pop_back().expect("tail buffer present");
+        buf.clear();
+        free_bufs.push(buf);
+    }
+    assert_eq!(out.len(), initial_len);
+    assert_eq!(free_bufs.len(), initial_free_len + to_recycle);
+}
+
+fn push_pooled_payload(
+    payload: &[u8],
+    free_bufs: &mut Vec<Vec<u8>>,
+    out: &mut std::collections::VecDeque<Vec<u8>>,
+) {
+    assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
+    let initial_out_len = out.len();
+    let mut buf = free_bufs
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(BLOCK_PAYLOAD_MAX));
+    buf.clear();
+    buf.extend_from_slice(payload);
+    assert_eq!(buf.len(), payload.len());
+    out.push_back(buf);
+    assert_eq!(out.len(), initial_out_len + 1);
+}
+
+fn read_blocks_pooled_with(
+    block_count_max: u64,
+    pointers: &[BlockPointer],
+    expected_kind: UserBlockKind,
+    scratch: &mut RunScratch,
+    free_bufs: &mut Vec<Vec<u8>>,
+    out: &mut std::collections::VecDeque<Vec<u8>>,
+    mut read_fn: impl FnMut(
+        u64,
+        crate::storage::AlignedReadBuffer<'_>,
+    ) -> Result<(), crate::storage::StorageError>,
+) -> Result<(), GridError> {
+    assert_eq!(
+        scratch.0.as_bytes().len(),
+        GRID_IO_BATCH_BLOCKS_MAX * BLOCK_SIZE
+    );
+    if pointers.is_empty() {
+        return Ok(());
+    }
+    let initial_out_len = out.len();
+    let mut index = 0usize;
+    while index < pointers.len() {
+        let run_len = contiguous_run_len(pointers, index, block_count_max);
+        let blocks = match read_run_into_with(
+            block_count_max,
+            pointers[index].address,
+            run_len,
+            &mut scratch.0,
+            &mut read_fn,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                recycle_tail_bufs(out, initial_out_len, free_bufs);
+                return Err(error);
+            }
+        };
+        assert_eq!(blocks.len(), run_len);
+        for (block, &pointer) in blocks.iter().zip(&pointers[index..index + run_len]) {
+            let payload = match verified_user_payload(block, pointer, expected_kind) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    recycle_tail_bufs(out, initial_out_len, free_bufs);
+                    return Err(error);
+                }
+            };
+            push_pooled_payload(payload, free_bufs, out);
+        }
+        index += run_len;
+    }
+    assert_eq!(out.len(), initial_out_len + pointers.len());
+    Ok(())
 }
 
 fn read_blocks_with(
@@ -1502,6 +1603,25 @@ impl GridBlockReader for OwnedGridBlockReader {
             pointers,
             expected_kind,
             scratch,
+            |start, out| self.reader.read_aligned_bytes(start, out),
+        )
+    }
+
+    fn read_blocks_pooled(
+        &self,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+        scratch: &mut RunScratch,
+        free_bufs: &mut Vec<Vec<u8>>,
+        out: &mut std::collections::VecDeque<Vec<u8>>,
+    ) -> Result<(), GridError> {
+        read_blocks_pooled_with(
+            self.block_count_max,
+            pointers,
+            expected_kind,
+            scratch,
+            free_bufs,
+            out,
             |start, out| self.reader.read_aligned_bytes(start, out),
         )
     }
@@ -2011,6 +2131,26 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     }
 
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn read_blocks_pooled(
+        &self,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+        scratch: &mut RunScratch,
+        free_bufs: &mut Vec<Vec<u8>>,
+        out: &mut std::collections::VecDeque<Vec<u8>>,
+    ) -> Result<(), GridError> {
+        read_blocks_pooled_with(
+            self.block_count_max,
+            pointers,
+            expected_kind,
+            scratch,
+            free_bufs,
+            out,
+            |start, out| self.storage.read_aligned_bytes(self.file, start, out),
+        )
+    }
+
     pub(crate) fn read_blocks(
         &self,
         pointers: &[BlockPointer],
@@ -2132,6 +2272,33 @@ pub(crate) trait GridBlockReader {
         Ok(payloads)
     }
 
+    fn read_blocks_pooled(
+        &self,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+        scratch: &mut RunScratch,
+        free_bufs: &mut Vec<Vec<u8>>,
+        out: &mut std::collections::VecDeque<Vec<u8>>,
+    ) -> Result<(), GridError> {
+        assert_eq!(
+            scratch.0.as_bytes().len(),
+            GRID_IO_BATCH_BLOCKS_MAX * BLOCK_SIZE
+        );
+        let initial_out_len = out.len();
+        for &pointer in pointers {
+            let payload = match scratch.read_block(self, pointer, expected_kind) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    recycle_tail_bufs(out, initial_out_len, free_bufs);
+                    return Err(error);
+                }
+            };
+            push_pooled_payload(payload, free_bufs, out);
+        }
+        assert_eq!(out.len(), initial_out_len + pointers.len());
+        Ok(())
+    }
+
     #[cfg(test)]
     fn read_blocks(
         &self,
@@ -2201,6 +2368,17 @@ impl<S: crate::storage::Storage> GridBlockReader for Grid<S> {
         scratch: &mut RunScratch,
     ) -> Result<Vec<Vec<u8>>, GridError> {
         Grid::read_blocks_into(self, pointers, expected_kind, scratch)
+    }
+
+    fn read_blocks_pooled(
+        &self,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+        scratch: &mut RunScratch,
+        free_bufs: &mut Vec<Vec<u8>>,
+        out: &mut std::collections::VecDeque<Vec<u8>>,
+    ) -> Result<(), GridError> {
+        Grid::read_blocks_pooled(self, pointers, expected_kind, scratch, free_bufs, out)
     }
 
     #[cfg(test)]
@@ -2680,6 +2858,27 @@ impl ExternalGrid {
         )
     }
 
+    pub(crate) fn read_blocks_pooled(
+        &self,
+        storage: &dyn crate::storage::Storage,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+        scratch: &mut RunScratch,
+        free_bufs: &mut Vec<Vec<u8>>,
+        out: &mut std::collections::VecDeque<Vec<u8>>,
+    ) -> Result<(), GridError> {
+        assert!(!self.needs_recovery);
+        read_blocks_pooled_with(
+            self.block_count_max,
+            pointers,
+            expected_kind,
+            scratch,
+            free_bufs,
+            out,
+            |start, out| storage.read_aligned_bytes(self.file, start, out),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn read_blocks(
         &self,
@@ -2811,6 +3010,24 @@ macro_rules! impl_external_grid_reader {
             ) -> Result<Vec<Vec<u8>>, GridError> {
                 self.grid
                     .read_blocks_into(self.storage, pointers, expected_kind, scratch)
+            }
+
+            fn read_blocks_pooled(
+                &self,
+                pointers: &[BlockPointer],
+                expected_kind: UserBlockKind,
+                scratch: &mut RunScratch,
+                free_bufs: &mut Vec<Vec<u8>>,
+                out: &mut std::collections::VecDeque<Vec<u8>>,
+            ) -> Result<(), GridError> {
+                self.grid.read_blocks_pooled(
+                    self.storage,
+                    pointers,
+                    expected_kind,
+                    scratch,
+                    free_bufs,
+                    out,
+                )
             }
 
             #[cfg(test)]
@@ -7610,6 +7827,177 @@ mod tests {
                 Vec::<Vec<u8>>::new()
             );
             assert_eq!(crate::storage::aligned_buf_allocs() - before_owned_read, 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_blocks_pooled_reuses_buffers_across_batches_and_recycles_on_error() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let kind = super::UserBlockKind::TableData;
+        let mut storage = super::sim::SimStorage::new();
+        let mut grid = super::ExternalGrid::new_empty(file, 64);
+
+        let all_payloads: Vec<Vec<u8>> = (0..8u8)
+            .map(|index| {
+                vec![index.wrapping_mul(29).wrapping_add(7); 512 + usize::from(index) * 64]
+            })
+            .collect();
+        let batch_refs: Vec<(super::UserBlockKind, &[u8])> = all_payloads
+            .iter()
+            .map(|payload| (kind, payload.as_slice()))
+            .collect();
+        let ptrs = grid.write_blocks(&mut storage, &batch_refs).unwrap();
+        assert_eq!(ptrs.len(), 8);
+
+        let mut scratch = super::RunScratch::new();
+        let mut free_bufs = Vec::new();
+        let mut out = std::collections::VecDeque::new();
+        let reader = grid.as_reader(&storage);
+
+        reader
+            .read_blocks_pooled(&[], kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(free_bufs.is_empty());
+
+        reader
+            .read_blocks_pooled(&ptrs[..4], kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 4);
+        let mut first_batch_ptrs = std::collections::BTreeSet::new();
+        for (index, mut buf) in out.drain(..).enumerate() {
+            assert_eq!(buf, all_payloads[index]);
+            assert!(buf.capacity() >= super::BLOCK_PAYLOAD_MAX);
+            first_batch_ptrs.insert(buf.as_ptr() as usize);
+            buf.clear();
+            free_bufs.push(buf);
+        }
+        assert_eq!(first_batch_ptrs.len(), 4);
+        assert_eq!(free_bufs.len(), 4);
+
+        reader
+            .read_blocks_pooled(&ptrs[4..8], kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(free_bufs.is_empty());
+        let mut second_batch_ptrs = std::collections::BTreeSet::new();
+        for (index, mut buf) in out.drain(..).enumerate() {
+            assert_eq!(buf, all_payloads[4 + index]);
+            second_batch_ptrs.insert(buf.as_ptr() as usize);
+            buf.clear();
+            free_bufs.push(buf);
+        }
+        assert_eq!(second_batch_ptrs, first_batch_ptrs);
+
+        let mut bad_ptr = ptrs[2];
+        bad_ptr.checksum[0] ^= 0xff;
+        let bad_batch = [ptrs[0], ptrs[1], bad_ptr, ptrs[3]];
+        out.push_back(vec![0x55; 16]);
+        let err = reader
+            .read_blocks_pooled(&bad_batch, kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap_err();
+        assert!(matches!(err, super::GridError::Corrupt(_)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], vec![0x55; 16]);
+        assert_eq!(free_bufs.len(), 4);
+        let recycled_ptrs: std::collections::BTreeSet<usize> =
+            free_bufs.iter().map(|buf| buf.as_ptr() as usize).collect();
+        assert_eq!(recycled_ptrs, first_batch_ptrs);
+
+        let oob_ptr = super::BlockPointer {
+            address: super::BlockAddress::new(65).unwrap(),
+            checksum: ptrs[0].checksum,
+        };
+        let multi_run_bad_batch = [ptrs[0], ptrs[1], oob_ptr];
+        let err = reader
+            .read_blocks_pooled(
+                &multi_run_bad_batch,
+                kind,
+                &mut scratch,
+                &mut free_bufs,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            super::GridError::Corrupt(super::GridCorruptReason::AddressOutOfBounds)
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], vec![0x55; 16]);
+        assert_eq!(free_bufs.len(), 4);
+        let recycled_after_oob: std::collections::BTreeSet<usize> =
+            free_bufs.iter().map(|buf| buf.as_ptr() as usize).collect();
+        assert_eq!(recycled_after_oob, first_batch_ptrs);
+
+        struct DefaultPooledReader<'a, R>(&'a R);
+        impl<R: super::GridBlockReader> super::GridBlockReader for DefaultPooledReader<'_, R> {
+            fn read_block_into<'a>(
+                &self,
+                pointer: super::BlockPointer,
+                expected_kind: super::UserBlockKind,
+                scratch: &'a mut crate::storage::AlignedSectorBuf,
+            ) -> Result<&'a [u8], super::GridError> {
+                self.0.read_block_into(pointer, expected_kind, scratch)
+            }
+        }
+        let default_reader = DefaultPooledReader(&reader);
+        out.clear();
+        default_reader
+            .read_blocks_pooled(&ptrs[..4], kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 4);
+        for (index, mut buf) in out.drain(..).enumerate() {
+            assert_eq!(buf, all_payloads[index]);
+            assert!(first_batch_ptrs.contains(&(buf.as_ptr() as usize)));
+            buf.clear();
+            free_bufs.push(buf);
+        }
+        out.push_back(vec![0xaa; 8]);
+        let err = default_reader
+            .read_blocks_pooled(&bad_batch, kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap_err();
+        assert!(matches!(err, super::GridError::Corrupt(_)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], vec![0xaa; 8]);
+        assert_eq!(free_bufs.len(), 4);
+        let recycled_default: std::collections::BTreeSet<usize> =
+            free_bufs.iter().map(|buf| buf.as_ptr() as usize).collect();
+        assert_eq!(recycled_default, first_batch_ptrs);
+
+        let mut owned_grid = super::Grid::open(super::sim::SimStorage::new(), file, 64).unwrap();
+        let owned_ptrs = owned_grid.write_blocks(&batch_refs[..4]).unwrap();
+        out.clear();
+        owned_grid
+            .read_blocks_pooled(&owned_ptrs, kind, &mut scratch, &mut free_bufs, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 4);
+        for (index, mut buf) in out.drain(..).enumerate() {
+            assert_eq!(buf, all_payloads[index]);
+            assert!(first_batch_ptrs.contains(&(buf.as_ptr() as usize)));
+            buf.clear();
+            free_bufs.push(buf);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-grid-pooled-owned-reader-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut posix = crate::storage::PosixStorage::open(&dir).unwrap();
+            let mut pgrid = super::ExternalGrid::new_empty(file, 64);
+            let pptr = pgrid.write_blocks(&mut posix, &batch_refs[..4]).unwrap();
+            crate::storage::Storage::sync(&mut posix, file).unwrap();
+            let owned_reader = pgrid.block_reader(&posix).unwrap();
+            owned_reader
+                .read_blocks_pooled(&pptr, kind, &mut scratch, &mut free_bufs, &mut out)
+                .unwrap();
+            assert_eq!(out.len(), 4);
+            for (index, buf) in out.drain(..).enumerate() {
+                assert_eq!(buf, all_payloads[index]);
+                assert!(first_batch_ptrs.contains(&(buf.as_ptr() as usize)));
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
