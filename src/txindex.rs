@@ -1653,37 +1653,95 @@ fn scan_data_block_for_prefix(
     Ok(())
 }
 
-#[cfg(test)]
-fn find_prefix_in_table<G: GridBlockReader>(
-    grid: &G,
+fn collect_overlapping_table_pointers(
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
-    candidates_max: usize,
-    out: &mut Vec<TxNum>,
-) -> Result<(), TxidError> {
-    let mut read_scratch = None;
-    find_prefix_in_table_with_scratch(grid, meta, prefix, candidates_max, out, &mut read_scratch)
+    out: &mut Vec<crate::grid::BlockPointer>,
+) {
+    assert!(meta.overlaps_prefix(prefix));
+    let prefix_u64 = u64::from_le_bytes(prefix);
+    if !meta.filter.contains(prefix_u64) {
+        return;
+    }
+    let low = TxidKey::prefix_min(prefix);
+    let high = TxidKey::prefix_max(prefix);
+    match &meta.storage {
+        TxidTableStorage::SingleBlock { root } => {
+            out.push(*root);
+        }
+        TxidTableStorage::Indexed { chunks, .. } => {
+            assert!(chunks.len() >= 2);
+            assert!(chunks.len() <= TXID_INDEX_CHUNKS_MAX);
+            assert_eq!(chunks[0].first_key, meta.min_key);
+            let first_after_low = chunks.partition_point(|chunk| chunk.first_key <= low);
+            let start_chunk = first_after_low.saturating_sub(1);
+            let end_chunk = first_after_low
+                + chunks[first_after_low..].partition_point(|chunk| chunk.first_key <= high);
+            assert!(start_chunk < end_chunk);
+            assert!(end_chunk <= chunks.len());
+            out.extend(
+                chunks[start_chunk..end_chunk]
+                    .iter()
+                    .map(|chunk| chunk.pointer),
+            );
+        }
+    }
 }
 
-fn find_prefix_in_table_with_scratch<G: GridBlockReader>(
+fn candidate_batch_len(pointers: &[crate::grid::BlockPointer]) -> usize {
+    assert!(!pointers.is_empty());
+    let max = crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
+    let Some(window) = pointers.get(..=max) else {
+        return pointers.len();
+    };
+    let last_gap = window
+        .array_windows()
+        .rposition(|[previous, next]| previous.address.get() + 1 != next.address.get());
+    let len = last_gap.map_or(max, |index| index + 1);
+    assert!((1..=max).contains(&len));
+    len
+}
+
+fn scan_candidate_blocks_for_prefix<G: GridBlockReader>(
     grid: &G,
-    meta: &TxidTableMeta,
+    mut pointers: &[crate::grid::BlockPointer],
     prefix: [u8; TXID_PREFIX_BYTES],
     candidates_max: usize,
     out: &mut Vec<TxNum>,
     read_scratch: &mut Option<crate::grid::RunScratch>,
 ) -> Result<(), TxidError> {
-    if !meta.overlaps_prefix(prefix) {
-        return Ok(());
+    assert!(candidates_max >= 1);
+    let kind = crate::grid::UserBlockKind::TableData;
+    let mut scan = |raw: &[u8]| {
+        let entries = parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
+        scan_data_block_for_prefix(entries, prefix, candidates_max, out)
+    };
+    match pointers {
+        [] => return Ok(()),
+        [pointer] if read_scratch.is_none() => {
+            let mut buf = crate::storage::AlignedSectorBuf::new(crate::grid::BLOCK_SECTORS);
+            return scan(grid.read_block_into(*pointer, kind, &mut buf)?);
+        }
+        _ => {}
     }
-    find_prefix_in_overlapping_table_with_scratch(
-        grid,
-        meta,
-        prefix,
-        candidates_max,
-        out,
-        read_scratch,
-    )
+
+    let scratch = read_scratch.get_or_insert_with(crate::grid::RunScratch::new);
+    while !pointers.is_empty() {
+        let (batch, rest) = pointers.split_at(candidate_batch_len(pointers));
+        assert!(!batch.is_empty());
+        assert!(batch.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+        if let [pointer] = batch {
+            scan(scratch.read_block(grid, *pointer, kind)?)?;
+        } else {
+            let payloads = grid.read_blocks_into(batch, kind, scratch)?;
+            assert_eq!(payloads.len(), batch.len());
+            for raw in &payloads {
+                scan(raw)?;
+            }
+        }
+        pointers = rest;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1705,6 +1763,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockReader>(
     )
 }
 
+#[cfg(test)]
 fn find_prefix_in_overlapping_table_with_scratch<G: GridBlockReader>(
     grid: &G,
     meta: &TxidTableMeta,
@@ -1715,80 +1774,9 @@ fn find_prefix_in_overlapping_table_with_scratch<G: GridBlockReader>(
 ) -> Result<(), TxidError> {
     assert!(candidates_max >= 1);
     assert!(meta.overlaps_prefix(prefix));
-    let prefix_u64 = u64::from_le_bytes(prefix);
-    if !meta.filter.contains(prefix_u64) {
-        return Ok(());
-    }
-    let low = TxidKey::prefix_min(prefix);
-    let high = TxidKey::prefix_max(prefix);
-    match &meta.storage {
-        TxidTableStorage::SingleBlock { root } => {
-            if let Some(scratch) = read_scratch.as_mut() {
-                let raw = scratch.read_block(grid, *root, crate::grid::UserBlockKind::TableData)?;
-                let entries = parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
-                scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-            } else {
-                let raw = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
-                let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
-                scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-            }
-        }
-        TxidTableStorage::Indexed { chunks, .. } => {
-            assert!(chunks.len() >= 2);
-            assert!(chunks.len() <= TXID_INDEX_CHUNKS_MAX);
-            assert_eq!(chunks[0].first_key, meta.min_key);
-            let first_after_low = chunks.partition_point(|chunk| chunk.first_key <= low);
-            let start_chunk = first_after_low.saturating_sub(1);
-            let end_chunk = first_after_low
-                + chunks[first_after_low..].partition_point(|chunk| chunk.first_key <= high);
-            assert!(start_chunk < end_chunk);
-            assert!(end_chunk <= chunks.len());
-            let matching = &chunks[start_chunk..end_chunk];
-            match matching {
-                [] => unreachable!("overlapping indexed table matches at least one chunk"),
-                [chunk] => {
-                    if let Some(scratch) = read_scratch.as_mut() {
-                        let raw = scratch.read_block(
-                            grid,
-                            chunk.pointer,
-                            crate::grid::UserBlockKind::TableData,
-                        )?;
-                        let entries = parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
-                        scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-                    } else {
-                        let raw =
-                            grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
-                        let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
-                        scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-                    }
-                }
-                [first, _, ..] => {
-                    let mut pointers = [first.pointer; crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
-                    let scratch = read_scratch.get_or_insert_with(crate::grid::RunScratch::new);
-                    for window in matching.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
-                        assert!(!window.is_empty());
-                        assert!(window.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
-                        for (slot, chunk) in pointers.iter_mut().zip(window) {
-                            *slot = chunk.pointer;
-                        }
-                        let batch = &pointers[..window.len()];
-                        let payloads = grid.read_blocks_into(
-                            batch,
-                            crate::grid::UserBlockKind::TableData,
-                            scratch,
-                        )?;
-                        assert_eq!(payloads.len(), batch.len());
-                        for raw in &payloads {
-                            let entries =
-                                parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
-                            scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    let mut pointers = Vec::new();
+    collect_overlapping_table_pointers(meta, prefix, &mut pointers);
+    scan_candidate_blocks_for_prefix(grid, &pointers, prefix, candidates_max, out, read_scratch)
 }
 
 fn overlapping_dest_range(
@@ -1963,17 +1951,11 @@ fn find_candidates_with_reader<G: GridBlockReader>(
     candidates_max: usize,
 ) -> Result<Vec<TxNum>, TxidError> {
     assert!(candidates_max >= 1);
-    let mut candidates = Vec::new();
-    let mut read_scratch = None;
+    let mut pointers = Vec::new();
     for meta in manifest.levels[0].iter() {
-        find_prefix_in_table_with_scratch(
-            reader,
-            meta,
-            prefix,
-            candidates_max,
-            &mut candidates,
-            &mut read_scratch,
-        )?;
+        if meta.overlaps_prefix(prefix) {
+            collect_overlapping_table_pointers(meta, prefix, &mut pointers);
+        }
     }
     let low = TxidKey::prefix_min(prefix);
     let high = TxidKey::prefix_max(prefix);
@@ -1983,16 +1965,21 @@ fn find_candidates_with_reader<G: GridBlockReader>(
             if meta.min_key > high {
                 break;
             }
-            find_prefix_in_overlapping_table_with_scratch(
-                reader,
-                meta,
-                prefix,
-                candidates_max,
-                &mut candidates,
-                &mut read_scratch,
-            )?;
+            collect_overlapping_table_pointers(meta, prefix, &mut pointers);
         }
     }
+    pointers.sort_unstable_by_key(|pointer| pointer.address);
+    let mut candidates = Vec::new();
+    let mut read_scratch = None;
+    scan_candidate_blocks_for_prefix(
+        reader,
+        &pointers,
+        prefix,
+        candidates_max,
+        &mut candidates,
+        &mut read_scratch,
+    )?;
+    assert!(candidates.len() <= candidates_max);
     candidates.sort_unstable();
     candidates.dedup();
     Ok(candidates)
@@ -3740,33 +3727,27 @@ mod tests {
         assert!(tbl_meta.overlaps_prefix(10u64.to_be_bytes()));
         assert!(tbl_meta.overlaps_prefix(40u64.to_be_bytes()));
 
+        let mut manifest = TxidManifest::empty();
+        manifest.next_table_id = tbl_meta.id + 1;
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(std::sync::Arc::new(tbl_meta));
         grid.clear_reads();
-        let mut out = Vec::new();
-        find_prefix_in_table(
-            &grid,
-            &tbl_meta,
-            9u64.to_be_bytes(),
-            TXID_PREFIX_CANDIDATES_MAX,
-            &mut out,
-        )
-        .unwrap();
-        find_prefix_in_table(
-            &grid,
-            &tbl_meta,
-            41u64.to_be_bytes(),
-            TXID_PREFIX_CANDIDATES_MAX,
-            &mut out,
-        )
-        .unwrap();
+        for prefix in [9u64, 41] {
+            let miss = find_candidates_with_reader(
+                &manifest,
+                &grid,
+                prefix.to_be_bytes(),
+                TXID_PREFIX_CANDIDATES_MAX,
+            )
+            .unwrap();
+            assert!(miss.is_empty());
+        }
         assert_eq!(grid.read_count(), 0);
 
-        grid.clear_reads();
-        find_prefix_in_table(
+        let out = find_candidates_with_reader(
+            &manifest,
             &grid,
-            &tbl_meta,
             20u64.to_be_bytes(),
             TXID_PREFIX_CANDIDATES_MAX,
-            &mut out,
         )
         .unwrap();
         assert_eq!(out, vec![TxNum::new(TX_NUM_MAX).unwrap()]);
@@ -6267,6 +6248,275 @@ mod tests {
             assert_eq!(key.prefix(), target_prefix);
             assert_eq!(key.tx_num().get(), index as u64);
         }
+    }
+
+    #[test]
+    fn cross_level_lookup_batches_mixed_tables_and_reuses_scratch() {
+        let target_prefix = 5_000u64.to_be_bytes();
+        let miss_prefix = 5_001u64.to_be_bytes();
+
+        let single_l1_keys = vec![
+            key(1_000, 1),
+            TxidKey::new(target_prefix, TxNum::new(10).unwrap()),
+            key(9_000, 2),
+        ];
+        let single_l0_a_keys = vec![
+            key(2_000, 3),
+            TxidKey::new(target_prefix, TxNum::new(20).unwrap()),
+            key(8_000, 4),
+        ];
+        let single_l0_b_keys = vec![
+            key(3_000, 5),
+            TxidKey::new(target_prefix, TxNum::new(30).unwrap()),
+            key(7_000, 6),
+        ];
+        let mut indexed_l2_keys: Vec<TxidKey> = (0..(TXID_DATA_KEYS_MAX * 2 + 5))
+            .map(|i| key(usize_to_u64(i) * 2 + 10_000, usize_to_u64(i) + 100))
+            .collect();
+        indexed_l2_keys.push(TxidKey::new(target_prefix, TxNum::new(40).unwrap()));
+        indexed_l2_keys.sort_unstable();
+
+        let mut fake = FakeGrid::new();
+        let fake_l1 = write_table_to_grid(&mut fake, 1, &single_l1_keys).unwrap();
+        let fake_l0_a = write_table_to_grid(&mut fake, 2, &single_l0_a_keys).unwrap();
+        let fake_l0_b = write_table_to_grid(&mut fake, 3, &single_l0_b_keys).unwrap();
+        let fake_l2 = write_table_to_grid(&mut fake, 4, &indexed_l2_keys).unwrap();
+        assert!(matches!(
+            fake_l1.storage,
+            TxidTableStorage::SingleBlock { .. }
+        ));
+        assert!(matches!(
+            fake_l0_a.storage,
+            TxidTableStorage::SingleBlock { .. }
+        ));
+        assert!(matches!(
+            fake_l0_b.storage,
+            TxidTableStorage::SingleBlock { .. }
+        ));
+        assert!(matches!(fake_l2.storage, TxidTableStorage::Indexed { .. }));
+
+        let mut fake_manifest = TxidManifest::empty();
+        fake_manifest.next_table_id = 5;
+        std::sync::Arc::make_mut(&mut fake_manifest.levels[0]).push(fake_l0_b);
+        std::sync::Arc::make_mut(&mut fake_manifest.levels[0]).push(fake_l0_a);
+        std::sync::Arc::make_mut(&mut fake_manifest.levels[1]).push(fake_l1.clone());
+        std::sync::Arc::make_mut(&mut fake_manifest.levels[2]).push(fake_l2);
+
+        fake.clear_reads();
+        let allocs_before_miss = crate::storage::aligned_buf_allocs();
+        let miss = find_candidates_with_reader(
+            &fake_manifest,
+            &fake,
+            miss_prefix,
+            TXID_PREFIX_CANDIDATES_MAX,
+        )
+        .unwrap();
+        assert!(miss.is_empty());
+        assert_eq!(crate::storage::aligned_buf_allocs() - allocs_before_miss, 0);
+        assert_eq!(fake.read_count(), 0);
+        assert!(fake.take_read_batches().is_empty());
+
+        fake.clear_reads();
+        let allocs_before_hit = crate::storage::aligned_buf_allocs();
+        let found = find_candidates_with_reader(
+            &fake_manifest,
+            &fake,
+            target_prefix,
+            TXID_PREFIX_CANDIDATES_MAX,
+        )
+        .unwrap();
+        assert_eq!(crate::storage::aligned_buf_allocs() - allocs_before_hit, 1);
+        assert_eq!(
+            found,
+            vec![
+                TxNum::new(10).unwrap(),
+                TxNum::new(20).unwrap(),
+                TxNum::new(30).unwrap(),
+                TxNum::new(40).unwrap(),
+            ]
+        );
+        assert_eq!(
+            fake.take_read_batches(),
+            vec![(crate::grid::UserBlockKind::TableData, 4)]
+        );
+        assert_eq!(
+            fake.read_count_by_kind(crate::grid::UserBlockKind::TableData),
+            4
+        );
+
+        let mut single_manifest = TxidManifest::empty();
+        single_manifest.next_table_id = 2;
+        std::sync::Arc::make_mut(&mut single_manifest.levels[1]).push(fake_l1.clone());
+        fake.clear_reads();
+        let allocs_before_single = crate::storage::aligned_buf_allocs();
+        let single_found = find_candidates_with_reader(
+            &single_manifest,
+            &fake,
+            target_prefix,
+            TXID_PREFIX_CANDIDATES_MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::storage::aligned_buf_allocs() - allocs_before_single,
+            1
+        );
+        assert_eq!(single_found, vec![TxNum::new(10).unwrap()]);
+        assert!(fake.take_read_batches().is_empty());
+        assert_eq!(fake.read_count(), 1);
+
+        for mut scratch in [None, Some(crate::grid::RunScratch::new())] {
+            let preallocated = scratch.is_some();
+            let mut out = Vec::new();
+            fake.clear_reads();
+            let before = crate::storage::aligned_buf_allocs();
+            find_prefix_in_overlapping_table_with_scratch(
+                &fake,
+                &fake_l1,
+                target_prefix,
+                TXID_PREFIX_CANDIDATES_MAX,
+                &mut out,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(scratch.is_some(), preallocated);
+            assert_eq!(
+                crate::storage::aligned_buf_allocs() - before,
+                usize::from(!preallocated)
+            );
+            assert_eq!(out, single_found);
+            assert!(fake.take_read_batches().is_empty());
+        }
+    }
+
+    #[test]
+    fn cross_level_lookup_coalesces_adjacent_tables_after_reopen() {
+        let file = crate::storage::FileId::ElectrumGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 64);
+        let mut manifest = TxidManifest::empty();
+        let keys = [key(42, 3), key(42, 1), key(42, 4), key(42, 2)];
+        let roots = keys.map(|key| {
+            grid.as_writer(&mut storage)
+                .write_block(
+                    crate::grid::UserBlockKind::TableData,
+                    &encode_data_block(&[key]),
+                )
+                .unwrap()
+        });
+        for ((key, root), level) in keys.into_iter().zip(roots).zip([1, 0, 0, 2]) {
+            let mut table = write_table_to_grid(
+                &mut grid.as_writer(&mut storage),
+                manifest.next_table_id,
+                &[key],
+            )
+            .unwrap();
+            manifest.next_table_id += 1;
+            grid.release_block(table.storage.root().address);
+            std::sync::Arc::get_mut(&mut table).unwrap().storage =
+                TxidTableStorage::SingleBlock { root };
+            std::sync::Arc::make_mut(&mut manifest.levels[level]).push(table);
+        }
+        let payload = manifest.encode_payload().unwrap();
+        let (root, _) =
+            write_manifest_to_grid(&mut grid.as_writer(&mut storage), &payload).unwrap();
+        let checkpoint = grid.prepare_checkpoint(&mut storage, Some(root)).unwrap();
+        let lsm = TxidLsm::open(
+            &storage,
+            file,
+            checkpoint.checkpoint(),
+            TxidLsmConfig::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(lsm.manifest, manifest);
+
+        storage.trace_block_reads();
+        let before = crate::storage::aligned_buf_allocs();
+        let found = lsm.find_candidates(&storage, keys[0].prefix()).unwrap();
+        assert_eq!(crate::storage::aligned_buf_allocs() - before, 1);
+        assert!(found.iter().map(|num| num.get()).eq(1..=4));
+        let reads = storage.take_block_reads();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].start, roots[0].address);
+        assert_eq!(reads[0].blocks, roots.len());
+    }
+
+    #[test]
+    fn cross_level_lookup_keeps_a_full_run_after_a_gap() {
+        let file = crate::storage::FileId::ElectrumGrid;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 64);
+        let mut manifest = TxidManifest::empty();
+        manifest.next_table_id = 2;
+        let batch_max = crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
+        let count = TXID_DATA_KEYS_MAX * batch_max;
+        let keys: Vec<_> = (0..=count).map(|i| key(42, usize_to_u64(i))).collect();
+        {
+            let mut writer = grid.as_writer(&mut storage);
+            let single = write_table_to_grid(&mut writer, 0, &keys[..1]).unwrap();
+            let indexed = write_table_to_grid(&mut writer, 1, &keys[1..]).unwrap();
+            std::sync::Arc::make_mut(&mut manifest.levels[1]).push(single);
+            std::sync::Arc::make_mut(&mut manifest.levels[0]).push(indexed);
+        }
+
+        storage.trace_block_reads();
+        let reader = grid.as_reader(&storage);
+        let before = crate::storage::aligned_buf_allocs();
+        let found =
+            find_candidates_with_reader(&manifest, &reader, keys[0].prefix(), keys.len()).unwrap();
+        assert_eq!(crate::storage::aligned_buf_allocs() - before, 1);
+        assert!(found.iter().copied().eq(keys.iter().map(TxidKey::tx_num)));
+        let reads = storage.take_block_reads();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0].blocks, 1);
+        assert_eq!(reads[1].blocks, batch_max);
+    }
+
+    #[test]
+    fn cross_level_batched_lookup_stops_early_on_too_many_candidates_and_corruption() {
+        let mut fake = FakeGrid::new();
+        let target_prefix = 88u64.to_be_bytes();
+        let mut manifest = TxidManifest::empty();
+        manifest.next_table_id = 6;
+        let mut table_ptrs = Vec::new();
+        for table_idx in 0..manifest.next_table_id {
+            let keys = vec![
+                TxidKey::new(target_prefix, TxNum::new(table_idx * 2).unwrap()),
+                TxidKey::new(target_prefix, TxNum::new(table_idx * 2 + 1).unwrap()),
+            ];
+            let meta = write_table_to_grid(&mut fake, table_idx, &keys).unwrap();
+            let TxidTableStorage::SingleBlock { root } = meta.storage else {
+                panic!("expected single-block table");
+            };
+            table_ptrs.push(root);
+            let level = usize::try_from(table_idx).unwrap() % TXID_LSM_LEVELS;
+            std::sync::Arc::make_mut(&mut manifest.levels[level]).push(meta);
+        }
+
+        fake.clear_reads();
+        let err = find_candidates_with_reader(&manifest, &fake, target_prefix, 3).unwrap_err();
+        assert_eq!(err, TxidError::TooManyCandidates);
+        assert_eq!(
+            fake.take_read_batches(),
+            vec![(crate::grid::UserBlockKind::TableData, 4)]
+        );
+        assert_eq!(fake.read_count(), 4);
+
+        let corrupt_ptr = table_ptrs[1];
+        fake.replace_payload(corrupt_ptr, b"BAD!".to_vec());
+        fake.clear_reads();
+        let err = find_candidates_with_reader(
+            &manifest,
+            &fake,
+            target_prefix,
+            TXID_PREFIX_CANDIDATES_MAX,
+        )
+        .unwrap_err();
+        assert_eq!(err, TxidError::Corrupt(TxidCorruptReason::DataBlockHeader));
+        assert_eq!(
+            fake.take_read_batches(),
+            vec![(crate::grid::UserBlockKind::TableData, 4)]
+        );
+        assert_eq!(fake.read_count(), 4);
     }
 
     #[test]
