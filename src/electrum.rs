@@ -114,6 +114,7 @@ struct WsClose {
 
 impl WsClose {
     const fn new(code: u16, reason: &'static str) -> Self {
+        assert!(!reason.is_empty());
         assert!(reason.len() <= WS_CLOSE_REASON_BYTES_MAX);
         Self { code, reason }
     }
@@ -123,16 +124,13 @@ impl WsClose {
     }
 }
 
-const WS_CLOSE_GOING_AWAY_SHUTDOWN: WsClose =
-    WsClose::new(WS_CLOSE_GOING_AWAY, "server shutting down");
-const WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED: WsClose = WsClose::new(
-    WS_CLOSE_GOING_AWAY,
-    "idle timeout after 30s without subscriptions",
-);
-const WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED: WsClose = WsClose::new(
-    WS_CLOSE_GOING_AWAY,
-    "idle timeout after 600s with active subscriptions",
-);
+#[derive(Clone, Copy)]
+enum GoingAway {
+    Shutdown,
+    IdleUnsubscribed,
+    IdleSubscribed,
+}
+
 const WS_CLOSE_MESSAGE_TOO_BIG_REASON: WsClose = WsClose::new(
     WS_CLOSE_MESSAGE_TOO_BIG,
     "message exceeds maximum length (max 1048576 bytes)",
@@ -2305,47 +2303,79 @@ impl WsHandshakeError {
                 "request header fields too large (max 8192 bytes)\n",
             ),
         };
-        let body_len = body.len();
         let mut response = format!(
             "HTTP/1.1 {status}\r\n\
              {extra_headers}\
              {connection}\
-             Content-Type: text/plain; charset=utf-8\r\n\
-             Content-Length: {body_len}\r\n\
-             \r\n"
+             Content-Type: text/plain; charset=utf-8\r\n"
         );
-        if !omit_body {
-            response.push_str(body);
+        if omit_body {
+            response.push_str("\r\n");
+        } else {
+            write!(response, "Content-Length: {}\r\n\r\n{body}", body.len())
+                .expect("writing to a string cannot fail");
         }
         response.into_bytes()
     }
 }
 
-fn is_http_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+#[derive(Default)]
+struct WsUpgradeHeaders<'a> {
+    websocket: bool,
+    connection_upgrade: bool,
+    key: Option<&'a str>,
+    version: Option<u8>,
+}
+
+fn valid_ws_http_authority(authority: &str, require_port: bool) -> bool {
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => {
+            if port.starts_with('+') || port.parse::<u16>().is_err() {
+                return false;
+            }
+            host
+        }
+        _ if require_port => return false,
+        _ => authority,
+    };
+    if let Some(address) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return address.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty() && !host.contains(['/', '?', '@', ':', '[', ']'])
+}
+
+fn valid_ws_http_target(method: &str, target: &str) -> bool {
+    if !target.bytes().all(|byte| byte.is_ascii_graphic()) || target.contains('#') {
+        return false;
+    }
+    if method == "CONNECT" {
+        return valid_ws_http_authority(target, true);
+    }
+    if target.starts_with('/') || (method == "OPTIONS" && target == "*") {
+        return true;
+    }
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest
+        .split(['/', '?'])
+        .next()
+        .expect("split always yields a first part");
+    valid_ws_http_authority(authority, false)
 }
 
 fn header_contains_token(value: &str, expected: &str) -> bool {
-    value
-        .split(',')
-        .any(|token| token.trim().eq_ignore_ascii_case(expected))
+    value.split(',').any(|token| {
+        token
+            .trim_matches([' ', '\t'])
+            .eq_ignore_ascii_case(expected)
+    })
 }
 
 fn compute_ws_accept(key: &str) -> String {
@@ -2369,33 +2399,21 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
     let version = parts.next().ok_or(WsHandshakeError::BadRequest)?;
     if parts.next().is_some()
         || method.is_empty()
-        || !method.bytes().all(is_http_token_byte)
+        || !method.bytes().all(crate::http::token_byte)
         || version != "HTTP/1.1"
-        || !target.starts_with('/')
-        || target.bytes().any(|byte| !(0x21..0x7f).contains(&byte))
+        || !valid_ws_http_target(method, target)
     {
         return Err(WsHandshakeError::BadRequest);
     }
 
-    let is_get = method == "GET";
     let mut host_seen = false;
-    let mut has_upgrade = false;
-    let mut has_connection = false;
-    let mut ws_key: Option<&str> = None;
-    let mut ws_version: Option<&str> = None;
+    let mut upgrade: Option<WsUpgradeHeaders> = None;
 
     for line in lines {
-        if line.is_empty() || line.starts_with([' ', '\t']) {
-            return Err(WsHandshakeError::BadRequest);
-        }
         let Some((name, raw_value)) = line.split_once(':') else {
             return Err(WsHandshakeError::BadRequest);
         };
-        if name.is_empty()
-            || name
-                .bytes()
-                .any(|byte| byte <= 0x20 || byte >= 0x7f || byte == b':')
-        {
+        if name.is_empty() || !name.bytes().all(crate::http::token_byte) {
             return Err(WsHandshakeError::BadRequest);
         }
         let value = raw_value.trim_matches([' ', '\t']);
@@ -2406,56 +2424,64 @@ fn parse_ws_handshake_head(head: &[u8]) -> Result<String, WsHandshakeError> {
             return Err(WsHandshakeError::BadRequest);
         }
         if name.eq_ignore_ascii_case("host") {
-            if host_seen || value.is_empty() {
+            if host_seen || value.is_empty() || value.contains([' ', '\t']) {
                 return Err(WsHandshakeError::BadRequest);
             }
             host_seen = true;
-        } else if is_get && name.eq_ignore_ascii_case("upgrade") {
-            if header_contains_token(value, "websocket") {
-                has_upgrade = true;
-            }
-        } else if is_get && name.eq_ignore_ascii_case("connection") {
+        } else if method != "GET" {
+            continue;
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            upgrade.get_or_insert_default().websocket |= header_contains_token(value, "websocket");
+        } else if name.eq_ignore_ascii_case("connection") {
             if header_contains_token(value, "upgrade") {
-                has_connection = true;
+                upgrade.get_or_insert_default().connection_upgrade = true;
             }
-        } else if is_get && name.eq_ignore_ascii_case("sec-websocket-key") {
-            if ws_key.is_some() {
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            if upgrade.get_or_insert_default().key.replace(value).is_some() {
                 return Err(WsHandshakeError::BadRequest);
             }
             let decoded = crate::rpc::decode_base64(value).ok_or(WsHandshakeError::BadRequest)?;
             if decoded.len() != WS_KEY_DECODED_BYTES {
                 return Err(WsHandshakeError::BadRequest);
             }
-            ws_key = Some(value);
-        } else if is_get && name.eq_ignore_ascii_case("sec-websocket-version") {
-            if ws_version.is_some() {
+        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+            if value.starts_with('+') || (value.starts_with('0') && value.len() > 1) {
                 return Err(WsHandshakeError::BadRequest);
             }
-            ws_version = Some(value);
+            let version = value
+                .parse::<u8>()
+                .map_err(|_| WsHandshakeError::BadRequest)?;
+            let headers = upgrade.get_or_insert_default();
+            if headers.version.replace(version).is_some() {
+                return Err(WsHandshakeError::BadRequest);
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol")
+            || name.eq_ignore_ascii_case("sec-websocket-extensions")
+        {
+            upgrade.get_or_insert_default();
         }
     }
 
     if !host_seen {
         return Err(WsHandshakeError::BadRequest);
     }
-    if !is_get {
+    if method != "GET" {
         return Err(WsHandshakeError::MethodNotAllowed);
     }
-    if let Some(ver) = ws_version
-        && ver != "13"
-    {
-        return Err(WsHandshakeError::UnsupportedVersion);
+    match upgrade {
+        None => Err(WsHandshakeError::UpgradeRequired),
+        Some(WsUpgradeHeaders {
+            websocket: true,
+            connection_upgrade: true,
+            key: Some(key),
+            version: Some(13),
+        }) if target.starts_with('/') => Ok(compute_ws_accept(key)),
+        Some(WsUpgradeHeaders {
+            version: Some(version),
+            ..
+        }) if version != 13 => Err(WsHandshakeError::UnsupportedVersion),
+        Some(_) => Err(WsHandshakeError::BadRequest),
     }
-    if !has_upgrade && ws_key.is_none() && ws_version.is_none() {
-        return Err(WsHandshakeError::UpgradeRequired);
-    }
-    let Some(key) = ws_key else {
-        return Err(WsHandshakeError::BadRequest);
-    };
-    if !has_upgrade || !has_connection || ws_version.is_none() {
-        return Err(WsHandshakeError::BadRequest);
-    }
-    Ok(compute_ws_accept(key))
 }
 
 async fn write_raw_bytes<S: AsyncWrite + Unpin>(
@@ -2521,7 +2547,9 @@ async fn perform_ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         Err(error) => {
             let omit_body = buffer.starts_with(b"HEAD ");
             let response = error.response(omit_body);
-            let _ = write_raw_bytes(stream, &response).await;
+            write_raw_bytes(stream, &response)
+                .await
+                .map_err(ConnectionClose::Failed)?;
             return Err(ConnectionClose::Clean);
         }
     };
@@ -2714,12 +2742,11 @@ fn append_ws_frame(frame: &mut Vec<u8>, opcode: WsOpcode, payload: &[u8]) {
 
 fn encode_ws_close_frame(close: WsClose) -> Vec<u8> {
     let reason_bytes = close.reason.as_bytes();
-    assert!(std::str::from_utf8(reason_bytes).is_ok());
     let payload_len = 2 + reason_bytes.len();
     assert!(payload_len <= WS_CONTROL_PAYLOAD_BYTES_MAX);
     let mut frame = Vec::with_capacity(2 + payload_len);
     frame.push(0x80 | WS_OPCODE_CLOSE);
-    frame.push(payload_len as u8);
+    frame.push(u8::try_from(payload_len).expect("control payload length fits in one byte"));
     frame.extend_from_slice(&close.code.to_be_bytes());
     frame.extend_from_slice(reason_bytes);
     assert_eq!(frame.len(), 2 + payload_len);
@@ -2784,16 +2811,39 @@ impl<'a, S: AsyncWrite + Unpin> MessageStream<'a, S> {
         Ok(())
     }
 
-    async fn send_going_away(&mut self, close: WsClose) {
-        assert_eq!(close.code, WS_CLOSE_GOING_AWAY);
-        match self.framing {
-            Framing::Newline => {}
-            Framing::WebSocket => {
-                if !self.is_mid_write {
-                    let frame = encode_ws_close_frame(close);
-                    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.write_bytes(&frame)).await;
-                }
-            }
+    async fn send_going_away(&mut self, cause: GoingAway) -> ConnectionClose {
+        let (close, outcome) = match cause {
+            GoingAway::Shutdown => (
+                const { WsClose::new(WS_CLOSE_GOING_AWAY, "server shutting down") },
+                ConnectionClose::Clean,
+            ),
+            GoingAway::IdleUnsubscribed => (
+                const {
+                    WsClose::new(
+                        WS_CLOSE_GOING_AWAY,
+                        "idle timeout after 30s without subscriptions",
+                    )
+                },
+                ConnectionClose::Failed(ConnectionFailure::Timeout),
+            ),
+            GoingAway::IdleSubscribed => (
+                const {
+                    WsClose::new(
+                        WS_CLOSE_GOING_AWAY,
+                        "idle timeout after 600s with active subscriptions",
+                    )
+                },
+                ConnectionClose::Failed(ConnectionFailure::Timeout),
+            ),
+        };
+        if self.framing == Framing::Newline || self.is_mid_write {
+            return outcome;
+        }
+        let frame = encode_ws_close_frame(close);
+        match tokio::time::timeout(WS_CLOSE_TIMEOUT, self.write_bytes(&frame)).await {
+            Ok(Ok(())) => outcome,
+            Ok(Err(failure)) => ConnectionClose::Failed(failure),
+            Err(_) => ConnectionClose::Failed(ConnectionFailure::Timeout),
         }
     }
 }
@@ -2862,10 +2912,7 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
     .await
     {
         Some(close) => close,
-        None => {
-            stream.send_going_away(WS_CLOSE_GOING_AWAY_SHUTDOWN).await;
-            ConnectionClose::Clean
-        }
+        None => stream.send_going_away(GoingAway::Shutdown).await,
     }
 }
 
@@ -2914,13 +2961,12 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match event {
             ConnectionEvent::SnapshotClosed => return ConnectionClose::Clean,
             ConnectionEvent::IdleTimeout => {
-                let close = if state.has_subscriptions() {
-                    WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED
+                let cause = if state.has_subscriptions() {
+                    GoingAway::IdleSubscribed
                 } else {
-                    WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED
+                    GoingAway::IdleUnsubscribed
                 };
-                stream.send_going_away(close).await;
-                return ConnectionClose::Failed(ConnectionFailure::Timeout);
+                return stream.send_going_away(cause).await;
             }
             ConnectionEvent::Read(Ok(0)) => return ConnectionClose::Clean,
             ConnectionEvent::Read(Ok(n)) => {
@@ -11210,20 +11256,52 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
 
-        let valid = b"GET /electrum HTTP/1.1\r\nHost: example.org\r\nupgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\nSec-WebSocket-Extensions: permessage-deflate";
+        let handshake = |version: &str| {
+            format!(
+                "GET /electrum HTTP/1.1\r\n\
+                 Host: example.org\r\n\
+                 upgrade: WebSocket\r\n\
+                 connection: keep-alive, Upgrade\r\n\
+                 sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 sec-websocket-version: {version}\r\n\
+                 Sec-WebSocket-Extensions: permessage-deflate"
+            )
+        };
         assert_eq!(
-            parse_ws_handshake_head(valid),
+            parse_ws_handshake_head(handshake("13").as_bytes()),
             Ok(String::from("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
         );
-
-        let wrong_version = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12";
-        assert_eq!(
-            parse_ws_handshake_head(wrong_version),
-            Err(WsHandshakeError::UnsupportedVersion)
-        );
+        for version in ["0", "12", "255"] {
+            assert_eq!(
+                parse_ws_handshake_head(handshake(version).as_bytes()),
+                Err(WsHandshakeError::UnsupportedVersion),
+                "{version:?}"
+            );
+        }
+        for version in ["", "+13", "013", "256", "13, 12", "invalid"] {
+            assert_eq!(
+                parse_ws_handshake_head(handshake(version).as_bytes()),
+                Err(WsHandshakeError::BadRequest),
+                "{version:?}"
+            );
+        }
+        for duplicate in [
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        ] {
+            let request = format!("{}\r\n{duplicate}", handshake("13"));
+            assert_eq!(
+                parse_ws_handshake_head(request.as_bytes()),
+                Err(WsHandshakeError::BadRequest),
+                "{duplicate}"
+            );
+        }
 
         for plain_get in [
             b"GET / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET http://localhost/ HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET https://[::1]:8080/ HTTP/1.1\r\nHost: [::1]:8080".as_slice(),
+            b"GET https://[::1]/ HTTP/1.1\r\nHost: [::1]".as_slice(),
             b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nAccept: text/plain"
                 .as_slice(),
         ] {
@@ -11238,6 +11316,9 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             b"POST / HTTP/1.1\r\nHost: localhost".as_slice(),
             b"HEAD / HTTP/1.1\r\nHost: localhost".as_slice(),
             b"PUT / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"OPTIONS * HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443".as_slice(),
+            b"M-SEARCH / HTTP/1.1\r\nHost: localhost".as_slice(),
         ] {
             assert_eq!(
                 parse_ws_handshake_head(non_get),
@@ -11246,16 +11327,48 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         }
 
         for bad in [
+            b"GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"POST / HTTP/1.1".as_slice(),
             b"G@T / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b" / HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET * HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"OPTIONS bad HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET /#fragment HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET /bad\tpath HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: local host".as_slice(),
+            b"GET / HTTP/1.1\r\nHost:".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Extensions: test".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n: missing".as_slice(),
+            b"GET ftp://localhost/ HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET http://user@localhost/ HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"CONNECT localhost HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"CONNECT localhost:+443 HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"POST invalid HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"GET http:/// HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"CONNECT localhost:bad HTTP/1.1\r\nHost: localhost".as_slice(),
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nBad@Name: value".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nBad(Name): value".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade:".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Protocol: chat".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Version: 13".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-base64!!\r\nSec-WebSocket-Version: 13".as_slice(),
             b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2hvcnQ=\r\nSec-WebSocket-Version: 13".as_slice(),
         ] {
-            assert_eq!(parse_ws_handshake_head(bad), Err(WsHandshakeError::BadRequest));
+            assert_eq!(
+                parse_ws_handshake_head(bad),
+                Err(WsHandshakeError::BadRequest),
+                "{:?}", String::from_utf8_lossy(bad)
+            );
         }
 
         for (error, status, required_headers, body_substring) in [
@@ -11317,7 +11430,11 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             let head_only = String::from_utf8(error.response(true)).unwrap();
             let (head_no_body, empty_body) = head_only.split_once("\r\n\r\n").unwrap();
-            assert_eq!(head_no_body, head);
+            assert_eq!(
+                head_no_body,
+                head.split_once("\r\nContent-Length:").unwrap().0
+            );
+            assert!(!head_no_body.contains("Content-Length:"));
             assert!(empty_body.is_empty());
         }
     }
@@ -11328,7 +11445,11 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         for len in [0usize, 5, 125, 126, 1024, 65_536] {
             let payload: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
             let frame = ws_build_client_frame(true, WS_OPCODE_TEXT, mask, &payload);
-            match decode_ws_frame(&frame, 70_000) {
+            assert_eq!(
+                decode_ws_frame(&frame[..frame.len() - 1], REQUEST_LINE_BYTES_MAX),
+                WsFrameDecode::Incomplete
+            );
+            match decode_ws_frame(&frame, len) {
                 WsFrameDecode::Frame {
                     fin,
                     opcode,
@@ -11435,6 +11556,27 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             WS_CLOSE_INVALID_UTF8_CLOSE_REASON
         );
 
+        let control = ws_build_client_frame(true, WS_OPCODE_PING, mask, &[0; 125]);
+        assert!(matches!(
+            decode_ws_frame(&control, 0),
+            WsFrameDecode::Frame {
+                opcode: WsOpcode::Ping,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_ws_frame(
+                &[0x81, 0xff, 0x80, 0, 0, 0, 0, 1, 0, 0],
+                REQUEST_LINE_BYTES_MAX
+            ),
+            WsFrameDecode::Error(WS_CLOSE_PROTOCOL_LENGTH_ENCODING)
+        );
+
+        assert_eq!(
+            decode_ws_frame(&[0x81, 0xff, 0, 0, 0, 0, 0, 1, 0, 1], 65_536),
+            WsFrameDecode::Error(WS_CLOSE_MESSAGE_TOO_BIG_REASON)
+        );
+
         let echo_close = encode_ws_close_frame(WsClose::echo(WS_CLOSE_NORMAL));
         assert_eq!(echo_close, vec![0x88, 0x02, 0x03, 0xe8]);
         let reason_close = encode_ws_close_frame(WS_CLOSE_MESSAGE_TOO_BIG_REASON);
@@ -11450,6 +11592,16 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             WS_CLOSE_MESSAGE_TOO_BIG_REASON.reason
         );
         assert!(WS_CLOSE_MESSAGE_TOO_BIG_REASON.reason.contains("1048576"));
+
+        let max_reason = concat!(
+            "012345678901234567890123456789012345678901234567890123456789",
+            "012345678901234567890123456789012345678901234567890123456789",
+            "€"
+        );
+        assert_eq!(max_reason.len(), WS_CLOSE_REASON_BYTES_MAX);
+        let frame = encode_ws_close_frame(WsClose::new(1002, max_reason));
+        assert_eq!(&frame[..4], &[0x88, 125, 0x03, 0xea]);
+        assert_eq!(&frame[4..], max_reason.as_bytes());
 
         let encoded = encode_ws_frame(WsOpcode::Text, b"hello");
         assert_eq!(encoded, b"\x81\x05hello");
@@ -11795,6 +11947,26 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
     }
 
     #[test]
+    fn ws_handshake_reports_failed_rejection_writes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            drop(client);
+            assert_eq!(
+                perform_ws_handshake(&mut server).await,
+                Err(ConnectionClose::Failed(ConnectionFailure::Io))
+            );
+        });
+    }
+
+    #[test]
     fn ws_rejects_malformed_handshakes_hostile_frames_and_stalled_upgrade() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -11882,6 +12054,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             );
             assert!(refusal.contains("\r\nAllow: GET\r\n"), "{refusal}");
             assert!(body.is_empty(), "{refusal}");
+            assert!(!refusal.contains("Content-Length:"), "{refusal}");
 
             let mut bad_req = tokio::net::TcpStream::connect(ws_bound).await.unwrap();
             bad_req
@@ -12080,6 +12253,34 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
     }
 
     #[test]
+    fn ws_going_away_reports_write_failures_and_bounds_the_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(1);
+            let mut stream = MessageStream::new(&mut server, Framing::WebSocket);
+            let start = tokio::time::Instant::now();
+            assert_eq!(
+                stream.send_going_away(GoingAway::Shutdown).await,
+                ConnectionClose::Failed(ConnectionFailure::Timeout)
+            );
+            assert!(start.elapsed() < WRITE_TIMEOUT);
+            drop(client);
+
+            let (client, mut server) = tokio::io::duplex(128);
+            drop(client);
+            let mut stream = MessageStream::new(&mut server, Framing::WebSocket);
+            assert_eq!(
+                stream.send_going_away(GoingAway::Shutdown).await,
+                ConnectionClose::Failed(ConnectionFailure::Io)
+            );
+        });
+    }
+
+    #[test]
     fn ws_server_going_away_sends_close_only_between_frames() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -12095,14 +12296,6 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let (owner, handle) = spawn_tls_test_chain_owner();
             let server = Server::new(handle.clone(), test_clock);
             let mask = [0x01, 0x02, 0x03, 0x04];
-            let shutdown_close = encode_ws_close_frame(WS_CLOSE_GOING_AWAY_SHUTDOWN);
-            let idle_unsubscribed_close =
-                encode_ws_close_frame(WS_CLOSE_GOING_AWAY_IDLE_UNSUBSCRIBED);
-            let idle_subscribed_close = encode_ws_close_frame(WS_CLOSE_GOING_AWAY_IDLE_SUBSCRIBED);
-            assert_ne!(shutdown_close, idle_unsubscribed_close);
-            assert_ne!(shutdown_close, idle_subscribed_close);
-            assert_ne!(idle_unsubscribed_close, idle_subscribed_close);
-
             let (mut client, shutdown_tx, task) = spawn_ws_stream(&server, DUPLEX_BYTES);
             ws_client_handshake(&mut client, KEY).await;
             let ping = ws_build_client_frame(true, WS_OPCODE_PING, mask, b"up");
@@ -12114,7 +12307,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             shutdown_tx.send(true).unwrap();
             let mut received = Vec::new();
             client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, shutdown_close);
+            assert_eq!(
+                received,
+                encode_ws_close_frame(WsClose::new(1001, "server shutting down"))
+            );
             assert_eq!(task.await.unwrap(), ConnectionClose::Clean);
 
             let batch = format!("[{}]", [r#"{"id":1,"method":"server.ping"}"#; 64].join(","));
@@ -12144,7 +12340,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             ws_client_handshake(&mut client, KEY).await;
             received.clear();
             client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, idle_unsubscribed_close);
+            assert_eq!(
+                received,
+                encode_ws_close_frame(WsClose::new(
+                    1001,
+                    "idle timeout after 30s without subscriptions"
+                ))
+            );
             assert_eq!(
                 task.await.unwrap(),
                 ConnectionClose::Failed(ConnectionFailure::Timeout)
@@ -12163,7 +12365,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             assert!(fin && opcode == WS_OPCODE_TEXT && !masked);
             received.clear();
             sub_client.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, idle_subscribed_close);
+            assert_eq!(
+                received,
+                encode_ws_close_frame(WsClose::new(
+                    1001,
+                    "idle timeout after 600s with active subscriptions"
+                ))
+            );
             assert_eq!(
                 sub_task.await.unwrap(),
                 ConnectionClose::Failed(ConnectionFailure::Timeout)

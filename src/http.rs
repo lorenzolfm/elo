@@ -1408,7 +1408,7 @@ fn value_byte(byte: u8) -> bool {
     byte == b'\t' || (0x20..0x7f).contains(&byte)
 }
 
-fn token_byte(byte: u8) -> bool {
+pub(crate) fn token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
