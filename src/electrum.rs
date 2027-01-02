@@ -3344,9 +3344,18 @@ fn handle_mempool_delta(
                     state.outpoints.pending.enqueue(outpoint);
                 }
             }
-            for &txid in txids.iter() {
-                if state.txs.active.contains_key(&txid) {
-                    state.txs.pending.enqueue(txid);
+            if txids.len() <= state.txs.active.len() {
+                assert!(txids.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+                for &txid in txids.iter() {
+                    if state.txs.active.contains_key(&txid) {
+                        state.txs.pending.enqueue(txid);
+                    }
+                }
+            } else {
+                for &txid in state.txs.active.keys() {
+                    if txids.binary_search(&txid).is_ok() {
+                        state.txs.pending.enqueue(txid);
+                    }
                 }
             }
         }
@@ -3632,73 +3641,27 @@ fn tx_height_to_json(height: Option<usize>) -> Value {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxIndexState {
-    Disabled,
-    Syncing,
-    Synced,
-}
-
-fn txindex_state(snapshot: crate::chain::ChainSnapshot) -> TxIndexState {
-    match (snapshot.indexes.txpos, snapshot.indexes.txid) {
-        (Some(txpos), Some(txid)) => {
-            let tip = snapshot.block_count();
-            if txpos == tip && txid == tip {
-                TxIndexState::Synced
-            } else {
-                TxIndexState::Syncing
-            }
-        }
-        _ => TxIndexState::Disabled,
-    }
-}
-
 async fn compute_tx_height_for_notify(
     server: &Server,
     txid: bitcoin_hashes::sha256d::Hash,
 ) -> Result<NotificationOutcome<Option<usize>>, ConnectionClose> {
-    if server
-        .chain
-        .mempool_contains(txid)
-        .await
-        .map_err(|_| ConnectionClose::Clean)?
-    {
-        return Ok(NotificationOutcome::Status(Some(0)));
-    }
-    let snapshot_before = server.chain.snapshot();
-    let permit = std::sync::Arc::new(
-        std::sync::Arc::clone(&server.read_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| ConnectionClose::Clean)?,
-    );
-    match server
-        .chain
-        .read_indexed_transaction(txid, permit, |indexed| indexed.stored.block_height)
-        .await
-    {
-        Ok(Ok(height)) => Ok(NotificationOutcome::Status(Some(height))),
-        Ok(Err(crate::chain::ReadIndexError::TransactionNotFound)) => {
-            let snapshot_after = server.chain.snapshot();
-            match (
-                txindex_state(snapshot_before),
-                txindex_state(snapshot_after),
-            ) {
-                (TxIndexState::Synced, TxIndexState::Synced)
-                    if snapshot_before.best_block_hash() == snapshot_after.best_block_hash() =>
-                {
-                    Ok(NotificationOutcome::Status(None))
-                }
-                (TxIndexState::Disabled, TxIndexState::Disabled) => Ok(NotificationOutcome::Skip),
-                _ => Ok(NotificationOutcome::Retry),
-            }
+    use crate::chain::ReadIndexError;
+    use crate::index::{IndexError, IndexErrorKind};
+    const CHANGED_DURING_READ: IndexError = IndexError::new(IndexErrorKind::ChangedDuringRead);
+    match lookup_transaction_status(server, txid).await {
+        Ok(status) => Ok(NotificationOutcome::Status(status.height())),
+        Err(TransactionLookupError::ChainUnavailable) => Err(ConnectionClose::Clean),
+        Err(
+            TransactionLookupError::IndexSyncing
+            | TransactionLookupError::Index(
+                ReadIndexError::CommitInFlight
+                | ReadIndexError::ElectrumIndexSyncing
+                | ReadIndexError::Index(CHANGED_DURING_READ),
+            ),
+        ) => Ok(NotificationOutcome::Retry),
+        Err(TransactionLookupError::IndexUnavailable | TransactionLookupError::Index(_)) => {
+            Ok(NotificationOutcome::Skip)
         }
-        Ok(Err(
-            crate::chain::ReadIndexError::CommitInFlight
-            | crate::chain::ReadIndexError::ElectrumIndexSyncing,
-        )) => Ok(NotificationOutcome::Retry),
-        Ok(Err(_)) => Ok(NotificationOutcome::Skip),
-        Err(_) => Err(ConnectionClose::Clean),
     }
 }
 
@@ -3899,10 +3862,7 @@ enum Request {
     TransactionTestMempoolAccept {
         package: TransactionPackage,
     },
-    UtxoGetInfo {
-        txid: bitcoin_hashes::sha256d::Hash,
-        out_n: u32,
-    },
+    UtxoGetInfo(crate::transaction::OutPoint),
     EstimateFee {
         target: usize,
         mode: crate::fee_estimator::Mode,
@@ -4384,7 +4344,7 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         }
         Method::BlockchainOutpointGetStatus | Method::BlockchainOutpointSubscribe => {
             check_params_range(params, 2, 3)?;
-            let outpoint = parse_outpoint(&params[0], &params[1])?;
+            let outpoint = parse_outpoint(&params[0], &params[1], "txout_idx")?;
             let spk_hint = match params.get(2) {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(parse_script_pubkey(value, "spk_hint")?),
@@ -4398,7 +4358,9 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         Method::BlockchainOutpointUnsubscribe => {
             check_params_range(params, 2, 2)?;
             Ok(Request::OutpointUnsubscribe(parse_outpoint(
-                &params[0], &params[1],
+                &params[0],
+                &params[1],
+                "txout_idx",
             )?))
         }
         Method::BlockchainTransactionGet => {
@@ -4475,9 +4437,9 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         }
         Method::BlockchainUtxoGetInfo => {
             check_params_range(params, 2, 2)?;
-            let txid = parse_txid(&params[0])?;
-            let out_n = parse_u32_param(&params[1], "out_n")?;
-            Ok(Request::UtxoGetInfo { txid, out_n })
+            Ok(Request::UtxoGetInfo(parse_outpoint(
+                &params[0], &params[1], "out_n",
+            )?))
         }
         Method::BlockchainEstimateFee => {
             check_params_range(params, 1, 2)?;
@@ -5082,7 +5044,7 @@ async fn execute_request(
         Request::TransactionTestMempoolAccept { package } => {
             handle_transaction_testmempoolaccept(server, package).await?
         }
-        Request::UtxoGetInfo { txid, out_n } => handle_utxo_get_info(server, txid, out_n).await?,
+        Request::UtxoGetInfo(outpoint) => handle_utxo_get_info(server, outpoint).await?,
         Request::EstimateFee { target, mode } => handle_estimatefee(server, target, mode).await?,
         Request::RelayFee => sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
         Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await?,
@@ -5323,24 +5285,10 @@ fn parse_usize_param(value: &Value, name: &str) -> Result<usize, RpcError> {
     })
 }
 
-fn parse_u32_param(value: &Value, name: &str) -> Result<u32, RpcError> {
-    let Some(number) = value.as_i64() else {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} must be a non-negative 32-bit integer"),
-        ));
-    };
-    u32::try_from(number).map_err(|_| {
-        RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} must be a non-negative 32-bit integer"),
-        )
-    })
-}
-
 fn parse_outpoint(
     tx_hash: &Value,
     txout_idx: &Value,
+    index_name: &str,
 ) -> Result<crate::transaction::OutPoint, RpcError> {
     let txid = parse_txid(tx_hash)?;
     let vout = txout_idx
@@ -5349,7 +5297,7 @@ fn parse_outpoint(
         .ok_or_else(|| {
             RpcError::new(
                 ERR_INVALID_PARAMS,
-                "txout_idx must be a non-negative 32-bit integer",
+                format!("{index_name} must be a non-negative 32-bit integer"),
             )
         })?;
     Ok(crate::transaction::OutPoint { txid, vout })
@@ -6208,47 +6156,99 @@ async fn handle_outpoint_subscribe(
     Ok(encoded)
 }
 
-async fn lookup_tx_height(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionStatus {
+    Unknown,
+    Mempool,
+    Confirmed {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        block_height: usize,
+    },
+}
+
+impl TransactionStatus {
+    fn height(self) -> Option<usize> {
+        match self {
+            Self::Unknown => None,
+            Self::Mempool => Some(0),
+            Self::Confirmed { block_height, .. } => Some(block_height),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TransactionLookupError {
+    ChainUnavailable,
+    IndexUnavailable,
+    IndexSyncing,
+    Index(crate::chain::ReadIndexError),
+}
+
+impl TransactionLookupError {
+    fn into_rpc_error(self) -> RpcError {
+        match self {
+            Self::ChainUnavailable => RpcError::new(ERR_INTERNAL, "chain unavailable"),
+            Self::IndexUnavailable => {
+                RpcError::new(ERR_INTERNAL, "transaction index is not available")
+            }
+            Self::IndexSyncing => RpcError::new(ERR_INTERNAL, "transaction index is syncing"),
+            Self::Index(error) => map_index_error(error),
+        }
+    }
+}
+
+fn synced_transaction_tip(
+    snapshot: crate::chain::ChainSnapshot,
+) -> Result<bitcoin_hashes::sha256d::Hash, TransactionLookupError> {
+    let (Some(txpos), Some(txid)) = (snapshot.indexes.txpos, snapshot.indexes.txid) else {
+        return Err(TransactionLookupError::IndexUnavailable);
+    };
+    let tip = snapshot.block_count();
+    if (txpos, txid) != (tip, tip) {
+        return Err(TransactionLookupError::IndexSyncing);
+    }
+    Ok(snapshot.best_block_hash())
+}
+
+async fn lookup_transaction_status(
     server: &Server,
     txid: bitcoin_hashes::sha256d::Hash,
-) -> Result<Option<usize>, RpcError> {
+) -> Result<TransactionStatus, TransactionLookupError> {
+    let before = synced_transaction_tip(server.chain.snapshot());
     if server
         .chain
         .mempool_contains(txid)
         .await
-        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
+        .map_err(|_| TransactionLookupError::ChainUnavailable)?
     {
-        return Ok(Some(0));
+        return Ok(TransactionStatus::Mempool);
     }
-    let snapshot_before = server.chain.snapshot();
     let permit = std::sync::Arc::new(
         std::sync::Arc::clone(&server.read_slots)
             .acquire_owned()
             .await
-            .map_err(|_| RpcError::new(ERR_INTERNAL, "server shutting down"))?,
+            .map_err(|_| TransactionLookupError::ChainUnavailable)?,
     );
     match server
         .chain
-        .read_indexed_transaction(txid, permit, |indexed| indexed.stored.block_height)
-        .await
-        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-    {
-        Ok(height) => Ok(Some(height)),
-        Err(crate::chain::ReadIndexError::TransactionNotFound) => {
-            let snapshot_after = server.chain.snapshot();
-            match (
-                txindex_state(snapshot_before),
-                txindex_state(snapshot_after),
-            ) {
-                (TxIndexState::Synced, TxIndexState::Synced) => Ok(None),
-                (TxIndexState::Disabled, _) | (_, TxIndexState::Disabled) => Err(RpcError::new(
-                    ERR_INTERNAL,
-                    "transaction index is not available",
-                )),
-                _ => Err(RpcError::new(ERR_INTERNAL, "transaction index is syncing")),
+        .read_indexed_transaction(txid, permit, move |indexed| {
+            assert_eq!(indexed.stored.txid, txid);
+            TransactionStatus::Confirmed {
+                block_hash: indexed.stored.block_hash,
+                block_height: indexed.stored.block_height,
             }
+        })
+        .await
+        .map_err(|_| TransactionLookupError::ChainUnavailable)?
+    {
+        Ok(status) => Ok(status),
+        Err(crate::chain::ReadIndexError::TransactionNotFound) => {
+            if before? != synced_transaction_tip(server.chain.snapshot())? {
+                return Err(TransactionLookupError::IndexSyncing);
+            }
+            Ok(TransactionStatus::Unknown)
         }
-        Err(error) => Err(map_index_error(error)),
+        Err(error) => Err(TransactionLookupError::Index(error)),
     }
 }
 
@@ -6256,8 +6256,10 @@ async fn handle_transaction_get_height(
     server: &Server,
     txid: bitcoin_hashes::sha256d::Hash,
 ) -> Result<Value, RpcError> {
-    let height = lookup_tx_height(server, txid).await?;
-    Ok(tx_height_to_json(height))
+    let status = lookup_transaction_status(server, txid)
+        .await
+        .map_err(TransactionLookupError::into_rpc_error)?;
+    Ok(tx_height_to_json(status.height()))
 }
 
 async fn handle_transaction_get_confirmed_blockhash(
@@ -6265,48 +6267,14 @@ async fn handle_transaction_get_confirmed_blockhash(
     txid: bitcoin_hashes::sha256d::Hash,
     include_header: bool,
 ) -> Result<Value, RpcError> {
-    if server
-        .chain
-        .mempool_contains(txid)
+    let TransactionStatus::Confirmed {
+        block_hash,
+        block_height,
+    } = lookup_transaction_status(server, txid)
         .await
-        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-    {
+        .map_err(TransactionLookupError::into_rpc_error)?
+    else {
         return Err(RpcError::new(ERR_ELECTRUM, "transaction is not confirmed"));
-    }
-    let snapshot_before = server.chain.snapshot();
-    let permit = std::sync::Arc::new(
-        std::sync::Arc::clone(&server.read_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcError::new(ERR_INTERNAL, "server shutting down"))?,
-    );
-    let (block_hash, block_height) = match server
-        .chain
-        .read_indexed_transaction(txid, permit, |indexed| {
-            (indexed.stored.block_hash, indexed.stored.block_height)
-        })
-        .await
-        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
-    {
-        Ok(found) => found,
-        Err(crate::chain::ReadIndexError::TransactionNotFound) => {
-            let snapshot_after = server.chain.snapshot();
-            return Err(
-                match (
-                    txindex_state(snapshot_before),
-                    txindex_state(snapshot_after),
-                ) {
-                    (TxIndexState::Synced, TxIndexState::Synced) => {
-                        RpcError::new(ERR_ELECTRUM, "transaction is not confirmed")
-                    }
-                    (TxIndexState::Disabled, _) | (_, TxIndexState::Disabled) => {
-                        RpcError::new(ERR_INTERNAL, "transaction index is not available")
-                    }
-                    _ => RpcError::new(ERR_INTERNAL, "transaction index is syncing"),
-                },
-            );
-        }
-        Err(error) => return Err(map_index_error(error)),
     };
     let mut fields = Vec::with_capacity(if include_header { 3 } else { 2 });
     fields.push((
@@ -6342,7 +6310,10 @@ async fn handle_transaction_subscribe(
 ) -> Result<String, ExecuteError> {
     let is_new = !state.txs.active.contains_key(&txid);
     let pending = PendingSubscription::prepare(server, state, is_new)?;
-    let height = lookup_tx_height(server, txid).await?;
+    let height = lookup_transaction_status(server, txid)
+        .await
+        .map_err(TransactionLookupError::into_rpc_error)?
+        .height();
     let encoded = encode_result_envelope(id, &tx_height_to_json(height), item_budget)
         .map_err(|_| ExecuteError::ResponseOversized)?;
     pending.commit(state, deltas_rx, |state| state.txs.subscribe(txid, height))?;
@@ -6351,10 +6322,8 @@ async fn handle_transaction_subscribe(
 
 async fn handle_utxo_get_info(
     server: &Server,
-    txid: bitcoin_hashes::sha256d::Hash,
-    out_n: u32,
+    outpoint: crate::transaction::OutPoint,
 ) -> Result<Value, RpcError> {
-    let outpoint = crate::transaction::OutPoint { txid, vout: out_n };
     let Some(non_null) = crate::transaction::NonNullOutPoint::new(outpoint) else {
         return Ok(Value::Null);
     };
@@ -6367,6 +6336,10 @@ async fn handle_utxo_get_info(
     let Some(output) = output else {
         return Ok(Value::Null);
     };
+    if !crate::transaction::is_spendable_script(&output.script_pubkey) {
+        assert_eq!(output.status, crate::mempool_desk::UnspentStatus::Mempool);
+        return Ok(Value::Null);
+    }
     let scripthash = format_script_hash(crate::txindex::script_hash(&output.script_pubkey));
     let mut fields = Vec::with_capacity(3);
     fields.push((
@@ -7051,15 +7024,19 @@ mod tests {
         writer.write_all(request.as_bytes()).await.unwrap();
         writer.write_all(b"\n").await.unwrap();
         writer.flush().await.unwrap();
+        read_rpc_line(reader).await
+    }
+
+    async fn read_rpc_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Value {
         let mut line = String::new();
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             reader.read_line(&mut line),
         )
         .await
-        .expect("electrum response timed out")
+        .expect("electrum read timed out")
         .unwrap();
-        assert!(read > 0, "unexpected EOF");
+        assert!(read > 0, "electrum stream closed unexpectedly");
         crate::json::parse(line.trim_end().as_bytes()).unwrap()
     }
 
@@ -15495,38 +15472,6 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         });
     }
 
-    fn p2wsh_op_true_script() -> Vec<u8> {
-        let mut script = Vec::with_capacity(34);
-        script.push(0x00);
-        script.push(0x20);
-        script.extend_from_slice(bitcoin_hashes::sha256::Hash::hash(&[0x51]).as_byte_array());
-        script
-    }
-
-    fn spend_p2wsh_op_true(
-        txid: bitcoin_hashes::sha256d::Hash,
-        vout: u32,
-        value: i64,
-        script_pubkey: Vec<u8>,
-    ) -> crate::transaction::Transaction {
-        let witness = crate::transaction::Witness::decode(&mut &[1u8, 1u8, 0x51u8][..]).unwrap();
-        crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint { txid, vout },
-                script_sig: Vec::new(),
-                sequence: u32::MAX - 2,
-                witness,
-            }],
-            vec![crate::transaction::TxOut {
-                value,
-                script_pubkey,
-            }],
-            0,
-        )
-        .unwrap()
-    }
-
     fn mine_regtest_template_block(
         prev: crate::block::BlockHeader,
         height: usize,
@@ -15553,20 +15498,6 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             .unwrap();
         let raw = crate::mining::encode_block(&block);
         (block, raw)
-    }
-
-    async fn read_rpc_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Value {
-        use tokio::io::AsyncBufReadExt;
-        let mut line = String::new();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("electrum read timed out")
-        .unwrap();
-        assert!(read > 0, "electrum stream closed unexpectedly");
-        crate::json::parse(line.trim_end().as_bytes()).unwrap()
     }
 
     #[test]
@@ -15678,7 +15609,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 "blockchain.utxo.get_info",
                 &[valid_hash.clone(), Value::unsigned(0)],
             ),
-            Ok(Request::UtxoGetInfo { out_n: 0, .. })
+            Ok(Request::UtxoGetInfo(crate::transaction::OutPoint {
+                vout: 0,
+                ..
+            }))
         ));
         assert_eq!(
             parse_method_request(
@@ -15775,6 +15709,162 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
     }
 
     #[test]
+    fn transaction_index_misses_require_a_stable_synced_tip() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let indexes = crate::index::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+                electrumindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 0).await;
+            let server = Server::new(handle.clone(), test_clock);
+            let before = handle.snapshot();
+            assert_eq!(synced_transaction_tip(before), Ok(before.best_block_hash()));
+            let held = server
+                .read_slots
+                .acquire_many(u32::try_from(BLOCK_READ_CONCURRENCY_MAX).unwrap())
+                .await
+                .unwrap();
+            let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+            let mut lookup = std::pin::pin!(lookup_transaction_status(&server, unknown));
+            std::future::poll_fn(|context| {
+                assert!(lookup.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(held);
+
+            let genesis = network.genesis();
+            let (block, raw) = mine_regtest_coinbase_block(genesis, 1, vec![0x51], 1);
+            let txid = block.transactions.unwrap().first.txid();
+            handle
+                .submit_block(raw, u64::from(genesis.time) + 600)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+            let mut deltas = None;
+            let Err(ExecuteError::Rpc(error)) = handle_transaction_subscribe(
+                &server,
+                &mut state,
+                &mut deltas,
+                txid,
+                RequestId::Null,
+                RESPONSE_BYTES_MAX,
+            )
+            .await
+            else {
+                panic!("a syncing index cannot establish the initial height");
+            };
+            assert_eq!(error.code, ERR_INTERNAL);
+            assert_eq!(error.message, "transaction index is syncing");
+            assert_eq!(state.subscription_count(), 0);
+            assert!(deltas.is_none());
+            state.txs.subscribe(txid, None);
+            state.txs.pending.enqueue(txid);
+            let mut writer = RecordingWriter::new();
+            let mut stream = MessageStream::new(&mut writer, Framing::Newline);
+            drain_pending_notification_batch(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            assert!(state.has_dirty_subscriptions());
+            assert!(!state.has_pending_notifications());
+            assert_eq!(state.txs.active[&txid], None);
+            assert!(writer.writes.is_empty());
+
+            runner.run_all_to_height(indexes, 1).await;
+            let after = handle.snapshot();
+            assert_eq!(synced_transaction_tip(after), Ok(after.best_block_hash()));
+            assert_ne!(before.best_block_hash(), after.best_block_hash());
+            assert_eq!(lookup.await, Err(TransactionLookupError::IndexSyncing));
+            assert_eq!(
+                lookup_transaction_status(&server, unknown).await,
+                Ok(TransactionStatus::Unknown)
+            );
+            for lagging in [
+                crate::chain::ActiveIndexHeights {
+                    txpos: Some(0),
+                    ..after.indexes
+                },
+                crate::chain::ActiveIndexHeights {
+                    txid: Some(0),
+                    ..after.indexes
+                },
+            ] {
+                let mut syncing = after;
+                syncing.indexes = lagging;
+                assert_eq!(
+                    synced_transaction_tip(syncing),
+                    Err(TransactionLookupError::IndexSyncing)
+                );
+            }
+            state.last_electrum_state = Some(ElectrumSnapshotState::from_snapshot(after));
+            let mut stream = MessageStream::new(&mut writer, Framing::Newline);
+            handle_snapshot_change(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            assert!(state.txs.pending.contains(&txid));
+            drain_pending_notification_batch(&server, &mut state, &mut stream)
+                .await
+                .unwrap();
+            assert!(!state.has_dirty_subscriptions());
+            assert!(!state.has_pending_notifications());
+            assert_eq!(state.txs.active[&txid], Some(1));
+            assert_eq!(writer.writes.len(), 1);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn transaction_deltas_enqueue_only_subscribed_txids_once() {
+        let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+        let txid = |byte| bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32]);
+        state.txs.subscribe(txid(1), None);
+        state.txs.subscribe(txid(3), None);
+        let mut large_delta: Vec<_> = (0..=SUBSCRIPTIONS_PER_CONNECTION_MAX)
+            .map(|index| {
+                let mut bytes = [0; 32];
+                bytes[24..].copy_from_slice(&usize_to_u64(index).to_be_bytes());
+                bitcoin_hashes::sha256d::Hash::from_byte_array(bytes)
+            })
+            .chain([txid(3)])
+            .collect();
+        large_delta.sort_unstable();
+        for txids in [vec![txid(3)], large_delta] {
+            let delta = crate::mempool::ScriptDelta::Affected {
+                scripts: [].into(),
+                txids: txids.into(),
+            };
+            handle_mempool_delta(&mut state, Ok(delta.clone())).unwrap();
+            handle_mempool_delta(&mut state, Ok(delta)).unwrap();
+            assert_eq!(
+                state.next_notification_kind(),
+                NotificationKind::Transaction
+            );
+            assert_eq!(state.txs.pending.pop_batch(), [txid(3)]);
+            assert!(!state.has_pending_notifications());
+        }
+    }
+
+    #[test]
     fn tx_subscriptions_share_connection_and_ip_limits_and_idle_timeout() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -15794,7 +15884,14 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             )
             .unwrap();
             let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
-            let (_, raw1) = mine_regtest_coinbase_block(genesis, 1, p2wsh_op_true_script(), 1);
+            let (_, raw1) = mine_regtest_coinbase_block(
+                genesis,
+                1,
+                crate::mempool_accept::support::witness_script_hash(&[
+                    crate::mempool_accept::support::OP_TRUE,
+                ]),
+                1,
+            );
             handle
                 .submit_block(raw1, u64::from(genesis.time) + 600)
                 .await
@@ -15945,11 +16042,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         local.block_on(&runtime, async {
             let network = crate::chainparams::Network::Regtest;
             let genesis = network.genesis();
-            let spendable_script = p2wsh_op_true_script();
+            let spendable_script = crate::mempool_accept::support::witness_script_hash(&[
+                crate::mempool_accept::support::OP_TRUE,
+            ]);
             let spendable_sh = format_script_hash(crate::txindex::script_hash(&spendable_script));
-            let dest_script_a = vec![0x00, 0x14, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa];
+            let dest_script_a = [&[0x00, 0x14][..], &[0xaa; 20]].concat();
             let dest_sh_a = format_script_hash(crate::txindex::script_hash(&dest_script_a));
-            let dest_script_b = vec![0x00, 0x14, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb];
+            let dest_script_b = [&[0x00, 0x14][..], &[0xbb; 20]].concat();
             let dest_sh_b = format_script_hash(crate::txindex::script_hash(&dest_script_b));
 
             let shared = crate::storage::test_support::SharedSimStorage::new(
@@ -16118,11 +16217,18 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             .await;
             assert_eq!(field(&utxo_null, "result"), &Value::Null);
 
-            let spend_a = spend_p2wsh_op_true(cb1_txid, 0, 4_999_990_000, dest_script_a.clone());
+            let spend_a = p2wsh_op_true_spend(
+                cb1_txid,
+                0,
+                vec![
+                    (4_999_990_000, dest_script_a.clone()),
+                    (0, vec![crate::script::OP_RETURN, 1, 7]),
+                ],
+            );
             let spend_a_txid = spend_a.txid();
             let spend_a_hex = crate::chain::hash_display(spend_a_txid).to_string();
 
-            let spend_b = spend_p2wsh_op_true(cb1_txid, 0, 4_999_950_000, dest_script_b.clone());
+            let spend_b = p2wsh_op_true_spend(cb1_txid, 0, vec![(4_999_950_000, dest_script_b.clone())]);
             let spend_b_txid = spend_b.txid();
             let spend_b_hex = crate::chain::hash_display(spend_b_txid).to_string();
 
@@ -16183,6 +16289,16 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             )
             .await;
             assert_eq!(field(&utxo_cb_spent_mempool, "result"), &Value::Null);
+
+            let data_output = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":20,"method":"blockchain.utxo.get_info","params":["{spend_a_hex}",1]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&data_output, "result"), &Value::Null);
 
             let utxo_mempool = send_rpc(
                 &mut reader,
@@ -16377,7 +16493,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             drop(reader);
             drop(writer);
-            let _ = shutdown_tx.send(true);
+            shutdown_tx.send(true).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
                 .await
                 .expect("server shutdown timed out")

@@ -1539,6 +1539,20 @@ An unknown output returns `{}` and can still be subscribed to. A known output ha
 `funder_height` and, once spent, both `spender_txhash` and `spender_height`.
 Script, outpoint, and transaction subscriptions share the connection and IP limits.
 
+`blockchain.transaction.get_height` and `blockchain.transaction.subscribe` take a transaction
+ID and return its block height, `0` for a mempool transaction, or `null` for an unknown ID.
+A lookup that misses while the transaction index is catching up returns an error. A subscription
+sends `[tx_hash, height]` when the height changes. `blockchain.transaction.unsubscribe` returns
+whether it removed a subscription.
+
+`blockchain.transaction.get_confirmed_blockhash` returns `block_hash` and `block_height` for
+a confirmed transaction. Pass `true` as the second argument to include `block_header` in hex.
+Unknown and unconfirmed transactions return an error.
+
+`blockchain.utxo.get_info` takes a transaction ID and output index. It returns `value` in
+satoshis, `scripthash`, and, for confirmed outputs, `confirmed_height`. It returns `null`
+for missing or unspendable outputs and for outputs spent on chain or in the mempool.
+
 Setting `--electrum-public-host <host>` makes `server.features` populate `hosts.<host>.ssl_port`
 (when `--electrum-tls` is bound), `hosts.<host>.tcp_port` (when `--electrum` is bound),
 `hosts.<host>.ws_port` (when `--electrum-ws` is bound), and `hosts.<host>.wss_port`
