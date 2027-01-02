@@ -83,6 +83,10 @@ pub(crate) const COMPACT_BLOCK_RECENT_TXS_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub(crate) const COMPACT_BLOCK_TXN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
+pub(crate) const COMPACT_BLOCK_DEPTH_MAX: usize = 5;
+
+pub(crate) const BLOCK_TXN_DEPTH_MAX: usize = 10;
+
 pub(crate) const HIGH_BANDWIDTH_COMPACT_PEERS_MAX: usize = 3;
 
 pub(crate) const HIGH_BANDWIDTH_DEMOTION_GRACE: std::time::Duration =
@@ -259,6 +263,10 @@ const _: () = assert!(COMPACT_BLOCK_TXN_TIMEOUT.as_secs() == 10);
 const _: () = assert!(
     COMPACT_BLOCK_TXN_TIMEOUT.as_secs() < crate::net_processing::BLOCK_STALL_WARN.as_secs()
 );
+const _: () = assert!(COMPACT_BLOCK_DEPTH_MAX == 5);
+const _: () = assert!(COMPACT_BLOCK_DEPTH_MAX >= 1);
+const _: () = assert!(BLOCK_TXN_DEPTH_MAX == 10);
+const _: () = assert!(BLOCK_TXN_DEPTH_MAX >= COMPACT_BLOCK_DEPTH_MAX);
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX == 3);
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX >= 1);
 const _: () = assert!(HIGH_BANDWIDTH_COMPACT_PEERS_MAX <= PEERS_COUNT_MAX);

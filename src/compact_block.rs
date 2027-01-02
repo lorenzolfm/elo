@@ -64,6 +64,33 @@ pub(crate) fn build_compact_block(
     Ok(cmpct_block)
 }
 
+pub(crate) fn block_txn_encoded_size(
+    header: &crate::block::BlockHeader,
+    transactions: &crate::block::Transactions,
+    request: &crate::protocol::GetBlockTxn,
+) -> Option<std::num::NonZeroUsize> {
+    assert_eq!(header.hash(), request.block_hash());
+    let total_txs = transactions.len();
+    assert!(total_txs >= 1);
+    let indexes = request.indexes();
+    assert!(!indexes.is_empty());
+    assert!(indexes.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+    let &max_index = indexes.last().expect("getblocktxn has at least one index");
+    if max_index >= total_txs {
+        return None;
+    }
+    let mut size = 32 + crate::serialize::compact_size_length(indexes.len());
+    for &index in indexes {
+        assert!(index < total_txs);
+        let tx = match index {
+            0 => &transactions.first,
+            other => &transactions.rest[other - 1],
+        };
+        size += tx.size_with_witness();
+    }
+    Some(std::num::NonZeroUsize::new(size).expect("blocktxn includes 32-byte block hash"))
+}
+
 pub(crate) fn build_block_txn(
     header: &crate::block::BlockHeader,
     transactions: &crate::block::Transactions,

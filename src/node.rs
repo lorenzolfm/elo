@@ -2738,6 +2738,133 @@ impl UploadTargetPolicy {
     }
 }
 
+mod recent_compact_cache {
+    #[derive(Clone)]
+    pub(super) struct CachedTipCompactBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        cmpct_block: std::sync::Arc<crate::protocol::CmpctBlock>,
+        transactions: std::sync::Arc<crate::block::Transactions>,
+    }
+
+    impl CachedTipCompactBlock {
+        pub(super) fn from_block(
+            expected_hash: bitcoin_hashes::sha256d::Hash,
+            block: crate::block::Block,
+        ) -> Result<Self, crate::protocol::CmpctBlockError> {
+            assert_eq!(block.header.hash(), expected_hash);
+            let nonce = crate::net::nonce();
+            let cmpct_block = crate::compact_block::build_compact_block(&block, nonce)?;
+            assert_eq!(cmpct_block.header().hash(), expected_hash);
+            let transactions = block
+                .transactions
+                .expect("build_compact_block requires block transactions");
+            let total_txs = transactions.len();
+            assert!(total_txs >= 1);
+            assert_eq!(cmpct_block.total_tx_count(), total_txs);
+            Ok(Self {
+                hash: expected_hash,
+                cmpct_block: std::sync::Arc::new(cmpct_block),
+                transactions: std::sync::Arc::new(transactions),
+            })
+        }
+
+        pub(super) fn hash(&self) -> bitcoin_hashes::sha256d::Hash {
+            self.hash
+        }
+
+        pub(super) fn header(&self) -> crate::block::BlockHeader {
+            self.cmpct_block.header()
+        }
+
+        pub(super) fn cmpct_block(&self) -> std::sync::Arc<crate::protocol::CmpctBlock> {
+            std::sync::Arc::clone(&self.cmpct_block)
+        }
+
+        pub(super) fn cmpct_block_bytes(&self) -> std::num::NonZeroUsize {
+            std::num::NonZeroUsize::new(self.cmpct_block.encoded_size())
+                .expect("compact block payload is non-empty")
+        }
+
+        pub(super) fn transactions(&self) -> &crate::block::Transactions {
+            &self.transactions
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct RecentCompactBlockCache {
+        entry: std::sync::Arc<std::sync::Mutex<Option<CachedTipCompactBlock>>>,
+    }
+
+    impl RecentCompactBlockCache {
+        pub(super) fn get_if_tip(
+            &self,
+            hash: bitcoin_hashes::sha256d::Hash,
+            tip_hash: bitcoin_hashes::sha256d::Hash,
+        ) -> Option<CachedTipCompactBlock> {
+            let mut guard = self
+                .entry
+                .lock()
+                .expect("recent compact block cache lock poisoned");
+            if guard.as_ref().is_some_and(|cached| cached.hash != tip_hash) {
+                *guard = None;
+            }
+            if hash != tip_hash {
+                return None;
+            }
+            let cached = guard.as_ref().cloned()?;
+            assert_eq!(cached.hash, hash);
+            assert_eq!(cached.cmpct_block.header().hash(), hash);
+            assert_eq!(
+                cached.cmpct_block.total_tx_count(),
+                cached.transactions.len()
+            );
+            Some(cached)
+        }
+
+        pub(super) fn insert_if_tip(
+            &self,
+            entry: CachedTipCompactBlock,
+            current_tip: impl FnOnce() -> bitcoin_hashes::sha256d::Hash,
+        ) -> CachedTipCompactBlock {
+            assert_eq!(entry.cmpct_block.header().hash(), entry.hash);
+            assert_eq!(entry.cmpct_block.total_tx_count(), entry.transactions.len());
+            let mut guard = self
+                .entry
+                .lock()
+                .expect("recent compact block cache lock poisoned");
+            let tip_hash = current_tip();
+            if entry.hash != tip_hash {
+                if guard.as_ref().is_some_and(|cached| cached.hash != tip_hash) {
+                    *guard = None;
+                }
+                return entry;
+            }
+            if let Some(existing) = guard.as_ref()
+                && existing.hash == tip_hash
+            {
+                assert_eq!(existing.cmpct_block.header().hash(), tip_hash);
+                return existing.clone();
+            }
+            *guard = Some(entry.clone());
+            entry
+        }
+
+        pub(super) fn retain_tip(&self, tip_hash: bitcoin_hashes::sha256d::Hash) {
+            let mut guard = self
+                .entry
+                .lock()
+                .expect("recent compact block cache lock poisoned");
+            if guard.as_ref().is_some_and(|cached| cached.hash != tip_hash) {
+                *guard = None;
+            }
+            if let Some(cached) = guard.as_ref() {
+                assert_eq!(cached.hash, tip_hash);
+            }
+        }
+    }
+}
+
+use recent_compact_cache::{CachedTipCompactBlock, RecentCompactBlockCache};
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoricalServeDecision {
@@ -2815,6 +2942,7 @@ struct BlockServeWorkerConfig {
     peer_tx: tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    recent_compact_cache: RecentCompactBlockCache,
     send_budget: crate::net::OutboundSendBudget,
     historical_gate: HistoricalServeGate,
     #[cfg(test)]
@@ -2856,13 +2984,165 @@ enum BlockServeFault {
     Stop(BlockServeStop),
 }
 
-async fn plan_block_for_serve(
+#[derive(Clone)]
+enum BlockServeRequest {
+    Block(BlockRequest),
+    BlockTxn(crate::protocol::GetBlockTxn),
+}
+
+impl BlockServeRequest {
+    fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        match self {
+            Self::Block(request) => request.hash,
+            Self::BlockTxn(request) => request.block_hash(),
+        }
+    }
+
+    fn requires_full_block_reservation(&self) -> bool {
+        matches!(
+            self,
+            Self::Block(BlockRequest {
+                kind: crate::protocol::BlockInvKind::Witness
+                    | crate::protocol::BlockInvKind::Legacy,
+                ..
+            })
+        )
+    }
+}
+
+fn check_upload_target_for_block(
     config: &BlockServeWorkerConfig,
-    block_hash: bitcoin_hashes::sha256d::Hash,
-) -> Result<crate::chain::BlockReadPlan, BlockServeFault> {
+    block_time: u32,
+) -> Result<(), BlockServeFault> {
+    match config.historical_gate.check(&config.chain, block_time) {
+        HistoricalServeDecision::Allow => Ok(()),
+        HistoricalServeDecision::DisconnectUploadTarget => {
+            Err(BlockServeFault::Stop(BlockServeStop::UploadTargetReached))
+        }
+    }
+}
+
+fn cached_request_bytes(
+    cached: &CachedTipCompactBlock,
+    request: &BlockServeRequest,
+) -> Result<std::num::NonZeroUsize, BlockServeFault> {
+    assert_eq!(cached.hash(), request.block_hash());
+    match request {
+        BlockServeRequest::Block(BlockRequest {
+            kind: crate::protocol::BlockInvKind::Compact,
+            ..
+        }) => Ok(cached.cmpct_block_bytes()),
+        BlockServeRequest::BlockTxn(get_block_txn) => {
+            let header = cached.header();
+            crate::compact_block::block_txn_encoded_size(
+                &header,
+                cached.transactions(),
+                get_block_txn,
+            )
+            .ok_or(BlockServeFault::Stop(BlockServeStop::InvalidIndex))
+        }
+        BlockServeRequest::Block(_) => {
+            unreachable!("only compact block and blocktxn requests use the tip cache")
+        }
+    }
+}
+
+fn build_outbound_from_cached(
+    cached: &CachedTipCompactBlock,
+    request: &BlockServeRequest,
+) -> crate::net_processing::PeerOutbound {
+    assert_eq!(cached.hash(), request.block_hash());
+    match request {
+        BlockServeRequest::Block(BlockRequest {
+            kind: crate::protocol::BlockInvKind::Compact,
+            ..
+        }) => crate::net_processing::PeerOutbound::CmpctBlock(cached.cmpct_block()),
+        BlockServeRequest::BlockTxn(get_block_txn) => {
+            let header = cached.header();
+            let block_txn = crate::compact_block::build_block_txn(
+                &header,
+                cached.transactions(),
+                get_block_txn,
+            )
+            .expect("cached blocktxn indexes validated before budget acquisition");
+            assert_eq!(
+                block_txn.transactions().len(),
+                get_block_txn.indexes().len()
+            );
+            crate::net_processing::PeerOutbound::BlockTxn(block_txn)
+        }
+        BlockServeRequest::Block(_) => {
+            unreachable!("only compact block and blocktxn requests use the tip cache")
+        }
+    }
+}
+
+enum CachedTipServe {
+    Served(
+        crate::net_processing::PeerOutbound,
+        crate::net::OutboundQueuedPermit,
+    ),
+    Miss(Option<crate::net::OutboundQueuedPermit>),
+}
+
+async fn try_serve_cached_tip(
+    config: &BlockServeWorkerConfig,
+    request: &BlockServeRequest,
+) -> Result<CachedTipServe, BlockServeFault> {
     if config.peer_tx.is_closed() {
         return Err(BlockServeFault::Stop(BlockServeStop::Closed));
     }
+    let block_hash = request.block_hash();
+    let snapshot = config.chain.snapshot();
+    let Some(cached) = config
+        .recent_compact_cache
+        .get_if_tip(block_hash, snapshot.best_block_hash())
+    else {
+        return Ok(CachedTipServe::Miss(None));
+    };
+    check_upload_target_for_block(config, cached.header().time)?;
+    let bytes = cached_request_bytes(&cached, request)?;
+    assert!(bytes.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
+    if let Some(permit) = config.send_budget.try_acquire(config.peer_id, bytes.get()) {
+        assert_eq!(permit.bytes(), bytes.get());
+        let outbound = build_outbound_from_cached(&cached, request);
+        assert_eq!(outbound.budgeted_bytes(), Some(bytes));
+        return Ok(CachedTipServe::Served(outbound, permit));
+    }
+    drop(cached);
+    let permit = config
+        .send_budget
+        .acquire_unless_closed(config.peer_id, bytes.get(), &config.peer_tx)
+        .await
+        .ok_or(BlockServeFault::Stop(BlockServeStop::Closed))?;
+    assert_eq!(permit.bytes(), bytes.get());
+    let snapshot = config.chain.snapshot();
+    let Some(cached) = config
+        .recent_compact_cache
+        .get_if_tip(block_hash, snapshot.best_block_hash())
+    else {
+        return Ok(CachedTipServe::Miss(Some(permit)));
+    };
+    check_upload_target_for_block(config, cached.header().time)?;
+    let outbound = build_outbound_from_cached(&cached, request);
+    assert_eq!(outbound.budgeted_bytes(), Some(bytes));
+    Ok(CachedTipServe::Served(outbound, permit))
+}
+
+struct PlannedBlockServe {
+    plan: crate::chain::BlockReadPlan,
+    effective_request: BlockServeRequest,
+    cache_tip: bool,
+}
+
+async fn plan_block_serve(
+    config: &BlockServeWorkerConfig,
+    request: &BlockServeRequest,
+) -> Result<PlannedBlockServe, BlockServeFault> {
+    if config.peer_tx.is_closed() {
+        return Err(BlockServeFault::Stop(BlockServeStop::Closed));
+    }
+    let block_hash = request.block_hash();
     let plan = match config.chain.block_read_plan(block_hash).await {
         Ok(Ok(plan)) => plan,
         Ok(Err(
@@ -2876,23 +3156,50 @@ async fn plan_block_for_serve(
             return Err(BlockServeFault::Stop(BlockServeStop::Closed));
         }
     };
-    if config
-        .historical_gate
-        .check(&config.chain, plan.info().header.time)
-        == HistoricalServeDecision::DisconnectUploadTarget
-    {
-        return Err(BlockServeFault::Stop(BlockServeStop::UploadTargetReached));
+    assert_eq!(plan.info().hash, block_hash);
+    let snapshot = config.chain.snapshot();
+    let depth = snapshot.block_count().saturating_sub(plan.info().height);
+    let effective_request = match request {
+        BlockServeRequest::Block(BlockRequest {
+            kind: crate::protocol::BlockInvKind::Compact,
+            hash,
+        }) if depth > crate::p2p_bounds::COMPACT_BLOCK_DEPTH_MAX => {
+            BlockServeRequest::Block(BlockRequest {
+                kind: crate::protocol::BlockInvKind::Witness,
+                hash: *hash,
+            })
+        }
+        BlockServeRequest::BlockTxn(_) if depth > crate::p2p_bounds::BLOCK_TXN_DEPTH_MAX => {
+            return Err(BlockServeFault::Unavailable);
+        }
+        other => other.clone(),
+    };
+    assert_eq!(effective_request.block_hash(), block_hash);
+    match &effective_request {
+        BlockServeRequest::Block(BlockRequest {
+            kind: crate::protocol::BlockInvKind::Compact,
+            ..
+        }) => assert!(depth <= crate::p2p_bounds::COMPACT_BLOCK_DEPTH_MAX),
+        BlockServeRequest::BlockTxn(_) => assert!(depth <= crate::p2p_bounds::BLOCK_TXN_DEPTH_MAX),
+        BlockServeRequest::Block(_) => {}
     }
+    check_upload_target_for_block(config, plan.info().header.time)?;
+    let cache_tip = snapshot.best_block_hash() == block_hash
+        && matches!(
+            effective_request,
+            BlockServeRequest::Block(BlockRequest {
+                kind: crate::protocol::BlockInvKind::Compact,
+                ..
+            }) | BlockServeRequest::BlockTxn(_)
+        );
     if config.peer_tx.is_closed() {
         return Err(BlockServeFault::Stop(BlockServeStop::Closed));
     }
-    Ok(plan)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockBudgetMode {
-    ReserveRawLen,
-    MeasureAfterRead,
+    Ok(PlannedBlockServe {
+        plan,
+        effective_request,
+        cache_tip,
+    })
 }
 
 async fn resolve_block_raw_len(
@@ -2920,15 +3227,17 @@ async fn resolve_block_raw_len(
     .unwrap_or(Err(BlockServeFault::Stop(BlockServeStop::Closed)))
 }
 
-async fn execute_block_read(
+async fn read_planned_block_for_serve(
     config: &BlockServeWorkerConfig,
-    plan: crate::chain::BlockReadPlan,
-    blocking_read: impl FnOnce(
-        crate::chain::BlockReadPlan,
-    ) -> Result<crate::net_processing::PeerOutbound, BlockServeFault>
-    + Send
-    + 'static,
+    planned: PlannedBlockServe,
 ) -> Result<crate::net_processing::PeerOutbound, BlockServeFault> {
+    let PlannedBlockServe {
+        plan,
+        effective_request,
+        cache_tip,
+    } = planned;
+    let block_hash = plan.info().hash;
+    assert_eq!(effective_request.block_hash(), block_hash);
     let Some(read_permit) = acquire_peer_read_slot(&config.read_slots, &config.peer_tx).await
     else {
         return Err(BlockServeFault::Stop(BlockServeStop::Closed));
@@ -2936,31 +3245,54 @@ async fn execute_block_read(
     if config.peer_tx.is_closed() {
         return Err(BlockServeFault::Stop(BlockServeStop::Closed));
     }
+    check_upload_target_for_block(config, plan.info().header.time)?;
     #[cfg(test)]
     let pause_gate = config.read_pause_gate.clone();
-    tokio::task::spawn_blocking(move || {
+    let (outbound, cached) = tokio::task::spawn_blocking(move || {
         let _slot = read_permit;
         #[cfg(test)]
         if let Some(gate) = pause_gate {
             let never_stopped = std::sync::atomic::AtomicBool::new(false);
             gate.wait_if_paused_for_chain(&never_stopped);
         }
-        blocking_read(plan)
+        match effective_request {
+            BlockServeRequest::Block(BlockRequest {
+                kind: crate::protocol::BlockInvKind::Compact,
+                ..
+            }) if cache_tip => {
+                let entry = read_compact_block_entry(plan).ok_or(BlockServeFault::Unavailable)?;
+                let outbound = crate::net_processing::PeerOutbound::CmpctBlock(entry.cmpct_block());
+                Ok((outbound, Some(entry)))
+            }
+            BlockServeRequest::Block(block_request) => {
+                read_block_outbound_for_peer(plan, block_request.kind)
+                    .map(|outbound| (outbound, None))
+                    .ok_or(BlockServeFault::Unavailable)
+            }
+            BlockServeRequest::BlockTxn(request) => {
+                read_block_txn_for_peer(plan, &request, cache_tip)
+            }
+        }
     })
     .await
-    .unwrap_or(Err(BlockServeFault::Stop(BlockServeStop::Closed)))
+    .unwrap_or(Err(BlockServeFault::Stop(BlockServeStop::Closed)))?;
+    if let Some(entry) = cached {
+        let canonical = config
+            .recent_compact_cache
+            .insert_if_tip(entry, || config.chain.snapshot().best_block_hash());
+        if matches!(outbound, crate::net_processing::PeerOutbound::CmpctBlock(_)) {
+            return Ok(crate::net_processing::PeerOutbound::CmpctBlock(
+                canonical.cmpct_block(),
+            ));
+        }
+    }
+    Ok(outbound)
 }
 
 async fn read_and_budget_block(
     config: &BlockServeWorkerConfig,
-    block_hash: bitcoin_hashes::sha256d::Hash,
-    budget_mode: BlockBudgetMode,
-    blocking_read: impl Fn(
-        crate::chain::BlockReadPlan,
-    ) -> Result<crate::net_processing::PeerOutbound, BlockServeFault>
-    + Clone
-    + Send
-    + 'static,
+    mut initial_permit: Option<crate::net::OutboundQueuedPermit>,
+    request: BlockServeRequest,
 ) -> Result<
     (
         crate::net_processing::PeerOutbound,
@@ -2968,33 +3300,45 @@ async fn read_and_budget_block(
     ),
     BlockServeFault,
 > {
-    let initial_plan = plan_block_for_serve(config, block_hash).await?;
-    let (mut next_plan, mut wanted_bytes) = match budget_mode {
-        BlockBudgetMode::ReserveRawLen => {
-            let (resolved_plan, raw_len) = resolve_block_raw_len(config, initial_plan).await?;
-            (Some(resolved_plan), Some(raw_len))
-        }
-        BlockBudgetMode::MeasureAfterRead => (Some(initial_plan), None),
-    };
+    let mut wanted_bytes: Option<std::num::NonZeroUsize> = None;
     for _ in 0..=BLOCK_BUDGET_RETRIES_MAX {
-        let held_permit = match wanted_bytes {
-            Some(bytes) => {
-                assert!(bytes.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
-                Some(
+        let mut held_permit = match initial_permit.take() {
+            Some(permit) => Some(permit),
+            None => match wanted_bytes {
+                Some(bytes) => {
+                    assert!(bytes.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
+                    Some(
+                        config
+                            .send_budget
+                            .acquire_unless_closed(config.peer_id, bytes.get(), &config.peer_tx)
+                            .await
+                            .ok_or(BlockServeFault::Stop(BlockServeStop::Closed))?,
+                    )
+                }
+                None => None,
+            },
+        };
+        let mut planned = plan_block_serve(config, &request).await?;
+        if planned.effective_request.requires_full_block_reservation() {
+            let (resolved_plan, raw_len) = resolve_block_raw_len(config, planned.plan).await?;
+            planned.plan = resolved_plan;
+            if held_permit
+                .as_ref()
+                .is_none_or(|permit| permit.bytes() < raw_len.get())
+            {
+                drop(held_permit);
+                assert!(raw_len.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
+                held_permit = Some(
                     config
                         .send_budget
-                        .acquire_unless_closed(config.peer_id, bytes.get(), &config.peer_tx)
+                        .acquire_unless_closed(config.peer_id, raw_len.get(), &config.peer_tx)
                         .await
                         .ok_or(BlockServeFault::Stop(BlockServeStop::Closed))?,
-                )
+                );
+                check_upload_target_for_block(config, planned.plan.info().header.time)?;
             }
-            None => None,
-        };
-        let plan = match next_plan.take() {
-            Some(plan) => plan,
-            None => plan_block_for_serve(config, block_hash).await?,
-        };
-        let outbound = execute_block_read(config, plan, blocking_read.clone()).await?;
+        }
+        let outbound = read_planned_block_for_serve(config, planned).await?;
         let bytes = outbound
             .budgeted_bytes()
             .expect("served block payloads are budgeted");
@@ -3057,18 +3401,18 @@ async fn run_block_serve_worker(
                 assert!(!block_requests.is_empty());
                 assert!(block_requests.len() <= GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX);
                 for request in block_requests {
-                    let kind = request.kind;
-                    let budget_mode = match kind {
-                        crate::protocol::BlockInvKind::Witness
-                        | crate::protocol::BlockInvKind::Legacy => BlockBudgetMode::ReserveRawLen,
-                        crate::protocol::BlockInvKind::Compact => BlockBudgetMode::MeasureAfterRead,
+                    let serve_request = BlockServeRequest::Block(request);
+                    let read = if request.kind == crate::protocol::BlockInvKind::Compact {
+                        match try_serve_cached_tip(&config, &serve_request).await {
+                            Ok(CachedTipServe::Served(outbound, permit)) => Ok((outbound, permit)),
+                            Ok(CachedTipServe::Miss(initial_permit)) => {
+                                read_and_budget_block(&config, initial_permit, serve_request).await
+                            }
+                            Err(fault) => Err(fault),
+                        }
+                    } else {
+                        read_and_budget_block(&config, None, serve_request).await
                     };
-                    let read =
-                        read_and_budget_block(&config, request.hash, budget_mode, move |plan| {
-                            read_block_outbound_for_peer(plan, kind)
-                                .ok_or(BlockServeFault::Unavailable)
-                        })
-                        .await;
                     match read {
                         Ok((outbound, permit)) => {
                             if config
@@ -3105,13 +3449,14 @@ async fn run_block_serve_worker(
                 }
             }
             BlockServeJob::GetBlockTxn { request } => {
-                let read = read_and_budget_block(
-                    &config,
-                    request.block_hash(),
-                    BlockBudgetMode::MeasureAfterRead,
-                    move |plan| read_block_txn_for_peer(plan, &request),
-                )
-                .await;
+                let serve_request = BlockServeRequest::BlockTxn(request);
+                let read = match try_serve_cached_tip(&config, &serve_request).await {
+                    Ok(CachedTipServe::Served(outbound, permit)) => Ok((outbound, permit)),
+                    Ok(CachedTipServe::Miss(initial_permit)) => {
+                        read_and_budget_block(&config, initial_permit, serve_request).await
+                    }
+                    Err(fault) => Err(fault),
+                };
                 match read {
                     Ok((outbound, permit)) => {
                         if config
@@ -3362,6 +3707,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     upload_target: UploadTargetPolicy,
     block_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     header_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    recent_compact_cache: RecentCompactBlockCache,
     filter_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     filter_serve_error_tx: tokio::sync::mpsc::Sender<FilterServeFault>,
     filter_serve_error_rx: tokio::sync::mpsc::Receiver<FilterServeFault>,
@@ -3540,6 +3886,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             header_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 HEADER_SERVE_CONCURRENCY_MAX,
             )),
+            recent_compact_cache: RecentCompactBlockCache::default(),
             filter_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 FILTER_SERVE_CONCURRENCY_MAX,
             )),
@@ -3964,6 +4311,84 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<bool, RunStop> {
         self.drive_swiftsync(on_log).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_test_inbound_peer(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        addr: std::net::SocketAddr,
+        origin: crate::net_permissions::InboundOrigin,
+    ) -> tokio::sync::mpsc::Receiver<crate::net::OwnerToConn> {
+        let now_instant = tokio::time::Instant::now();
+        let work_min = crate::pow::chain_work_min(self.chain.network());
+        let salt = crate::headerssync::Salt::new([1, 2], 0);
+        let synced = crate::net_processing::SyncedState::new_inbound(work_min, salt);
+        let mut actions = Vec::new();
+        self.peer_manager.handle(
+            crate::peer_manager::PeerEvent::InboundConnected {
+                peer: peer_id,
+                addr: crate::net::NetSocketAddr::from(addr),
+                addr_format: crate::addr_relay::AddrFormat::V1,
+                relay_txs: true,
+                relevant_services: false,
+                origin,
+                now_secs: self.now_secs(now_instant),
+            },
+            &mut self.rng,
+            &mut actions,
+        );
+        self.outbound_send_budget.register_peer(
+            peer_id,
+            crate::net::OutboundPeerPolicy::of(
+                crate::peer_manager::PeerRole::Inbound,
+                origin.permissions(),
+            ),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+        let handle = tokio::spawn(std::future::pending::<()>());
+        self.connected.insert(
+            peer_id,
+            ConnectedSession {
+                meta: SessionMeta {
+                    destination: crate::net::Destination::Address(
+                        crate::net::PeerAddress::new(addr).unwrap(),
+                    ),
+                    address: crate::net::RemoteAddr::from(addr),
+                    role: crate::peer_manager::PeerRole::Inbound,
+                    services: crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                    transport: crate::metrics::PeerTransport::V1,
+                    manual_index: None,
+                    tx,
+                    handle,
+                    block_worker: None,
+                    header_worker: None,
+                    filter_worker: None,
+                    proof_worker: None,
+                    bspent_worker: None,
+                    is_utreexo_peer: false,
+                    last_announced_block: None,
+                    sync_throttle: crate::net::SyncProgressThrottle::default(),
+                    traffic: crate::net::ConnTraffic::default(),
+                    wake: None,
+                },
+                sync: PeerSync::Synced(synced),
+            },
+        );
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_block_read_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(&self.block_read_slots)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_announce_tip_to_peers(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<bool, RunStop> {
+        self.announce_tip_to_peers(None, on_log).await
     }
 
     #[cfg(test)]
@@ -5224,6 +5649,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let tip = self.chain.snapshot().best_block_hash();
         if self.relay_tip != tip {
             self.relay_tip = tip;
+            self.recent_compact_cache.retain_tip(tip);
             self.relay.tip_changed();
         }
         let conditions = self.relay_conditions();
@@ -5431,6 +5857,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 peer_tx: session.meta.tx.clone(),
                 inbox_tx: self.inbox_tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.block_read_slots),
+                recent_compact_cache: self.recent_compact_cache.clone(),
                 send_budget: self.outbound_send_budget.clone(),
                 historical_gate,
                 #[cfg(test)]
@@ -8605,6 +9032,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return self.recover_after_peer_drop(on_log).await;
                 }
             };
+            if self.is_download_paused_for_peer(peer_id) {
+                return Ok(());
+            }
             if let Some(slot) = self.reserve_block_serve_slot(peer_id) {
                 slot.send(BlockServeJob::GetBlockTxn { request });
             }
@@ -10417,10 +10847,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<bool, RunStop> {
         let snapshot = self.chain.snapshot();
+        let tip_hash = snapshot.best_block_hash();
+        self.recent_compact_cache.retain_tip(tip_hash);
         if snapshot.is_initial_download(crate::net::clock()) || snapshot.block_count() == 0 {
             return Ok(false);
         }
-        let tip_hash = snapshot.best_block_hash();
         if let Some(sender) = delivered_by
             && let Some(session) = self.connected.get_mut(&sender)
         {
@@ -10458,29 +10889,38 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .is_some_and(|session| session.sync.wants_compact_block_announce())
         });
         let cmpct_block = if needs_compact {
-            match self
-                .chain
-                .block_read_plan(tip_hash)
-                .await
-                .map_err(|_| chain_closed_stop())?
-            {
-                Ok(plan) => match tokio::task::spawn_blocking(move || {
-                    read_block_outbound_for_peer(plan, crate::protocol::BlockInvKind::Compact)
-                })
-                .await
-                .expect("block read task panicked")
+            if let Some(cached) = self.recent_compact_cache.get_if_tip(tip_hash, tip_hash) {
+                Some(cached.cmpct_block())
+            } else {
+                match self
+                    .chain
+                    .block_read_plan(tip_hash)
+                    .await
+                    .map_err(|_| chain_closed_stop())?
                 {
-                    Some(crate::net_processing::PeerOutbound::CmpctBlock(cmpct)) => Some(*cmpct),
-                    None => None,
-                    Some(_) => unreachable!("compact block read only produces cmpctblock"),
-                },
-                Err(
-                    crate::chain::ReadStoredBlockError::NotFound
-                    | crate::chain::ReadStoredBlockError::NoDatadir
-                    | crate::chain::ReadStoredBlockError::NotStored
-                    | crate::chain::ReadStoredBlockError::Pruned
-                    | crate::chain::ReadStoredBlockError::ReadFailed,
-                ) => None,
+                    Ok(plan) => {
+                        match tokio::task::spawn_blocking(move || read_compact_block_entry(plan))
+                            .await
+                            .expect("block read task panicked")
+                        {
+                            Some(entry) => {
+                                let canonical =
+                                    self.recent_compact_cache.insert_if_tip(entry, || {
+                                        self.chain.snapshot().best_block_hash()
+                                    });
+                                Some(canonical.cmpct_block())
+                            }
+                            None => None,
+                        }
+                    }
+                    Err(
+                        crate::chain::ReadStoredBlockError::NotFound
+                        | crate::chain::ReadStoredBlockError::NoDatadir
+                        | crate::chain::ReadStoredBlockError::NotStored
+                        | crate::chain::ReadStoredBlockError::Pruned
+                        | crate::chain::ReadStoredBlockError::ReadFailed,
+                    ) => None,
+                }
             }
         } else {
             None
@@ -10501,7 +10941,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 continue;
             };
             let outbound = if wants_compact && let Some(cmpct) = &cmpct_block {
-                crate::net_processing::PeerOutbound::CmpctBlock(Box::new(cmpct.clone()))
+                crate::net_processing::PeerOutbound::CmpctBlock(std::sync::Arc::clone(cmpct))
             } else if prefers_headers {
                 match last_announced {
                     None => crate::net_processing::PeerOutbound::Headers(
@@ -11413,16 +11853,23 @@ impl BlockRequest {
     }
 }
 
+fn read_compact_block_entry(plan: crate::chain::BlockReadPlan) -> Option<CachedTipCompactBlock> {
+    let raw = plan.read_raw().ok()?;
+    let block = crate::block::Block::decode_exact(&raw)?;
+    CachedTipCompactBlock::from_block(plan.info().hash, block).ok()
+}
+
 fn read_block_outbound_for_peer(
     plan: crate::chain::BlockReadPlan,
     kind: crate::protocol::BlockInvKind,
 ) -> Option<crate::net_processing::PeerOutbound> {
-    let raw = plan.read_raw().ok()?;
     match kind {
         crate::protocol::BlockInvKind::Witness => {
+            let raw = plan.read_raw().ok()?;
             Some(crate::net_processing::PeerOutbound::Block(raw))
         }
         crate::protocol::BlockInvKind::Legacy => {
+            let raw = plan.read_raw().ok()?;
             let block = crate::block::Block::decode_exact(&raw)?;
             assert_eq!(block.header.hash(), plan.info().hash);
             let mut stripped = Vec::with_capacity(block.size_without_witness());
@@ -11431,14 +11878,15 @@ fn read_block_outbound_for_peer(
             Some(crate::net_processing::PeerOutbound::Block(stripped))
         }
         crate::protocol::BlockInvKind::Compact => {
+            let raw = plan.read_raw().ok()?;
             let block = crate::block::Block::decode_exact(&raw)?;
             assert_eq!(block.header.hash(), plan.info().hash);
             let nonce = crate::net::nonce();
             let cmpct_block = crate::compact_block::build_compact_block(&block, nonce).ok()?;
             assert_eq!(cmpct_block.header().hash(), plan.info().hash);
-            Some(crate::net_processing::PeerOutbound::CmpctBlock(Box::new(
-                cmpct_block,
-            )))
+            Some(crate::net_processing::PeerOutbound::CmpctBlock(
+                std::sync::Arc::new(cmpct_block),
+            ))
         }
     }
 }
@@ -11446,7 +11894,14 @@ fn read_block_outbound_for_peer(
 fn read_block_txn_for_peer(
     plan: crate::chain::BlockReadPlan,
     request: &crate::protocol::GetBlockTxn,
-) -> Result<crate::net_processing::PeerOutbound, BlockServeFault> {
+    build_cache_entry: bool,
+) -> Result<
+    (
+        crate::net_processing::PeerOutbound,
+        Option<CachedTipCompactBlock>,
+    ),
+    BlockServeFault,
+> {
     assert_eq!(plan.info().hash, request.block_hash());
     let Ok(raw) = plan.read_raw() else {
         return Err(BlockServeFault::Unavailable);
@@ -11458,9 +11913,22 @@ fn read_block_txn_for_peer(
     let Some(transactions) = block.transactions.as_ref() else {
         return Err(BlockServeFault::Unavailable);
     };
-    crate::compact_block::build_block_txn(&block.header, transactions, request)
+    let outbound = crate::compact_block::build_block_txn(&block.header, transactions, request)
         .map(crate::net_processing::PeerOutbound::BlockTxn)
-        .ok_or(BlockServeFault::Stop(BlockServeStop::InvalidIndex))
+        .ok_or(BlockServeFault::Stop(BlockServeStop::InvalidIndex))?;
+    let cached = if build_cache_entry {
+        match CachedTipCompactBlock::from_block(plan.info().hash, block) {
+            Ok(entry) => Some(entry),
+            Err(crate::protocol::CmpctBlockError::TooManyTransactions(_)) => None,
+            Err(crate::protocol::CmpctBlockError::EmptyBlock) => {
+                unreachable!("block transactions already verified present")
+            }
+            Err(error) => unreachable!("unexpected compact block build error: {error}"),
+        }
+    } else {
+        None
+    };
+    Ok((outbound, cached))
 }
 
 enum OwnerLoopEvent {
@@ -25930,7 +26398,7 @@ mod tests {
                 };
                 match outbound {
                     crate::net_processing::PeerOutbound::CmpctBlock(cmpct) => {
-                        served_cmpct.push(*cmpct);
+                        served_cmpct.push((*cmpct).clone());
                     }
                     crate::net_processing::PeerOutbound::NotFound(not_found) => {
                         not_found_items.extend_from_slice(not_found.items());
@@ -26429,6 +26897,7 @@ mod tests {
                 peer_tx,
                 inbox_tx,
                 read_slots: std::sync::Arc::clone(&read_slots),
+                recent_compact_cache: super::RecentCompactBlockCache::default(),
                 send_budget: budget.clone(),
                 historical_gate: super::HistoricalServeGate::Exempt,
                 read_pause_gate: Some(gate.clone()),
@@ -36119,6 +36588,966 @@ mod tests {
             }
             assert!(fallback_getdata);
             node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn getblocktxn_suppressed_during_ibd_unless_peer_has_download_permission() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Signet;
+            let dir = TempDir::new("getblocktxn-ibd-guard");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+            assert!(chain.handle.snapshot().is_initial_download(now_secs));
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let state = ControlState::default();
+            let addrman =
+                crate::addrman::AddrMan::new([56u8; 32], network, LoopbackOctetGroup::distinct());
+            let peer_manager = crate::peer_manager::PeerManager::new(
+                crate::peer_manager::PeerManagerConfig::default_automatic()
+                    .with_inbound_slots(8)
+                    .unwrap(),
+                addrman,
+            );
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(551),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &state.rpc_peers,
+                &state.rpc_stale_tip,
+                None,
+            );
+            let gate = crate::block_decode_pool::DecodePauseGate::new_paused();
+            node.set_block_read_pause_gate(Some(gate.clone()));
+
+            let unpriv_id = crate::peer_manager::PeerId::new(1);
+            let mut unpriv_rx = node
+                .attach_test_inbound_peer(
+                    unpriv_id,
+                    "127.0.0.210:38333".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            let priv_id = crate::peer_manager::PeerId::new(2);
+            let mut priv_rx = node
+                .attach_test_inbound_peer(
+                    priv_id,
+                    "127.0.0.211:38333".parse().unwrap(),
+                    crate::net_permissions::NetPermissions::DOWNLOAD.into(),
+                )
+                .await;
+
+            let genesis_hash = network.genesis().hash();
+            let mut payload = Vec::new();
+            crate::protocol::GetBlockTxn::new(genesis_hash, vec![0]).encode(&mut payload);
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            node.handle_peer_message(
+                unpriv_id,
+                test_message(crate::protocol::GETBLOCKTXN, &payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(node.connected.contains_key(&unpriv_id));
+            assert!(node.connected[&unpriv_id].meta.block_worker.is_none());
+            assert_eq!(
+                node.block_read_slots.available_permits(),
+                super::BLOCK_SERVE_CONCURRENCY_MAX
+            );
+            assert!(!gate.wait_until_entered(1, std::time::Duration::ZERO));
+            assert!(unpriv_rx.try_recv().is_err());
+
+            node.handle_peer_message(
+                unpriv_id,
+                test_message(crate::protocol::GETBLOCKTXN, &[0u8; 4]),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(!node.connected.contains_key(&unpriv_id));
+
+            gate.release();
+            node.handle_peer_message(
+                priv_id,
+                test_message(crate::protocol::GETBLOCKTXN, &payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), priv_rx.recv())
+                .await
+                .expect("privileged peer getblocktxn timed out")
+                .expect("privileged peer outbox closed");
+            assert!(matches!(
+                reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                    Some(_)
+                ) if block_txn.block_hash() == genesis_hash
+            ));
+
+            node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn compact_block_and_getblocktxn_enforce_depth_caps_without_disconnecting() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let dir = TempDir::new("compact-depth-caps");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+
+            let blocks = mine_regtest_chain(network.genesis(), 1, 12, 303);
+            let mut hashes = vec![network.genesis().hash()];
+            for block in &blocks {
+                let submitted = chain
+                    .handle
+                    .submit_block(encode_block_payload(block), now_secs)
+                    .await
+                    .unwrap();
+                assert!(submitted.is_ok(), "{submitted:?}");
+                hashes.push(block.header.hash());
+            }
+            assert_eq!(chain.handle.snapshot().block_count(), 12);
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let state = ControlState::default();
+            let mut node = controlled_node(
+                &chain,
+                &metrics,
+                &state,
+                &mode,
+                crate::net::Transport::V1Only,
+            );
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let mut peer_rx = node
+                .attach_test_inbound_peer(
+                    peer_id,
+                    "127.0.0.212:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let make_cmpct_getdata = |hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::serialize::write_compact_size(&mut payload, 1);
+                crate::protocol::INV_TYPE_CMPCT_BLOCK.encode(&mut payload);
+                hash.encode(&mut payload);
+                test_message(crate::protocol::GETDATA, &payload)
+            };
+            let make_getblocktxn = |hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::protocol::GetBlockTxn::new(hash, vec![0]).encode(&mut payload);
+                test_message(crate::protocol::GETBLOCKTXN, &payload)
+            };
+
+            let depth_5_hash = hashes[7];
+            node.handle_peer_message(peer_id, make_cmpct_getdata(depth_5_hash), &mut on_log)
+                .await
+                .unwrap();
+            let depth_5_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                    .await
+                    .expect("depth 5 cmpctblock timed out")
+                    .expect("peer outbox closed");
+            assert!(matches!(
+                depth_5_reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    Some(_)
+                ) if cmpct.header().hash() == depth_5_hash
+            ));
+
+            let depth_6_hash = hashes[6];
+            node.handle_peer_message(peer_id, make_cmpct_getdata(depth_6_hash), &mut on_log)
+                .await
+                .unwrap();
+            let depth_6_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                    .await
+                    .expect("depth 6 raw witness fallback timed out")
+                    .expect("peer outbox closed");
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::Block(raw),
+                Some(_),
+            ) = depth_6_reply
+            else {
+                panic!("expected raw witness block fallback for depth 6");
+            };
+            assert_eq!(raw, encode_block_payload(&blocks[5]));
+            assert!(node.connected.contains_key(&peer_id));
+
+            let depth_10_hash = hashes[2];
+            node.handle_peer_message(peer_id, make_getblocktxn(depth_10_hash), &mut on_log)
+                .await
+                .unwrap();
+            let depth_10_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                    .await
+                    .expect("depth 10 blocktxn timed out")
+                    .expect("peer outbox closed");
+            assert!(matches!(
+                depth_10_reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                    Some(_)
+                ) if block_txn.block_hash() == depth_10_hash
+            ));
+
+            let gate = crate::block_decode_pool::DecodePauseGate::new_paused();
+            node.set_block_read_pause_gate(Some(gate.clone()));
+            let peer2_id = crate::peer_manager::PeerId::new(2);
+            let mut peer2_rx = node
+                .attach_test_inbound_peer(
+                    peer2_id,
+                    "127.0.0.213:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            for deep_hash in [hashes[1], hashes[0]] {
+                node.handle_peer_message(peer2_id, make_getblocktxn(deep_hash), &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(!gate.wait_until_entered(1, std::time::Duration::ZERO));
+            assert_eq!(
+                node.block_read_slots.available_permits(),
+                super::BLOCK_SERVE_CONCURRENCY_MAX
+            );
+            assert!(peer2_rx.try_recv().is_err());
+            assert!(node.connected.contains_key(&peer2_id));
+
+            node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn recent_compact_block_cache_serves_tip_without_disk_reads_and_replaces_on_tip_change() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let dir = TempDir::new("recent-compact-cache");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+
+            let mut block1 = mine_regtest_chain(network.genesis(), 1, 1, 404)
+                .pop()
+                .unwrap();
+            block1.header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                time: u32::try_from(now_secs).unwrap(),
+                ..block1.header
+            });
+            let block1_hash = block1.header.hash();
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&block1), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let state = ControlState::default();
+            let mut node = controlled_node(
+                &chain,
+                &metrics,
+                &state,
+                &mode,
+                crate::net::Transport::V1Only,
+            );
+            let gate = crate::block_decode_pool::DecodePauseGate::new_paused();
+            node.set_block_read_pause_gate(Some(gate.clone()));
+
+            let peer_hb = crate::peer_manager::PeerId::new(1);
+            let mut rx_hb = node
+                .attach_test_inbound_peer(
+                    peer_hb,
+                    "127.0.0.214:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            let peer_req = crate::peer_manager::PeerId::new(2);
+            let mut rx_req = node
+                .attach_test_inbound_peer(
+                    peer_req,
+                    "127.0.0.215:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let mut hb_payload = Vec::new();
+            crate::protocol::SendCmpct::HIGH_BANDWIDTH_V2.encode(&mut hb_payload);
+            node.handle_peer_message(
+                peer_hb,
+                test_message(crate::protocol::SENDCMPCT, &hb_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            while rx_hb.try_recv().is_ok() {}
+
+            node.announce_tip_to_peers(None, &mut on_log).await.unwrap();
+            let mut saw_announced = false;
+            while let Ok(cmd) = rx_hb.try_recv() {
+                if let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    _,
+                ) = cmd
+                {
+                    assert_eq!(cmpct.header().hash(), block1_hash);
+                    saw_announced = true;
+                }
+            }
+            assert!(saw_announced);
+            while rx_req.try_recv().is_ok() {}
+
+            let held_slots = std::sync::Arc::clone(&node.block_read_slots)
+                .acquire_many_owned(u32::try_from(super::BLOCK_SERVE_CONCURRENCY_MAX).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(node.block_read_slots.available_permits(), 0);
+
+            let make_cmpct_getdata = |hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::serialize::write_compact_size(&mut payload, 1);
+                crate::protocol::INV_TYPE_CMPCT_BLOCK.encode(&mut payload);
+                hash.encode(&mut payload);
+                test_message(crate::protocol::GETDATA, &payload)
+            };
+            let make_getblocktxn = |hash: bitcoin_hashes::sha256d::Hash, indexes: Vec<usize>| {
+                let mut payload = Vec::new();
+                crate::protocol::GetBlockTxn::new(hash, indexes).encode(&mut payload);
+                test_message(crate::protocol::GETBLOCKTXN, &payload)
+            };
+
+            for _ in 0..3 {
+                node.handle_peer_message(peer_req, make_cmpct_getdata(block1_hash), &mut on_log)
+                    .await
+                    .unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx_req.recv())
+                    .await
+                    .expect("cached tip cmpctblock timed out")
+                    .expect("peer outbox closed");
+                assert!(matches!(
+                    reply,
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                        Some(_)
+                    ) if cmpct.header().hash() == block1_hash
+                ));
+
+                node.handle_peer_message(
+                    peer_req,
+                    make_getblocktxn(block1_hash, vec![0]),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+                let txn_reply =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), rx_req.recv())
+                        .await
+                        .expect("cached tip blocktxn timed out")
+                        .expect("peer outbox closed");
+                assert!(matches!(
+                    txn_reply,
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                        Some(_)
+                    ) if block_txn.block_hash() == block1_hash
+                ));
+            }
+            assert!(!gate.wait_until_entered(1, std::time::Duration::ZERO));
+
+            let mut block2 = mine_regtest_chain(block1.header, 2, 1, 405).pop().unwrap();
+            block2.header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                time: u32::try_from(now_secs + 1).unwrap(),
+                ..block2.header
+            });
+            let block2_hash = block2.header.hash();
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&block2), now_secs + 1)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            drop(held_slots);
+            gate.release();
+            node.handle_peer_message(peer_req, make_cmpct_getdata(block2_hash), &mut on_log)
+                .await
+                .unwrap();
+            let block2_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx_req.recv())
+                    .await
+                    .expect("first tip serve for block2 timed out")
+                    .expect("peer outbox closed");
+            assert!(matches!(
+                block2_reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    Some(_)
+                ) if cmpct.header().hash() == block2_hash
+            ));
+
+            let held_slots = std::sync::Arc::clone(&node.block_read_slots)
+                .acquire_many_owned(u32::try_from(super::BLOCK_SERVE_CONCURRENCY_MAX).unwrap())
+                .await
+                .unwrap();
+            node.handle_peer_message(
+                peer_req,
+                make_getblocktxn(block2_hash, vec![0]),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let block2_txn = tokio::time::timeout(std::time::Duration::from_secs(5), rx_req.recv())
+                .await
+                .expect("cached block2 blocktxn timed out")
+                .expect("peer outbox closed");
+            assert!(matches!(
+                block2_txn,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                    Some(_)
+                ) if block_txn.block_hash() == block2_hash
+            ));
+
+            node.handle_peer_message(peer_req, make_cmpct_getdata(block1_hash), &mut on_log)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            assert!(rx_req.try_recv().is_err());
+
+            drop(held_slots);
+            let old_tip_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx_req.recv())
+                    .await
+                    .expect("old tip disk serve timed out")
+                    .expect("peer outbox closed");
+            assert!(matches!(
+                old_tip_reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    Some(_)
+                ) if cmpct.header().hash() == block1_hash
+            ));
+
+            node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn recent_compact_cache_insert_if_tip_rejects_stale_overwrite_and_preserves_canonical() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = mine_regtest_chain(network.genesis(), 1, 2, 411);
+        let block1 = blocks[0].clone();
+        let block2 = blocks[1].clone();
+        let block1_hash = block1.header.hash();
+        let block2_hash = block2.header.hash();
+
+        let entry1 = super::CachedTipCompactBlock::from_block(block1_hash, block1).unwrap();
+        let entry2_first =
+            super::CachedTipCompactBlock::from_block(block2_hash, block2.clone()).unwrap();
+        let entry2_second =
+            super::CachedTipCompactBlock::from_block(block2_hash, block2.clone()).unwrap();
+
+        let cache = super::RecentCompactBlockCache::default();
+        let inserted = cache.insert_if_tip(entry2_first.clone(), || block2_hash);
+        assert!(std::sync::Arc::ptr_eq(
+            &inserted.cmpct_block(),
+            &entry2_first.cmpct_block()
+        ));
+
+        let rejected = cache.insert_if_tip(entry1, || block2_hash);
+        assert_eq!(rejected.hash(), block1_hash);
+        let still_tip = cache
+            .get_if_tip(block2_hash, block2_hash)
+            .expect("newer tip remains cached");
+        assert!(std::sync::Arc::ptr_eq(
+            &still_tip.cmpct_block(),
+            &entry2_first.cmpct_block()
+        ));
+
+        let canonical = cache.insert_if_tip(entry2_second, || block2_hash);
+        assert!(std::sync::Arc::ptr_eq(
+            &canonical.cmpct_block(),
+            &entry2_first.cmpct_block()
+        ));
+
+        let request = crate::protocol::GetBlockTxn::new(block2_hash, vec![0]);
+        let expected_size = crate::compact_block::block_txn_encoded_size(
+            &block2.header,
+            still_tip.transactions(),
+            &request,
+        )
+        .unwrap();
+        let built = crate::compact_block::build_block_txn(
+            &block2.header,
+            still_tip.transactions(),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(expected_size.get(), built.encoded_size());
+        let oob = crate::protocol::GetBlockTxn::new(block2_hash, vec![1]);
+        assert!(
+            crate::compact_block::block_txn_encoded_size(
+                &block2.header,
+                still_tip.transactions(),
+                &oob,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn recent_compact_cache_enforces_upload_target_on_cache_hit() {
+        use crate::serialize::Encode;
+
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let dir = TempDir::new("recent-compact-upload-target");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+
+            let old_block = mine_regtest_block(1, network.genesis(), 412);
+            let old_hash = old_block.header.hash();
+            assert!(
+                now_secs - u64::from(old_block.header.time)
+                    > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS
+            );
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&old_block), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let mut newer_header = mine_regtest_block(2, old_block.header, 413).header;
+            newer_header.time = u32::try_from(now_secs).unwrap();
+            newer_header = crate::pow::mined_for_regtest(newer_header);
+            assert!(
+                chain
+                    .handle
+                    .extend_headers(crate::protocol::Headers::new(vec![newer_header]), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(144).unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let state = ControlState::default();
+            let addrman =
+                crate::addrman::AddrMan::new([57u8; 32], network, LoopbackOctetGroup::distinct());
+            let peer_manager = crate::peer_manager::PeerManager::new(
+                crate::peer_manager::PeerManagerConfig::default_automatic()
+                    .with_inbound_slots(8)
+                    .unwrap(),
+                addrman,
+            );
+            let mut node = new_test_node(
+                &chain,
+                peer_manager,
+                DetRng(552),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &state.rpc_peers,
+                &state.rpc_stale_tip,
+                None,
+            )
+            .with_max_upload_target(crate::peer_control::UploadTarget::Limited(limit));
+            node.upload_target.record_bytes_sent(
+                usize::try_from(limit.bytes()).unwrap(),
+                node.now_secs(tokio::time::Instant::now()),
+            );
+
+            let exempt_id = crate::peer_manager::PeerId::new(1);
+            let mut exempt_rx = node
+                .attach_test_inbound_peer(
+                    exempt_id,
+                    "127.0.0.216:18444".parse().unwrap(),
+                    crate::net_permissions::NetPermissions::DOWNLOAD.into(),
+                )
+                .await;
+            let unpriv_cmpct_id = crate::peer_manager::PeerId::new(2);
+            let mut unpriv_cmpct_rx = node
+                .attach_test_inbound_peer(
+                    unpriv_cmpct_id,
+                    "127.0.0.217:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            let unpriv_txn_id = crate::peer_manager::PeerId::new(3);
+            let mut unpriv_txn_rx = node
+                .attach_test_inbound_peer(
+                    unpriv_txn_id,
+                    "127.0.0.218:18444".parse().unwrap(),
+                    crate::net_permissions::InboundOrigin::Direct(
+                        crate::net_permissions::NetPermissions::NONE,
+                    ),
+                )
+                .await;
+            assert!(node.is_upload_target_exempt(exempt_id));
+            assert!(!node.is_upload_target_exempt(unpriv_cmpct_id));
+            assert!(!node.is_upload_target_exempt(unpriv_txn_id));
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let mut cmpct_getdata = Vec::new();
+            crate::serialize::write_compact_size(&mut cmpct_getdata, 1);
+            crate::protocol::INV_TYPE_CMPCT_BLOCK.encode(&mut cmpct_getdata);
+            old_hash.encode(&mut cmpct_getdata);
+            let mut getblocktxn = Vec::new();
+            crate::protocol::GetBlockTxn::new(old_hash, vec![0]).encode(&mut getblocktxn);
+
+            node.handle_peer_message(
+                exempt_id,
+                test_message(crate::protocol::GETDATA, &cmpct_getdata),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), exempt_rx.recv())
+                .await
+                .expect("exempt peer cmpctblock timed out")
+                .expect("exempt peer outbox closed");
+            assert!(matches!(
+                reply,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::CmpctBlock(cmpct),
+                    Some(_)
+                ) if cmpct.header().hash() == old_hash
+            ));
+            assert!(
+                node.recent_compact_cache
+                    .get_if_tip(old_hash, old_hash)
+                    .is_some()
+            );
+
+            node.handle_peer_message(
+                unpriv_cmpct_id,
+                test_message(crate::protocol::GETDATA, &cmpct_getdata),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let event1 =
+                tokio::time::timeout(std::time::Duration::from_secs(5), node.inbox_rx.recv())
+                    .await
+                    .expect("upload target disconnect for cached cmpctblock timed out")
+                    .expect("inbox closed");
+            assert!(matches!(
+                event1,
+                crate::net::ConnToOwner::DisconnectPolicy {
+                    peer_id,
+                    reason: crate::peer_manager::DisconnectReason::UploadTarget,
+                } if peer_id == unpriv_cmpct_id
+            ));
+            assert!(unpriv_cmpct_rx.try_recv().is_err());
+
+            node.handle_peer_message(
+                unpriv_txn_id,
+                test_message(crate::protocol::GETBLOCKTXN, &getblocktxn),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let event2 =
+                tokio::time::timeout(std::time::Duration::from_secs(5), node.inbox_rx.recv())
+                    .await
+                    .expect("upload target disconnect for cached getblocktxn timed out")
+                    .expect("inbox closed");
+            assert!(matches!(
+                event2,
+                crate::net::ConnToOwner::DisconnectPolicy {
+                    peer_id,
+                    reason: crate::peer_manager::DisconnectReason::UploadTarget,
+                } if peer_id == unpriv_txn_id
+            ));
+            assert!(unpriv_txn_rx.try_recv().is_err());
+
+            node.abort_all_tasks();
+        });
+    }
+
+    #[test]
+    fn compact_depth_fallback_reserves_budget_before_taking_read_slot() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let dir = TempDir::new("compact-depth-fallback-budget");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+
+            let blocks = mine_regtest_chain(network.genesis(), 1, 7, 414);
+            let mut hashes = vec![network.genesis().hash()];
+            for block in &blocks {
+                assert!(
+                    chain
+                        .handle
+                        .submit_block(encode_block_payload(block), now_secs)
+                        .await
+                        .unwrap()
+                        .is_ok()
+                );
+                hashes.push(block.header.hash());
+            }
+            let depth_6_hash = hashes[1];
+            let depth_6_payload = encode_block_payload(&blocks[0]);
+
+            let budget = crate::net::OutboundSendBudget::new();
+            let blockers = budget.fill_bulk(100);
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let reply_blocker = budget
+                .try_acquire(
+                    peer_id,
+                    crate::p2p_bounds::OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
+                )
+                .unwrap();
+            assert!(budget.try_acquire(peer_id, 1).is_none());
+            let (peer_tx, mut peer_rx) =
+                tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+            let (inbox_tx, _inbox_rx) = tokio::sync::mpsc::channel(1);
+            let gate = crate::block_decode_pool::DecodePauseGate::new_paused();
+            gate.release();
+            let read_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let config = super::BlockServeWorkerConfig {
+                peer_id,
+                chain: chain.handle.clone(),
+                peer_tx,
+                inbox_tx,
+                read_slots: std::sync::Arc::clone(&read_slots),
+                recent_compact_cache: super::RecentCompactBlockCache::default(),
+                send_budget: budget.clone(),
+                historical_gate: super::HistoricalServeGate::Exempt,
+                read_pause_gate: Some(gate.clone()),
+            };
+            let (job_tx, job_rx) = tokio::sync::mpsc::channel(super::BLOCK_SERVE_QUEUE_MAX);
+            let worker = tokio::spawn(super::run_block_serve_worker(job_rx, config));
+
+            job_tx
+                .send(super::BlockServeJob::GetData {
+                    block_requests: vec![super::BlockRequest {
+                        hash: depth_6_hash,
+                        kind: crate::protocol::BlockInvKind::Compact,
+                    }],
+                    not_found: Vec::new(),
+                })
+                .await
+                .unwrap();
+
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            assert!(peer_rx.try_recv().is_err());
+            assert!(!gate.wait_until_entered(1, std::time::Duration::ZERO));
+            assert_eq!(read_slots.available_permits(), 1);
+            assert_eq!(
+                budget.peer_queued_bytes(peer_id),
+                crate::p2p_bounds::OUTBOUND_REPLY_BYTES_PER_PEER_MAX
+            );
+
+            drop(reply_blocker);
+            drop(blockers);
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                .await
+                .expect("depth 6 fallback block timed out")
+                .expect("peer outbox closed");
+            let crate::net::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::Block(raw),
+                Some(permit),
+            ) = served
+            else {
+                panic!("expected fallback witness block");
+            };
+            assert_eq!(raw, depth_6_payload);
+            assert_eq!(permit.bytes(), raw.len());
+            assert!(gate.wait_until_entered(1, std::time::Duration::ZERO));
+            drop(permit);
+            assert_eq!(budget.global_queued_bytes(), 0);
+
+            drop(job_tx);
+            worker.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cached_tip_serve_releases_entry_across_budget_wait_and_falls_back_on_tip_change() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let dir = TempDir::new("cached-tip-budget-wait");
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+
+            let blocks = mine_regtest_chain(network.genesis(), 1, 2, 415);
+            let block1 = blocks[0].clone();
+            let block2 = blocks[1].clone();
+            let block1_hash = block1.header.hash();
+            let block2_hash = block2.header.hash();
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&block1), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let cache = super::RecentCompactBlockCache::default();
+            let cached_entry =
+                super::CachedTipCompactBlock::from_block(block1_hash, block1).unwrap();
+            let cmpct_weak = std::sync::Arc::downgrade(&cached_entry.cmpct_block());
+            cache.insert_if_tip(cached_entry, || block1_hash);
+
+            let budget = crate::net::OutboundSendBudget::new();
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let bulk_blockers = budget.fill_bulk(100);
+            let reply_blocker = budget
+                .try_acquire(
+                    peer_id,
+                    crate::p2p_bounds::OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
+                )
+                .unwrap();
+            assert!(budget.try_acquire(peer_id, 1).is_none());
+
+            let (peer_tx, mut peer_rx) =
+                tokio::sync::mpsc::channel(crate::net::PEER_OUTBOX_CAPACITY);
+            let (inbox_tx, _inbox_rx) = tokio::sync::mpsc::channel(1);
+            let read_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let config = super::BlockServeWorkerConfig {
+                peer_id,
+                chain: chain.handle.clone(),
+                peer_tx,
+                inbox_tx,
+                read_slots,
+                recent_compact_cache: cache.clone(),
+                send_budget: budget.clone(),
+                historical_gate: super::HistoricalServeGate::Exempt,
+                read_pause_gate: None,
+            };
+            let (job_tx, job_rx) = tokio::sync::mpsc::channel(super::BLOCK_SERVE_QUEUE_MAX);
+            let worker = tokio::spawn(super::run_block_serve_worker(job_rx, config));
+
+            job_tx
+                .send(super::BlockServeJob::GetBlockTxn {
+                    request: crate::protocol::GetBlockTxn::new(block1_hash, vec![0]),
+                })
+                .await
+                .unwrap();
+
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            assert!(peer_rx.try_recv().is_err());
+
+            assert!(
+                chain
+                    .handle
+                    .submit_block(encode_block_payload(&block2), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            cache.retain_tip(block2_hash);
+            assert!(cmpct_weak.upgrade().is_none());
+
+            drop(reply_blocker);
+            drop(bulk_blockers);
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), peer_rx.recv())
+                .await
+                .expect("blocktxn fallback after tip change timed out")
+                .expect("peer outbox closed");
+            assert!(matches!(
+                served,
+                crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::BlockTxn(block_txn),
+                    Some(_)
+                ) if block_txn.block_hash() == block1_hash
+            ));
+
+            drop(job_tx);
+            worker.await.unwrap();
         });
     }
 }
