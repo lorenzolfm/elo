@@ -603,9 +603,9 @@ impl ReadTarget<'_> {
                 assert!(remaining > 0);
                 let allowed = remaining.min(max_bytes);
                 if buf.len() == buf.capacity() {
-                    let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(remaining);
+                    let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(allowed);
                     assert!(grow > 0);
-                    assert!(grow <= remaining);
+                    assert!(grow <= allowed);
                     buf.reserve_exact(grow);
                 }
                 let spare = buf.capacity() - buf.len();
@@ -628,6 +628,7 @@ impl ReadTarget<'_> {
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
                 let (head, tail) = input.split_at(remaining.min(input.len()));
+                buf.reserve_exact(head.len());
                 buf.extend_from_slice(head);
                 *input = tail;
             }
@@ -1312,13 +1313,6 @@ impl PartialV1Frame {
         matches!(self, Self::Header { filled: 0, .. })
     }
 
-    pub(crate) fn pending_wire_length(&self) -> Option<usize> {
-        match self {
-            Self::Header { .. } => None,
-            Self::Payload { header, .. } => Some(MESSAGE_HEADER_SIZE + header.payload_length()),
-        }
-    }
-
     pub(crate) fn buffered_wire_bytes(&self) -> Option<usize> {
         match self {
             Self::Header { .. } => None,
@@ -1438,6 +1432,16 @@ impl PeerFraming {
 
     pub(crate) fn v2(transport: Box<V2Transport>) -> Self {
         Self::V2(transport)
+    }
+
+    pub(crate) fn discard_partial_frame(&mut self) {
+        match self {
+            Self::V1 { frame, .. } => *frame = PartialV1Frame::new(),
+            Self::V2(transport) => {
+                transport.packet = PartialV2Packet::new();
+                transport.unread = Unread::Empty;
+            }
+        }
     }
 
     pub(crate) fn wire_version(&self) -> WireVersion {
@@ -4203,6 +4207,33 @@ mod tests {
             error.to_string(),
             "wrong network: peer sent signet, expected signet_a5df2dcb"
         );
+    }
+
+    #[test]
+    fn bounded_reads_never_allocate_past_the_charged_chunk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let chunk = super::PAYLOAD_ALLOC_CHUNK_BYTES;
+            let mut payload = vec![0; chunk * 2];
+            let mut input = &[1_u8; super::PAYLOAD_ALLOC_CHUNK_BYTES + 1][..];
+            let target = super::ReadTarget::Payload {
+                buf: &mut payload,
+                remaining: chunk * 4,
+            };
+            assert_eq!(target.read_up_to(&mut input, chunk).await.unwrap(), chunk);
+            assert_eq!(input.len(), 1);
+            assert_eq!(payload.len(), chunk * 3);
+            assert_eq!(payload.capacity(), payload.len());
+            super::ReadTarget::Payload {
+                buf: &mut payload,
+                remaining: chunk * 3,
+            }
+            .fill(&mut input);
+            assert!(input.is_empty());
+            assert_eq!(payload.capacity(), chunk * 3 + 1);
+        });
     }
 
     #[test]

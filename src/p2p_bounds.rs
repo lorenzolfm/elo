@@ -737,9 +737,14 @@ impl ResourceTracker {
         Some(entry.usage)
     }
 
-    pub(crate) fn peer_usage(&self, peer: PeerId) -> Option<PeerUsage> {
+    pub(crate) fn peer_resources(&self, peer: PeerId) -> Option<(ReceivePool, PeerUsage)> {
         self.assert_invariants();
-        self.peers.get(&peer).map(|entry| entry.usage)
+        self.peers.get(&peer).map(|entry| (entry.pool, entry.usage))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_usage(&self, peer: PeerId) -> Option<PeerUsage> {
+        self.peer_resources(peer).map(|(_, usage)| usage)
     }
 
     #[cfg(test)]
