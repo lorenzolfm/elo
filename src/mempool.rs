@@ -348,18 +348,24 @@ enum PendingScriptDeltas {
 }
 
 impl PendingScriptDeltas {
-    fn record(&mut self, txid: Hash, hashes: impl IntoIterator<Item = ScriptHash>) {
-        if matches!(self, Self::Empty) {
-            *self = Self::Affected {
-                scripts: std::collections::BTreeSet::new(),
-                txids: std::collections::BTreeSet::new(),
-            };
-        }
-        if let Self::Affected { scripts, txids } = self {
-            scripts.extend(hashes);
-            txids.insert(txid);
-            assert!(!scripts.is_empty());
-            assert!(!txids.is_empty());
+    fn record(&mut self, txid: Hash, hashes: EntryScriptHashes) {
+        let hashes = hashes.into_set();
+        match self {
+            Self::Empty => {
+                let mut txids = std::collections::BTreeSet::new();
+                assert!(txids.insert(txid));
+                *self = Self::Affected {
+                    scripts: hashes,
+                    txids,
+                };
+            }
+            Self::Affected { scripts, txids } => {
+                scripts.extend(hashes);
+                txids.insert(txid);
+                assert!(!scripts.is_empty());
+                assert!(!txids.is_empty());
+            }
+            Self::Reset => {}
         }
     }
 
@@ -371,10 +377,14 @@ impl PendingScriptDeltas {
         match std::mem::take(self) {
             PendingScriptDeltas::Empty => None,
             PendingScriptDeltas::Reset => Some(ScriptDelta::Reset),
-            PendingScriptDeltas::Affected { scripts, txids } => Some(ScriptDelta::Affected {
-                scripts: scripts.into_iter().collect(),
-                txids: txids.into_iter().collect(),
-            }),
+            PendingScriptDeltas::Affected { scripts, txids } => {
+                assert!(!scripts.is_empty());
+                assert!(!txids.is_empty());
+                Some(ScriptDelta::Affected {
+                    scripts: scripts.into_iter().collect(),
+                    txids: txids.into_iter().collect(),
+                })
+            }
         }
     }
 }
@@ -475,15 +485,30 @@ fn input_coins_bytes(entry: &Entry) -> usize {
     }
 }
 
-fn entry_script_hashes(entry: &Entry) -> std::collections::BTreeSet<ScriptHash> {
-    let mut hashes = std::collections::BTreeSet::new();
-    for output in entry.transaction.checked().outputs().iter() {
-        hashes.insert(crate::txindex::script_hash(output.script_pubkey()));
+#[must_use]
+struct EntryScriptHashes(std::collections::BTreeSet<ScriptHash>);
+
+impl EntryScriptHashes {
+    fn from_entry(entry: &Entry) -> Self {
+        let mut hashes = std::collections::BTreeSet::new();
+        for output in entry.transaction.checked().outputs().iter() {
+            hashes.insert(crate::txindex::script_hash(output.script_pubkey()));
+        }
+        for &(script_hash, _) in &entry.input_coins {
+            hashes.insert(script_hash);
+        }
+        assert!(!hashes.is_empty());
+        Self(hashes)
     }
-    for &(script_hash, _) in &entry.input_coins {
-        hashes.insert(script_hash);
+
+    fn iter(&self) -> impl Iterator<Item = ScriptHash> + '_ {
+        self.0.iter().copied()
     }
-    hashes
+
+    fn into_set(self) -> std::collections::BTreeSet<ScriptHash> {
+        assert!(!self.0.is_empty());
+        self.0
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -521,20 +546,22 @@ impl Total {
 }
 
 impl Entries {
-    fn insert(&mut self, id: TxId, entry: Box<Entry>) -> std::collections::BTreeSet<ScriptHash> {
+    fn insert(&mut self, id: TxId, entry: Box<Entry>) -> EntryScriptHashes {
         let transaction = &entry.transaction;
         assert_eq!(self.txids.insert(transaction.txid(), id), None);
         assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
         assert!(self.times.insert((entry.time, id)));
-        assert!(
-            entry.input_coins.is_empty()
-                || entry.input_coins.len() == transaction.checked().inputs_count().get()
-        );
+        if !entry.input_coins.is_empty() {
+            assert_eq!(
+                entry.input_coins.len(),
+                transaction.checked().inputs_count().get()
+            );
+        }
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
-        let script_hashes = entry_script_hashes(&entry);
-        for &script_hash in &script_hashes {
+        let script_hashes = EntryScriptHashes::from_entry(&entry);
+        for script_hash in script_hashes.iter() {
             assert!(
                 self.script_hashes
                     .entry(script_hash)
@@ -549,7 +576,7 @@ impl Entries {
         script_hashes
     }
 
-    fn remove(&mut self, id: TxId) -> (Box<Entry>, std::collections::BTreeSet<ScriptHash>) {
+    fn remove(&mut self, id: TxId) -> (Box<Entry>, EntryScriptHashes) {
         let Some(entry) = self.by_id.remove(&id) else {
             unreachable!("{id:?} has no entry");
         };
@@ -557,15 +584,17 @@ impl Entries {
         assert_eq!(self.txids.remove(&transaction.txid()), Some(id));
         assert_eq!(self.wtxids.remove(&transaction.wtxid()), Some(id));
         assert!(self.times.remove(&(entry.time, id)));
-        assert!(
-            entry.input_coins.is_empty()
-                || entry.input_coins.len() == transaction.checked().inputs_count().get()
-        );
+        if !entry.input_coins.is_empty() {
+            assert_eq!(
+                entry.input_coins.len(),
+                transaction.checked().inputs_count().get()
+            );
+        }
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
-        let script_hashes = entry_script_hashes(&entry);
-        for &script_hash in &script_hashes {
+        let script_hashes = EntryScriptHashes::from_entry(&entry);
+        for script_hash in script_hashes.iter() {
             let set = self
                 .script_hashes
                 .get_mut(&script_hash)
@@ -1965,7 +1994,7 @@ pub(crate) struct Replacements {
 struct StagedEntries {
     by_id: std::collections::BTreeMap<TxId, Box<Entry>>,
     txids: std::collections::BTreeMap<Hash, TxId>,
-    wtxids: std::collections::BTreeMap<Hash, TxId>,
+    wtxids: std::collections::BTreeSet<Hash>,
     spends: std::collections::BTreeMap<crate::transaction::OutPoint, TxId>,
 }
 
@@ -1973,19 +2002,40 @@ impl StagedEntries {
     fn insert(&mut self, id: TxId, entry: Box<Entry>) {
         let transaction = &entry.transaction;
         assert_eq!(self.txids.insert(transaction.txid(), id), None);
-        assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
-        assert!(
-            entry.input_coins.is_empty()
-                || entry.input_coins.len() == transaction.checked().inputs_count().get()
-        );
+        assert!(self.wtxids.insert(transaction.wtxid()));
+        if !entry.input_coins.is_empty() {
+            assert_eq!(
+                entry.input_coins.len(),
+                transaction.checked().inputs_count().get()
+            );
+        }
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
         assert!(self.by_id.insert(id, entry).is_none());
+        assert_eq!(self.by_id.len(), self.txids.len());
+        assert_eq!(self.by_id.len(), self.wtxids.len());
     }
 
     fn id(&self, txid: Hash) -> Option<TxId> {
         self.txids.get(&txid).copied()
+    }
+
+    fn get(&self, id: TxId) -> Option<&Entry> {
+        self.by_id.get(&id).map(Box::as_ref)
+    }
+
+    fn by_txid(&self, txid: Hash) -> Option<&Entry> {
+        let id = self.id(txid)?;
+        let entry = self
+            .get(id)
+            .expect("staged txid index entry must exist in by_id");
+        assert_eq!(entry.transaction.txid(), txid);
+        Some(entry)
+    }
+
+    fn contains_wtxid(&self, wtxid: Hash) -> bool {
+        self.wtxids.contains(&wtxid)
     }
 
     fn spender(&self, outpoint: crate::transaction::OutPoint) -> Option<TxId> {
@@ -1995,6 +2045,23 @@ impl StagedEntries {
     fn spenders(&self, txid: Hash) -> impl Iterator<Item = TxId> {
         let [first, last] = [0, u32::MAX].map(|vout| crate::transaction::OutPoint { txid, vout });
         self.spends.range(first..=last).map(|(_, &id)| id)
+    }
+
+    fn len(&self) -> usize {
+        assert_eq!(self.by_id.len(), self.txids.len());
+        assert_eq!(self.by_id.len(), self.wtxids.len());
+        self.by_id.len()
+    }
+
+    fn take_entries(&mut self) -> std::collections::BTreeMap<TxId, Box<Entry>> {
+        let taken = std::mem::take(self);
+        assert_eq!(taken.by_id.len(), taken.txids.len());
+        assert_eq!(taken.by_id.len(), taken.wtxids.len());
+        assert!(self.by_id.is_empty());
+        assert!(self.txids.is_empty());
+        assert!(self.wtxids.is_empty());
+        assert!(self.spends.is_empty());
+        taken.by_id
     }
 }
 
@@ -2011,10 +2078,9 @@ impl ChangeSet<'_> {
     }
 
     fn entry(&self, txid: Hash) -> Option<&Entry> {
-        match self.added.id(txid) {
-            Some(id) => self.added.by_id.get(&id).map(Box::as_ref),
-            None => self.pool.entry(self.kept(self.pool.entries.id(txid))?),
-        }
+        self.added
+            .by_txid(txid)
+            .or_else(|| self.pool.entry(self.kept(self.pool.entries.id(txid))?))
     }
 
     pub(crate) fn has_txid(&self, txid: Hash) -> bool {
@@ -2066,15 +2132,12 @@ impl ChangeSet<'_> {
     pub(crate) fn unconfirmed_children(&self, txid: Hash) -> Vec<&Entry> {
         self.child_ids(txid)
             .into_iter()
-            .filter_map(|id| match self.added.by_id.get(&id) {
-                Some(entry) => Some(&**entry),
-                None => self.pool.entry(id),
-            })
+            .filter_map(|id| self.added.get(id).or_else(|| self.pool.entry(id)))
             .collect()
     }
 
     pub(crate) fn has_wtxid(&self, wtxid: Hash) -> bool {
-        self.added.wtxids.contains_key(&wtxid)
+        self.added.contains_wtxid(wtxid)
             || self
                 .kept(self.pool.entries.wtxids.get(&wtxid).copied())
                 .is_some()
@@ -2254,7 +2317,7 @@ impl ChangeSet<'_> {
         }
         let count_before = self.pool.entries.by_id.len();
         let removed_count = self.removed.len();
-        let added_count = self.added.by_id.len();
+        let added_count = self.added.len();
         assert!(removed_count <= count_before);
         assert_eq!(
             self.pool.graph.tx_count(crate::txgraph::Level::Main),
@@ -2264,7 +2327,7 @@ impl ChangeSet<'_> {
         for id in std::mem::take(&mut self.removed) {
             self.pool.forget(id, RemovalKind::NonBlock);
         }
-        for (id, entry) in std::mem::take(&mut self.added.by_id) {
+        for (id, entry) in self.added.take_entries() {
             let txid = entry.transaction.txid();
             let script_hashes = self.pool.entries.insert(id, entry);
             self.pool.pending_deltas.record(txid, script_hashes);
@@ -2353,7 +2416,7 @@ pub(crate) mod support {
                 std::collections::BTreeSet<TxId>,
             > = std::collections::BTreeMap::new();
             for (id, entry) in by_id() {
-                for hash in super::entry_script_hashes(entry) {
+                for hash in super::EntryScriptHashes::from_entry(entry).iter() {
                     script_hashes.entry(hash).or_default().insert(id);
                 }
             }
@@ -4478,11 +4541,14 @@ mod tests {
             0,
         );
         let mut dry_entry = entry(dry_tx.clone(), 1_000, 0, 101);
+        let dry_wtxid = dry_entry.transaction.wtxid();
         dry_entry.input_coins = Box::new([(hash_dry, input_amount)]);
         {
             let mut changes = pool.change_set().unwrap();
+            assert!(!changes.has_wtxid(dry_wtxid));
             changes.add(dry_entry).unwrap();
             assert!(changes.has_txid(dry_tx.txid()));
+            assert!(changes.has_wtxid(dry_wtxid));
         }
         pool.block_connected(101);
         pool.assert_consistent();
