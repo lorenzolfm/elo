@@ -654,6 +654,15 @@ impl RegularTxIn {
         &self.witness
     }
 
+    pub(crate) fn to_tx_in(&self) -> TxIn {
+        TxIn {
+            previous_output: self.previous_output.outpoint(),
+            script_sig: self.script_sig.clone(),
+            sequence: self.sequence,
+            witness: Witness(self.witness.0.clone()),
+        }
+    }
+
     pub(crate) fn relative_lock_time(&self) -> RelativeLockTime {
         sequence_relative_lock_time(self.sequence)
     }
@@ -1861,12 +1870,6 @@ impl CheckedRegularTransaction {
     }
 
     pub(crate) fn to_transaction(&self) -> Transaction {
-        let input = |input: &RegularTxIn| TxIn {
-            previous_output: input.previous_output.outpoint(),
-            script_sig: input.script_sig.clone(),
-            sequence: input.sequence,
-            witness: Witness(input.witness.0.clone()),
-        };
         let output = |output: &CheckedOutput| {
             let (value, script_pubkey) = match output {
                 CheckedOutput::Spendable(output) => {
@@ -1884,7 +1887,7 @@ impl CheckedRegularTransaction {
         let transaction = Transaction {
             version: self.version,
             transfers: Transfers::NonEmpty {
-                inputs: NonEmptyInputs(self.inputs().map(input).collect()),
+                inputs: NonEmptyInputs(self.inputs().map(RegularTxIn::to_tx_in).collect()),
                 outputs: self.outputs.iter().map(output).collect(),
             },
             lock_time: self.lock_time.to_u32(),
