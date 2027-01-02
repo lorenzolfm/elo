@@ -6454,15 +6454,7 @@ fn parse_rpc_request(
 }
 
 fn require_no_params(params: Params) -> Result<(), RpcError> {
-    let empty = match params {
-        Params::Positional(values) => values.is_empty(),
-        Params::Named(entries) => entries.is_empty(),
-    };
-    if empty {
-        Ok(())
-    } else {
-        Err(RpcError::new(RPC_MISC_ERROR, "Too many parameters"))
-    }
+    take_params::<0>(params, &[]).map(|_| ())
 }
 
 fn take_params<const N: usize>(
@@ -6471,32 +6463,57 @@ fn take_params<const N: usize>(
 ) -> Result<[Option<crate::json::Value>; N], RpcError> {
     assert!(args.iter().all(|arg| !arg.name.is_empty()));
     let mut slots: [Option<crate::json::Value>; N] = std::array::from_fn(|_| None);
-    match params {
-        Params::Positional(values) => {
-            if values.len() > N {
-                return Err(RpcError::new(RPC_MISC_ERROR, "Too many parameters"));
-            }
-            for (slot, value) in slots.iter_mut().zip(values) {
-                *slot = Some(value);
-            }
-        }
+    let positional = match params {
+        Params::Positional(values) => Some(values),
         Params::Named(entries) => {
-            for (key, value) in entries {
-                let Some(index) = args.iter().position(|arg| arg.accepts(&key)) else {
+            let mut positional = None;
+            for (key, mut value) in entries {
+                if let Some(index) = args.iter().position(|arg| arg.accepts(&key)) {
+                    assert!(index < N);
+                    if slots[index].is_some() {
+                        return Err(RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            format!("Duplicate named parameter {key}"),
+                        ));
+                    }
+                    slots[index] = Some(value);
+                } else if key == "args" {
+                    if positional.is_some() {
+                        return Err(RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            "Duplicate named parameter args",
+                        ));
+                    }
+                    let crate::json::Value::Array(values) = &mut value else {
+                        return Err(RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            "Named parameter args must be an array",
+                        ));
+                    };
+                    positional = Some(std::mem::take(values));
+                } else {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
                         format!("Unknown named parameter {key}"),
                     ));
-                };
-                assert!(index < N);
-                if slots[index].is_some() {
-                    return Err(RpcError::new(
-                        RPC_INVALID_PARAMETER,
-                        format!("Duplicate named parameter {key}"),
-                    ));
                 }
-                slots[index] = Some(value);
             }
+            positional
+        }
+    };
+    if let Some(values) = positional {
+        if values.len() > N {
+            return Err(RpcError::new(RPC_MISC_ERROR, "Too many parameters"));
+        }
+        for (index, value) in values.into_iter().enumerate() {
+            assert!(index < N);
+            if slots[index].is_some() {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("Parameter {} specified multiple times", args[index].name),
+                ));
+            }
+            slots[index] = Some(value);
         }
     }
     Ok(slots)
@@ -8523,13 +8540,13 @@ mod tests {
             "getblockchaininfo",
             "stop",
         ] {
-            for params in ["[1]", "{\"extra\":1}"] {
+            for (params, expected_code) in [("[1]", -1), ("{\"extra\":1}", -8)] {
                 let err = call(&format!(
                     r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#
                 ));
                 assert_eq!(
                     field(field(&err, "error"), "code").as_i64(),
-                    Some(-1),
+                    Some(expected_code),
                     "{method} {params}"
                 );
             }
@@ -16458,14 +16475,17 @@ mod tests {
             "{help_one_text:?}"
         );
 
-        for invalid_params in [r#"[1]"#, r#"{"extra":true}"#] {
+        for (invalid_params, expected_code) in [
+            (r#"[1]"#, super::RPC_MISC_ERROR),
+            (r#"{"extra":true}"#, super::RPC_INVALID_PARAMETER),
+        ] {
             let body = format!(
                 r#"{{"jsonrpc":"2.0","id":4,"method":"getzmqnotifications","params":{invalid_params}}}"#
             );
             let reply = ok_json(post(&disabled, Some(&disabled_auth), &body));
             assert_eq!(
                 field(field(&reply, "error"), "code").as_i64(),
-                Some(super::RPC_MISC_ERROR)
+                Some(expected_code)
             );
         }
 
@@ -17850,5 +17870,289 @@ mod tests {
             rpc.result("getrawmempool", "[false]"),
             format!("[\"{expected_txid}\"]")
         );
+    }
+
+    #[test]
+    fn take_params_and_require_no_params_support_mixed_args_array() {
+        let parse_named = |json: &str| {
+            let mut parsed = crate::json::parse(json.as_bytes()).unwrap();
+            let crate::json::Value::Object(entries) = &mut parsed else {
+                panic!("expected JSON object");
+            };
+            super::Params::Named(std::mem::take(entries))
+        };
+
+        let mixed = super::take_params(
+            parse_named(r#"{"args":["abc"],"verbosity":0}"#),
+            &super::GET_BLOCK_ARGS,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed,
+            [
+                Some(crate::json::Value::String("abc".to_owned())),
+                Some(crate::json::parse(b"0").unwrap()),
+            ]
+        );
+
+        let all_positional_via_args =
+            super::take_params(parse_named(r#"{"args":["abc",0]}"#), &super::GET_BLOCK_ARGS)
+                .unwrap();
+        assert_eq!(all_positional_via_args, mixed);
+
+        let empty_args_with_named = super::take_params(
+            parse_named(r#"{"args":[],"blockhash":"abc"}"#),
+            &super::GET_BLOCK_ARGS,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_args_with_named,
+            [Some(crate::json::Value::String("abc".to_owned())), None]
+        );
+
+        let null_placeholder = super::take_params(
+            parse_named(r#"{"args":[null],"verbosity":2}"#),
+            &super::GET_BLOCK_ARGS,
+        )
+        .unwrap();
+        assert_eq!(
+            null_placeholder,
+            [
+                Some(crate::json::Value::Null),
+                Some(crate::json::parse(b"2").unwrap()),
+            ]
+        );
+
+        let declared_args_param = [super::HelpArg {
+            name: "args",
+            aliases: &[],
+            arg_type: "string",
+            requirement: super::Requirement::Required,
+            description: "declared parameter named args",
+        }];
+        let bound_by_name =
+            super::take_params(parse_named(r#"{"args":"literal"}"#), &declared_args_param).unwrap();
+        assert_eq!(
+            bound_by_name,
+            [Some(crate::json::Value::String("literal".to_owned()))]
+        );
+
+        for (json, expected_code, expected_message) in [
+            (
+                r#"{"args":["abc"],"blockhash":"abc"}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Parameter blockhash specified multiple times",
+            ),
+            (
+                r#"{"args":[null],"blockhash":"abc"}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Parameter blockhash specified multiple times",
+            ),
+            (
+                r#"{"args":["abc"],"blockhash":null}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Parameter blockhash specified multiple times",
+            ),
+            (
+                r#"{"args":["abc",0],"verbose":false}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Parameter verbosity specified multiple times",
+            ),
+            (
+                r#"{"args":"not-an-array"}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Named parameter args must be an array",
+            ),
+            (
+                r#"{"args":null}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Named parameter args must be an array",
+            ),
+            (
+                r#"{"args":123}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Named parameter args must be an array",
+            ),
+            (
+                r#"{"args":{}}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Named parameter args must be an array",
+            ),
+            (
+                r#"{"args":["abc"],"args":[]}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Duplicate named parameter args",
+            ),
+            (
+                r#"{"args":[],"args":[]}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Duplicate named parameter args",
+            ),
+            (
+                r#"{"args":["abc",0,1]}"#,
+                super::RPC_MISC_ERROR,
+                "Too many parameters",
+            ),
+            (
+                r#"{"unknown":1}"#,
+                super::RPC_INVALID_PARAMETER,
+                "Unknown named parameter unknown",
+            ),
+        ] {
+            let err = super::take_params(parse_named(json), &super::GET_BLOCK_ARGS).unwrap_err();
+            assert_eq!(
+                err,
+                super::RpcError::new(expected_code, expected_message),
+                "{json}"
+            );
+        }
+
+        assert_eq!(
+            super::require_no_params(super::Params::Positional(Vec::new())),
+            Ok(())
+        );
+        assert_eq!(super::require_no_params(parse_named(r#"{}"#)), Ok(()));
+        assert_eq!(
+            super::require_no_params(parse_named(r#"{"args":[]}"#)),
+            Ok(())
+        );
+        assert_eq!(
+            super::require_no_params(super::Params::Positional(vec![crate::json::Value::Null])),
+            Err(super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                "Too many parameters"
+            ))
+        );
+        assert_eq!(
+            super::require_no_params(parse_named(r#"{"args":[1]}"#)),
+            Err(super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                "Too many parameters"
+            ))
+        );
+        assert_eq!(
+            super::require_no_params(parse_named(r#"{"args":null}"#)),
+            Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Named parameter args must be an array"
+            ))
+        );
+        assert_eq!(
+            super::require_no_params(parse_named(r#"{"args":[],"args":[]}"#)),
+            Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Duplicate named parameter args"
+            ))
+        );
+        assert_eq!(
+            super::require_no_params(parse_named(r#"{"extra":1}"#)),
+            Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "Unknown named parameter extra"
+            ))
+        );
+    }
+
+    #[test]
+    fn rpc_dispatch_accepts_mixed_args_and_rejects_invalid_args() {
+        let path = temp_cookie("mixed-args-dispatch");
+        let (chain, _storage, block_1, raw_1, _block_2, _raw_2) = stored_chain_with_two_blocks();
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let expected_hex = super::hex_lower(&raw_1);
+
+        for request in [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":{{"args":["{hash_1}"],"verbosity":0}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":{{"args":["{hash_1}"],"verbose":false}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":{{"args":["{hash_1}",0]}}}}"#
+            ),
+        ] {
+            let reply = call(&request);
+            assert_eq!(
+                field(&reply, "result").as_str(),
+                Some(expected_hex.as_str()),
+                "{request}"
+            );
+        }
+
+        let info =
+            call(r#"{"jsonrpc":"2.0","id":2,"method":"getblockchaininfo","params":{"args":[]}}"#);
+        assert_eq!(field(field(&info, "result"), "blocks").as_i64(), Some(2));
+
+        let wait_reply = wait_call(
+            &server,
+            "waitfornewblock",
+            &format!(
+                r#"{{"args":[null],"current_tip":"{}"}}"#,
+                crate::chain::hash_display(crate::chainparams::Network::Regtest.genesis().hash())
+            ),
+        );
+        assert_eq!(
+            field(field(&wait_reply, "result"), "height").as_i64(),
+            Some(2)
+        );
+
+        for (method, params, expected_code) in [
+            (
+                "getblock",
+                format!(r#"{{"args":["{hash_1}",0],"verbose":false}}"#),
+                super::RPC_INVALID_PARAMETER,
+            ),
+            (
+                "getblock",
+                format!(r#"{{"args":["{hash_1}"],"blockhash":"{hash_1}"}}"#),
+                super::RPC_INVALID_PARAMETER,
+            ),
+            (
+                "getblock",
+                r#"{"args":"not-an-array"}"#.to_owned(),
+                super::RPC_INVALID_PARAMETER,
+            ),
+            (
+                "getblock",
+                format!(r#"{{"args":["{hash_1}"],"args":[]}}"#),
+                super::RPC_INVALID_PARAMETER,
+            ),
+            (
+                "getblock",
+                format!(r#"{{"args":["{hash_1}",0,1]}}"#),
+                super::RPC_MISC_ERROR,
+            ),
+            (
+                "getblockchaininfo",
+                r#"{"args":[1]}"#.to_owned(),
+                super::RPC_MISC_ERROR,
+            ),
+            (
+                "getblockchaininfo",
+                r#"{"args":123}"#.to_owned(),
+                super::RPC_INVALID_PARAMETER,
+            ),
+            (
+                "getblockchaininfo",
+                r#"{"unknown":1}"#.to_owned(),
+                super::RPC_INVALID_PARAMETER,
+            ),
+        ] {
+            let reply = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"{method}","params":{params}}}"#
+            ));
+            assert_eq!(
+                field(field(&reply, "error"), "code").as_i64(),
+                Some(expected_code),
+                "{method} {params}"
+            );
+        }
     }
 }
