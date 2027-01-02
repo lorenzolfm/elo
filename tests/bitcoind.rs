@@ -9578,3 +9578,127 @@ fn bitcoind_and_p2p_peers_receive_unsolicited_tip_relay_via_cmpctblock_headers_a
     elo.process.signal("TERM");
     assert_eq!(elo.process.exit_code(), Some(0));
 }
+
+#[test]
+fn submitheader_enables_getblockfrompeer_and_matches_bitcoind_error_codes() {
+    let bitcoind = Bitcoind::start();
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-submitheader-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--bind",
+        "127.0.0.1:0",
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let base_args = [
+        String::from("-regtest"),
+        format!("-datadir={}", datadir.0.display()),
+        format!("-rpcport={}", rpc_address.port()),
+    ];
+    let elo_rpc = |args: &[&str]| cli_command(&base_args.each_ref().map(String::as_str), args);
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    bitcoind.mine(1, WITNESS_OP_TRUE);
+    let mined_hash = bitcoind.cli(&["getbestblockhash"]);
+    let mined_hash = mined_hash.trim_end();
+    let header_hex = bitcoind.cli(&["getblockheader", mined_hash, "false"]);
+    let header_hex = header_hex.trim_end();
+
+    let idle_peer = Bitcoind::start();
+    assert_eq!(
+        elo_cli(&["addnode", &idle_peer.peer.to_string(), "onetry"]),
+        ""
+    );
+    let peer_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    let peer_id = loop {
+        let peers = elo_cli(&["getpeerinfo"]);
+        if peers.contains("\"id\":") && raw_field(&peers, "synced_headers") != "-1" {
+            break u64_field(&peers, "id").to_string();
+        }
+        assert!(std::time::Instant::now() < peer_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    let missing_before = elo_rpc(&["getblockfrompeer", mined_hash, &peer_id]);
+    assert!(!missing_before.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_before.stderr).contains("Block header missing"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&missing_before.stderr)
+    );
+
+    assert_eq!(elo_cli(&["submitheader", header_hex]), "");
+    assert_eq!(elo_cli(&["submitheader", header_hex]), "");
+    assert_eq!(bitcoind.cli(&["submitheader", header_hex]), "");
+
+    let header_info = elo_cli(&["getblockheader", mined_hash]);
+    assert_eq!(u64_field(&header_info, "height"), 1);
+
+    let fetched = elo_cli(&["getblockfrompeer", mined_hash, &peer_id]);
+    assert_eq!(fetched, "{\n}\n");
+
+    let bad_hex_ours = elo_rpc(&["submitheader", "00"]);
+    let bad_hex_core = bitcoind.rpc(&["submitheader", "00"]);
+    assert_eq!(bad_hex_ours.status.code(), bad_hex_core.status.code());
+    assert!(String::from_utf8_lossy(&bad_hex_ours.stderr).contains("error code: -22"));
+    assert!(String::from_utf8_lossy(&bad_hex_core.stderr).contains("error code: -22"));
+    assert!(String::from_utf8_lossy(&bad_hex_ours.stderr).contains("Block header decode failed"));
+
+    let tip_time = u32::try_from(u64_field(&header_info, "time")).unwrap();
+    let (orphan_header, _) = mine_regtest_header([0x77; 32], [0x11; 32], tip_time + 1);
+    let orphan_hex = hex_bytes(&orphan_header);
+    let orphan_ours = elo_rpc(&["submitheader", &orphan_hex]);
+    let orphan_core = bitcoind.rpc(&["submitheader", &orphan_hex]);
+    assert_eq!(orphan_ours.status.code(), orphan_core.status.code());
+    assert!(String::from_utf8_lossy(&orphan_ours.stderr).contains("error code: -25"));
+    assert!(String::from_utf8_lossy(&orphan_core.stderr).contains("error code: -25"));
+
+    let prev = display_hex_to_bytes(mined_hash);
+    let mut bad_pow = [0_u8; 80];
+    bad_pow[0..4].copy_from_slice(&4_i32.to_le_bytes());
+    bad_pow[4..36].copy_from_slice(&prev);
+    bad_pow[36..68].copy_from_slice(&[0x22; 32]);
+    bad_pow[68..72].copy_from_slice(&(tip_time + 1).to_le_bytes());
+    bad_pow[72..76].copy_from_slice(&0x207f_ffff_u32.to_le_bytes());
+    let mut found_bad_pow = false;
+    for nonce in 0..=u32::MAX {
+        bad_pow[76..80].copy_from_slice(&nonce.to_le_bytes());
+        let hash = bitcoin_hashes::sha256d::Hash::hash(&bad_pow).to_byte_array();
+        if hash[31] >= 0x7f {
+            found_bad_pow = true;
+            break;
+        }
+    }
+    assert!(found_bad_pow);
+    let bad_pow_hex = hex_bytes(&bad_pow);
+    let pow_ours = elo_rpc(&["submitheader", &bad_pow_hex]);
+    let pow_core = bitcoind.rpc(&["submitheader", &bad_pow_hex]);
+    assert_eq!(pow_ours.status.code(), pow_core.status.code());
+    assert!(String::from_utf8_lossy(&pow_ours.stderr).contains("error code: -25"));
+    assert!(String::from_utf8_lossy(&pow_core.stderr).contains("error code: -25"));
+
+    drop(idle_peer);
+    elo.process.signal("TERM");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}

@@ -593,6 +593,13 @@ enum ChainCommand {
             Result<crate::submission::Accepted, crate::submission::SubmitError>,
         >,
     },
+    SubmitHeader {
+        header: crate::block::BlockHeader,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::submission::HeaderAccepted, crate::submission::HeaderSubmitError>,
+        >,
+    },
     SubmitBranch {
         branch: crate::submission::RawBranch,
         clock: u64,
@@ -777,6 +784,7 @@ impl ChainCommand {
             | ChainCommand::CheckBlockOnTip { .. }
             | ChainCommand::CheckBlockProposal { .. }
             | ChainCommand::SubmitBlock { .. }
+            | ChainCommand::SubmitHeader { .. }
             | ChainCommand::SubmitBranch { .. }
             | ChainCommand::NodeSyncingReceive { .. }
             | ChainCommand::NodeSyncedReceiveNonBlock { .. }
@@ -3164,6 +3172,22 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn submit_header(
+        &self,
+        header: crate::block::BlockHeader,
+        clock: u64,
+    ) -> Result<
+        Result<crate::submission::HeaderAccepted, crate::submission::HeaderSubmitError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::SubmitHeader {
+            header,
+            clock,
+            reply,
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn extend_headers(
         &self,
@@ -4085,6 +4109,68 @@ impl Owner {
                 }
                 inner.publish_snapshot();
                 self.reply_submitted(result, reply);
+            }
+            ChainCommand::SubmitHeader {
+                header,
+                clock,
+                reply,
+            } => {
+                if inner.is_swiftsync_active() || !inner.is_work_min_reached() {
+                    let _ = reply.send(Err(crate::submission::HeaderSubmitError::Reject(
+                        crate::submission::HeaderReject::Inconclusive,
+                    )));
+                    return;
+                }
+                if inner.header_info(header.hash()).is_some() {
+                    let _ = reply.send(Ok(crate::submission::HeaderAccepted::Duplicate));
+                    return;
+                }
+                if let Some(fork_height) = inner.height_of(header.prev)
+                    && fork_height < crate::chain::ChainAccess::tip(inner).height()
+                {
+                    let result = match inner.check_branch_tip(fork_height, &[header], clock) {
+                        Ok(_) => Err(crate::submission::HeaderSubmitError::Reject(
+                            crate::submission::HeaderReject::Inconclusive,
+                        )),
+                        Err(error) => Err(crate::submission::HeaderSubmitError::from_extend(
+                            error,
+                            header.version,
+                        )),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
+                let result = match crate::chain::ChainAccess::prepare_extend_headers(
+                    inner,
+                    vec![header],
+                    clock,
+                ) {
+                    Ok(crate::chain::ChainStep::Done(())) => {
+                        Ok(crate::submission::HeaderAccepted::Extended)
+                    }
+                    Ok(crate::chain::ChainStep::Pending(token, commit)) => {
+                        let completed = commit.run();
+                        inner
+                            .finish_header_commit(token, completed)
+                            .map(|()| crate::submission::HeaderAccepted::Extended)
+                            .map_err(|error| {
+                                crate::submission::HeaderSubmitError::from_extend(
+                                    error,
+                                    header.version,
+                                )
+                            })
+                    }
+                    Err(error) => Err(crate::submission::HeaderSubmitError::from_extend(
+                        error,
+                        header.version,
+                    )),
+                };
+                if matches!(result, Ok(crate::submission::HeaderAccepted::Extended)) {
+                    assert!(inner.header_info(header.hash()).is_some());
+                    inner.publish_snapshot();
+                    self.advance_utxo_jobs(Ok(()));
+                }
+                let _ = reply.send(result);
             }
             ChainCommand::SubmitBranch {
                 branch,

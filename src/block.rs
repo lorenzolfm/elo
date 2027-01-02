@@ -28,6 +28,17 @@ impl BlockHeader {
     pub(crate) fn hash(&self) -> bitcoin_hashes::sha256d::Hash {
         bitcoin_hashes::sha256d::Hash::hash(&self.to_bytes())
     }
+
+    pub(crate) fn decode_exact(raw: &[u8]) -> Option<Self> {
+        if raw.len() != BLOCK_HEADER_SIZE {
+            return None;
+        }
+        let mut input = raw;
+        let header = Self::decode(&mut input).expect("80-byte slice decodes as a block header");
+        assert!(input.is_empty());
+        assert_eq!(header.to_bytes(), raw);
+        Some(header)
+    }
 }
 
 impl Encode for BlockHeader {

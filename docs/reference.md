@@ -1075,6 +1075,7 @@ progress continue. Send the request again later.
 | `Mining` | `getprioritisedtransactions` | Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool. |
 | `Mining` | `prioritisetransaction "txid" ( dummy ) fee_delta` | Accepts the transaction into mined blocks at a higher (or lower) priority. |
 | `Mining` | `submitblock "hexdata" ( "dummy" )` | Check a serialized block and connect it when it extends the best chain, or starts a chain with more work. |
+| `Mining` | `submitheader "hexdata"` | Decode the given hexdata as a header and submit it as a candidate chain tip if valid. Throws when the header is invalid. |
 | `Network` | `addnode "node" "command" ( v2transport )` | Adds a manual peer, removes one, or dials a peer once. At most 8 manual peers exist at a time, with those of --peer, --connect and onetry. |
 | `Network` | `clearbanned` | Lifts all bans and forgets all discouraged addresses. |
 | `Network` | `disconnectnode ( "address" nodeid )` | Disconnects a peer at once. Give either its address or its nodeid. |

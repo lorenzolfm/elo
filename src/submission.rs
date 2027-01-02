@@ -37,6 +37,69 @@ impl std::fmt::Display for Reject {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderAccepted {
+    Duplicate,
+    Extended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderReject {
+    Inconclusive,
+    PrevBlockNotFound,
+    ProofOfWork,
+    WrongBits,
+    TimeTooOld,
+    TimeTimewarpAttack,
+    TimeTooNew,
+    VersionTooLow(i32),
+    Invalidated,
+}
+
+impl std::fmt::Display for HeaderReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            HeaderReject::Inconclusive => "inconclusive",
+            HeaderReject::PrevBlockNotFound => "prev-blk-not-found",
+            HeaderReject::ProofOfWork => "high-hash",
+            HeaderReject::WrongBits => "bad-diffbits",
+            HeaderReject::TimeTooOld => "time-too-old",
+            HeaderReject::TimeTimewarpAttack => "time-timewarp-attack",
+            HeaderReject::TimeTooNew => "time-too-new",
+            HeaderReject::VersionTooLow(version) => {
+                return write!(f, "bad-version(0x{version:08x})");
+            }
+            HeaderReject::Invalidated => "invalid",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderSubmitError {
+    Reject(HeaderReject),
+    Storage(crate::storage::StorageError),
+}
+
+impl HeaderSubmitError {
+    pub(crate) fn from_extend(error: crate::chain::ExtendError, version: i32) -> Self {
+        use crate::chain::ExtendError;
+        match error {
+            ExtendError::NotOnTip => Self::Reject(HeaderReject::PrevBlockNotFound),
+            ExtendError::ProofOfWork => Self::Reject(HeaderReject::ProofOfWork),
+            ExtendError::WrongBits => Self::Reject(HeaderReject::WrongBits),
+            ExtendError::TimeTooOld => Self::Reject(HeaderReject::TimeTooOld),
+            ExtendError::TimeTimewarpAttack => Self::Reject(HeaderReject::TimeTimewarpAttack),
+            ExtendError::TimeTooNew => Self::Reject(HeaderReject::TimeTooNew),
+            ExtendError::VersionTooLow => Self::Reject(HeaderReject::VersionTooLow(version)),
+            ExtendError::Invalidated => Self::Reject(HeaderReject::Invalidated),
+            ExtendError::Storage(error) => Self::Storage(error),
+            ExtendError::NotOnBranch | ExtendError::NotContinuous => {
+                unreachable!("single-header submission does not produce {error:?}")
+            }
+        }
+    }
+}
+
 fn write_header_reject(
     f: &mut std::fmt::Formatter<'_>,
     error: crate::chain::ExtendError,
