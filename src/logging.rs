@@ -3,6 +3,7 @@ use std::fmt::Write;
 const VALUE_LENGTH_MAX: usize = 260;
 
 const _: () = assert!(crate::net::DESTINATION_LENGTH_MAX <= VALUE_LENGTH_MAX);
+const _: () = assert!(crate::torcontrol::REASON_BYTES_MAX <= VALUE_LENGTH_MAX);
 
 const CUT_MARK: &str = "...";
 

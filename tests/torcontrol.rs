@@ -307,3 +307,133 @@ fn tor_controlport_unix_socket_with_hashedpassword_and_clean_shutdown() {
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
+
+#[test]
+fn tor_controlport_logs_actionable_diagnostics_and_redacts_secrets() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        let spawn_hashed_password_server = |expect_authenticate: bool| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let control_addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(reader);
+                let mut line = String::new();
+                for _ in 0..8 {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    if cmd.starts_with("PROTOCOLINFO") {
+                        writer
+                            .write_all(
+                                b"250-PROTOCOLINFO 1\r\n250-AUTH METHODS=HASHEDPASSWORD\r\n250 OK\r\n",
+                            )
+                            .await
+                            .unwrap();
+                        if !expect_authenticate {
+                            break;
+                        }
+                    } else if cmd.starts_with("AUTHENTICATE ") {
+                        writer
+                            .write_all(
+                                b"515 Authentication failed: Password did not match HashedControlPassword\r\n",
+                            )
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            });
+            (control_addr, server)
+        };
+
+        let run_until_failure = |endpoint: elo::torcontrol::TorControlEndpoint,
+                                 password: Option<elo::torcontrol::TorPassword>| async move {
+            let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+            let (reason_tx, mut reason_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let config = elo::torcontrol::TorControlConfig {
+                endpoint,
+                password,
+                target: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8334)),
+                virtual_port: std::num::NonZeroU16::new(8333).unwrap(),
+                key_dir: None,
+                local_addresses: elo::net::SharedLocalAddresses::new(),
+            };
+            let controller = elo::torcontrol::TorController::new(config);
+            let handle = tokio::spawn(async move {
+                controller
+                    .run(shut_rx, move |event| {
+                        if let elo::logging::Event::TorFailure { reason, .. } = event {
+                            let _ = reason_tx.send(reason.to_string());
+                        }
+                    })
+                    .await;
+            });
+            let reason = tokio::time::timeout(std::time::Duration::from_secs(5), reason_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = shut_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+            reason
+        };
+
+        let (missing_addr, missing_server) = spawn_hashed_password_server(false).await;
+        let missing_password_reason =
+            run_until_failure(elo::torcontrol::TorControlEndpoint::Tcp(missing_addr), None).await;
+        assert!(
+            missing_password_reason.contains("--torpassword"),
+            "{missing_password_reason}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), missing_server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (rejected_addr, rejected_server) = spawn_hashed_password_server(true).await;
+        let rejected_reason = run_until_failure(
+            elo::torcontrol::TorControlEndpoint::Tcp(rejected_addr),
+            Some(elo::torcontrol::TorPassword::new("super-secret-password".to_owned()).unwrap()),
+        )
+        .await;
+        assert!(
+            rejected_reason.contains("AUTHENTICATE")
+                && rejected_reason.contains("515")
+                && rejected_reason.contains("Password did not match HashedControlPassword"),
+            "{rejected_reason}"
+        );
+        assert!(
+            !rejected_reason.contains("super-secret-password")
+                && !rejected_reason.contains("7375706572"),
+            "{rejected_reason}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), rejected_server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let dir = temp_dir("unreachable-sock");
+        let missing_sock = dir.join("missing-control.sock");
+        let connect_reason = run_until_failure(
+            elo::torcontrol::TorControlEndpoint::Unix(missing_sock.clone()),
+            None,
+        )
+        .await;
+        assert!(
+            connect_reason.contains(&format!("unix:{}", missing_sock.display())),
+            "{connect_reason}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
