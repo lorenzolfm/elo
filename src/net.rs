@@ -3301,6 +3301,10 @@ pub(crate) enum ConnToOwner {
         peer_id: crate::peer_manager::PeerId,
         reason: crate::peer_manager::DisconnectReason,
     },
+    HeaderTipServed {
+        peer_id: crate::peer_manager::PeerId,
+        last_hash: bitcoin_hashes::sha256d::Hash,
+    },
     SeedLookup {
         seed: SeedNode,
         result: Result<Vec<PeerAddress>, LookupError>,

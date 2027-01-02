@@ -1213,6 +1213,14 @@ impl UtreexoProofReader {
             .forest_tip
     }
 
+    pub(crate) fn try_committed_tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
+        match self.view.try_read() {
+            Ok(view) => view.forest_tip,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner().forest_tip,
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn lookup_meta_under_guard(
         storage: &dyn crate::storage::UtreexoProofRead,
         view: &CommittedProofView,
@@ -7148,6 +7156,11 @@ mod tests {
         )
         .unwrap();
         let reader = reopened.proof_reader().unwrap();
+        {
+            let _writer = reader.view.write().unwrap();
+            assert_eq!(reader.try_committed_tip(), None);
+        }
+        assert_eq!(reader.try_committed_tip(), Some((1, proof.block_hash())));
         let raw_read = reader
             .read_raw_proof_at_height(1, proof.block_hash())
             .unwrap()
