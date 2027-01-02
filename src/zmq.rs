@@ -1296,10 +1296,7 @@ impl Publisher {
                     .checked_add(u64::from(received.missed))
                     .expect("channel drops bounded by SUBSCRIBERS_MAX * u32::MAX");
                 if queued < topic_hwm {
-                    let encoded = encoded.get_or_insert_with(|| EncodedMessage {
-                        topic: message.topic,
-                        bytes: encode_message(message),
-                    });
+                    let encoded = encoded.get_or_insert_with(|| encode_message(message));
                     subscriber.push_message(encoded.clone());
                 } else {
                     metrics.zmq_messages_dropped(message.topic, 1);
@@ -1447,24 +1444,14 @@ enum SubscriberTimeout {
     Subscribed,
 }
 
-enum WriteBytes {
-    Owned(Vec<u8>),
-    Shared(std::sync::Arc<[u8]>),
-}
-
-impl WriteBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            WriteBytes::Owned(bytes) => bytes,
-            WriteBytes::Shared(bytes) => bytes,
-        }
-    }
+enum WritePayload {
+    Control(Vec<u8>),
+    Message(EncodedMessage),
 }
 
 struct Write {
-    bytes: WriteBytes,
+    payload: WritePayload,
     written: usize,
-    topic: Option<Topic>,
 }
 
 enum SubscriberStream {
@@ -1565,6 +1552,7 @@ impl Subscriber {
 
     fn pop_message(&mut self) -> Option<EncodedMessage> {
         let message = self.queue.pop_front()?;
+        assert!(!message.bytes.is_empty());
         let count = &mut self.queued_by_topic[message.topic.index()];
         assert!(*count > 0);
         *count -= 1;
@@ -1661,7 +1649,10 @@ impl Subscriber {
             let Some(write) = &mut self.write else {
                 return Ok(());
             };
-            let bytes = write.bytes.as_slice();
+            let bytes: &[u8] = match &write.payload {
+                WritePayload::Control(bytes) => bytes,
+                WritePayload::Message(message) => &message.bytes,
+            };
             assert!(write.written < bytes.len());
             match std::pin::Pin::new(&mut self.stream).poll_write(context, &bytes[write.written..])
             {
@@ -1672,8 +1663,8 @@ impl Subscriber {
                     assert!(count <= bytes.len() - write.written);
                     write.written += count;
                     if write.written == bytes.len() {
-                        if let Some(topic) = write.topic {
-                            metrics.zmq_message_sent(topic);
+                        if let WritePayload::Message(message) = &write.payload {
+                            metrics.zmq_message_sent(message.topic);
                         }
                         self.write = None;
                     }
@@ -1686,20 +1677,14 @@ impl Subscriber {
     }
 
     fn next_write(&mut self) -> Option<Write> {
-        let output = std::mem::take(&mut self.session.output);
-        if !output.is_empty() {
-            return Some(Write {
-                bytes: WriteBytes::Owned(output),
-                written: 0,
-                topic: None,
-            });
-        }
-        let message = self.pop_message()?;
-        assert!(!message.bytes.is_empty());
+        let payload = if self.session.output.is_empty() {
+            WritePayload::Message(self.pop_message()?)
+        } else {
+            WritePayload::Control(std::mem::take(&mut self.session.output))
+        };
         Some(Write {
-            bytes: WriteBytes::Shared(message.bytes),
+            payload,
             written: 0,
-            topic: Some(message.topic),
         })
     }
 }
@@ -1891,19 +1876,40 @@ fn take_frame(input: &mut Vec<u8>) -> Result<Option<Frame>, ProtocolError> {
     Ok(Some(Frame { kind, body }))
 }
 
-fn encode_frame(out: &mut Vec<u8>, kind: FrameKind, body: &[u8]) {
-    let flags = match kind {
-        FrameKind::Command => FLAG_COMMAND,
-        FrameKind::Message { has_more: true } => FLAG_MORE,
-        FrameKind::Message { has_more: false } => 0,
-    };
-    match u8::try_from(body.len()) {
-        Ok(length) => out.extend_from_slice(&[flags, length]),
-        Err(_) => {
-            out.push(flags | FLAG_LONG);
-            out.extend_from_slice(&(body.len() as u64).to_be_bytes());
+enum FrameHeader {
+    Short([u8; 2]),
+    Long([u8; FRAME_HEAD_LENGTH_MAX]),
+}
+
+impl FrameHeader {
+    fn new(kind: FrameKind, body_length: usize) -> Self {
+        let flags = match kind {
+            FrameKind::Command => FLAG_COMMAND,
+            FrameKind::Message { has_more: true } => FLAG_MORE,
+            FrameKind::Message { has_more: false } => 0,
+        };
+        match u8::try_from(body_length) {
+            Ok(length) => Self::Short([flags, length]),
+            Err(_) => {
+                let length = u64::try_from(body_length).expect("usize fits in u64");
+                let mut header = [0; FRAME_HEAD_LENGTH_MAX];
+                header[0] = flags | FLAG_LONG;
+                header[1..].copy_from_slice(&length.to_be_bytes());
+                Self::Long(header)
+            }
         }
     }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Short(header) => header,
+            Self::Long(header) => header,
+        }
+    }
+}
+
+fn encode_frame(out: &mut Vec<u8>, kind: FrameKind, body: &[u8]) {
+    out.extend_from_slice(FrameHeader::new(kind, body.len()).as_slice());
     out.extend_from_slice(body);
 }
 
@@ -1921,52 +1927,36 @@ thread_local! {
     static ENCODE_MESSAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn frame_length(body_length: usize) -> usize {
-    let head_length = match u8::try_from(body_length) {
-        Ok(_) => 2,
-        Err(_) => FRAME_HEAD_LENGTH_MAX,
-    };
-    head_length + body_length
-}
-
-fn encode_message_frame(out: &mut [u8], has_more: bool, body: &[u8]) -> usize {
-    let flags = if has_more { FLAG_MORE } else { 0 };
-    let head_length = match u8::try_from(body.len()) {
-        Ok(length) => {
-            out[0] = flags;
-            out[1] = length;
-            2
-        }
-        Err(_) => {
-            out[0] = flags | FLAG_LONG;
-            out[1..FRAME_HEAD_LENGTH_MAX].copy_from_slice(&(body.len() as u64).to_be_bytes());
-            FRAME_HEAD_LENGTH_MAX
-        }
-    };
-    let end = head_length + body.len();
-    out[head_length..end].copy_from_slice(body);
-    end
-}
-
-fn encode_message(message: &Message) -> std::sync::Arc<[u8]> {
+fn encode_message(message: &Message) -> EncodedMessage {
     #[cfg(test)]
     ENCODE_MESSAGE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let topic = message.topic.name().as_bytes();
     let sequence = message.sequence.to_le_bytes();
-    let total_length =
-        frame_length(topic.len()) + frame_length(message.body.len()) + frame_length(sequence.len());
-    assert!(total_length > 0);
-    let mut out: std::sync::Arc<[u8]> =
-        std::sync::Arc::from_iter(std::iter::repeat_n(0u8, total_length));
-    let Some(buffer) = std::sync::Arc::get_mut(&mut out) else {
-        unreachable!("newly allocated Arc has unique ownership");
-    };
-    let mut offset = 0;
-    offset += encode_message_frame(&mut buffer[offset..], true, topic);
-    offset += encode_message_frame(&mut buffer[offset..], true, &message.body);
-    offset += encode_message_frame(&mut buffer[offset..], false, &sequence);
-    assert_eq!(offset, total_length);
-    out
+    let more = FrameKind::Message { has_more: true };
+    let topic_header = FrameHeader::new(more, topic.len());
+    let body_header = FrameHeader::new(more, message.body.len());
+    let sequence_header = FrameHeader::new(FrameKind::Message { has_more: false }, sequence.len());
+    let parts = [
+        topic_header.as_slice(),
+        topic,
+        body_header.as_slice(),
+        &message.body,
+        sequence_header.as_slice(),
+        &sequence,
+    ];
+    let total_length = parts.iter().map(|part| part.len()).sum();
+    let mut bytes = std::sync::Arc::<[u8]>::from_iter(std::iter::repeat_n(0, total_length));
+    let mut remaining = std::sync::Arc::get_mut(&mut bytes).expect("new wire buffer is unique");
+    for part in parts {
+        let (target, rest) = remaining.split_at_mut(part.len());
+        target.copy_from_slice(part);
+        remaining = rest;
+    }
+    assert!(remaining.is_empty());
+    EncodedMessage {
+        topic: message.topic,
+        bytes,
+    }
 }
 
 fn parse_command(body: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
@@ -3646,14 +3636,11 @@ mod tests {
             assert_eq!(logs.borrow().len(), 1);
             assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 10);
 
-            let filler = super::EncodedMessage {
+            let filler = super::encode_message(&super::Message {
                 topic: super::Topic::HashBlock,
-                bytes: super::encode_message(&super::Message {
-                    topic: super::Topic::HashBlock,
-                    body: body(0x01, 32),
-                    sequence: 0,
-                }),
-            };
+                body: body(0x01, 32),
+                sequence: 0,
+            });
             for subscriber in &mut publisher.subscribers[..2] {
                 while subscriber.queued_count(super::Topic::HashBlock)
                     < super::HighWaterMark::DEFAULT.get()
@@ -4373,24 +4360,49 @@ mod tests {
     }
 
     #[test]
+    fn message_wire_uses_short_lengths_through_255_and_big_endian_long_lengths() {
+        for (length, header) in [
+            (255, b"\x01\xff".as_slice()),
+            (256, b"\x03\0\0\0\0\0\0\x01\0"),
+        ] {
+            let message = super::Message {
+                topic: super::Topic::RawTx,
+                body: body(0x5a, length),
+                sequence: 0x12345678,
+            };
+            let encoded = super::encode_message(&message);
+            let expected = [
+                b"\x01\x05rawtx".as_slice(),
+                header,
+                &message.body,
+                b"\0\x04\x78\x56\x34\x12",
+            ]
+            .concat();
+            assert_eq!(encoded.topic, message.topic);
+            assert_eq!(encoded.bytes.as_ref(), expected);
+        }
+    }
+
+    fn add_subscriber(publisher: &mut super::Publisher, prefix: &[u8]) -> tokio::net::UnixStream {
+        let (stream, client) = tokio::net::UnixStream::pair().unwrap();
+        let mut subscriber = super::Subscriber::new(
+            super::SubscriberStream::Unix(stream),
+            publisher.endpoints[0].topics,
+        );
+        subscriber.session.phase = super::Phase::Active {
+            subscriptions: vec![prefix.to_vec()],
+        };
+        publisher.subscribers.push(subscriber);
+        client
+    }
+
+    #[test]
     fn publish_encodes_shared_wire_buffer_once_across_subscribers_and_releases_body() {
         run(with_metrics(async |metrics| {
-            let (_sender, mut publisher, tcp_addr) = bind_both();
-            let mut clients = Vec::new();
-            let topics = publisher.endpoints[0].topics;
-            for prefix in [b"rawblock".as_slice(), b"rawblock", b"hashblock"] {
-                clients.push(tokio::net::TcpStream::connect(tcp_addr).await.unwrap());
-                let super::EndpointListener::Tcp(ref listener) = publisher.endpoints[0].listener
-                else {
-                    panic!("expected tcp listener");
-                };
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut sub = super::Subscriber::new(super::SubscriberStream::Tcp(stream), topics);
-                sub.session.phase = super::Phase::Active {
-                    subscriptions: vec![prefix.to_vec()],
-                };
-                publisher.subscribers.push(sub);
-            }
+            let (_sender, mut publisher, _) = bind_both();
+            let [mut first, mut second, _other] =
+                [b"rawblock".as_slice(), b"rawblock", b"hashblock"]
+                    .map(|prefix| add_subscriber(&mut publisher, prefix));
 
             let payload = body(0x5a, 300);
             let mut expected_wire = Vec::new();
@@ -4423,32 +4435,53 @@ mod tests {
                 &publisher.subscribers[1].queue[0].bytes,
             ));
 
-            let mut shared_writes = Vec::new();
-            for subscriber in &mut publisher.subscribers[..2] {
+            let queued = std::sync::Arc::clone(&publisher.subscribers[0].queue[0].bytes);
+            for (subscriber, written) in publisher.subscribers[..2]
+                .iter_mut()
+                .zip([1, queued.len() - 1])
+            {
                 let greeting = subscriber.next_write().unwrap();
-                assert!(matches!(greeting.bytes, super::WriteBytes::Owned(_)));
-                assert_eq!(greeting.topic, None);
-
-                let message_write = subscriber.next_write().unwrap();
-                assert_eq!(message_write.topic, Some(super::Topic::RawBlock));
-                assert_eq!(message_write.written, 0);
-                assert_eq!(message_write.bytes.as_slice(), expected_wire.as_slice());
-                let super::WriteBytes::Shared(bytes) = message_write.bytes else {
-                    panic!("expected shared write bytes");
+                let super::WritePayload::Control(bytes) = greeting.payload else {
+                    panic!("expected greeting before message");
                 };
-                shared_writes.push(bytes);
+                assert_eq!(bytes, super::encode_greeting());
+
+                let mut message_write = subscriber.next_write().unwrap();
+                assert_eq!(message_write.written, 0);
+                let super::WritePayload::Message(message) = &message_write.payload else {
+                    panic!("expected shared message");
+                };
+                assert_eq!(message.topic, super::Topic::RawBlock);
+                assert_eq!(message.bytes.as_ref(), expected_wire);
+                assert!(std::sync::Arc::ptr_eq(&queued, &message.bytes));
+                assert_eq!(subscriber.queued_count(message.topic), 0);
+                message_write.written = written;
+                subscriber.write = Some(message_write);
             }
 
+            assert_eq!(metric(metrics, "messages_sent_total", "rawblock"), 0);
+            let receive = serve_during(publisher, metrics, async {
+                let mut suffix = vec![0; expected_wire.len() - 1];
+                first.read_exact(&mut suffix).await.unwrap();
+                assert_eq!(suffix, expected_wire[1..]);
+                assert_eq!(
+                    second.read_u8().await.unwrap(),
+                    *expected_wire.last().unwrap()
+                );
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), receive)
+                .await
+                .unwrap();
+            assert_eq!(metric(metrics, "messages_sent_total", "rawblock"), 2);
             assert_eq!(super::ENCODE_MESSAGE_CALLS.with(std::cell::Cell::get), 1);
-            assert!(std::sync::Arc::ptr_eq(&shared_writes[0], &shared_writes[1]));
-            drop(clients);
+            assert_eq!(std::sync::Arc::strong_count(&queued), 1);
         }));
     }
 
     #[test]
     fn publish_skips_encoding_when_no_subscriber_accepts_and_preserves_drop_metrics() {
         run(with_metrics(async |metrics| {
-            let (_sender, mut publisher, tcp_addr) = bind_both();
+            let (_sender, mut publisher, _) = bind_both();
             publisher.hwm = super::TopicHwm {
                 rawblock: super::HighWaterMark::new(1).unwrap(),
                 ..super::TopicHwm::default()
@@ -4478,30 +4511,14 @@ mod tests {
             assert_eq!(metric(metrics, "messages_dropped_total", "rawblock"), 0);
             assert!(logs.borrow().is_empty());
 
-            let mut clients = Vec::new();
-            let topics = publisher.endpoints[0].topics;
-            for prefix in [b"hashblock".as_slice(), b"rawblock", b"rawblock"] {
-                clients.push(tokio::net::TcpStream::connect(tcp_addr).await.unwrap());
-                let super::EndpointListener::Tcp(ref listener) = publisher.endpoints[0].listener
-                else {
-                    panic!("expected tcp listener");
-                };
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut sub = super::Subscriber::new(super::SubscriberStream::Tcp(stream), topics);
-                sub.session.phase = super::Phase::Active {
-                    subscriptions: vec![prefix.to_vec()],
-                };
-                publisher.subscribers.push(sub);
-            }
+            let _clients = [b"hashblock".as_slice(), b"rawblock", b"rawblock"]
+                .map(|prefix| add_subscriber(&mut publisher, prefix));
 
-            let filler = super::EncodedMessage {
+            let filler = super::encode_message(&super::Message {
                 topic: super::Topic::RawBlock,
-                bytes: super::encode_message(&super::Message {
-                    topic: super::Topic::RawBlock,
-                    body: body(0x11, 16),
-                    sequence: 0,
-                }),
-            };
+                body: body(0x11, 16),
+                sequence: 0,
+            });
             publisher.subscribers[1].push_message(filler.clone());
             publisher.subscribers[2].push_message(filler);
 
@@ -4518,7 +4535,6 @@ mod tests {
                     "level=warn event=zmq_dropped topic=rawblock reason=queue dropped=2\n",
                 ]
             );
-            drop(clients);
         }));
     }
 }
