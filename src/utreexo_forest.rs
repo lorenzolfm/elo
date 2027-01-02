@@ -241,7 +241,20 @@ pub(crate) fn block_forest_update(
         });
     }
 
-    let spends = crate::undo::BlockSpends::from_block(height, block)?;
+    let mut scan = crate::undo::UncheckedSpendScan::with_capacity(transactions.len());
+    let coinbase = &transactions.first;
+    let coinbase_txid = coinbase.txid();
+    scan.create(coinbase_txid);
+    let mut txids = Vec::with_capacity(transactions.rest.len());
+    for transaction in &transactions.rest {
+        for input in transaction.inputs() {
+            scan.spend(input.previous_output);
+        }
+        let txid = transaction.txid();
+        scan.create(txid);
+        txids.push(txid);
+    }
+    let spends = scan.finish(block_hash, height)?;
     let decoded_undo = crate::undo::decode_undo(&spends, undo)?;
     assert_eq!(decoded_undo.block_hash(), block_hash);
 
@@ -252,32 +265,28 @@ pub(crate) fn block_forest_update(
         assert!(inserted);
     }
 
-    let mut created_in_block = std::collections::HashSet::new();
-    let mut coinbase_spendable = std::collections::HashSet::new();
-    let mut created_order: Vec<(
-        crate::transaction::NonNullOutPoint,
-        bool,
-        crate::transaction::Amount,
-        &[u8],
-    )> = Vec::new();
+    let mut created_slots = std::collections::HashMap::with_capacity(total_outputs);
+    let mut created_order = Vec::with_capacity(total_outputs);
 
-    let coinbase = &transactions.first;
-    let coinbase_txid = coinbase.txid();
     for (vout_usize, output) in coinbase.outputs().iter().enumerate() {
         let amount = crate::transaction::Amount::from_satoshis(output.value)
             .map_err(|_| BlockUpdateError::InvalidOutputAmount(output.value))?;
         if crate::transaction::is_spendable_script(&output.script_pubkey) {
             let vout = u32::try_from(vout_usize).expect("output index fits in u32");
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
-            let inserted_cb = coinbase_spendable.insert(outpoint);
-            assert!(inserted_cb);
-            let inserted_created = created_in_block.insert(outpoint);
-            assert!(inserted_created);
-            created_order.push((outpoint, true, amount, output.script_pubkey.as_slice()));
+            let index = created_order.len();
+            let previous = created_slots.insert(outpoint, index);
+            assert!(previous.is_none());
+            created_order.push(Some((
+                outpoint,
+                true,
+                amount,
+                output.script_pubkey.as_slice(),
+            )));
         }
     }
     for (outpoint, _) in &decoded_undo.overwritten {
-        if !coinbase_spendable.contains(outpoint) {
+        if !created_slots.contains_key(outpoint) {
             return Err(BlockUpdateError::UndoOverwrittenMismatch(*outpoint));
         }
     }
@@ -285,9 +294,9 @@ pub(crate) fn block_forest_update(
     let mut undo_spent = decoded_undo.spent.iter();
     let mut seen_external_spends =
         std::collections::HashSet::with_capacity(decoded_undo.spent.len());
-    let mut spent_intra_block = std::collections::HashSet::new();
 
-    for transaction in &transactions.rest {
+    assert_eq!(txids.len(), transactions.rest.len());
+    for (transaction, txid) in transactions.rest.iter().zip(txids) {
         for tx_in in transaction.inputs() {
             let Some(prev_outpoint) =
                 crate::transaction::NonNullOutPoint::new(tx_in.previous_output)
@@ -297,39 +306,48 @@ pub(crate) fn block_forest_update(
             if overwritten_keys.contains(&prev_outpoint) {
                 return Err(BlockUpdateError::UndoOverwrittenMismatch(prev_outpoint));
             }
-            if spent_intra_block.contains(&prev_outpoint) {
-                return Err(BlockUpdateError::DuplicateInput(prev_outpoint));
-            }
-            if created_in_block.remove(&prev_outpoint) {
-                let inserted = spent_intra_block.insert(prev_outpoint);
-                assert!(inserted);
-            } else {
-                if !seen_external_spends.insert(prev_outpoint) {
-                    return Err(BlockUpdateError::DuplicateInput(prev_outpoint));
+            match created_slots.get(&prev_outpoint) {
+                Some(&index) => {
+                    let Some((created_outpoint, ..)) = created_order[index].take() else {
+                        return Err(BlockUpdateError::DuplicateInput(prev_outpoint));
+                    };
+                    assert_eq!(created_outpoint, prev_outpoint);
                 }
-                if undo_spent
-                    .next()
-                    .is_none_or(|(outpoint, _)| *outpoint != prev_outpoint)
-                {
-                    return Err(BlockUpdateError::MissingUndoCoin(prev_outpoint));
+                None => {
+                    if !seen_external_spends.insert(prev_outpoint) {
+                        return Err(BlockUpdateError::DuplicateInput(prev_outpoint));
+                    }
+                    if undo_spent
+                        .next()
+                        .is_none_or(|(outpoint, _)| *outpoint != prev_outpoint)
+                    {
+                        return Err(BlockUpdateError::MissingUndoCoin(prev_outpoint));
+                    }
                 }
             }
         }
-        let txid = transaction.txid();
         for (vout_usize, output) in transaction.outputs().iter().enumerate() {
             let amount = crate::transaction::Amount::from_satoshis(output.value)
                 .map_err(|_| BlockUpdateError::InvalidOutputAmount(output.value))?;
             if crate::transaction::is_spendable_script(&output.script_pubkey) {
                 let vout = u32::try_from(vout_usize).expect("output index fits in u32");
                 let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-                if spent_intra_block.contains(&outpoint) || !created_in_block.insert(outpoint) {
+                let index = created_order.len();
+                if created_slots.insert(outpoint, index).is_some() {
                     return Err(BlockUpdateError::DuplicateCreatedOutPoint(outpoint));
                 }
-                created_order.push((outpoint, false, amount, output.script_pubkey.as_slice()));
+                created_order.push(Some((
+                    outpoint,
+                    false,
+                    amount,
+                    output.script_pubkey.as_slice(),
+                )));
             }
         }
     }
     assert_eq!(undo_spent.len(), 0);
+    assert_eq!(seen_external_spends.len(), decoded_undo.spent.len());
+    assert_eq!(created_slots.len(), created_order.len());
     assert!(decoded_undo.spent.len() <= crate::utreexo::PROOF_TARGETS_MAX);
 
     let mut deletions = Vec::with_capacity(decoded_undo.spent.len());
@@ -361,13 +379,13 @@ pub(crate) fn block_forest_update(
         });
     }
 
-    assert!(spent_intra_block.len() <= created_order.len());
-    let expected_adds_len = created_order.len() - spent_intra_block.len();
+    assert_eq!(deletions.len(), decoded_undo.spent.len());
+    assert!(deletions.len() <= total_inputs);
+    let spent_intra_block_count = total_inputs - deletions.len();
+    assert!(spent_intra_block_count <= created_order.len());
+    let expected_adds_len = created_order.len() - spent_intra_block_count;
     let mut adds = Vec::with_capacity(expected_adds_len);
-    for (outpoint, is_coinbase, amount, script_pubkey) in created_order {
-        if spent_intra_block.contains(&outpoint) {
-            continue;
-        }
+    for (outpoint, is_coinbase, amount, script_pubkey) in created_order.into_iter().flatten() {
         let leaf_hash = utreexo_leaf_hash(
             block_hash,
             outpoint,
@@ -379,7 +397,6 @@ pub(crate) fn block_forest_update(
         adds.push(leaf_hash);
     }
     assert_eq!(adds.len(), expected_adds_len);
-    assert!(deletions.len() <= total_inputs);
     assert!(deletions.len() <= crate::utreexo::PROOF_TARGETS_MAX);
     assert!(adds.len() <= total_outputs);
 
@@ -4396,5 +4413,244 @@ mod tests {
             data.extend_from_slice(&step.to_le_bytes());
         }
         super::fuzz::utreexo_forest(&data);
+    }
+
+    #[test]
+    fn block_forest_update_hashes_each_transaction_once_and_preserves_leaf_order() {
+        let h1 = hash_with_byte(0x11);
+        let height = std::num::NonZeroU32::new(2).unwrap();
+
+        let ext_op1 = crate::transaction::NonNullOutPoint::from_txid_vout(hash_with_byte(0x23), 0);
+        let ext_op2 = crate::transaction::NonNullOutPoint::from_txid_vout(hash_with_byte(0x22), 1);
+        let coinbase = make_coinbase(
+            2,
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: p2wpkh_script(0x01),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0x02],
+                },
+            ],
+            0,
+        );
+        let tx1 = make_tx(
+            vec![ext_op1.outpoint()],
+            vec![
+                crate::transaction::TxOut {
+                    value: 40_000,
+                    script_pubkey: p2wpkh_script(0x02),
+                },
+                crate::transaction::TxOut {
+                    value: 50_000,
+                    script_pubkey: p2pkh_script(0x03),
+                },
+            ],
+            0,
+        );
+        let tx1_op0 = crate::transaction::NonNullOutPoint::from_txid_vout(tx1.txid(), 0);
+        let tx1_op1 = crate::transaction::NonNullOutPoint::from_txid_vout(tx1.txid(), 1);
+        let tx2 = make_tx(
+            vec![tx1_op0.outpoint(), ext_op2.outpoint()],
+            vec![crate::transaction::TxOut {
+                value: 80_000,
+                script_pubkey: p2wpkh_script(0x04),
+            }],
+            0,
+        );
+        let tx2_op0 = crate::transaction::NonNullOutPoint::from_txid_vout(tx2.txid(), 0);
+        let tx3 = make_tx(
+            vec![tx2_op0.outpoint()],
+            vec![crate::transaction::TxOut {
+                value: 70_000,
+                script_pubkey: p2sh_script(0x05),
+            }],
+            0,
+        );
+        let tx3_op0 = crate::transaction::NonNullOutPoint::from_txid_vout(tx3.txid(), 0);
+        let cb_op0 = crate::transaction::NonNullOutPoint::from_txid_vout(coinbase.txid(), 0);
+
+        let block = make_block(h1, 200, 0x207f_ffff, 1, coinbase, vec![tx1, tx2, tx3]);
+        let block_hash = block.header.hash();
+        let spent = undo_coins(&[
+            RawUndoCoin {
+                outpoint: ext_op1,
+                height: 1,
+                is_coinbase: false,
+                out_num: 0,
+                value: 100_000,
+                script_pubkey: p2wpkh_script(0x23),
+            },
+            RawUndoCoin {
+                outpoint: ext_op2,
+                height: 1,
+                is_coinbase: false,
+                out_num: 1,
+                value: 100_000,
+                script_pubkey: p2wpkh_script(0x22),
+            },
+        ]);
+        assert!(ext_op1 > ext_op2);
+        let expected_adds = [
+            super::utreexo_leaf_hash(
+                block_hash,
+                cb_op0,
+                height,
+                true,
+                crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
+                &p2wpkh_script(0x01),
+            ),
+            super::utreexo_leaf_hash(
+                block_hash,
+                tx1_op1,
+                height,
+                false,
+                crate::transaction::Amount::from_satoshis(50_000).unwrap(),
+                &p2pkh_script(0x03),
+            ),
+            super::utreexo_leaf_hash(
+                block_hash,
+                tx3_op0,
+                height,
+                false,
+                crate::transaction::Amount::from_satoshis(70_000).unwrap(),
+                &p2sh_script(0x05),
+            ),
+        ];
+        for undo in [
+            crate::undo::encode_undo(block_hash, &spent, &[]),
+            crate::undo::test_support::encode_undo_v2(block_hash, &spent, &[]),
+        ] {
+            let hashes_before = crate::transaction::txid_hashes();
+            let update = super::block_forest_update(height, &block, &undo, |_| Some(h1)).unwrap();
+            assert_eq!(crate::transaction::txid_hashes() - hashes_before, 4);
+            assert_eq!(update.block_hash, block_hash);
+            assert_eq!(update.adds, expected_adds);
+            assert_eq!(update.deletions.len(), spent.len());
+            for (deletion, (outpoint, coin)) in update.deletions.iter().zip(&spent) {
+                assert_eq!(
+                    deletion.leaf_hash,
+                    super::utreexo_leaf_hash(
+                        h1,
+                        *outpoint,
+                        coin.height(),
+                        coin.is_coinbase(),
+                        coin.value(),
+                        coin.script_pubkey().as_slice(),
+                    )
+                );
+            }
+        }
+
+        let overwritten = [(tx1_op1, spent[0].1.clone())];
+        let undo = crate::undo::encode_undo(block_hash, &spent, &overwritten);
+        assert_eq!(
+            super::block_forest_update(height, &block, &undo, |_| Some(h1)),
+            Err(super::BlockUpdateError::UndoOverwrittenMismatch(tx1_op1))
+        );
+    }
+
+    #[test]
+    fn block_forest_update_only_allows_unspent_spendable_coinbase_overwrites() {
+        let h1 = hash_with_byte(0x11);
+        let height = std::num::NonZeroU32::new(2).unwrap();
+        let coinbase = make_coinbase(
+            2,
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: p2wpkh_script(0x01),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN],
+                },
+            ],
+            0,
+        );
+        let txid = coinbase.txid();
+        let spendable = crate::transaction::NonNullOutPoint::from_txid_vout(txid, 0);
+        let unspendable = crate::transaction::NonNullOutPoint::from_txid_vout(txid, 1);
+        let overwritten = |outpoint| RawUndoCoin {
+            outpoint,
+            height: 1,
+            is_coinbase: true,
+            out_num: 0,
+            value: 5_000_000_000,
+            script_pubkey: p2wpkh_script(0x01),
+        };
+        let block = make_block(h1, 205, 0x207f_ffff, 6, coinbase.clone(), Vec::new());
+        let undo = encode_raw_undo(block.header.hash(), &[], &[overwritten(spendable)]);
+        let hashes_before = crate::transaction::txid_hashes();
+        let update = super::block_forest_update(height, &block, &undo, |_| None).unwrap();
+        assert_eq!(crate::transaction::txid_hashes() - hashes_before, 1);
+        assert_eq!(update.adds.len(), 1);
+        assert!(update.deletions.is_empty());
+
+        let undo = encode_raw_undo(block.header.hash(), &[], &[overwritten(unspendable)]);
+        assert_eq!(
+            super::block_forest_update(height, &block, &undo, |_| None),
+            Err(super::BlockUpdateError::UndoOverwrittenMismatch(
+                unspendable
+            ))
+        );
+
+        let spend = make_tx(
+            vec![spendable.outpoint()],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: p2wpkh_script(0x02),
+            }],
+            0,
+        );
+        let block = make_block(h1, 206, 0x207f_ffff, 7, coinbase, vec![spend]);
+        let undo = encode_raw_undo(block.header.hash(), &[], &[overwritten(spendable)]);
+        assert_eq!(
+            super::block_forest_update(height, &block, &undo, |_| None),
+            Err(super::BlockUpdateError::UndoOverwrittenMismatch(spendable))
+        );
+    }
+
+    #[test]
+    fn block_forest_update_checks_spends_and_undo_before_output_amounts() {
+        let h1 = hash_with_byte(0x11);
+        let height = std::num::NonZeroU32::new(2).unwrap();
+        let invalid_cb = make_coinbase(
+            2,
+            vec![crate::transaction::TxOut {
+                value: -1,
+                script_pubkey: p2wpkh_script(0x01),
+            }],
+            0,
+        );
+        let block = make_block(h1, 205, 0x207f_ffff, 6, invalid_cb.clone(), Vec::new());
+        let wrong_undo = encode_raw_undo(h1, &[], &[]);
+        assert_eq!(
+            super::block_forest_update(height, &block, &wrong_undo, |_| None),
+            Err(super::BlockUpdateError::Undo(
+                crate::undo::UndoError::BlockHashMismatch
+            ))
+        );
+
+        let null_in_tx = make_tx(
+            vec![crate::transaction::OutPoint {
+                txid: hash_with_byte(0),
+                vout: u32::MAX,
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: p2wpkh_script(0x0a),
+            }],
+            0,
+        );
+        let precedence_block = make_block(h1, 206, 0x207f_ffff, 7, invalid_cb, vec![null_in_tx]);
+        assert_eq!(
+            super::block_forest_update(height, &precedence_block, &[], |_| Some(h1)),
+            Err(super::BlockUpdateError::Undo(
+                crate::undo::UndoError::NullOutPoint
+            ))
+        );
     }
 }
