@@ -1064,7 +1064,10 @@ progress continue. Send the request again later.
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |
+| `Control` | `getmemoryinfo ( "mode" )` | Returns an object containing information about memory usage. |
+| `Control` | `getrpcinfo` | Returns details of the RPC server. |
 | `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
+| `Control` | `logging ( ["include_category",...] ["exclude_category",...] )` | Gets and sets the logging configuration. |
 | `Control` | `stop` | Request a graceful shutdown of elo. |
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |

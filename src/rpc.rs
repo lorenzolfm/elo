@@ -71,6 +71,32 @@ const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < EXCHANGES_MAX);
 const _: () = assert!(BATCH_POLL_ITEMS_MAX >= BLOCK_READ_CONCURRENCY_MAX);
 const _: () = assert!(BATCH_POLL_ITEMS_MAX <= BATCH_REQUESTS_MAX);
 
+const ACTIVE_COMMANDS_MAX: usize =
+    EXCHANGES_MAX * BLOCK_READ_CONCURRENCY_MAX + crate::http::WAITS_MAX;
+
+const _: () = assert!(ACTIVE_COMMANDS_MAX > 0);
+const _: () = assert!(ACTIVE_COMMANDS_MAX >= EXCHANGES_MAX + crate::http::WAITS_MAX);
+const _: () = assert!(matches!(
+    EXCHANGES_MAX.checked_mul(BLOCK_READ_CONCURRENCY_MAX),
+    Some(count) if count.checked_add(crate::http::WAITS_MAX).is_some()
+));
+
+const LOGGING_CATEGORIES_ARG_MAX: usize = crate::logging::DEBUG_CATEGORIES_MAX * 2;
+
+const _: () = assert!(LOGGING_CATEGORIES_ARG_MAX >= crate::logging::DebugCategory::ALL.len());
+
+const PROC_STATUS_PATH: &str = "/proc/self/status";
+
+const PROC_STATUS_BYTES_MAX: usize = 64 * 1024;
+
+const KIB_BYTES: u64 = 1_024;
+
+const MEMORY_CHUNK_BYTES: u64 = 4_096;
+
+const _: () = assert!(PROC_STATUS_BYTES_MAX > 0);
+const _: () = assert!(MEMORY_CHUNK_BYTES > 0);
+const _: () = assert!(MEMORY_CHUNK_BYTES.is_multiple_of(KIB_BYTES));
+
 const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 const BATCH_JOIN_OFFLOAD_BYTES: usize = 4 * 1024;
@@ -197,7 +223,10 @@ enum RpcMethod {
     ScanTxOutSet,
     VerifyChain,
     VerifyTxOutProof,
+    GetMemoryInfo,
+    GetRpcInfo,
     Help,
+    Logging,
     Stop,
     Uptime,
     GenerateBlock,
@@ -528,6 +557,33 @@ const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     description: "The command to get help on. Omit it or pass an empty string to list all commands.",
 }];
 
+const GET_MEMORY_INFO_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "mode",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Optional {
+        default: "\"stats\"",
+    },
+    description: "Determines what kind of information is returned. \"stats\" returns general statistics about memory usage in the daemon. \"mallocinfo\" returns an XML string describing low-level heap state when available.",
+}];
+
+const LOGGING_ARGS: [HelpArg; 2] = [
+    HelpArg {
+        name: "include",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: Requirement::Optional { default: "[]" },
+        description: "The categories to add to debug logging",
+    },
+    HelpArg {
+        name: "exclude",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: Requirement::Optional { default: "[]" },
+        description: "The categories to remove from debug logging",
+    },
+];
+
 const DECODE_RAW_TRANSACTION_ARGS: [HelpArg; 2] = [
     HelpArg {
         name: "hexstring",
@@ -626,7 +682,10 @@ impl RpcMethod {
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
         RpcMethod::Wait(WaitMethod::NewBlock),
+        RpcMethod::GetMemoryInfo,
+        RpcMethod::GetRpcInfo,
         RpcMethod::Help,
+        RpcMethod::Logging,
         RpcMethod::Stop,
         RpcMethod::Uptime,
         RpcMethod::GenerateBlock,
@@ -1035,6 +1094,46 @@ For verbose = true:
   ]
 }",
             },
+            RpcMethod::GetMemoryInfo => HelpEntry {
+                category: HelpCategory::Control,
+                name: "getmemoryinfo",
+                synopsis: "getmemoryinfo ( \"mode\" )",
+                description: "Returns an object containing information about memory usage.",
+                args: &GET_MEMORY_INFO_ARGS,
+                result: "\
+For mode = \"stats\":
+{
+  \"locked\": {                      (json object) Information about locked memory manager
+    \"used\": n,                     (numeric) Number of bytes used
+    \"free\": n,                     (numeric) Number of bytes available in current arenas
+    \"total\": n,                    (numeric) Total number of bytes managed
+    \"locked\": n,                   (numeric) Amount of bytes that succeeded locking. If this number is smaller than total, locking pages failed at some point and key data could be swapped to disk.
+    \"chunks_used\": n,              (numeric) Number allocated chunks
+    \"chunks_free\": n               (numeric) Number unused chunks
+  }
+}
+
+For mode = \"mallocinfo\":
+\"str\"    (string) XML string describing low-level heap state when available.",
+            },
+            RpcMethod::GetRpcInfo => HelpEntry {
+                category: HelpCategory::Control,
+                name: "getrpcinfo",
+                synopsis: "getrpcinfo",
+                description: "Returns details of the RPC server.",
+                args: &[],
+                result: "\
+{
+  \"active_commands\": [             (json array) All active commands
+    {                              (json object) Information about an active command
+      \"method\": \"str\",             (string) The name of the RPC command
+      \"duration\": n                (numeric) The running time in microseconds
+    },
+    ...
+  ],
+  \"logpath\": \"str\"                 (string) The complete file path to the debug log (empty in elo, which logs to stdout and stderr)
+}",
+            },
             RpcMethod::Help => HelpEntry {
                 category: HelpCategory::Control,
                 name: "help",
@@ -1042,6 +1141,18 @@ For verbose = true:
                 description: "List all commands, or get help for a specified command.",
                 args: &HELP_ARGS,
                 result: "\"str\"    (string) The help text.",
+            },
+            RpcMethod::Logging => HelpEntry {
+                category: HelpCategory::Control,
+                name: "logging",
+                synopsis: "logging ( [\"include_category\",...] [\"exclude_category\",...] )",
+                description: "Gets and sets the logging configuration.",
+                args: &LOGGING_ARGS,
+                result: "\
+{                                (json object) keys are the logging categories, and values indicates its status
+  \"category\": true|false,        (boolean) if being debug logged or not. false:inactive, true:active
+  ...
+}",
             },
             RpcMethod::Stop => HelpEntry {
                 category: HelpCategory::Control,
@@ -2282,12 +2393,115 @@ impl RouteRejection {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActiveCommandSlot {
+    method: RpcMethod,
+    started: std::time::Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveCommandInfo {
+    method: RpcMethod,
+    duration_us: u64,
+}
+
+struct ActiveCommands {
+    slots: std::sync::Mutex<[Option<ActiveCommandSlot>; ACTIVE_COMMANDS_MAX]>,
+}
+
+struct ActiveCommandGuard<'a> {
+    table: &'a ActiveCommands,
+    slot: usize,
+}
+
+impl ActiveCommands {
+    fn new() -> Self {
+        Self {
+            slots: std::sync::Mutex::new([None; ACTIVE_COMMANDS_MAX]),
+        }
+    }
+
+    fn enter(&self, method: RpcMethod) -> ActiveCommandGuard<'_> {
+        let started = std::time::Instant::now();
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = slots
+            .iter()
+            .position(Option::is_none)
+            .expect("active command slots bounded by ACTIVE_COMMANDS_MAX");
+        assert!(index < ACTIVE_COMMANDS_MAX);
+        assert!(slots[index].is_none());
+        slots[index] = Some(ActiveCommandSlot { method, started });
+        ActiveCommandGuard {
+            table: self,
+            slot: index,
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ActiveCommandInfo> {
+        let now = std::time::Instant::now();
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = Vec::new();
+        for entry in slots.iter().flatten() {
+            let duration_us =
+                u64::try_from(now.saturating_duration_since(entry.started).as_micros())
+                    .unwrap_or(u64::MAX);
+            active.push(ActiveCommandInfo {
+                method: entry.method,
+                duration_us,
+            });
+        }
+        assert!(active.len() <= ACTIVE_COMMANDS_MAX);
+        active
+    }
+}
+
+impl Drop for ActiveCommandGuard<'_> {
+    fn drop(&mut self) {
+        assert!(self.slot < ACTIVE_COMMANDS_MAX);
+        let mut slots = self
+            .table
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(slots[self.slot].is_some());
+        slots[self.slot] = None;
+    }
+}
+
+fn attach_active<'a>(
+    answer: crate::http::Answer<'a>,
+    guard: ActiveCommandGuard<'a>,
+) -> crate::http::Answer<'a> {
+    match answer {
+        crate::http::Answer::Reply(response) => {
+            drop(guard);
+            crate::http::Answer::Reply(response)
+        }
+        crate::http::Answer::Wait(crate::http::Wait { permit, reply }) => {
+            crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(async move {
+                    let _guard = guard;
+                    reply.await
+                }),
+            })
+        }
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     credentials: auth::Credentials,
     allow_list: auth::RpcAllowList,
     whitelist: auth::RpcWhitelist,
     started: std::time::Instant,
+    active_commands: ActiveCommands,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
@@ -2364,6 +2578,7 @@ impl Server {
             allow_list: auth::RpcAllowList::default(),
             whitelist: auth::RpcWhitelist::default(),
             started,
+            active_commands: ActiveCommands::new(),
             peers: Box::new(peers),
             stale_tip: Box::new(stale_tip),
             proxy,
@@ -2767,53 +2982,69 @@ impl Server {
             on_denial(denial)?;
             return Ok(response.into());
         }
-        match RpcMethod::parse(&request.method) {
-            Some(RpcMethod::Wait(method)) => {
-                return Ok(self
-                    .handle_wait(method, request.params, request.reply)
-                    .await);
+        let Some(method) = RpcMethod::parse(&request.method) else {
+            let response = reply_singleton(request.reply, async |_| {
+                Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into())
+            })
+            .await;
+            return Ok(response.into());
+        };
+        let active = self.active_commands.enter(method);
+        match method {
+            RpcMethod::Wait(wait_method) => {
+                let answer = self
+                    .handle_wait(wait_method, request.params, request.reply)
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::GetTxOutSetInfo) => {
-                return Ok(self
+            RpcMethod::GetTxOutSetInfo => {
+                let answer = self
                     .answer_tx_out_set_info(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::DumpSwiftSyncHints) => {
-                return Ok(self
+            RpcMethod::DumpSwiftSyncHints => {
+                let answer = self
                     .answer_dump_swiftsync_hints(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::DumpTxOutSet) => {
-                return Ok(self
+            RpcMethod::DumpTxOutSet => {
+                let answer = self
                     .answer_dump_tx_out_set(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::LoadTxOutSet) => {
-                return Ok(self
+            RpcMethod::LoadTxOutSet => {
+                let answer = self
                     .answer_load_tx_out_set(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::ScanTxOutSet) => {
-                return Ok(self
+            RpcMethod::ScanTxOutSet => {
+                let answer = self
                     .answer_scan_tx_out_set(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::ScanBlocks) => {
-                return Ok(self.answer_scan_blocks(request.params, request.reply).await);
+            RpcMethod::ScanBlocks => {
+                let answer = self.answer_scan_blocks(request.params, request.reply).await;
+                return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::GetBlockTemplate) => {
-                return Ok(self
+            RpcMethod::GetBlockTemplate => {
+                let answer = self
                     .answer_block_template(request.params, request.reply)
-                    .await);
+                    .await;
+                return Ok(attach_active(answer, active));
             }
             _ => {}
         }
         let stop = std::cell::Cell::new(false);
         let response = reply_singleton(request.reply, async |target| {
-            self.dispatch(&request.method, request.params, &stop, target)
-                .await
+            self.dispatch(method, request.params, &stop, target).await
         })
         .await;
+        drop(active);
         if stop.get() {
             self.stop();
         }
@@ -3084,13 +3315,15 @@ impl Server {
         stop: &std::cell::Cell<bool>,
         item_bytes_max: Option<usize>,
     ) -> BatchReply {
+        let parsed = RpcMethod::parse(&request.method);
+        let _active = parsed.map(|method| self.active_commands.enter(method));
         match dispatch_reply(
             request.reply,
             ReplyFraming::Batch,
             item_bytes_max,
-            async |target| {
-                self.dispatch(&request.method, request.params, stop, target)
-                    .await
+            async |target| match parsed {
+                Some(method) => self.dispatch(method, request.params, stop, target).await,
+                None => Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into()),
             },
         )
         .await
@@ -3221,14 +3454,11 @@ impl Server {
 
     async fn dispatch(
         &self,
-        method: &str,
+        method: RpcMethod,
         params: Params,
         stop: &std::cell::Cell<bool>,
         target: ReplyTarget,
     ) -> Result<DispatchReply, DispatchError> {
-        let Some(method) = RpcMethod::parse(method) else {
-            return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into());
-        };
         let value = match method {
             RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
@@ -3401,7 +3631,13 @@ impl Server {
                 )
                 .into());
             }
+            RpcMethod::GetMemoryInfo => self.get_memory_info(params)?,
+            RpcMethod::GetRpcInfo => {
+                require_no_params(params)?;
+                self.get_rpc_info()
+            }
             RpcMethod::Help => self.help(params)?,
+            RpcMethod::Logging => self.logging(params)?,
             RpcMethod::Stop => {
                 require_no_params(params)?;
                 stop.set(true);
@@ -4825,6 +5061,108 @@ impl Server {
         crate::json::Value::unsigned(self.started.elapsed().as_secs())
     }
 
+    fn get_rpc_info(&self) -> crate::json::Value {
+        let active = self.active_commands.snapshot();
+        let active_count = active.len();
+        assert!(active_count <= ACTIVE_COMMANDS_MAX);
+        let mut items = Vec::with_capacity(active_count);
+        for info in active {
+            items.push(crate::json::Value::Object(vec![
+                (
+                    String::from("method"),
+                    crate::json::Value::String(String::from(info.method.help().name)),
+                ),
+                (
+                    String::from("duration"),
+                    crate::json::Value::unsigned(info.duration_us),
+                ),
+            ]));
+        }
+        assert_eq!(items.len(), active_count);
+        crate::json::Value::Object(vec![
+            (
+                String::from("active_commands"),
+                crate::json::Value::Array(items),
+            ),
+            (
+                String::from("logpath"),
+                crate::json::Value::String(String::new()),
+            ),
+        ])
+    }
+
+    fn logging(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [include_value, exclude_value] = take_params(params, &LOGGING_ARGS)?;
+        let mut update = crate::logging::DebugCategoryUpdate::identity();
+        parse_logging_categories(include_value.as_ref(), |selection| {
+            update.include(selection);
+        })?;
+        parse_logging_categories(exclude_value.as_ref(), |selection| {
+            update.exclude(selection);
+        })?;
+        let categories = if update.is_identity() {
+            crate::logging::debug_categories()
+        } else {
+            crate::logging::update_debug_categories(update)
+        };
+        let mut entries = Vec::with_capacity(crate::logging::DebugCategory::ALL.len());
+        for &category in crate::logging::DebugCategory::ALL {
+            entries.push((
+                String::from(category.name()),
+                crate::json::Value::Bool(categories.is_enabled(category)),
+            ));
+        }
+        assert_eq!(entries.len(), crate::logging::DebugCategory::ALL.len());
+        Ok(crate::json::Value::Object(entries))
+    }
+
+    fn get_memory_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [mode_value] = take_params(params, &GET_MEMORY_INFO_ARGS)?;
+        match MemoryInfoMode::parse(mode_value.as_ref())? {
+            MemoryInfoMode::Stats => {
+                let stats = read_process_memory_stats();
+                assert_eq!(
+                    stats.used_bytes().checked_add(stats.free_bytes()),
+                    Some(stats.total_bytes())
+                );
+                assert!(stats.locked_bytes() <= stats.total_bytes());
+                Ok(crate::json::Value::Object(vec![(
+                    String::from("locked"),
+                    crate::json::Value::Object(vec![
+                        (
+                            String::from("used"),
+                            crate::json::Value::unsigned(stats.used_bytes()),
+                        ),
+                        (
+                            String::from("free"),
+                            crate::json::Value::unsigned(stats.free_bytes()),
+                        ),
+                        (
+                            String::from("total"),
+                            crate::json::Value::unsigned(stats.total_bytes()),
+                        ),
+                        (
+                            String::from("locked"),
+                            crate::json::Value::unsigned(stats.locked_bytes()),
+                        ),
+                        (
+                            String::from("chunks_used"),
+                            crate::json::Value::unsigned(stats.chunks_used()),
+                        ),
+                        (
+                            String::from("chunks_free"),
+                            crate::json::Value::unsigned(stats.chunks_free()),
+                        ),
+                    ]),
+                )]))
+            }
+            MemoryInfoMode::MallocInfo => Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "mallocinfo mode not available",
+            )),
+        }
+    }
+
     fn get_zmq_notifications(&self) -> crate::json::Value {
         let notifications = &self.zmq_notifications;
         let count = notifications.len();
@@ -5065,6 +5403,155 @@ fn format_command_help(entry: HelpEntry) -> String {
     let written = write!(out, "\n\nResult:\n{}", entry.result);
     assert!(written.is_ok());
     out
+}
+
+fn parse_logging_categories(
+    value: Option<&crate::json::Value>,
+    mut on_selection: impl FnMut(crate::logging::CategorySelection),
+) -> Result<(), RpcError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let crate::json::Value::Array(items) = value else {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not an array as expected",
+        ));
+    };
+    if items.len() > LOGGING_CATEGORIES_ARG_MAX {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("Too many logging categories (maximum {LOGGING_CATEGORIES_ARG_MAX})"),
+        ));
+    }
+    assert!(items.len() <= LOGGING_CATEGORIES_ARG_MAX);
+    for item in items {
+        let name = parse_str_param(item)?;
+        let selection = crate::logging::CategorySelection::parse(name).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("unknown logging category {name}"),
+            )
+        })?;
+        on_selection(selection);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryInfoMode {
+    Stats,
+    MallocInfo,
+}
+
+impl MemoryInfoMode {
+    fn parse(value: Option<&crate::json::Value>) -> Result<Self, RpcError> {
+        let mode = optional_str_param(value)?.unwrap_or("stats");
+        match mode {
+            "stats" => Ok(MemoryInfoMode::Stats),
+            "mallocinfo" => Ok(MemoryInfoMode::MallocInfo),
+            _ => Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("unknown mode {mode}"),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProcessMemoryStats {
+    used_bytes: u64,
+    total_bytes: u64,
+    locked_bytes: u64,
+}
+
+impl ProcessMemoryStats {
+    const fn new(used_bytes: u64, total_bytes: u64, locked_bytes: u64) -> Self {
+        assert!(used_bytes <= total_bytes);
+        assert!(locked_bytes <= total_bytes);
+        Self {
+            used_bytes,
+            total_bytes,
+            locked_bytes,
+        }
+    }
+
+    const fn used_bytes(self) -> u64 {
+        self.used_bytes
+    }
+
+    const fn free_bytes(self) -> u64 {
+        assert!(self.used_bytes <= self.total_bytes);
+        self.total_bytes - self.used_bytes
+    }
+
+    const fn total_bytes(self) -> u64 {
+        self.total_bytes
+    }
+
+    const fn locked_bytes(self) -> u64 {
+        assert!(self.locked_bytes <= self.total_bytes);
+        self.locked_bytes
+    }
+
+    const fn chunks_used(self) -> u64 {
+        self.used_bytes.div_ceil(MEMORY_CHUNK_BYTES)
+    }
+
+    const fn chunks_free(self) -> u64 {
+        self.free_bytes().div_ceil(MEMORY_CHUNK_BYTES)
+    }
+}
+
+fn read_process_memory_stats() -> ProcessMemoryStats {
+    let Ok(file) = std::fs::File::open(PROC_STATUS_PATH) else {
+        return ProcessMemoryStats::default();
+    };
+    let mut contents = String::new();
+    if file
+        .take(usize_to_u64(PROC_STATUS_BYTES_MAX))
+        .read_to_string(&mut contents)
+        .is_err()
+    {
+        return ProcessMemoryStats::default();
+    }
+    assert!(contents.len() <= PROC_STATUS_BYTES_MAX);
+    parse_proc_status_memory(&contents)
+}
+
+fn parse_proc_status_memory(text: &str) -> ProcessMemoryStats {
+    assert!(text.len() <= PROC_STATUS_BYTES_MAX);
+    let mut vm_size_bytes = 0_u64;
+    let mut vm_rss_bytes = 0_u64;
+    let mut vm_lck_bytes = 0_u64;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key {
+            "VmSize" => &mut vm_size_bytes,
+            "VmRSS" => &mut vm_rss_bytes,
+            "VmLck" => &mut vm_lck_bytes,
+            _ => continue,
+        };
+        if let Some(kib) = parse_proc_kib(rest) {
+            *target = kib.saturating_mul(KIB_BYTES);
+        }
+    }
+    let used_bytes = vm_rss_bytes;
+    let total_bytes = vm_size_bytes.max(used_bytes);
+    let locked_bytes = vm_lck_bytes.min(total_bytes);
+    ProcessMemoryStats::new(used_bytes, total_bytes, locked_bytes)
+}
+
+fn parse_proc_kib(rest: &str) -> Option<u64> {
+    let mut parts = rest.split_ascii_whitespace();
+    let value = parts.next()?.parse::<u64>().ok()?;
+    let unit = parts.next()?;
+    if unit != "kB" || parts.next().is_some() {
+        return None;
+    }
+    Some(value)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7374,6 +7861,7 @@ pub(crate) mod fuzz {
                     users: vec![super::RpcAuth::parse(FUZZ_RPC_AUTH).expect("fuzz rpc auth")],
                 },
                 started: std::time::Instant::now(),
+                active_commands: super::ActiveCommands::new(),
                 peers: Box::new(Vec::new),
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
@@ -7571,6 +8059,7 @@ pub(crate) mod fuzz {
                 let response = wait.reply.await;
                 drop(wait.permit);
                 assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
+                assert!(server.active_commands.snapshot().is_empty());
                 assert!(matches!(
                     response,
                     crate::http::Response::Ok { .. }
@@ -18884,6 +19373,425 @@ mod tests {
                 field(field(&reply, "error"), "code").as_i64(),
                 Some(expected_code),
                 "{method} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn getrpcinfo_tracks_singleton_wait_batch_and_cleanup() {
+        let path = temp_cookie("rpc-getrpcinfo");
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let send = |body: &str| {
+                let auth = auth.clone();
+                let body = body.to_owned();
+                let server = &server;
+                async move {
+                    server
+                        .answer(crate::http::Request {
+                            method: "POST",
+                            target: "/",
+                            authorization: Some(&auth),
+                            body: body.as_bytes(),
+                        })
+                        .await
+                }
+            };
+
+            let info = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":1,"method":"getrpcinfo","params":[]}"#).await,
+            ));
+            let result = field(&info, "result");
+            assert_eq!(field(result, "logpath").as_str(), Some(""));
+            let crate::json::Value::Array(active) = field(result, "active_commands") else {
+                panic!("expected active_commands array");
+            };
+            assert_eq!(active.len(), 1);
+            assert_eq!(field(&active[0], "method").as_str(), Some("getrpcinfo"));
+            assert!(field(&active[0], "duration").as_u64().is_some());
+
+            let crate::http::Answer::Wait(wait) =
+                send(r#"{"jsonrpc":"2.0","id":2,"method":"waitfornewblock","params":[]}"#).await
+            else {
+                panic!("expected waitfornewblock to wait");
+            };
+
+            let during_wait = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":3,"method":"getrpcinfo","params":[]}"#).await,
+            ));
+            let crate::json::Value::Array(active_during) =
+                field(field(&during_wait, "result"), "active_commands")
+            else {
+                panic!("expected active_commands array");
+            };
+            assert_eq!(active_during.len(), 2);
+            let methods: Vec<&str> = active_during
+                .iter()
+                .map(|entry| {
+                    assert!(field(entry, "duration").as_u64().is_some());
+                    field(entry, "method").as_str().unwrap()
+                })
+                .collect();
+            assert!(methods.contains(&"waitfornewblock"), "{methods:?}");
+            assert!(methods.contains(&"getrpcinfo"), "{methods:?}");
+
+            drop(wait);
+
+            let after_cancel = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":4,"method":"getrpcinfo","params":[]}"#).await,
+            ));
+            let crate::json::Value::Array(active_after_cancel) =
+                field(field(&after_cancel, "result"), "active_commands")
+            else {
+                panic!("expected active_commands array");
+            };
+            assert_eq!(active_after_cancel.len(), 1);
+            assert_eq!(
+                field(&active_after_cancel[0], "method").as_str(),
+                Some("getrpcinfo")
+            );
+
+            let crate::http::Answer::Wait(timed_wait) =
+                send(r#"{"jsonrpc":"2.0","id":5,"method":"waitforblockheight","params":[1,20]}"#)
+                    .await
+            else {
+                panic!("expected waitforblockheight to wait");
+            };
+            let during_timed = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":6,"method":"getrpcinfo","params":[]}"#).await,
+            ));
+            let crate::json::Value::Array(active_timed) =
+                field(field(&during_timed, "result"), "active_commands")
+            else {
+                panic!("expected active_commands array");
+            };
+            assert_eq!(active_timed.len(), 2);
+            assert!(
+                active_timed
+                    .iter()
+                    .any(|entry| field(entry, "method").as_str() == Some("waitforblockheight"))
+            );
+
+            let crate::http::Response::Ok { .. } = timed_wait.reply.await else {
+                panic!("expected timed wait to complete");
+            };
+            drop(timed_wait.permit);
+
+            let after_complete = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":7,"method":"getrpcinfo","params":[]}"#).await,
+            ));
+            let crate::json::Value::Array(active_after_complete) =
+                field(field(&after_complete, "result"), "active_commands")
+            else {
+                panic!("expected active_commands array");
+            };
+            assert_eq!(active_after_complete.len(), 1);
+            assert_eq!(
+                field(&active_after_complete[0], "method").as_str(),
+                Some("getrpcinfo")
+            );
+
+            let batch = ok_json(reply(
+                send(r#"[{"jsonrpc":"2.0","id":8,"method":"getrpcinfo","params":[]}]"#).await,
+            ));
+            let crate::json::Value::Array(batch_items) = &batch else {
+                panic!("expected batch array");
+            };
+            assert_eq!(batch_items.len(), 1);
+            let batch_result = field(&batch_items[0], "result");
+            assert_eq!(field(batch_result, "logpath").as_str(), Some(""));
+            let crate::json::Value::Array(batch_active) = field(batch_result, "active_commands")
+            else {
+                panic!("expected batch active_commands array");
+            };
+            assert_eq!(batch_active.len(), 1);
+            assert_eq!(
+                field(&batch_active[0], "method").as_str(),
+                Some("getrpcinfo")
+            );
+
+            let extra = ok_json(reply(
+                send(r#"{"jsonrpc":"2.0","id":9,"method":"getrpcinfo","params":[1]}"#).await,
+            ));
+            assert_eq!(
+                field(field(&extra, "error"), "code").as_i64(),
+                Some(super::RPC_MISC_ERROR)
+            );
+        });
+    }
+
+    #[test]
+    fn logging_rpc_toggles_categories_and_rejects_invalid_inputs() {
+        let path = temp_cookie("rpc-logging");
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let mut clear = crate::logging::DebugCategoryUpdate::identity();
+        clear.include(crate::logging::CategorySelection::None);
+        crate::logging::update_debug_categories(clear);
+
+        let initial = call(r#"{"jsonrpc":"2.0","id":1,"method":"logging","params":[]}"#);
+        let initial_result = field(&initial, "result");
+        for &category in crate::logging::DebugCategory::ALL {
+            assert_eq!(
+                field(initial_result, category.name()).as_bool(),
+                Some(false),
+                "{}",
+                category.name()
+            );
+        }
+
+        let enabled =
+            call(r#"{"jsonrpc":"2.0","id":2,"method":"logging","params":[["rpc","net"]]}"#);
+        let enabled_result = field(&enabled, "result");
+        assert_eq!(field(enabled_result, "rpc").as_bool(), Some(true));
+        assert_eq!(field(enabled_result, "net").as_bool(), Some(true));
+        assert_eq!(field(enabled_result, "mempool").as_bool(), Some(false));
+        assert!(crate::logging::debug_category_enabled(
+            crate::logging::DebugCategory::Rpc
+        ));
+        let mut buf = Vec::new();
+        assert!(
+            crate::logging::write_debug(crate::logging::DebugCategory::Rpc, "rpc debug", &mut buf)
+                .unwrap()
+        );
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("level=debug event=debug category=rpc message=\"rpc debug\"")
+        );
+        let mut skipped = Vec::new();
+        assert!(
+            !crate::logging::write_debug(
+                crate::logging::DebugCategory::Mempool,
+                "mempool debug",
+                &mut skipped,
+            )
+            .unwrap()
+        );
+        assert!(skipped.is_empty());
+
+        let unknown_include = call(
+            r#"{"jsonrpc":"2.0","id":3,"method":"logging","params":[["mempool","unknown_cat"]]}"#,
+        );
+        assert_eq!(
+            field(field(&unknown_include, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+        assert!(!crate::logging::debug_category_enabled(
+            crate::logging::DebugCategory::Mempool
+        ));
+        assert!(crate::logging::debug_category_enabled(
+            crate::logging::DebugCategory::Rpc
+        ));
+
+        let unknown_exclude = call(
+            r#"{"jsonrpc":"2.0","id":4,"method":"logging","params":[["mempool"],["unknown_cat"]]}"#,
+        );
+        assert_eq!(
+            field(field(&unknown_exclude, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+        assert!(!crate::logging::debug_category_enabled(
+            crate::logging::DebugCategory::Mempool
+        ));
+
+        let all_except_net =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"logging","params":[["all"],["net"]]}"#);
+        let all_result = field(&all_except_net, "result");
+        for &category in crate::logging::DebugCategory::ALL {
+            let expected = category != crate::logging::DebugCategory::Net;
+            assert_eq!(
+                field(all_result, category.name()).as_bool(),
+                Some(expected),
+                "{}",
+                category.name()
+            );
+        }
+
+        let numeric_none = call(r#"{"jsonrpc":"2.0","id":6,"method":"logging","params":[["0"]]}"#);
+        let numeric_none_result = field(&numeric_none, "result");
+        for &category in crate::logging::DebugCategory::ALL {
+            assert_eq!(
+                field(numeric_none_result, category.name()).as_bool(),
+                Some(false)
+            );
+        }
+
+        let numeric_all = call(
+            r#"{"jsonrpc":"2.0","id":7,"method":"logging","params":{"include":["1"],"exclude":["rpc"]}}"#,
+        );
+        let numeric_all_result = field(&numeric_all, "result");
+        assert_eq!(field(numeric_all_result, "rpc").as_bool(), Some(false));
+        assert_eq!(field(numeric_all_result, "net").as_bool(), Some(true));
+
+        let bad_array = call(r#"{"jsonrpc":"2.0","id":8,"method":"logging","params":["rpc"]}"#);
+        assert_eq!(
+            field(field(&bad_array, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+
+        let bad_elem = call(r#"{"jsonrpc":"2.0","id":9,"method":"logging","params":[[123]]}"#);
+        assert_eq!(
+            field(field(&bad_elem, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+
+        let too_many = call(r#"{"jsonrpc":"2.0","id":10,"method":"logging","params":[[],[],[]]}"#);
+        assert_eq!(
+            field(field(&too_many, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let oversized_items: Vec<String> = (0..=super::LOGGING_CATEGORIES_ARG_MAX)
+            .map(|_| String::from("\"rpc\""))
+            .collect();
+        let oversized_body = format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"logging","params":[[{}]]}}"#,
+            oversized_items.join(",")
+        );
+        let oversized = call(&oversized_body);
+        assert_eq!(
+            field(field(&oversized, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let reset = call(r#"{"jsonrpc":"2.0","id":12,"method":"logging","params":[["none"]]}"#);
+        let reset_result = field(&reset, "result");
+        for &category in crate::logging::DebugCategory::ALL {
+            assert_eq!(field(reset_result, category.name()).as_bool(), Some(false));
+        }
+    }
+
+    #[test]
+    fn getmemoryinfo_returns_stats_and_handles_modes() {
+        let parsed = super::parse_proc_status_memory(
+            "Name:\telo\nVmSize:\t    4096 kB\nVmLck:\t      16 kB\nVmRSS:\t    1024 kB\n",
+        );
+        assert_eq!(parsed.used_bytes(), 1024 * 1024);
+        assert_eq!(parsed.total_bytes(), 4096 * 1024);
+        assert_eq!(parsed.free_bytes(), 3072 * 1024);
+        assert_eq!(parsed.locked_bytes(), 16 * 1024);
+        assert_eq!(parsed.chunks_used(), 256);
+        assert_eq!(parsed.chunks_free(), 768);
+
+        let malformed_units = super::parse_proc_status_memory(
+            "VmSize:\t 4096 MB\nVmRSS:\t 1024\nVmLck:\t 16 kB extra\n",
+        );
+        assert_eq!(malformed_units, super::ProcessMemoryStats::default());
+
+        let clamped_locked =
+            super::parse_proc_status_memory("VmSize:\t 100 kB\nVmRSS:\t 200 kB\nVmLck:\t 500 kB\n");
+        assert_eq!(clamped_locked.used_bytes(), 200 * 1024);
+        assert_eq!(clamped_locked.total_bytes(), 200 * 1024);
+        assert_eq!(clamped_locked.free_bytes(), 0);
+        assert_eq!(clamped_locked.locked_bytes(), 200 * 1024);
+
+        let path = temp_cookie("rpc-getmemoryinfo");
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        for request in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"getmemoryinfo","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"getmemoryinfo","params":[null]}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"getmemoryinfo","params":["stats"]}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"getmemoryinfo","params":{"mode":"stats"}}"#,
+        ] {
+            let reply = call(request);
+            let locked = field(field(&reply, "result"), "locked");
+            let used = field(locked, "used").as_u64().unwrap();
+            let free = field(locked, "free").as_u64().unwrap();
+            let total = field(locked, "total").as_u64().unwrap();
+            let locked_bytes = field(locked, "locked").as_u64().unwrap();
+            let chunks_used = field(locked, "chunks_used").as_u64().unwrap();
+            let chunks_free = field(locked, "chunks_free").as_u64().unwrap();
+            assert_eq!(used.checked_add(free), Some(total));
+            assert!(locked_bytes <= total);
+            assert!(chunks_used > 0 || used == 0);
+            assert!(chunks_free > 0 || free == 0);
+        }
+
+        let mallocinfo =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"getmemoryinfo","params":["mallocinfo"]}"#);
+        let mallocinfo_err = field(&mallocinfo, "error");
+        assert_eq!(
+            field(mallocinfo_err, "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+        assert!(
+            field(mallocinfo_err, "message")
+                .as_str()
+                .unwrap()
+                .contains("mallocinfo")
+        );
+
+        let unknown =
+            call(r#"{"jsonrpc":"2.0","id":6,"method":"getmemoryinfo","params":["unknown"]}"#);
+        assert_eq!(
+            field(field(&unknown, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let bad_type = call(r#"{"jsonrpc":"2.0","id":7,"method":"getmemoryinfo","params":[123]}"#);
+        assert_eq!(
+            field(field(&bad_type, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+
+        let extra =
+            call(r#"{"jsonrpc":"2.0","id":8,"method":"getmemoryinfo","params":["stats","extra"]}"#);
+        assert_eq!(
+            field(field(&extra, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+    }
+
+    #[test]
+    fn control_rpcs_respect_rpcwhitelist() {
+        let path = temp_cookie("rpc-control-whitelist");
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let whitelist = super::RpcWhitelist::new(
+            &[super::RpcWhitelistEntry::parse("__cookie__:uptime").unwrap()],
+            false,
+        );
+        let server = start_server(&chain, path)
+            .unwrap()
+            .with_whitelist(whitelist);
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+
+        for method in ["getrpcinfo", "logging", "getmemoryinfo"] {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+            let response = post(&server, Some(&auth), &body);
+            assert!(
+                matches!(response, crate::http::Response::Forbidden { .. }),
+                "{method}: {response:?}"
             );
         }
     }
