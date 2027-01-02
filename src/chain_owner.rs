@@ -2881,15 +2881,13 @@ impl ChainHandle {
     pub(crate) async fn import_mempool(
         &self,
         entries: Vec<crate::mempool_persist::SavedEntry>,
-        clock: u64,
         options: crate::mempool_accept::ImportOptions,
     ) -> Result<
-        Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>,
+        Result<crate::mempool_persist::ReloadReport, crate::mempool_desk::ImportError>,
         ChainCallError,
     > {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Import {
             entries,
-            clock,
             options,
             reply,
         })

@@ -108,6 +108,12 @@ pub(crate) enum BlockTemplateError {
     Mempool(crate::mempool::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportError {
+    InitialBlockDownload,
+    Storage(crate::storage::StorageError),
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -210,9 +216,8 @@ pub(crate) enum MempoolCommand {
     },
     Import {
         entries: Vec<crate::mempool_persist::SavedEntry>,
-        clock: u64,
         options: crate::mempool_accept::ImportOptions,
-        reply: Reply<Result<crate::mempool_persist::ReloadReport, crate::storage::StorageError>>,
+        reply: Reply<Result<crate::mempool_persist::ReloadReport, ImportError>>,
     },
     ScriptHash {
         script_hash: crate::mempool::ScriptHash,
@@ -586,27 +591,10 @@ impl MempoolDesk {
             }
             MempoolCommand::Import {
                 entries,
-                clock,
                 options,
                 reply,
             } => {
-                assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
-                let (accepted_txids, reply_result) =
-                    match self.mempool.import(chain, entries, clock, options) {
-                        Ok(imported) => (imported.accepted_txids, Ok(imported.report)),
-                        Err(failed) => (failed.accepted_txids, Err(failed.error)),
-                    };
-                assert!(accepted_txids.len() <= crate::mempool_persist::ENTRIES_MAX);
-                for txid in accepted_txids {
-                    if let Some(entry) = self.mempool.get(txid) {
-                        if options.broadcast_transactions {
-                            self.announce_entry(entry);
-                        }
-                        chain.publish_zmq_transaction(&entry.transaction);
-                    }
-                }
-                self.publish_zmq_sequence_events(chain);
-                let _ = reply.send(reply_result);
+                let _ = reply.send(self.import(chain, entries, options));
             }
             MempoolCommand::ScriptHash { script_hash, reply } => {
                 let _ = reply.send(self.mempool.script_hash_txs(script_hash));
@@ -642,6 +630,39 @@ impl MempoolDesk {
             }
         }
         assert!(!self.mempool.has_pending_sequence_events());
+    }
+
+    fn import(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        options: crate::mempool_accept::ImportOptions,
+    ) -> Result<crate::mempool_persist::ReloadReport, ImportError> {
+        let entry_count = entries.len();
+        assert!(entry_count <= crate::mempool_persist::ENTRIES_MAX);
+        let snapshot = chain.snapshot();
+        let now = crate::net::clock();
+        if snapshot.is_initial_download(now) {
+            return Err(ImportError::InitialBlockDownload);
+        }
+        let (accepted_txids, result) = match self.mempool.import(chain, entries, now, options) {
+            Ok(imported) => (imported.accepted_txids, Ok(imported.report)),
+            Err(failed) => (
+                failed.accepted_txids,
+                Err(ImportError::Storage(failed.error)),
+            ),
+        };
+        assert!(accepted_txids.len() <= entry_count);
+        for txid in accepted_txids {
+            if let Some(entry) = self.mempool.get(txid) {
+                if options.broadcast_transactions {
+                    self.announce_entry(entry);
+                }
+                chain.publish_zmq_transaction(&entry.transaction);
+            }
+        }
+        self.publish_zmq_sequence_events(chain);
+        result
     }
 
     fn match_compact_short_ids(
@@ -831,5 +852,75 @@ impl MempoolDesk {
             entries.extend(self.mempool.describe(txid)?);
         }
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImportError, MempoolCommand, MempoolDesk, announcements};
+
+    use crate::mempool_accept::support::{core_chain, core_chain_at};
+    use crate::zmq::Topic;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[test]
+    fn import_command_checks_ibd_at_execution_before_mutating_or_publishing() {
+        let (_, hex, _) = crate::fixtures::mempool_accept::TRANSACTIONS
+            .iter()
+            .find(|(_, _, expected)| *expected == "ok")
+            .unwrap();
+        let entry = crate::mempool_persist::SavedEntry {
+            transaction: crate::fixtures::transaction(hex),
+            time: 1,
+            unbroadcast: true,
+        };
+        let txid = entry.transaction.txid();
+        let options = crate::mempool_accept::ImportOptions {
+            use_current_time: true,
+            apply_unbroadcast_set: true,
+            broadcast_transactions: true,
+        };
+        let now = u32::try_from(crate::net::clock()).unwrap();
+        for (mut chain, in_ibd) in [(core_chain(), true), (core_chain_at(now), false)] {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            let command = MempoolCommand::Import {
+                entries: vec![entry.clone()],
+                options,
+                reply,
+            };
+            let snapshot = chain.snapshot();
+            assert!(!snapshot.is_initial_download(u64::from(snapshot.tip_time())));
+            assert_eq!(snapshot.is_initial_download(crate::net::clock()), in_ibd);
+
+            let (sender, mut published) = crate::zmq::test_support::channel_with_topics(
+                &[Topic::HashTx, Topic::Sequence],
+                || 0,
+            );
+            chain.attach_zmq(sender);
+            let announce_tx = announcements();
+            let mut announce_rx = announce_tx.subscribe();
+            let mut desk = MempoolDesk::new(
+                crate::mempool::Mempool::new(crate::mempool::DEFAULT_MEMPOOL_BYTES, 0),
+                &mut chain,
+                announce_tx,
+            );
+            let sequence = desk.mempool.sequence();
+            desk.run(command, &mut chain);
+            let result = result.blocking_recv().unwrap();
+            if in_ibd {
+                assert_eq!(result, Err(ImportError::InitialBlockDownload));
+                assert!(desk.mempool.entries().next().is_none());
+                assert_eq!(desk.mempool.sequence(), sequence);
+            } else {
+                assert_eq!(result.unwrap().loaded, 1);
+                assert!(desk.mempool.get(txid).is_some());
+                assert_eq!(desk.mempool.sequence().get(), sequence.get() + 1);
+                assert_eq!(announce_rx.try_recv().unwrap().txid, txid);
+                assert_eq!(published.take().unwrap().0, Topic::HashTx);
+                assert_eq!(published.take().unwrap().0, Topic::Sequence);
+            }
+            assert!(matches!(announce_rx.try_recv(), Err(TryRecvError::Empty)));
+            assert!(published.take().is_none());
+        }
     }
 }

@@ -2487,8 +2487,21 @@ pub(crate) mod support {
     #[cfg(test)]
     pub(crate) fn core_chain() -> crate::chain::ChainInner {
         let genesis = NETWORK.genesis().time;
+        let tip_time = genesis
+            + crate::fixtures::mempool_accept::TIP_HEIGHT
+                * crate::fixtures::mempool_accept::BLOCK_SECONDS;
+        core_chain_at(tip_time)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_chain_at(tip_time: u32) -> crate::chain::ChainInner {
+        let span = crate::fixtures::mempool_accept::TIP_HEIGHT
+            * crate::fixtures::mempool_accept::BLOCK_SECONDS;
+        let base_time = tip_time
+            .checked_sub(span)
+            .expect("tip time covers core chain span");
         let times: Vec<u32> = (1..=crate::fixtures::mempool_accept::TIP_HEIGHT)
-            .map(|height| genesis + height * crate::fixtures::mempool_accept::BLOCK_SECONDS)
+            .map(|height| base_time + height * crate::fixtures::mempool_accept::BLOCK_SECONDS)
             .collect();
         let coins = crate::fixtures::mempool_accept::CONFIRMED
             .iter()
