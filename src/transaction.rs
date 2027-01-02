@@ -352,12 +352,7 @@ impl CheckedOutput {
     }
 
     fn encoded_size(&self) -> usize {
-        let script_len = self.script_pubkey().len();
-        let size =
-            size_of::<i64>() + crate::serialize::compact_size_length(script_len) + script_len;
-        assert!(size >= TxOut::SIZE_MIN);
-        assert!(size <= TxOut::SIZE_MIN + 4 + script_len);
-        size
+        output_encoded_size(self.script_pubkey())
     }
 }
 
@@ -668,14 +663,7 @@ impl RegularTxIn {
     }
 
     fn encoded_size(&self) -> usize {
-        let size = 32
-            + size_of::<u32>()
-            + crate::serialize::compact_size_length(self.script_sig.len())
-            + self.script_sig.len()
-            + size_of::<u32>();
-        assert!(size >= TxIn::SIZE_MIN);
-        assert!(size <= TxIn::SIZE_MIN + 4 + self.script_sig.len());
-        size
+        input_encoded_size(&self.script_sig)
     }
 }
 
@@ -691,15 +679,19 @@ impl Encode for RegularTxIn {
 
 impl TxIn {
     fn encoded_size(&self) -> usize {
-        let size = 32
-            + size_of::<u32>()
-            + crate::serialize::compact_size_length(self.script_sig.len())
-            + self.script_sig.len()
-            + size_of::<u32>();
-        assert!(size >= TxIn::SIZE_MIN);
-        assert!(size <= TxIn::SIZE_MIN + 4 + self.script_sig.len());
-        size
+        input_encoded_size(&self.script_sig)
     }
+}
+
+fn input_encoded_size(script_sig: &[u8]) -> usize {
+    let size = 32
+        + size_of::<u32>()
+        + crate::serialize::compact_size_length(script_sig.len())
+        + script_sig.len()
+        + size_of::<u32>();
+    assert!(size >= TxIn::SIZE_MIN);
+    assert!(size <= TxIn::SIZE_MIN + 4 + script_sig.len());
+    size
 }
 
 impl Encode for TxIn {
@@ -731,13 +723,17 @@ pub(crate) struct TxOut {
 
 impl TxOut {
     fn encoded_size(&self) -> usize {
-        let size = size_of::<i64>()
-            + crate::serialize::compact_size_length(self.script_pubkey.len())
-            + self.script_pubkey.len();
-        assert!(size >= TxOut::SIZE_MIN);
-        assert!(size <= TxOut::SIZE_MIN + 4 + self.script_pubkey.len());
-        size
+        output_encoded_size(&self.script_pubkey)
     }
+}
+
+fn output_encoded_size(script_pubkey: &[u8]) -> usize {
+    let size = size_of::<i64>()
+        + crate::serialize::compact_size_length(script_pubkey.len())
+        + script_pubkey.len();
+    assert!(size >= TxOut::SIZE_MIN);
+    assert!(size <= TxOut::SIZE_MIN + 4 + script_pubkey.len());
+    size
 }
 
 impl Encode for TxOut {
@@ -2013,9 +2009,8 @@ impl CheckedRegularTransaction {
         size
     }
 
-    pub(crate) fn encode_without_witness(&self, out: &mut Vec<u8>) {
+    fn encode_transfers(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        self.version.encode(out);
         crate::serialize::write_compact_size(out, self.inputs_count().get());
         for input in self.inputs() {
             input.encode(out);
@@ -2024,6 +2019,15 @@ impl CheckedRegularTransaction {
         for output in self.outputs.iter() {
             output.encode(out);
         }
+        let size = out.len() - start;
+        assert!(size >= TxIn::SIZE_MIN + TxOut::SIZE_MIN + 2);
+        assert!(size <= BLOCK_BASE_SIZE_MAX - 2 * size_of::<u32>());
+    }
+
+    pub(crate) fn encode_without_witness(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.version.encode(out);
+        self.encode_transfers(out);
         self.lock_time.to_u32().encode(out);
         assert_eq!(out.len() - start, self.size_without_witness());
     }
@@ -2031,26 +2035,18 @@ impl CheckedRegularTransaction {
 
 impl Encode for CheckedRegularTransaction {
     fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        if self.has_witness() {
-            self.version.encode(out);
-            WITNESS_MARKER.encode(out);
-            WITNESS_FLAG.encode(out);
-            crate::serialize::write_compact_size(out, self.inputs_count().get());
-            for input in self.inputs() {
-                input.encode(out);
-            }
-            crate::serialize::write_compact_size(out, self.outputs.len().get());
-            for output in self.outputs.iter() {
-                output.encode(out);
-            }
-            for input in self.inputs() {
-                input.witness.encode(out);
-            }
-            self.lock_time.to_u32().encode(out);
-        } else {
-            self.encode_without_witness(out);
+        if !self.has_witness() {
+            return self.encode_without_witness(out);
         }
+        let start = out.len();
+        self.version.encode(out);
+        WITNESS_MARKER.encode(out);
+        WITNESS_FLAG.encode(out);
+        self.encode_transfers(out);
+        for input in self.inputs() {
+            input.witness.encode(out);
+        }
+        self.lock_time.to_u32().encode(out);
         assert_eq!(out.len() - start, self.size_with_witness());
     }
 }
@@ -3202,11 +3198,7 @@ mod tests {
             Err(super::TransactionError::OutputsEmpty)
         );
 
-        let at_limit = transaction(
-            vec![tx_in(outpoint(1, 0), Vec::new(), super::SEQUENCE_FINAL)],
-            vec![tx_out(0, vec![0; super::BLOCK_BASE_SIZE_MAX - 64])],
-            0,
-        );
+        let at_limit = transaction_at_base_size_limit();
         assert_eq!(at_limit.size_without_witness(), super::BLOCK_BASE_SIZE_MAX);
         assert_eq!(check(&at_limit), Ok(()));
         let oversize = transaction(
@@ -4230,6 +4222,61 @@ mod tests {
         assert_eq!(two.single_item(), None);
     }
 
+    fn transaction_at_base_size_limit() -> super::Transaction {
+        transaction(
+            vec![tx_in(outpoint(1, 0), Vec::new(), super::SEQUENCE_FINAL)],
+            vec![tx_out(0, vec![0; super::BLOCK_BASE_SIZE_MAX - 64])],
+            0,
+        )
+    }
+
+    fn wide_transaction() -> super::Transaction {
+        let mut stack = vec![0xfd, 0xfd, 0x00];
+        stack.extend_from_slice(&[0; 253]);
+        let mut stack_input = stack.as_slice();
+        let mut first = tx_in(outpoint(5, 0), vec![0x51; 253], 1);
+        first.witness = Decode::decode(&mut stack_input).unwrap();
+        assert!(stack_input.is_empty());
+        let mut inputs = vec![first];
+        inputs.extend((1..253).map(|index| tx_in(outpoint(5, index), Vec::new(), 1)));
+        let mut outputs = vec![tx_out(0, Vec::new()); 252];
+        outputs.push(tx_out(1, vec![0x51; 65_536]));
+        transaction(inputs, outputs, 0)
+    }
+
+    #[test]
+    fn checked_encoding_appends_at_witness_compact_size_and_base_size_limits() {
+        let mut at_limit = Vec::new();
+        transaction_at_base_size_limit().encode(&mut at_limit);
+        let mut wide = Vec::new();
+        wide_transaction().encode(&mut wide);
+        for raw in [spend(0x01, &[0x01, 0x00]), wide, at_limit] {
+            let mut cursor = raw.as_slice();
+            let span = super::scan_raw(&mut cursor).unwrap();
+            assert!(cursor.is_empty());
+            let checked = span
+                .decode_checked_regular(span.txid(), &mut std::collections::HashSet::new())
+                .unwrap();
+            assert_eq!(checked.has_witness(), span.has_witness());
+            assert_eq!(checked.size_with_witness(), raw.len());
+            assert_eq!(checked.size_without_witness(), span.size_without_witness());
+
+            let mut out = Vec::with_capacity(1 + span.size_without_witness() + raw.len());
+            out.push(0xaa);
+            checked.encode_without_witness(&mut out);
+            assert_eq!(out[0], 0xaa);
+            assert_eq!(out.len(), 1 + span.size_without_witness());
+            let start = out.len();
+            checked.encode(&mut out);
+            assert_eq!(out[0], 0xaa);
+            assert_eq!(
+                bitcoin_hashes::sha256d::Hash::hash(&out[1..start]),
+                checked.txid()
+            );
+            assert_eq!(&out[start..], raw);
+        }
+    }
+
     #[test]
     fn streaming_txid_and_wtxid_match_serialized_digests() {
         let empty = transaction(Vec::new(), Vec::new(), 42);
@@ -4257,17 +4304,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut stack = vec![0xfd, 0xfd, 0x00];
-        stack.extend_from_slice(&[0; 253]);
-        let mut stack_input = stack.as_slice();
-        let mut first = tx_in(outpoint(5, 0), vec![0x51; 253], 1);
-        first.witness = Decode::decode(&mut stack_input).unwrap();
-        assert!(stack_input.is_empty());
-        let mut inputs = vec![first];
-        inputs.extend((1..253).map(|index| tx_in(outpoint(5, index), Vec::new(), 1)));
-        let mut outputs = vec![tx_out(0, Vec::new()); 252];
-        outputs.push(tx_out(1, vec![0x51; 65_536]));
-        let wide = transaction(inputs, outputs, 0);
+        let wide = wide_transaction();
 
         for (transaction, expect_witness) in [
             (empty, false),

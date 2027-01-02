@@ -4196,7 +4196,10 @@ mod tests {
             ],
         };
         let unspendable_output = |payload: &[u8]| {
-            let mut script_pubkey = vec![crate::script::OP_RETURN, payload.len() as u8];
+            let mut script_pubkey = vec![
+                crate::script::OP_RETURN,
+                u8::try_from(payload.len()).unwrap(),
+            ];
             script_pubkey.extend_from_slice(payload);
             crate::transaction::TxOut {
                 value: 0,
@@ -4288,27 +4291,23 @@ mod tests {
             tx.encode_without_witness(&mut expected_stripped);
             let mut expected_witness = Vec::new();
             crate::serialize::Encode::encode(&tx, &mut expected_witness);
-            if !tx.has_witness() {
-                assert_eq!(expected_witness, expected_stripped);
-            }
+            let has_witness = tx.has_witness();
+            assert_eq!(expected_witness != expected_stripped, has_witness);
 
-            let unconfirmed = super::UnconfirmedTransaction::new(tx.clone()).unwrap();
-            assert_eq!(unconfirmed.checked().has_witness(), tx.has_witness());
-            assert_eq!(
-                unconfirmed.checked().size_without_witness(),
-                tx.size_without_witness()
-            );
-            assert_eq!(
-                unconfirmed.checked().size_with_witness(),
-                tx.size_with_witness()
-            );
+            let unconfirmed = super::UnconfirmedTransaction::new(tx).unwrap();
+            let checked = unconfirmed.checked();
+            assert_eq!(checked.has_witness(), has_witness);
+            assert_eq!(checked.size_without_witness(), expected_stripped.len());
+            assert_eq!(checked.size_with_witness(), expected_witness.len());
 
             let hashes_before = crate::transaction::txid_hashes();
             let stripped = unconfirmed.encoded(crate::protocol::TxEncoding::Stripped);
             let witness = unconfirmed.encoded(crate::protocol::TxEncoding::Witness);
             let hashes_after = crate::transaction::txid_hashes();
 
-            assert_eq!(hashes_after - hashes_before, 0);
+            assert_eq!(hashes_after, hashes_before);
+            assert_eq!(super::Hash::hash(&stripped), unconfirmed.txid());
+            assert_eq!(super::Hash::hash(&witness), unconfirmed.wtxid());
             assert_eq!(stripped, expected_stripped);
             assert_eq!(stripped.capacity(), stripped.len());
             assert_eq!(witness, expected_witness);
