@@ -493,7 +493,7 @@ impl HandshakeMachine {
                 }
                 let require_services = matches!(role, HandshakeRole::Outbound);
                 let theirs = receive_version(message, nonce, require_services)?;
-                let send_packages = relay == crate::tx_relay::Relay::Transactions;
+                let send_packages = relay == crate::tx_relay::Relay::Transactions && theirs.relay();
                 let machine = HandshakeMachine(State::AwaitingVerack {
                     theirs,
                     relay,
@@ -528,6 +528,7 @@ impl HandshakeMachine {
                     crate::protocol::VERACK => {
                         if send_packages {
                             assert_eq!(relay, crate::tx_relay::Relay::Transactions);
+                            assert!(theirs.relay());
                         }
                         let tx_relay = crate::tx_relay::PeerProtocol::from_negotiated(
                             tx_id_kind,
@@ -545,6 +546,7 @@ impl HandshakeMachine {
                     crate::protocol::WTXIDRELAY => tx_id_kind = crate::tx_relay::IdKind::Wtxid,
                     crate::protocol::SENDPACKAGES => {
                         if relay == crate::tx_relay::Relay::Transactions
+                            && theirs.relay()
                             && let Ok(parsed) =
                                 crate::protocol::SendPackages::from_bytes(message.payload())
                             && parsed.version >= crate::protocol::SENDPACKAGES_VERSION_1
@@ -4921,12 +4923,15 @@ pub(crate) mod fuzz {
                 (
                     Ok(super::HandshakeMachineStep::Reply(
                         next,
-                        super::HandshakeOutbound::FeaturesAndVerack {
-                            send_packages: true,
-                        },
+                        super::HandshakeOutbound::FeaturesAndVerack { send_packages },
                     )),
-                    Ok(HandshakeExpected::Reply),
-                ) => handshake = next,
+                    Ok(HandshakeExpected::Reply {
+                        send_packages: expected_send_packages,
+                    }),
+                ) => {
+                    assert_eq!(send_packages, expected_send_packages);
+                    handshake = next;
+                }
                 (
                     Ok(super::HandshakeMachineStep::Done {
                         version,
@@ -5540,7 +5545,9 @@ pub(crate) mod fuzz {
     #[derive(Debug)]
     enum HandshakeExpected {
         Wait,
-        Reply,
+        Reply {
+            send_packages: bool,
+        },
         Done(
             crate::protocol::Version,
             crate::addr_relay::AddrFormat,
@@ -5577,8 +5584,9 @@ pub(crate) mod fuzz {
                     {
                         return Err(super::HandshakeError::MissingServices(theirs.services));
                     }
+                    let send_packages = theirs.relay();
                     self.theirs = Some(theirs);
-                    HandshakeExpected::Reply
+                    HandshakeExpected::Reply { send_packages }
                 }
                 Some(theirs) if msg_type == crate::protocol::VERACK => {
                     return Ok(HandshakeExpected::Done(
@@ -5598,8 +5606,10 @@ pub(crate) mod fuzz {
                     self.tx_id_kind = crate::tx_relay::IdKind::Wtxid;
                     HandshakeExpected::Wait
                 }
-                Some(_) if msg_type == crate::protocol::SENDPACKAGES => {
-                    if let Ok(parsed) = crate::protocol::SendPackages::from_bytes(message.payload())
+                Some(theirs) if msg_type == crate::protocol::SENDPACKAGES => {
+                    if theirs.relay()
+                        && let Ok(parsed) =
+                            crate::protocol::SendPackages::from_bytes(message.payload())
                         && parsed.version >= crate::protocol::SENDPACKAGES_VERSION_1
                     {
                         self.send_packages = true;
@@ -12244,6 +12254,203 @@ mod tests {
             .receive(&sp_v1_msg, crate::fixtures::CLOCK)
             .err();
         assert_eq!(refused, Some(super::PeerError::LateSendPackages));
+    }
+
+    #[test]
+    fn handshake_omits_sendpackages_when_peer_disables_relay_and_allows_absent_relay() {
+        use crate::serialize::Encode;
+        let peer_addr = crate::net::RemoteAddr::Socket("127.0.0.1:41002".parse().unwrap());
+        let no_relay_ver = super::our_version(
+            peer_addr.clone(),
+            1_700_000_000,
+            0x3333,
+            crate::tx_relay::Relay::BlocksOnly,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            0,
+        );
+        assert!(!no_relay_ver.relay());
+        let mut no_relay_payload = Vec::new();
+        no_relay_ver.encode(&mut no_relay_payload);
+        let no_relay_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::VERSION,
+            &no_relay_payload,
+        ));
+
+        let mut absent_relay_payload = no_relay_payload.clone();
+        let removed_relay_byte = absent_relay_payload.pop();
+        assert_eq!(removed_relay_byte, Some(0));
+        let absent_relay_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::VERSION,
+            &absent_relay_payload,
+        ));
+
+        let wtxid_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::WTXIDRELAY,
+            &[],
+        ));
+        let mut sp_v1_payload = Vec::new();
+        crate::protocol::SendPackages::V1.encode(&mut sp_v1_payload);
+        let sp_v1_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDPACKAGES,
+            &sp_v1_payload,
+        ));
+        let verack_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::VERACK,
+            &[],
+        ));
+
+        let inbound = super::HandshakeMachine::begin_inbound(
+            peer_addr.clone(),
+            1_700_000_000,
+            0x1111,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NONE,
+            0,
+        );
+        let super::HandshakeMachineStep::Reply(inbound, outbound) =
+            inbound.receive(&no_relay_msg).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            outbound,
+            super::HandshakeOutbound::VersionAndFeaturesAndVerack {
+                send_packages: false,
+                ..
+            }
+        ));
+        let super::HandshakeMachineStep::Wait(inbound) = inbound.receive(&wtxid_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Wait(inbound) = inbound.receive(&sp_v1_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Done {
+            version, tx_relay, ..
+        } = inbound.receive(&verack_msg).unwrap()
+        else {
+            panic!("expected done");
+        };
+        assert!(!version.relay());
+        assert_eq!(tx_relay, crate::tx_relay::PeerProtocol::Wtxid);
+
+        let (outbound_machine, _) = super::HandshakeMachine::begin(
+            peer_addr.clone(),
+            1_700_000_000,
+            0x1111,
+            crate::tx_relay::Relay::Transactions,
+        );
+        let super::HandshakeMachineStep::Reply(outbound_machine, outbound) =
+            outbound_machine.receive(&no_relay_msg).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            outbound,
+            super::HandshakeOutbound::FeaturesAndVerack {
+                send_packages: false
+            }
+        ));
+        let super::HandshakeMachineStep::Wait(outbound_machine) =
+            outbound_machine.receive(&wtxid_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Wait(outbound_machine) =
+            outbound_machine.receive(&sp_v1_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Done {
+            version, tx_relay, ..
+        } = outbound_machine.receive(&verack_msg).unwrap()
+        else {
+            panic!("expected done");
+        };
+        assert!(!version.relay());
+        assert_eq!(tx_relay, crate::tx_relay::PeerProtocol::Wtxid);
+
+        let inbound_absent = super::HandshakeMachine::begin_inbound(
+            peer_addr.clone(),
+            1_700_000_000,
+            0x1111,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NONE,
+            0,
+        );
+        let super::HandshakeMachineStep::Reply(inbound_absent, outbound) =
+            inbound_absent.receive(&absent_relay_msg).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            outbound,
+            super::HandshakeOutbound::VersionAndFeaturesAndVerack {
+                send_packages: true,
+                ..
+            }
+        ));
+        let super::HandshakeMachineStep::Wait(inbound_absent) =
+            inbound_absent.receive(&wtxid_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Wait(inbound_absent) =
+            inbound_absent.receive(&sp_v1_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Done {
+            version, tx_relay, ..
+        } = inbound_absent.receive(&verack_msg).unwrap()
+        else {
+            panic!("expected done");
+        };
+        assert!(version.relay());
+        assert_eq!(tx_relay, crate::tx_relay::PeerProtocol::WtxidPackagesV1);
+
+        let (outbound_absent, _) = super::HandshakeMachine::begin(
+            peer_addr,
+            1_700_000_000,
+            0x1111,
+            crate::tx_relay::Relay::Transactions,
+        );
+        let super::HandshakeMachineStep::Reply(outbound_absent, outbound) =
+            outbound_absent.receive(&absent_relay_msg).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            outbound,
+            super::HandshakeOutbound::FeaturesAndVerack {
+                send_packages: true
+            }
+        ));
+        let super::HandshakeMachineStep::Wait(outbound_absent) =
+            outbound_absent.receive(&wtxid_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Wait(outbound_absent) =
+            outbound_absent.receive(&sp_v1_msg).unwrap()
+        else {
+            panic!("expected wait");
+        };
+        let super::HandshakeMachineStep::Done {
+            version, tx_relay, ..
+        } = outbound_absent.receive(&verack_msg).unwrap()
+        else {
+            panic!("expected done");
+        };
+        assert!(version.relay());
+        assert_eq!(tx_relay, crate::tx_relay::PeerProtocol::WtxidPackagesV1);
     }
 
     #[test]

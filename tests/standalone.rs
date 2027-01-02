@@ -2437,6 +2437,37 @@ mod utreexo_p2p {
             self.send("verack", &[]);
             peer_services.unwrap()
         }
+
+        pub fn handshake_strict_relay_false(&mut self, nonce: u64) -> u64 {
+            self.send("version", &encode_version_payload(nonce));
+            let (first_cmd, first_payload) = self.recv().unwrap();
+            assert_eq!(first_cmd, "version", "expected version first");
+            let peer_services = u64::from_le_bytes(first_payload[4..12].try_into().unwrap());
+            let mut saw_wtxidrelay = false;
+            let mut saw_sendaddrv2 = false;
+            loop {
+                let (cmd, payload) = self.recv().unwrap();
+                match cmd.as_str() {
+                    "wtxidrelay" => {
+                        assert!(payload.is_empty());
+                        saw_wtxidrelay = true;
+                    }
+                    "sendaddrv2" => {
+                        assert!(payload.is_empty());
+                        saw_sendaddrv2 = true;
+                    }
+                    "verack" => {
+                        assert!(payload.is_empty());
+                        break;
+                    }
+                    other => panic!("unexpected pre-verack message for relay=false peer: {other}"),
+                }
+            }
+            assert!(saw_wtxidrelay, "expected wtxidrelay before verack");
+            assert!(saw_sendaddrv2, "expected sendaddrv2 before verack");
+            self.send("verack", &[]);
+            peer_services
+        }
     }
 
     pub struct ParsedInput {
@@ -3361,6 +3392,76 @@ fn utreexo_bridge_l3_proofs_from_height_and_oversized_frame_misbehavior() {
     );
     drop(from5_conn);
     elo_from5.stop();
+}
+
+fn run_utreexo_relay_false_strict_handshake_l3(use_v2: bool) {
+    let label = if use_v2 {
+        "utreexo-l3-strict-v2"
+    } else {
+        "utreexo-l3-strict-v1"
+    };
+    let datadir = TempDir::new(label);
+    let elo = Elo::start(
+        &datadir,
+        &["--utreexobridge", "--listen", "--bind", "127.0.0.1:0"],
+    );
+    let hashes = elo.generate(2, ADDRESSES[0].0);
+    let roots_rpc = wait_for_bridge_tip(&elo, 2, &hashes[1]);
+    let genesis_reply = elo.result("getblockhash", "[0]");
+    let genesis_hash = utreexo_p2p::hash_from_display_hex(text(&genesis_reply, "result"));
+
+    let p2p_addr = elo.p2p.unwrap();
+    let mut conn = if use_v2 {
+        utreexo_p2p::PeerConn::connect_v2(p2p_addr, 0x45, TIMEOUT)
+    } else {
+        utreexo_p2p::PeerConn::connect_v1(p2p_addr, TIMEOUT)
+    };
+    let services = conn.handshake_strict_relay_false(if use_v2 { 0x9102 } else { 0x9101 });
+    assert_ne!(services & utreexo_p2p::SERVICE_UTREEXO, 0);
+    assert_ne!(services & utreexo_p2p::SERVICE_UTREEXO_ARCHIVE, 0);
+
+    let headers = utreexo_p2p::fetch_headers(&mut conn, &[genesis_hash]);
+    assert_eq!(headers.len(), 2);
+    let mut chain_hashes = vec![genesis_hash];
+    let mut stump = elo::utreexo::Stump::new();
+    for (idx, (hash, prev)) in headers.iter().enumerate() {
+        let height = u32::try_from(idx + 1).unwrap();
+        assert_eq!(*prev, *chain_hashes.last().unwrap());
+        chain_hashes.push(*hash);
+        let block = utreexo_p2p::fetch_block(&mut conn, hash);
+        let (proof, _) = utreexo_p2p::fetch_uproof_full(&mut conn, hash).unwrap();
+        utreexo_p2p::verify_and_apply_block(&mut stump, &chain_hashes, height, &block, &proof);
+    }
+    utreexo_p2p::stump_matches_rpc(&stump, &roots_rpc);
+
+    drop(conn);
+    let _ = wait_for_metrics(
+        elo.metrics.unwrap(),
+        &["elo_peer_disconnects_total{cause=\"remote\"} 1\n"],
+    );
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line.starts_with("level=warn event=end ")
+                && line.contains("reason=\"the peer closed the connection\"")
+        }),
+        "expected clean peer-closed disconnect log, got: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("peer send queue closed")),
+        "unexpected send queue closed log: {log:?}"
+    );
+}
+
+#[test]
+fn utreexo_bridge_l3_v2_relay_false_strict_handshake_fetches_headers_block_and_proof() {
+    run_utreexo_relay_false_strict_handshake_l3(true);
+}
+
+#[test]
+fn utreexo_bridge_l3_v1_relay_false_strict_handshake_fetches_headers_block_and_proof() {
+    run_utreexo_relay_false_strict_handshake_l3(false);
 }
 
 #[test]
