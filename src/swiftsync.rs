@@ -2586,18 +2586,47 @@ impl SwiftSyncAccumulator {
         let fees = validation
             .finish()
             .map_err(SwiftSyncBlockError::Consensus)?;
+        if session.has_failure_before(1) {
+            let failure = session
+                .finish()
+                .expect_err("has_failure_before(1) guarantees script session failure");
+            assert_eq!(failure.block_index, 0);
+            return Err(SwiftSyncBlockError::Consensus(
+                crate::utxo::ConnectError::Script(failure.error),
+            ));
+        }
 
         let mut block_acc = self.fork_empty();
+        let coins_len = builder.coins.len();
+        let mut unspent_slots_count: usize = 0;
+        let mut hinted_slots_count: usize = 0;
+        let mut spent_slots_count: usize = 0;
         for (outpoint, slot) in builder.coins {
-            if let BlockCoinSlot::Unspent(coin) = slot {
-                block_acc.add_coin_parts(
-                    outpoint,
-                    coin.height(),
-                    coin.is_coinbase(),
-                    coin.output(),
-                );
+            match slot {
+                BlockCoinSlot::Unspent(coin) => {
+                    unspent_slots_count += 1;
+                    block_acc.add_coin_parts(
+                        outpoint,
+                        coin.height(),
+                        coin.is_coinbase(),
+                        coin.output(),
+                    );
+                }
+                BlockCoinSlot::Hinted { .. } => {
+                    hinted_slots_count += 1;
+                }
+                BlockCoinSlot::Spent => {
+                    spent_slots_count += 1;
+                }
             }
         }
+        assert_eq!(
+            unspent_slots_count + hinted_slots_count + spent_slots_count,
+            coins_len
+        );
+        assert_eq!(hinted_slots_count, hints.len());
+        assert_eq!(spent_slots_count, inputs_count);
+        assert!(coins_len <= outputs_count_usize + spent_cursor);
         let mut external_spend_outpoints = Vec::with_capacity(external_spends.len());
         for (outpoint, coin) in external_spends {
             external_spend_outpoints.push(outpoint);
@@ -9260,7 +9289,9 @@ mod tests {
         let mut expected_external_outpoints = Vec::with_capacity(external_count);
         for i in 0..external_count {
             let mut txid_bytes = [0u8; 32];
-            txid_bytes[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let index_u64 = u64::try_from(i).unwrap();
+            let index_u8 = u8::try_from(i).unwrap();
+            txid_bytes[..8].copy_from_slice(&(index_u64 + 1).to_le_bytes());
             let prev_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(prev_txid, 0);
             expected_external_outpoints.push(outpoint);
@@ -9288,7 +9319,7 @@ mod tests {
                     },
                     crate::transaction::TxOut {
                         value: 0,
-                        script_pubkey: vec![crate::script::OP_RETURN, 0x01, i as u8],
+                        script_pubkey: vec![crate::script::OP_RETURN, 0x01, index_u8],
                     },
                 ],
                 true,
@@ -9447,8 +9478,8 @@ mod tests {
         });
         let bad_hints = super::EliasFano::from_sorted(&[1, 4]).unwrap();
 
-        for threads in [2usize, 4] {
-            let mut parallel_pool = crate::script_pool::ScriptPool::new(
+        for threads in [1usize, 2, 4] {
+            let mut script_pool = crate::script_pool::ScriptPool::new(
                 crate::script_pool::ScriptThreads::new(threads).unwrap(),
             )
             .unwrap();
@@ -9460,7 +9491,7 @@ mod tests {
                     &spent_coins,
                     &bad_hints,
                     |_| prev_mtp,
-                    &mut parallel_pool,
+                    &mut script_pool,
                 )
                 .unwrap_err();
             assert_eq!(
