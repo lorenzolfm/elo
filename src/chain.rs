@@ -1960,11 +1960,22 @@ enum PersistentReorgError {
     Storage(crate::storage::StorageError),
 }
 
-fn committed_reorg_height(store: &crate::storage::HeaderStore) -> usize {
-    store.snapshot_committed_undo().map_or_else(
-        || store.blocks_height(),
-        |undo| usize::try_from(undo.height.get()).expect("snapshot height fits in usize"),
-    )
+impl PersistentReorgError {
+    fn into_storage(self, mode: &ChainStateMode) -> crate::storage::StorageError {
+        let (file, kind) = match self {
+            Self::SnapshotBacked => (mode.active_grid_file(), std::io::ErrorKind::Unsupported),
+            Self::Pruned { blk_min_segment } => (
+                crate::storage::FileId::BlockSegment(blk_min_segment),
+                std::io::ErrorKind::NotFound,
+            ),
+            Self::Storage(error) => return error,
+        };
+        crate::storage::StorageError::from_io(
+            file,
+            crate::storage::Operation::Read,
+            &std::io::Error::from(kind),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -5491,39 +5502,10 @@ impl ChainInner {
         let new_work = work_at_fork.saturating_add(work_branch);
         let count = headers.len();
         let expected_len = fork_height + count;
-        if let Some((committed_height, prune_state)) = self
-            .store
-            .lock_if_persistent()
-            .map(|store| (committed_reorg_height(&store), store.prune_state()))
-        {
-            let current_height = self.utxo.height();
-            let (action, checkpoint) = if fork_height >= current_height {
-                (ReorgAction::None, None)
-            } else {
-                self.plan_persistent_reorg(fork_height, committed_height, prune_state)
-                    .map_err(|error| match error {
-                        PersistentReorgError::SnapshotBacked => {
-                            let io = std::io::Error::from(std::io::ErrorKind::Unsupported);
-                            ExtendError::Storage(crate::storage::StorageError::from_io(
-                                self.mode.active_grid_file(),
-                                crate::storage::Operation::Read,
-                                &io,
-                            ))
-                        }
-                        PersistentReorgError::Pruned { blk_min_segment } => {
-                            let io = std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                "cannot reorg into pruned blocks",
-                            );
-                            ExtendError::Storage(crate::storage::StorageError::from_io(
-                                crate::storage::FileId::BlockSegment(blk_min_segment),
-                                crate::storage::Operation::Read,
-                                &io,
-                            ))
-                        }
-                        PersistentReorgError::Storage(error) => ExtendError::Storage(error),
-                    })?
-            };
+        if let Some(store) = self.shared_store() {
+            let (action, checkpoint) = self
+                .plan_persistent_reorg(fork_height)
+                .map_err(|error| ExtendError::Storage(error.into_storage(&self.mode)))?;
 
             let validated = ValidatedReorg {
                 fork_height,
@@ -5535,11 +5517,8 @@ impl ChainInner {
                 expected_len,
                 action,
             };
-            let StoreState::Persistent(store) = &self.store else {
-                unreachable!("committed_height implies persistent store");
-            };
             let plan = {
-                let mut guard = lock_header_store(store);
+                let mut guard = lock_header_store(&store);
                 match guard.prepare_commit_with_utxo(
                     fork_height,
                     &self.below_tip,
@@ -8439,15 +8418,9 @@ impl ChainInner {
             )
         });
 
-        let action = if let Some((committed_height, prune_state)) = self
-            .store
-            .lock_if_persistent()
-            .map(|store| (committed_reorg_height(&store), store.prune_state()))
-        {
-            let (action, checkpoint) = if fork_height >= connected_before {
-                (ReorgAction::None, None)
-            } else {
-                self.plan_persistent_reorg(fork_height, committed_height, prune_state)
+        let action = if let Some(store) = self.shared_store() {
+            let (action, checkpoint) =
+                self.plan_persistent_reorg(fork_height)
                     .map_err(|error| match error {
                         PersistentReorgError::SnapshotBacked => {
                             InvalidateBlockError::SnapshotBacked
@@ -8456,13 +8429,8 @@ impl ChainInner {
                         PersistentReorgError::Storage(error) => {
                             InvalidateBlockError::Storage(error)
                         }
-                    })?
-            };
-
-            let StoreState::Persistent(store) = &self.store else {
-                unreachable!("persistent store checked above");
-            };
-            let mut guard = lock_header_store(store);
+                    })?;
+            let mut guard = lock_header_store(&store);
             let commit_result = guard
                 .prepare_commit_with_utxo(
                     fork_height,
@@ -9000,8 +8968,11 @@ impl ChainInner {
                     ),
                 ));
             }
-            if matches!(self.store, StoreState::Persistent(_)) {
-                self.read_disconnect_steps(connected_before, fork_height)
+            if let StoreState::Persistent(store) = &self.store {
+                let mut snapshot = self
+                    .snapshot_disconnect(&lock_header_store(store), fork_height)
+                    .map_err(|error| ConnectBlocksError::Storage(error.into_storage(&self.mode)))?;
+                self.read_disconnect_steps(fork_height, snapshot.as_mut())
                     .map_err(ConnectBlocksError::Storage)?
             } else {
                 Vec::new()
@@ -9647,29 +9618,41 @@ impl ChainInner {
     fn plan_persistent_reorg(
         &mut self,
         fork_height: usize,
-        committed_height: usize,
-        prune_state: crate::storage::PruneState,
     ) -> Result<(ReorgAction, Option<crate::storage::ReorgCheckpoint>), PersistentReorgError> {
         const { assert!(usize::BITS <= u64::BITS) };
         let current_height = self.utxo.height();
-        assert!(fork_height < current_height);
-        assert!(matches!(self.store, StoreState::Persistent(_)));
-        let mut snapshot = self
-            .snapshot_disconnect_target(fork_height)
-            .ok_or(PersistentReorgError::SnapshotBacked)?;
-        if fork_height > 0 && (fork_height as u64) <= prune_state.prune_height() {
+        if fork_height >= current_height {
+            return Ok((ReorgAction::None, None));
+        }
+        let store = self.store.lock_if_persistent().expect("persistent reorg");
+        let mut snapshot = self.snapshot_disconnect(&store, fork_height)?;
+        if store.is_height_pruned(fork_height) {
             return Err(PersistentReorgError::Pruned {
-                blk_min_segment: prune_state.blk_min_segment(),
+                blk_min_segment: store.prune_state().blk_min_segment(),
             });
         }
+        let committed_undo = store.snapshot_committed_undo();
+        let committed_height = committed_undo.map_or_else(
+            || store.blocks_height(),
+            |undo| usize::try_from(undo.height.get()).expect("snapshot height fits in usize"),
+        );
+        let committed_next_out =
+            committed_undo.map_or_else(|| store.next_out_num(), |undo| undo.next_out_num);
+        let committed_coins = store.utxo_checkpoint().coins_count;
+        drop(store);
+        assert!(committed_height <= current_height);
+        assert_eq!(snapshot.is_some(), committed_undo.is_some());
         match fork_height.cmp(&committed_height) {
             std::cmp::Ordering::Equal => {
+                if let Some(undo) = committed_undo {
+                    self.verify_retained_snapshot_undo(fork_height, undo)?;
+                }
                 #[cfg(any(test, fuzzing))]
                 let bitset_reorg = if fork_height == 0 {
                     crate::utxo::BitsetReorg::ResetToGenesis
                 } else if self.utxo.spent_bitset().is_some() {
                     let steps = self
-                        .read_disconnect_steps(current_height, fork_height)
+                        .read_disconnect_steps(fork_height, snapshot.as_mut())
                         .map_err(PersistentReorgError::Storage)?
                         .iter()
                         .map(DisconnectStep::to_bitset_disconnect)
@@ -9677,16 +9660,6 @@ impl ChainInner {
                     crate::utxo::BitsetReorg::Disconnect(steps)
                 } else {
                     crate::utxo::BitsetReorg::Untracked
-                };
-                let StoreState::Persistent(store) = &self.store else {
-                    unreachable!("committed_height implies persistent store");
-                };
-                let (committed_coins, committed_next_out) = {
-                    let guard = lock_header_store(store);
-                    let next_out_num = guard
-                        .snapshot_committed_undo()
-                        .map_or_else(|| guard.next_out_num(), |undo| undo.next_out_num);
-                    (guard.utxo_checkpoint().coins_count, next_out_num)
                 };
                 Ok((
                     ReorgAction::ToCommitted {
@@ -9700,24 +9673,24 @@ impl ChainInner {
             }
             std::cmp::Ordering::Greater => {
                 let steps = self
-                    .read_disconnect_steps(current_height, fork_height)
+                    .read_disconnect_steps(fork_height, snapshot.as_mut())
                     .map_err(PersistentReorgError::Storage)?;
+                if let Some(target) = snapshot {
+                    self.verify_retained_snapshot_undo(fork_height, target.undo)?;
+                }
                 Ok((ReorgAction::Staged { steps }, None))
             }
             std::cmp::Ordering::Less => {
                 if fork_height == 0 {
-                    let prepared_reset = if let (Some(mut store), Some(forest)) =
-                        (self.store.lock_if_persistent(), self.utxo.forest_mut())
-                    {
-                        forest
+                    let prepared_reset = {
+                        let mut store = self.store.lock_if_persistent().expect("persistent reorg");
+                        self.utxo
+                            .forest_mut()
+                            .expect("persistent store has a forest")
                             .prepare_reset_empty(store.storage_mut())
                             .map_err(|error| {
                                 PersistentReorgError::Storage(error.to_storage_error())
                             })?
-                    } else {
-                        assert!(matches!(self.store, StoreState::Persistent(_)));
-                        assert!(self.utxo.forest().is_some());
-                        None
                     };
                     let new_utxo = crate::storage::UtxoCheckpoint {
                         coins_count: 0,
@@ -9750,7 +9723,6 @@ impl ChainInner {
                             .read_disconnect_step_from(height_nz, snapshot.as_mut())
                             .map_err(PersistentReorgError::Storage)?;
                         assert_eq!(step.out_range.end_out_num(), new_next_out_num);
-                        const { assert!(usize::BITS <= u64::BITS) };
                         let created_count = step.decoded.created.len() as u64;
                         let spent_count = step.decoded.spent.len() as u64;
                         let Some(updated) = new_coins_count
@@ -9760,7 +9732,7 @@ impl ChainInner {
                             let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
                             return Err(PersistentReorgError::Storage(
                                 crate::storage::StorageError::from_io(
-                                    crate::storage::FileId::UtxoGrid,
+                                    self.mode.active_grid_file(),
                                     crate::storage::Operation::Write,
                                     &io,
                                 ),
@@ -9780,40 +9752,27 @@ impl ChainInner {
                         );
                     }
                     if let Some(target) = &snapshot {
-                        assert_eq!(target.undo.height.get(), fork_height as u64);
                         assert_eq!(target.undo.next_out_num, new_next_out_num);
-                        if target.undo.height > target.undo.base_height {
-                            let mut retained = target.undo;
-                            self.read_snapshot_record(&mut retained)
-                                .map_err(PersistentReorgError::Storage)?;
-                        }
+                        self.verify_retained_snapshot_undo(fork_height, target.undo)?;
                     }
-                    let prepared_flush = if let (Some(mut store), Some(forest)) =
-                        (self.store.lock_if_persistent(), self.utxo.forest_mut())
-                    {
-                        let flush_started = std::time::Instant::now();
-                        let prepared = forest
-                            .prepare_flush_with_nursery(store.storage_mut(), &temp_nursery, true)
-                            .map_err(|error| {
-                                PersistentReorgError::Storage(error.to_storage_error())
-                            })?;
-                        let elapsed = flush_started.elapsed();
-                        prepared.map(|prepared| Box::new(TimedForestFlush { prepared, elapsed }))
-                    } else {
-                        assert!(matches!(self.store, StoreState::Persistent(_)));
-                        assert!(self.utxo.forest().is_some());
-                        None
-                    };
+                    let mut store = self.store.lock_if_persistent().expect("persistent reorg");
+                    let forest = self
+                        .utxo
+                        .forest_mut()
+                        .expect("persistent store has a forest");
+                    let flush_started = std::time::Instant::now();
+                    let prepared = forest
+                        .prepare_flush_with_nursery(store.storage_mut(), &temp_nursery, true)
+                        .map_err(|error| PersistentReorgError::Storage(error.to_storage_error()))?;
+                    let elapsed = flush_started.elapsed();
+                    let prepared_flush =
+                        prepared.map(|prepared| Box::new(TimedForestFlush { prepared, elapsed }));
                     let new_utxo = crate::storage::UtxoCheckpoint {
                         coins_count: new_coins_count,
                         grid: prepared_flush
                             .as_ref()
                             .map(|flush| flush.prepared.grid_checkpoint().clone())
-                            .or_else(|| {
-                                self.store
-                                    .lock_if_persistent()
-                                    .and_then(|store| store.utxo_checkpoint().grid.clone())
-                            }),
+                            .or_else(|| store.utxo_checkpoint().grid.clone()),
                     };
                     let checkpoint = match snapshot {
                         Some(target) => crate::storage::ReorgCheckpoint::Snapshot {
@@ -9839,40 +9798,41 @@ impl ChainInner {
         }
     }
 
-    fn snapshot_disconnect_target(&self, fork_height: usize) -> Option<Option<SnapshotDisconnect>> {
+    fn snapshot_disconnect(
+        &self,
+        store: &crate::storage::HeaderStore,
+        fork_height: usize,
+    ) -> Result<Option<SnapshotDisconnect>, PersistentReorgError> {
         assert!(fork_height < self.utxo.height());
         let ChainStateMode::SnapshotBacked {
             snapshot_height, ..
         } = &self.mode
         else {
-            return Some(None);
+            return Ok(None);
         };
-        let store = self
-            .store
-            .lock_if_persistent()
-            .expect("persistent disconnect");
         let undo = store
             .staged_snapshot_undo()
-            .filter(|_| fork_height >= snapshot_height.get())?;
+            .filter(|_| fork_height >= snapshot_height.get())
+            .ok_or(PersistentReorgError::SnapshotBacked)?;
         assert_eq!(undo.height.get(), self.utxo.height() as u64);
         assert_eq!(undo.base_height.get(), snapshot_height.get() as u64);
         let tx_total = std::num::NonZeroU64::new(self.connected_tx_total)
             .expect("connected chain contains genesis");
-        Some(Some(SnapshotDisconnect { undo, tx_total }))
+        Ok(Some(SnapshotDisconnect { undo, tx_total }))
     }
 
-    fn snapshot_disconnect(
+    fn verify_retained_snapshot_undo(
         &self,
         fork_height: usize,
-    ) -> Result<Option<SnapshotDisconnect>, crate::storage::StorageError> {
-        self.snapshot_disconnect_target(fork_height).ok_or_else(|| {
-            let io = std::io::Error::from(std::io::ErrorKind::Unsupported);
-            crate::storage::StorageError::from_io(
-                self.mode.active_grid_file(),
-                crate::storage::Operation::Read,
-                &io,
-            )
-        })
+        mut undo: crate::storage::SnapshotUndoCursor,
+    ) -> Result<(), PersistentReorgError> {
+        assert_eq!(undo.height.get(), fork_height as u64);
+        assert!(undo.height >= undo.base_height);
+        if undo.height > undo.base_height {
+            self.read_snapshot_record(&mut undo)
+                .map_err(PersistentReorgError::Storage)?;
+        }
+        Ok(())
     }
 
     fn read_snapshot_record(
@@ -9932,16 +9892,16 @@ impl ChainInner {
 
     fn read_disconnect_steps(
         &self,
-        from_height: usize,
         to_height: usize,
+        mut snapshot: Option<&mut SnapshotDisconnect>,
     ) -> Result<Vec<DisconnectStep>, crate::storage::StorageError> {
+        let from_height = self.utxo.height();
         assert!(to_height < from_height);
-        assert!(matches!(self.store, StoreState::Persistent(_)));
-        let mut snapshot = self.snapshot_disconnect(to_height)?;
+        assert_eq!(snapshot.is_some(), self.mode.is_snapshot_backed());
         let mut steps = Vec::with_capacity(from_height - to_height);
         for prev_height in (to_height..from_height).rev() {
             let height_nz = std::num::NonZeroUsize::MIN.saturating_add(prev_height);
-            steps.push(self.read_disconnect_step_from(height_nz, snapshot.as_mut())?);
+            steps.push(self.read_disconnect_step_from(height_nz, snapshot.as_deref_mut())?);
         }
         Ok(steps)
     }
@@ -24271,13 +24231,15 @@ mod tests {
         (target, target_shared, base_blocks, clock)
     }
 
-    #[test]
-    fn snapshot_spend_survives_restart_and_a_submitted_fork_restores_the_coin() {
+    fn snapshot_spend_branch(
+        base: &[crate::block::Block],
+    ) -> (
+        Vec<crate::block::Block>,
+        crate::transaction::NonNullOutPoint,
+    ) {
         let network = crate::chainparams::Network::Regtest;
-        let (mut target, shared, base, clock) = persistent_snapshot();
         let txid = base[0].transactions.as_ref().unwrap().first.txid();
         let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, 0);
-        let original = target.inner.borrow().coin(outpoint).unwrap().unwrap();
         let mut branch = coinbase_branch_from(network, base[9].header, 11, 91, 100);
         let spend = crate::transaction::Transaction::new(
             1,
@@ -24303,6 +24265,15 @@ mod tests {
         .hash;
         transactions.rest.push(spend);
         block.header = crate::pow::mined_for_regtest(block.header);
+        (branch, outpoint)
+    }
+
+    #[test]
+    fn snapshot_spend_survives_restart_and_a_submitted_fork_restores_the_coin() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut target, shared, base, clock) = persistent_snapshot();
+        let (branch, outpoint) = snapshot_spend_branch(&base);
+        let original = target.inner.borrow().coin(outpoint).unwrap().unwrap();
         let headers: Vec<_> = branch.iter().map(|block| block.header).collect();
         target
             .extend(crate::fixtures::headers_batch(&headers), clock)
@@ -24614,6 +24585,75 @@ mod tests {
             reopened2.block_hash(15),
             Some(branch_b.last().unwrap().header.hash())
         );
+    }
+
+    #[test]
+    fn assumeutxo_invalidation_requires_readable_retained_undo() {
+        let network = crate::chainparams::Network::Regtest;
+        for committed in [false, true] {
+            let (mut target, mut shared, base, clock) = persistent_snapshot();
+            let (branch, outpoint) = snapshot_spend_branch(&base);
+            let original = target.inner.borrow().coin(outpoint).unwrap().unwrap();
+            let spend_header = branch.last().unwrap().header;
+            let next = mined_coinbase_block(network, 102, spend_header, spend_header.time + 1);
+            let mut headers: Vec<_> = branch.iter().map(|block| block.header).collect();
+            headers.push(next.header);
+            target
+                .extend(crate::fixtures::headers_batch(&headers), clock)
+                .unwrap();
+            for (height, block) in (11..=101).zip(&branch) {
+                let checked = decode_checked(&target, height, block);
+                target.connect_blocks(&checked, &[]).unwrap();
+            }
+            let retained = target
+                .with_store(|store| store.staged_snapshot_undo().unwrap())
+                .unwrap();
+            assert_eq!(retained.height.get(), 101);
+            let undo_file = crate::storage::FileId::SnapshotUndoSegment(retained.tip_segment);
+            let offset = retained.tip_sector as usize * crate::storage::SECTOR_SIZE;
+            if committed {
+                target.inner.borrow_mut().checkpoint_utxo().unwrap();
+            } else {
+                crate::storage::Storage::sync(&mut shared, undo_file).unwrap();
+            }
+            let checked = decode_checked(&target, 102, &next);
+            target.connect_blocks(&checked, &[]).unwrap();
+
+            shared.disk().corrupt_bit(undo_file, offset, 0);
+            shared.disk().clear_trace();
+            let mut inner = target.inner.borrow_mut();
+            assert!(matches!(
+                inner.invalidate_block(next.header.hash()),
+                Err(super::InvalidateBlockError::Storage(crate::storage::StorageError::Io {
+                    file,
+                    operation: crate::storage::Operation::Read,
+                    kind: std::io::ErrorKind::InvalidData,
+                    ..
+                })) if file == undo_file
+            ));
+            assert!(shared.disk().ops().is_empty());
+            assert_eq!(inner.tip().hash(), next.header.hash());
+            assert_eq!(inner.connected_height(), 102);
+            assert_eq!(inner.connected_tx_total(), 104);
+            assert_eq!(inner.invalidation_epoch(), 0);
+
+            shared.disk().corrupt_bit(undo_file, offset, 0);
+            assert_eq!(
+                inner.invalidate_block(next.header.hash()).unwrap(),
+                Some(101)
+            );
+            assert_eq!(inner.utxo.coins_count(), 101);
+            assert_eq!(inner.utxo.next_out_num(), 102);
+            assert_eq!(inner.connected_tx_total(), 103);
+            assert!(inner.coin(outpoint).unwrap().is_none());
+            inner.checkpoint_utxo().unwrap();
+            assert_eq!(
+                inner.invalidate_block(spend_header.hash()).unwrap(),
+                Some(100)
+            );
+            assert_eq!(inner.connected_tx_total(), 101);
+            assert_eq!(inner.coin(outpoint).unwrap(), Some(original));
+        }
     }
 
     #[test]
