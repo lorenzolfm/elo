@@ -3789,7 +3789,11 @@ impl Owner {
             }
             ChainCommand::InvalidateBlock { hash, reply } => {
                 let result = inner.invalidate_block(hash);
-                let rewound = matches!(result, Ok(Some(_)));
+                let rewound = matches!(
+                    result,
+                    Ok(Some(_))
+                        | Err(crate::chain::InvalidateBlockError::PersistInvalidBlocks { .. })
+                );
                 let _ = reply.send(result);
                 if rewound {
                     self.advance_utxo_jobs(Ok(()));
