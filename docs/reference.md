@@ -1603,10 +1603,11 @@ transaction that breaks one of these rules gets `TRUC-violation`.
 
 A transaction can have 1 output below the dust limit only when it pays no fee, or else it gets `dust`.
 Each transaction that spends an output of an unconfirmed transaction must spend its dust too, or else
-it gets `missing-ephemeral-spends`. A zero-fee or low-fee parent can enter the mempool together with
-a fee-paying child as a one-parent-one-child (1p1c) package via `submitpackage` or when a rejected
-low-fee parent is paired with a waiting orphan child, including package RBF when the combined fees
-meet replacement rules and improve the mempool fee rate diagram.
+it gets `missing-ephemeral-spends`. Zero-fee or low-fee parents can enter the mempool together with
+a fee-paying child as a multi-parent CPFP package of up to 25 transactions via `submitpackage`, or as
+a one-parent-one-child (1p1c) pair when a rejected low-fee parent is paired with a waiting orphan
+child. Package RBF remains restricted to 1p1c subpackages with no in-mempool ancestors when the
+combined fees meet replacement rules and improve the mempool fee rate diagram.
 
 A `submitpackage` package of more than one transaction must be a child with its parents: the child is
 last, it spends an output of each other transaction, and no parent spends an output of another parent.
