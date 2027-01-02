@@ -320,7 +320,10 @@ enum RemovalKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScriptDelta {
-    Affected(std::sync::Arc<[ScriptHash]>),
+    Affected {
+        scripts: std::sync::Arc<[ScriptHash]>,
+        txids: std::sync::Arc<[Hash]>,
+    },
     Reset,
 }
 
@@ -328,21 +331,26 @@ pub(crate) enum ScriptDelta {
 enum PendingScriptDeltas {
     #[default]
     Empty,
-    Affected(std::collections::BTreeSet<ScriptHash>),
+    Affected {
+        scripts: std::collections::BTreeSet<ScriptHash>,
+        txids: std::collections::BTreeSet<Hash>,
+    },
     Reset,
 }
 
 impl PendingScriptDeltas {
-    fn record(&mut self, hashes: impl IntoIterator<Item = ScriptHash>) {
-        match self {
-            PendingScriptDeltas::Reset => {}
-            PendingScriptDeltas::Affected(set) => set.extend(hashes),
-            PendingScriptDeltas::Empty => {
-                let set: std::collections::BTreeSet<ScriptHash> = hashes.into_iter().collect();
-                if !set.is_empty() {
-                    *self = PendingScriptDeltas::Affected(set);
-                }
-            }
+    fn record(&mut self, entry: &Entry) {
+        if matches!(self, Self::Empty) {
+            *self = Self::Affected {
+                scripts: std::collections::BTreeSet::new(),
+                txids: std::collections::BTreeSet::new(),
+            };
+        }
+        if let Self::Affected { scripts, txids } = self {
+            scripts.extend(entry_script_hashes(entry));
+            txids.insert(entry.transaction.txid());
+            assert!(!scripts.is_empty());
+            assert!(!txids.is_empty());
         }
     }
 
@@ -354,10 +362,10 @@ impl PendingScriptDeltas {
         match std::mem::take(self) {
             PendingScriptDeltas::Empty => None,
             PendingScriptDeltas::Reset => Some(ScriptDelta::Reset),
-            PendingScriptDeltas::Affected(set) => {
-                assert!(!set.is_empty());
-                Some(ScriptDelta::Affected(set.into_iter().collect()))
-            }
+            PendingScriptDeltas::Affected { scripts, txids } => Some(ScriptDelta::Affected {
+                scripts: scripts.into_iter().collect(),
+                txids: txids.into_iter().collect(),
+            }),
         }
     }
 }
@@ -376,6 +384,34 @@ pub(crate) struct ScriptHashTx {
     pub(crate) has_unconfirmed_parent: bool,
     pub(crate) outputs: Vec<ScriptHashOutput>,
     pub(crate) spent_inputs: Vec<(crate::transaction::OutPoint, u64)>,
+}
+
+pub(crate) const RECENT_COUNT_MAX: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecentTx {
+    pub(crate) txid: Hash,
+    pub(crate) fee_sats: u64,
+    pub(crate) vsize: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MempoolSpender {
+    pub(crate) txid: Hash,
+    pub(crate) has_unconfirmed_parent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MempoolOutpointStatus {
+    MissingOutput,
+    Funded {
+        script_hash: ScriptHash,
+        has_unconfirmed_parent: bool,
+        spender: Option<Hash>,
+    },
+    LookupConfirmed {
+        spender: Option<MempoolSpender>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1035,6 +1071,56 @@ impl Mempool {
                 (fee_sats, entry.virtual_size())
             })
             .collect()
+    }
+
+    pub(crate) fn recent_txs(&self) -> Vec<RecentTx> {
+        let limit = RECENT_COUNT_MAX.min(self.entries.times.len());
+        let mut recent = Vec::with_capacity(limit);
+        for &(_, id) in self.entries.times.iter().rev().take(limit) {
+            let entry = self.entry(id).expect("timed tx id must exist in mempool");
+            let fee_sats = u64::try_from(entry.fee.satoshis()).expect("mempool fee is >= 0");
+            let vsize = entry.virtual_size();
+            assert!(vsize > 0);
+            recent.push(RecentTx {
+                txid: entry.transaction.txid(),
+                fee_sats,
+                vsize,
+            });
+        }
+        assert_eq!(recent.len(), limit);
+        recent
+    }
+
+    pub(crate) fn outpoint_status(
+        &self,
+        outpoint: crate::transaction::OutPoint,
+    ) -> MempoolOutpointStatus {
+        let has_unconfirmed_parent = |entry: &Entry| {
+            entry
+                .transaction
+                .inputs()
+                .any(|input| self.entries.id(input.txid).is_some())
+        };
+        let spender = self.spender(outpoint);
+        let Some(entry) = self.get(outpoint.txid) else {
+            return MempoolOutpointStatus::LookupConfirmed {
+                spender: spender.map(|entry| MempoolSpender {
+                    txid: entry.transaction.txid(),
+                    has_unconfirmed_parent: has_unconfirmed_parent(entry),
+                }),
+            };
+        };
+        let outputs = entry.transaction.checked().outputs();
+        let Some(output) = outputs.iter().nth(outpoint.vout as usize) else {
+            assert!(spender.is_none());
+            return MempoolOutpointStatus::MissingOutput;
+        };
+        assert_eq!(entry.transaction.txid(), outpoint.txid);
+        MempoolOutpointStatus::Funded {
+            script_hash: crate::txindex::script_hash(output.script_pubkey()),
+            has_unconfirmed_parent: has_unconfirmed_parent(entry),
+            spender: spender.map(|entry| entry.transaction.txid()),
+        }
     }
 
     pub(crate) fn get(&self, txid: Hash) -> Option<&Entry> {
@@ -1764,7 +1850,7 @@ impl Mempool {
 
     fn forget(&mut self, id: TxId, kind: RemovalKind) {
         let entry = self.entries.remove(id);
-        self.pending_deltas.record(entry_script_hashes(&entry));
+        self.pending_deltas.record(&entry);
         let txid = entry.transaction.txid();
         self.estimator.remove(txid);
         self.unbroadcast.remove(&txid);
@@ -2045,7 +2131,7 @@ impl ChangeSet<'_> {
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
             let txid = entry.transaction.txid();
-            self.pool.pending_deltas.record(entry_script_hashes(&entry));
+            self.pool.pending_deltas.record(&entry);
             self.pool.entries.insert(id, entry);
             self.pool
                 .record_sequence_event(SequenceEventKind::Added, txid);
@@ -3200,6 +3286,55 @@ mod tests {
         assert_eq!(
             super::ENTRY_BYTES,
             super::allocation_bytes(size_of::<super::Entry>()) + 3 * (16 + 40 + 40 + 16)
+        );
+    }
+
+    #[test]
+    fn outpoint_status_distinguishes_missing_outputs_and_unconfirmed_parents() {
+        use super::{MempoolOutpointStatus, MempoolSpender};
+        let mut pool = pool(1_000_000);
+        let parent = spend(&[(txid(1), 0)], 2, 0);
+        let child = spend(&[(parent.txid(), 1)], 1, 0);
+        let script_hash = crate::txindex::script_hash(&[ANYONE, 0x87]);
+        add(&mut pool, &parent, 1);
+        add(&mut pool, &child, 1);
+        assert_eq!(
+            pool.outpoint_status(outpoint(txid(1), 0)),
+            MempoolOutpointStatus::LookupConfirmed {
+                spender: Some(MempoolSpender {
+                    txid: parent.txid(),
+                    has_unconfirmed_parent: false
+                })
+            }
+        );
+        assert_eq!(
+            pool.outpoint_status(outpoint(parent.txid(), 1)),
+            MempoolOutpointStatus::Funded {
+                script_hash,
+                has_unconfirmed_parent: false,
+                spender: Some(child.txid())
+            }
+        );
+        assert_eq!(
+            pool.outpoint_status(outpoint(child.txid(), 0)),
+            MempoolOutpointStatus::Funded {
+                script_hash,
+                has_unconfirmed_parent: true,
+                spender: None
+            }
+        );
+        assert_eq!(
+            pool.outpoint_status(outpoint(child.txid(), 1)),
+            MempoolOutpointStatus::MissingOutput
+        );
+        remove(&mut pool, &child);
+        assert_eq!(
+            pool.outpoint_status(outpoint(parent.txid(), 1)),
+            MempoolOutpointStatus::Funded {
+                script_hash,
+                has_unconfirmed_parent: false,
+                spender: None
+            }
         );
     }
 

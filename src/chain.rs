@@ -10781,6 +10781,7 @@ pub(crate) struct CheckpointHashes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfirmedHistoryTx {
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) txid: bitcoin_hashes::sha256d::Hash,
     pub(crate) height: usize,
     pub(crate) tx_num: u64,
@@ -10788,9 +10789,8 @@ pub(crate) struct ConfirmedHistoryTx {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfirmedScriptOutput {
-    pub(crate) txid: bitcoin_hashes::sha256d::Hash,
-    pub(crate) vout: u32,
-    pub(crate) height: usize,
+    pub(crate) outpoint: crate::transaction::OutPoint,
+    funding_index: usize,
     pub(crate) value_sats: u64,
 }
 
@@ -10798,7 +10798,22 @@ pub(crate) struct ConfirmedScriptOutput {
 pub(crate) struct ConfirmedScriptHashState {
     pub(crate) history: Vec<ConfirmedHistoryTx>,
     pub(crate) outputs: Vec<ConfirmedScriptOutput>,
-    pub(crate) spent_outpoints: std::collections::HashSet<crate::transaction::OutPoint>,
+    spent_outpoints: std::collections::HashMap<crate::transaction::OutPoint, usize>,
+}
+
+impl ConfirmedScriptHashState {
+    pub(crate) fn funder(&self, output: &ConfirmedScriptOutput) -> &ConfirmedHistoryTx {
+        let tx = &self.history[output.funding_index];
+        assert_eq!(tx.txid, output.outpoint.txid);
+        tx
+    }
+
+    pub(crate) fn spender(&self, output: &ConfirmedScriptOutput) -> Option<&ConfirmedHistoryTx> {
+        self.spent_outpoints
+            .get(&output.outpoint)
+            .filter(|&&index| index > output.funding_index)
+            .map(|&index| &self.history[index])
+    }
 }
 
 #[derive(Debug)]
@@ -11121,9 +11136,8 @@ pub(crate) fn resolve_and_verify_electrum_candidates(
                 let vout = u32::try_from(index).expect("transaction output index fits in u32");
                 let value_sats = u64::try_from(output.value).expect("confirmed output value >= 0");
                 state.outputs.push(ConfirmedScriptOutput {
-                    txid,
-                    vout,
-                    height,
+                    outpoint: crate::transaction::OutPoint { txid, vout },
+                    funding_index: state.history.len(),
                     value_sats,
                 });
             }
@@ -11163,13 +11177,16 @@ pub(crate) fn resolve_and_verify_electrum_candidates(
             for input in tx.inputs() {
                 if prevouts.script_hashes.get(&input.previous_output) == Some(&target_script_hash) {
                     matched = true;
-                    state.spent_outpoints.insert(input.previous_output);
+                    state
+                        .spent_outpoints
+                        .insert(input.previous_output, state.history.len());
                 }
             }
             block_prevouts = Some(prevouts);
         }
         if matched {
             state.history.push(ConfirmedHistoryTx {
+                block_hash: candidate.block_hash(),
                 txid,
                 height,
                 tx_num: candidate.location.tx_num,
@@ -24006,6 +24023,37 @@ mod tests {
         assert_eq!(after_second.prune_state().blk_min_segment(), 1);
         assert_eq!(after_second.prune_state().undo_min_segment(), 1);
         assert!(after_second.size_on_disk() < after_first.size_on_disk());
+    }
+
+    #[test]
+    fn electrum_repeated_txid_does_not_inherit_a_spend_before_its_funding() {
+        let hash = |byte| bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32]);
+        let outpoint = crate::transaction::OutPoint {
+            txid: hash(1),
+            vout: 0,
+        };
+        let mut state = super::ConfirmedScriptHashState::default();
+        for (index, txid) in [outpoint.txid, hash(2), outpoint.txid]
+            .into_iter()
+            .enumerate()
+        {
+            state.history.push(super::ConfirmedHistoryTx {
+                block_hash: hash(10 + index as u8),
+                txid,
+                height: 100 + index * 100,
+                tx_num: index as u64,
+            });
+        }
+        state.spent_outpoints.insert(outpoint, 1);
+        let output = |funding_index| super::ConfirmedScriptOutput {
+            outpoint,
+            funding_index,
+            value_sats: 50,
+        };
+        assert_eq!(state.funder(&output(0)).height, 100);
+        assert_eq!(state.spender(&output(0)), Some(&state.history[1]));
+        assert_eq!(state.funder(&output(2)).height, 300);
+        assert_eq!(state.spender(&output(2)), None);
     }
 
     #[test]

@@ -789,6 +789,8 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::FindUnbroadcast { .. }
                 | crate::mempool_desk::MempoolCommand::Snapshot { .. }
                 | crate::mempool_desk::MempoolCommand::ScriptHash { .. }
+                | crate::mempool_desk::MempoolCommand::OutpointStatus { .. }
+                | crate::mempool_desk::MempoolCommand::Recent { .. }
                 | crate::mempool_desk::MempoolCommand::FeeHistogram { .. }
                 | crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { .. }
                 | crate::mempool_desk::MempoolCommand::MatchCompactShortIds { .. }
@@ -2903,6 +2905,23 @@ impl ChainHandle {
             reply,
         })
         .await
+    }
+
+    pub(crate) async fn mempool_outpoint_status(
+        &self,
+        outpoint: crate::transaction::OutPoint,
+    ) -> Result<crate::mempool::MempoolOutpointStatus, ChainCallError> {
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::OutpointStatus { outpoint, reply },
+        )
+        .await
+    }
+
+    pub(crate) async fn mempool_recent(
+        &self,
+    ) -> Result<Vec<crate::mempool::RecentTx>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Recent { reply })
+            .await
     }
 
     pub(crate) async fn mempool_fee_histogram(&self) -> Result<Vec<(u64, usize)>, ChainCallError> {

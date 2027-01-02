@@ -218,6 +218,13 @@ pub(crate) enum MempoolCommand {
         script_hash: crate::mempool::ScriptHash,
         reply: Reply<Vec<crate::mempool::ScriptHashTx>>,
     },
+    OutpointStatus {
+        outpoint: crate::transaction::OutPoint,
+        reply: Reply<crate::mempool::MempoolOutpointStatus>,
+    },
+    Recent {
+        reply: Reply<Vec<crate::mempool::RecentTx>>,
+    },
     FeeHistogram {
         reply: Reply<Vec<(u64, usize)>>,
     },
@@ -603,6 +610,12 @@ impl MempoolDesk {
             }
             MempoolCommand::ScriptHash { script_hash, reply } => {
                 let _ = reply.send(self.mempool.script_hash_txs(script_hash));
+            }
+            MempoolCommand::OutpointStatus { outpoint, reply } => {
+                let _ = reply.send(self.mempool.outpoint_status(outpoint));
+            }
+            MempoolCommand::Recent { reply } => {
+                let _ = reply.send(self.mempool.recent_txs());
             }
             MempoolCommand::FeeHistogram { reply } => {
                 let _ = reply.send(self.mempool.fee_histogram_entries());

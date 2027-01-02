@@ -124,11 +124,13 @@ const FEE_RATE_SAT_PER_KVB_MAX_DEFAULT: u64 = crate::transaction::COIN as u64 / 
 
 const FEE_HISTOGRAM_BIN_VSIZE: usize = 50_000;
 
+const MEMPOOL_RECENT_COUNT_MAX: usize = crate::mempool::RECENT_COUNT_MAX;
+
 const SERVER_VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
 
 pub const PROTOCOL_VERSION_MIN: &str = "1.4";
 
-pub const PROTOCOL_VERSION_MAX: &str = "1.6";
+pub const PROTOCOL_VERSION_MAX: &str = "1.7";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ProtocolVersion((u32, u32, u32));
@@ -138,7 +140,9 @@ impl ProtocolVersion {
 
     const V1_6: Self = Self((1, 6, 0));
 
-    const MAX: Self = Self((1, 6, 0));
+    const V1_7: Self = Self((1, 7, 0));
+
+    const MAX: Self = Self::V1_7;
 
     const fn is_at_least(self, other: Self) -> bool {
         let (left_major, left_minor, left_patch) = self.0;
@@ -242,6 +246,7 @@ const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL: i64 = -32603;
 const ERR_ELECTRUM: i64 = 1;
+const ERR_HISTORY_TOO_LARGE: i64 = 10_001;
 
 const ERROR_RESPONSE_OVERSIZED_MESSAGE: &str = "error response exceeds maximum size";
 
@@ -340,6 +345,7 @@ const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
 const _: () = assert!(EVENTS_PER_POLL_MAX >= 1);
 const _: () = assert!(EVENTS_PER_POLL_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
+const _: () = assert!(MEMPOOL_RECENT_COUNT_MAX >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
 const _: () = assert!(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
@@ -1616,6 +1622,7 @@ async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ElectrumSnapshotState {
     txpos_height: Option<usize>,
+    txid_height: Option<usize>,
     electrum_height: Option<usize>,
     best_block_hash: bitcoin_hashes::sha256d::Hash,
 }
@@ -1624,19 +1631,97 @@ impl ElectrumSnapshotState {
     fn from_snapshot(snapshot: crate::chain::ChainSnapshot) -> Self {
         Self {
             txpos_height: snapshot.indexes.txpos,
+            txid_height: snapshot.indexes.txid,
             electrum_height: snapshot.indexes.electrum,
             best_block_hash: snapshot.best_block_hash(),
         }
     }
 }
 
-#[derive(Debug, Default)]
-struct PendingNotificationQueue {
-    order: std::collections::VecDeque<crate::mempool::ScriptHash>,
-    members: std::collections::BTreeSet<crate::mempool::ScriptHash>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutpointHeight {
+    Confirmed {
+        height: usize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+    },
+    Mempool {
+        has_unconfirmed_parent: bool,
+    },
 }
 
-impl PendingNotificationQueue {
+impl OutpointHeight {
+    fn confirmed(tx: &crate::chain::ConfirmedHistoryTx) -> Self {
+        Self::Confirmed {
+            height: tx.height,
+            block_hash: tx.block_hash,
+        }
+    }
+
+    fn json(self) -> Value {
+        match self {
+            Self::Confirmed { height, .. } => Value::unsigned(usize_to_u64(height)),
+            Self::Mempool {
+                has_unconfirmed_parent,
+            } => Value::integer(if has_unconfirmed_parent { -1 } else { 0 }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutpointStatus {
+    Unknown,
+    Funded {
+        script_hash: crate::mempool::ScriptHash,
+        funder: OutpointHeight,
+        spender: Option<(bitcoin_hashes::sha256d::Hash, OutpointHeight)>,
+    },
+}
+
+impl OutpointStatus {
+    fn script_hash(self) -> Option<crate::mempool::ScriptHash> {
+        match self {
+            Self::Unknown => None,
+            Self::Funded { script_hash, .. } => Some(script_hash),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScriptPubKeyStatus {
+    digest: bitcoin_hashes::sha256::Hash,
+    last_block: Option<bitcoin_hashes::sha256d::Hash>,
+}
+
+fn scriptpubkey_status(combined: &CombinedScriptHash) -> Option<ScriptPubKeyStatus> {
+    script_hash_status(combined).map(|digest| ScriptPubKeyStatus {
+        digest,
+        last_block: combined.confirmed.history.last().map(|tx| tx.block_hash),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotificationKind {
+    ScriptHash,
+    ScriptPubKey,
+    Outpoint,
+}
+
+#[derive(Debug)]
+struct PendingQueue<K> {
+    order: std::collections::VecDeque<K>,
+    members: std::collections::BTreeSet<K>,
+}
+
+impl<K> Default for PendingQueue<K> {
+    fn default() -> Self {
+        Self {
+            order: std::collections::VecDeque::new(),
+            members: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy + std::fmt::Debug> PendingQueue<K> {
     fn is_empty(&self) -> bool {
         assert_eq!(self.order.len(), self.members.len());
         self.order.is_empty()
@@ -1648,51 +1733,189 @@ impl PendingNotificationQueue {
     }
 
     #[cfg(test)]
-    fn contains(&self, script_hash: &crate::mempool::ScriptHash) -> bool {
+    fn contains(&self, key: &K) -> bool {
         assert_eq!(self.order.len(), self.members.len());
-        self.members.contains(script_hash)
+        self.members.contains(key)
     }
 
-    fn enqueue(&mut self, script_hash: crate::mempool::ScriptHash) {
+    fn enqueue(&mut self, key: K) {
         assert_eq!(self.order.len(), self.members.len());
-        if self.members.contains(&script_hash) {
+        if self.members.contains(&key) {
             return;
         }
         assert!(self.order.len() < SUBSCRIPTIONS_PER_CONNECTION_MAX);
-        assert!(self.members.insert(script_hash));
-        self.order.push_back(script_hash);
+        assert!(self.members.insert(key));
+        self.order.push_back(key);
         assert_eq!(self.order.len(), self.members.len());
         assert!(self.order.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
     }
 
-    fn remove(&mut self, script_hash: &crate::mempool::ScriptHash) {
+    fn remove(&mut self, key: &K) {
         assert_eq!(self.order.len(), self.members.len());
-        if !self.members.remove(script_hash) {
+        if !self.members.remove(key) {
             return;
         }
         let position = self
             .order
             .iter()
-            .position(|queued| queued == script_hash)
+            .position(|queued| queued == key)
             .expect("pending notification member missing from order");
-        assert_eq!(self.order.remove(position), Some(*script_hash));
+        assert_eq!(self.order.remove(position).as_ref(), Some(key));
         assert_eq!(self.order.len(), self.members.len());
     }
 
-    fn pop_batch(&mut self) -> Vec<crate::mempool::ScriptHash> {
+    fn pop_batch(&mut self) -> Vec<K> {
         assert_eq!(self.order.len(), self.members.len());
         let count = self.order.len().min(NOTIFY_BATCH_MAX);
         let mut batch = Vec::with_capacity(count);
         for _ in 0..count {
-            let script_hash = self
+            let item = self
                 .order
                 .pop_front()
                 .expect("pending notification queue length matches count");
-            assert!(self.members.remove(&script_hash));
-            batch.push(script_hash);
+            assert!(self.members.remove(&item));
+            batch.push(item);
         }
         assert_eq!(self.order.len(), self.members.len());
         batch
+    }
+}
+
+#[derive(Debug)]
+struct Subscriptions<K, V> {
+    active: std::collections::BTreeMap<K, V>,
+    pending: PendingQueue<K>,
+    dirty: std::collections::BTreeSet<K>,
+}
+
+impl<K: Ord + Copy + std::fmt::Debug, V: Copy + Eq> Subscriptions<K, V> {
+    fn new() -> Self {
+        Self {
+            active: std::collections::BTreeMap::new(),
+            pending: PendingQueue::default(),
+            dirty: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn enqueue_all(&mut self) {
+        for &key in self.active.keys() {
+            self.pending.enqueue(key);
+        }
+        assert_eq!(self.pending.len(), self.active.len());
+    }
+
+    fn enqueue_dirty(&mut self) {
+        for &key in &self.dirty {
+            assert!(self.active.contains_key(&key));
+            self.pending.enqueue(key);
+        }
+        assert!(self.pending.len() <= self.active.len());
+    }
+
+    fn subscribe(&mut self, key: K, status: V) {
+        self.pending.remove(&key);
+        self.dirty.remove(&key);
+        self.active.insert(key, status);
+        assert!(self.active.len() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+    }
+
+    fn unsubscribe(
+        &mut self,
+        key: K,
+        id: RequestId<'_>,
+        item_budget: usize,
+    ) -> Result<(String, bool), ExecuteError> {
+        let subscribed = self.active.contains_key(&key);
+        let encoded = encode_result_envelope(id, &Value::Bool(subscribed), item_budget)
+            .map_err(|_| ExecuteError::ResponseOversized)?;
+        self.pending.remove(&key);
+        self.dirty.remove(&key);
+        assert_eq!(self.active.remove(&key).is_some(), subscribed);
+        assert!(encoded.len() <= item_budget);
+        Ok((encoded, subscribed))
+    }
+
+    fn update(&mut self, key: K, outcome: NotificationOutcome<V>) -> Option<V> {
+        let previous = self
+            .active
+            .get_mut(&key)
+            .expect("queued notifications belong to active subscriptions");
+        if matches!(outcome, NotificationOutcome::Retry) {
+            self.dirty.insert(key);
+            assert!(self.dirty.len() <= self.active.len());
+            return None;
+        }
+        self.dirty.remove(&key);
+        if let NotificationOutcome::Status(status) = outcome
+            && status != *previous
+        {
+            *previous = status;
+            return Some(status);
+        }
+        None
+    }
+}
+
+type DeltaReceiver = tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>;
+
+struct PendingSubscription {
+    is_new: bool,
+    snapshot: ElectrumSnapshotState,
+    receiver: Option<DeltaReceiver>,
+}
+
+impl PendingSubscription {
+    fn prepare(
+        server: &Server,
+        state: &ConnectionState,
+        is_new: bool,
+    ) -> Result<Self, ExecuteError> {
+        if is_new {
+            if state.subscription_count() >= server.subscriptions_max {
+                return Err(RpcError::new(
+                    ERR_ELECTRUM,
+                    "subscription limit reached for connection",
+                )
+                .into());
+            }
+            if state.peer_guard.is_subscription_limit_reached() {
+                return Err(
+                    RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into(),
+                );
+            }
+        }
+        let receiver =
+            (state.subscription_count() == 0).then(|| server.chain.watch_mempool_deltas());
+        Ok(Self {
+            is_new,
+            snapshot: ElectrumSnapshotState::from_snapshot(server.chain.snapshot()),
+            receiver,
+        })
+    }
+
+    fn commit(
+        self,
+        state: &mut ConnectionState,
+        deltas_rx: &mut Option<DeltaReceiver>,
+        subscribe: impl FnOnce(&mut ConnectionState),
+    ) -> Result<(), ExecuteError> {
+        let count = state.subscription_count();
+        assert_eq!(count == 0, deltas_rx.is_none());
+        assert_eq!(self.receiver.is_some(), deltas_rx.is_none());
+        if self.is_new && !state.peer_guard.try_acquire_subscription() {
+            return Err(RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into());
+        }
+        if self.receiver.is_some() {
+            *deltas_rx = self.receiver;
+        }
+        subscribe(state);
+        assert_eq!(state.subscription_count(), count + usize::from(self.is_new));
+        state.last_electrum_state.get_or_insert(self.snapshot);
+        state.maybe_advance_electrum_state();
+        state
+            .peer_guard
+            .assert_subscription_count(state.subscription_count());
+        Ok(())
     }
 }
 
@@ -1702,12 +1925,10 @@ struct ConnectionState {
     header_subscription: Option<(usize, bitcoin_hashes::sha256d::Hash)>,
     last_electrum_state: Option<ElectrumSnapshotState>,
     pending_electrum_state: Option<ElectrumSnapshotState>,
-    script_subscriptions: std::collections::BTreeMap<
-        crate::mempool::ScriptHash,
-        Option<bitcoin_hashes::sha256::Hash>,
-    >,
-    pending_notifications: PendingNotificationQueue,
-    dirty_scripts: std::collections::BTreeSet<crate::mempool::ScriptHash>,
+    scripthashes: Subscriptions<crate::mempool::ScriptHash, Option<bitcoin_hashes::sha256::Hash>>,
+    scriptpubkeys: Subscriptions<crate::mempool::ScriptHash, Option<ScriptPubKeyStatus>>,
+    outpoints: Subscriptions<crate::transaction::OutPoint, OutpointStatus>,
+    next_notification: NotificationKind,
     peer_guard: PeerConnectionGuard,
 }
 
@@ -1718,26 +1939,91 @@ impl ConnectionState {
             header_subscription: None,
             last_electrum_state: None,
             pending_electrum_state: None,
-            script_subscriptions: std::collections::BTreeMap::new(),
-            pending_notifications: PendingNotificationQueue::default(),
-            dirty_scripts: std::collections::BTreeSet::new(),
+            scripthashes: Subscriptions::new(),
+            scriptpubkeys: Subscriptions::new(),
+            outpoints: Subscriptions::new(),
+            next_notification: NotificationKind::ScriptHash,
             peer_guard,
         }
     }
 
+    fn subscription_count(&self) -> usize {
+        self.scripthashes.active.len()
+            + self.scriptpubkeys.active.len()
+            + self.outpoints.active.len()
+    }
+
+    fn has_dirty_subscriptions(&self) -> bool {
+        !self.scripthashes.dirty.is_empty()
+            || !self.scriptpubkeys.dirty.is_empty()
+            || !self.outpoints.dirty.is_empty()
+    }
+
+    fn finish_unsubscribe(&mut self, deltas_rx: &mut Option<DeltaReceiver>, removed: bool) {
+        if removed {
+            self.peer_guard.release_subscription();
+        }
+        self.peer_guard
+            .assert_subscription_count(self.subscription_count());
+        if self.subscription_count() == 0 {
+            *deltas_rx = None;
+            self.last_electrum_state = None;
+            self.pending_electrum_state = None;
+            assert!(!self.has_dirty_subscriptions());
+            assert!(!self.has_pending_notifications());
+        } else {
+            self.maybe_advance_electrum_state();
+        }
+        assert_eq!(self.subscription_count() == 0, deltas_rx.is_none());
+    }
+
     fn has_subscriptions(&self) -> bool {
-        self.header_subscription.is_some() || !self.script_subscriptions.is_empty()
+        self.header_subscription.is_some() || self.subscription_count() > 0
     }
 
     fn has_pending_notifications(&self) -> bool {
-        !self.pending_notifications.is_empty()
+        !self.scripthashes.pending.is_empty()
+            || !self.scriptpubkeys.pending.is_empty()
+            || !self.outpoints.pending.is_empty()
+    }
+
+    fn next_notification_kind(&mut self) -> NotificationKind {
+        assert!(self.has_pending_notifications());
+        for _ in 0..3 {
+            let kind = self.next_notification;
+            let (next, pending) = match kind {
+                NotificationKind::ScriptHash => (
+                    NotificationKind::ScriptPubKey,
+                    !self.scripthashes.pending.is_empty(),
+                ),
+                NotificationKind::ScriptPubKey => (
+                    NotificationKind::Outpoint,
+                    !self.scriptpubkeys.pending.is_empty(),
+                ),
+                NotificationKind::Outpoint => (
+                    NotificationKind::ScriptHash,
+                    !self.outpoints.pending.is_empty(),
+                ),
+            };
+            self.next_notification = next;
+            if pending {
+                return kind;
+            }
+        }
+        unreachable!("at least one notification queue is nonempty")
+    }
+
+    fn enqueue_all(&mut self) {
+        assert!(self.subscription_count() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+        self.scripthashes.enqueue_all();
+        self.scriptpubkeys.enqueue_all();
+        self.outpoints.enqueue_all();
     }
 
     fn maybe_advance_electrum_state(&mut self) {
-        assert!(self.pending_notifications.len() <= self.script_subscriptions.len());
-        assert!(self.dirty_scripts.len() <= self.script_subscriptions.len());
-        if self.pending_notifications.is_empty()
-            && self.dirty_scripts.is_empty()
+        assert!(self.subscription_count() <= SUBSCRIPTIONS_PER_CONNECTION_MAX);
+        if !self.has_pending_notifications()
+            && !self.has_dirty_subscriptions()
             && let Some(target_state) = self.pending_electrum_state.take()
         {
             self.last_electrum_state = Some(target_state);
@@ -2313,7 +2599,7 @@ async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer_guard: PeerConnectionGuard,
 ) -> ConnectionClose {
     let mut snapshot_rx = server.chain.watch_receiver();
-    let mut deltas_rx: Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>> = None;
+    let mut deltas_rx: Option<DeltaReceiver> = None;
     let mut state = ConnectionState::new(peer_guard);
     let mut ws_fragment: Option<Vec<u8>> = None;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -2500,7 +2786,7 @@ async fn next_connection_event<S: AsyncRead + Unpin>(
 async fn process_buffered_lines<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     stream: &mut MessageStream<'_, S>,
     buffer: &mut Vec<u8>,
 ) -> LineProcessOutcome {
@@ -2563,7 +2849,7 @@ async fn process_buffered_lines<S: AsyncWrite + Unpin>(
 async fn process_buffered_ws_frames<S: AsyncWrite + Unpin>(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     stream: &mut MessageStream<'_, S>,
     buffer: &mut Vec<u8>,
     fragment: &mut Option<Vec<u8>>,
@@ -2676,25 +2962,18 @@ async fn handle_snapshot_change<S: AsyncWrite + Unpin>(
             }
         }
     }
-    if state.script_subscriptions.is_empty() {
+    if state.subscription_count() == 0 {
         return Ok(());
     }
     let electrum_state = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
     let target_state = state.pending_electrum_state.or(state.last_electrum_state);
     if target_state != Some(electrum_state) {
-        for &script_hash in state.script_subscriptions.keys() {
-            state.pending_notifications.enqueue(script_hash);
-        }
+        state.enqueue_all();
         state.pending_electrum_state = Some(electrum_state);
-        assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
-        return Ok(());
-    }
-    if !state.dirty_scripts.is_empty() {
-        for &script_hash in &state.dirty_scripts {
-            assert!(state.script_subscriptions.contains_key(&script_hash));
-            state.pending_notifications.enqueue(script_hash);
-        }
-        assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
+    } else {
+        state.scripthashes.enqueue_dirty();
+        state.scriptpubkeys.enqueue_dirty();
+        state.outpoints.enqueue_dirty();
     }
     Ok(())
 }
@@ -2703,41 +2982,54 @@ fn handle_mempool_delta(
     state: &mut ConnectionState,
     delta: Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>,
 ) -> Result<(), ConnectionClose> {
-    if state.script_subscriptions.is_empty() {
+    if state.subscription_count() == 0 {
         return Ok(());
     }
     match delta {
-        Ok(crate::mempool::ScriptDelta::Affected(affected)) => {
-            for &script_hash in affected.iter() {
-                if state.script_subscriptions.contains_key(&script_hash) {
-                    state.pending_notifications.enqueue(script_hash);
+        Ok(crate::mempool::ScriptDelta::Affected { scripts, txids }) => {
+            for &script_hash in scripts.iter() {
+                if state.scripthashes.active.contains_key(&script_hash) {
+                    state.scripthashes.pending.enqueue(script_hash);
+                }
+                if state.scriptpubkeys.active.contains_key(&script_hash) {
+                    state.scriptpubkeys.pending.enqueue(script_hash);
+                }
+            }
+            for (&outpoint, status) in &state.outpoints.active {
+                let matched = match status.script_hash() {
+                    None => txids.binary_search(&outpoint.txid).is_ok(),
+                    Some(hash) => scripts.binary_search(&hash).is_ok(),
+                };
+                if matched {
+                    state.outpoints.pending.enqueue(outpoint);
                 }
             }
         }
         Ok(crate::mempool::ScriptDelta::Reset)
-        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-            for &script_hash in state.script_subscriptions.keys() {
-                state.pending_notifications.enqueue(script_hash);
-            }
-        }
+        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => state.enqueue_all(),
         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
             return Err(ConnectionClose::Clean);
         }
     }
-    assert!(state.pending_notifications.len() <= state.script_subscriptions.len());
+    assert!(state.scripthashes.pending.len() <= state.scripthashes.active.len());
+    assert!(state.scriptpubkeys.pending.len() <= state.scriptpubkeys.active.len());
+    assert!(state.outpoints.pending.len() <= state.outpoints.active.len());
     Ok(())
 }
 
-enum NotificationOutcome {
-    Status(Option<bitcoin_hashes::sha256::Hash>),
+enum NotificationOutcome<T = Option<bitcoin_hashes::sha256::Hash>> {
+    Status(T),
     Retry,
     Skip,
 }
 
-async fn compute_script_hash_status_for_notify(
+type OutpointNotificationOutcome = NotificationOutcome<OutpointStatus>;
+
+async fn compute_script_hash_status_for_notify<T>(
     server: &Server,
     script_hash: crate::mempool::ScriptHash,
-) -> Result<NotificationOutcome, ConnectionClose> {
+    status: fn(&CombinedScriptHash) -> T,
+) -> Result<NotificationOutcome<T>, ConnectionClose> {
     let permit = std::sync::Arc::new(
         std::sync::Arc::clone(&server.read_slots)
             .acquire_owned()
@@ -2763,16 +3055,18 @@ async fn compute_script_hash_status_for_notify(
         Err(_) => return Ok(NotificationOutcome::Skip),
     };
     let combined = combine_script_hash_state(confirmed, mempool);
-    Ok(NotificationOutcome::Status(script_hash_status(&combined)))
+    Ok(NotificationOutcome::Status(status(&combined)))
 }
 
-async fn evaluate_notification_batch<F, Fut>(
-    targets: &[crate::mempool::ScriptHash],
+async fn evaluate_batch<T, O, F, Fut>(
+    targets: &[T],
     mut evaluate: F,
-) -> Result<Vec<(crate::mempool::ScriptHash, NotificationOutcome)>, ConnectionClose>
+) -> Result<Vec<(T, O)>, ConnectionClose>
 where
-    F: FnMut(crate::mempool::ScriptHash) -> Fut,
-    Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
+    T: Copy,
+    O: Send + 'static,
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<O, ConnectionClose>> + Send + 'static,
 {
     assert!(!targets.is_empty());
     assert!(targets.len() <= NOTIFY_BATCH_MAX);
@@ -2781,9 +3075,9 @@ where
     let mut lookups = tokio::task::JoinSet::new();
     for _ in 0..targets.len() {
         while lookups.len() < NOTIFY_CONCURRENCY_MAX
-            && let Some((index, script_hash)) = pending.next()
+            && let Some((index, target)) = pending.next()
         {
-            let lookup = evaluate(script_hash);
+            let lookup = evaluate(target);
             lookups.spawn(async move { (index, lookup.await) });
         }
         assert!(lookups.len() <= NOTIFY_CONCURRENCY_MAX);
@@ -2802,7 +3096,7 @@ where
         .iter()
         .copied()
         .zip(results)
-        .map(|(script_hash, outcome)| (script_hash, outcome.expect("every target evaluated")))
+        .map(|(target, outcome)| (target, outcome.expect("every target evaluated")))
         .collect())
 }
 
@@ -2811,11 +3105,33 @@ async fn drain_pending_notification_batch<S: AsyncWrite + Unpin>(
     state: &mut ConnectionState,
     stream: &mut MessageStream<'_, S>,
 ) -> Result<(), ConnectionClose> {
-    drain_pending_notification_batch_with(state, stream, server.response_bytes_max, |script_hash| {
-        let server = server.clone();
-        async move { compute_script_hash_status_for_notify(&server, script_hash).await }
-    })
-    .await
+    match state.next_notification_kind() {
+        NotificationKind::ScriptHash => {
+            drain_pending_notification_batch_with(
+                state,
+                stream,
+                server.response_bytes_max,
+                |script_hash| {
+                    let server = server.clone();
+                    async move {
+                        compute_script_hash_status_for_notify(
+                            &server,
+                            script_hash,
+                            script_hash_status,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+        }
+        NotificationKind::ScriptPubKey => {
+            drain_pending_scriptpubkey_notification_batch(server, state, stream).await
+        }
+        NotificationKind::Outpoint => {
+            drain_pending_outpoint_notification_batch(server, state, stream).await
+        }
+    }
 }
 
 async fn drain_pending_notification_batch_with<S, F, Fut>(
@@ -2829,37 +3145,115 @@ where
     F: FnMut(crate::mempool::ScriptHash) -> Fut,
     Fut: Future<Output = Result<NotificationOutcome, ConnectionClose>> + Send + 'static,
 {
-    let batch = state.pending_notifications.pop_batch();
+    let batch = state.scripthashes.pending.pop_batch();
     assert!(!batch.is_empty());
-    assert!(batch.len() <= state.script_subscriptions.len());
-    let evaluated = evaluate_notification_batch(&batch, evaluate).await?;
+    assert!(batch.len() <= state.scripthashes.active.len());
+    let evaluated = evaluate_batch(&batch, evaluate).await?;
     let mut notifications = Vec::with_capacity(batch.len());
     for (script_hash, outcome) in evaluated {
-        let previous = state
-            .script_subscriptions
-            .get_mut(&script_hash)
-            .expect("queued notifications belong to active subscriptions");
-        let status = match outcome {
-            NotificationOutcome::Retry => {
-                state.dirty_scripts.insert(script_hash);
-                continue;
-            }
-            NotificationOutcome::Skip => {
-                state.dirty_scripts.remove(&script_hash);
-                continue;
-            }
-            NotificationOutcome::Status(status) => status,
-        };
-        state.dirty_scripts.remove(&script_hash);
-        if *previous == status {
+        let Some(status) = state.scripthashes.update(script_hash, outcome) else {
             continue;
-        }
-        *previous = status;
+        };
         let status_value = status_to_json(status);
         let notification = encode_notification(
             "blockchain.scripthash.subscribe",
             vec![Value::String(format_script_hash(script_hash)), status_value],
             response_bytes_max,
+        );
+        if let Some(line) = notification {
+            notifications.push(line);
+        }
+    }
+    if !notifications.is_empty() {
+        stream
+            .write_messages(&notifications)
+            .await
+            .map_err(ConnectionClose::Failed)?;
+    }
+    state.maybe_advance_electrum_state();
+    Ok(())
+}
+
+async fn drain_pending_scriptpubkey_notification_batch<S: AsyncWrite + Unpin>(
+    server: &Server,
+    state: &mut ConnectionState,
+    stream: &mut MessageStream<'_, S>,
+) -> Result<(), ConnectionClose> {
+    let batch = state.scriptpubkeys.pending.pop_batch();
+    assert!(!batch.is_empty());
+    assert!(batch.len() <= state.scriptpubkeys.active.len());
+    let evaluated = evaluate_batch(&batch, |script_hash| {
+        let server = server.clone();
+        async move {
+            compute_script_hash_status_for_notify(&server, script_hash, scriptpubkey_status).await
+        }
+    })
+    .await?;
+    let mut notifications = Vec::with_capacity(batch.len());
+    for (script_hash, outcome) in evaluated {
+        let Some(status) = state.scriptpubkeys.update(script_hash, outcome) else {
+            continue;
+        };
+        let status_value = status_to_json(status.map(|value| value.digest));
+        let notification = encode_notification(
+            "blockchain.scriptpubkey.subscribe",
+            vec![Value::String(format_script_hash(script_hash)), status_value],
+            server.response_bytes_max,
+        );
+        if let Some(line) = notification {
+            notifications.push(line);
+        }
+    }
+    if !notifications.is_empty() {
+        stream
+            .write_messages(&notifications)
+            .await
+            .map_err(ConnectionClose::Failed)?;
+    }
+    state.maybe_advance_electrum_state();
+    Ok(())
+}
+
+async fn drain_pending_outpoint_notification_batch<S: AsyncWrite + Unpin>(
+    server: &Server,
+    state: &mut ConnectionState,
+    stream: &mut MessageStream<'_, S>,
+) -> Result<(), ConnectionClose> {
+    let batch = state.outpoints.pending.pop_batch();
+    assert!(!batch.is_empty());
+    assert!(batch.len() <= state.outpoints.active.len());
+    let targets: Vec<(
+        crate::transaction::OutPoint,
+        Option<crate::mempool::ScriptHash>,
+    )> = batch
+        .iter()
+        .map(|&outpoint| {
+            let subscription = state
+                .outpoints
+                .active
+                .get(&outpoint)
+                .expect("queued outpoint notifications belong to active subscriptions");
+            (outpoint, subscription.script_hash())
+        })
+        .collect();
+    let evaluated = evaluate_batch(&targets, |(outpoint, spk_hint)| {
+        let server = server.clone();
+        async move { compute_outpoint_status_for_notify(&server, outpoint, spk_hint).await }
+    })
+    .await?;
+    let mut notifications = Vec::with_capacity(batch.len());
+    for ((outpoint, _), outcome) in evaluated {
+        let Some(status) = state.outpoints.update(outpoint, outcome) else {
+            continue;
+        };
+        let notification = encode_notification(
+            "blockchain.outpoint.subscribe",
+            vec![
+                Value::String(crate::chain::hash_display(outpoint.txid).to_string()),
+                Value::unsigned(u64::from(outpoint.vout)),
+                outpoint_status_json(status),
+            ],
+            server.response_bytes_max,
         );
         if let Some(line) = notification {
             notifications.push(line);
@@ -2996,6 +3390,21 @@ enum Request {
     ScriptHashGetMempool(crate::mempool::ScriptHash),
     ScriptHashSubscribe(crate::mempool::ScriptHash),
     ScriptHashUnsubscribe(crate::mempool::ScriptHash),
+    ScriptPubKeyGetHistory(crate::mempool::ScriptHash),
+    ScriptPubKeyGetBalance(crate::mempool::ScriptHash),
+    ScriptPubKeyListUnspent(crate::mempool::ScriptHash),
+    ScriptPubKeyGetMempool(crate::mempool::ScriptHash),
+    ScriptPubKeySubscribe(crate::mempool::ScriptHash),
+    ScriptPubKeyUnsubscribe(crate::mempool::ScriptHash),
+    OutpointGetStatus {
+        outpoint: crate::transaction::OutPoint,
+        spk_hint: Option<crate::mempool::ScriptHash>,
+    },
+    OutpointSubscribe {
+        outpoint: crate::transaction::OutPoint,
+        spk_hint: Option<crate::mempool::ScriptHash>,
+    },
+    OutpointUnsubscribe(crate::transaction::OutPoint),
     TransactionGet {
         txid: bitcoin_hashes::sha256d::Hash,
         verbose: bool,
@@ -3014,6 +3423,9 @@ enum Request {
         package: TransactionPackage,
         verbose: bool,
     },
+    TransactionTestMempoolAccept {
+        package: TransactionPackage,
+    },
     EstimateFee {
         target: usize,
         mode: crate::fee_estimator::Mode,
@@ -3021,6 +3433,7 @@ enum Request {
     RelayFee,
     MempoolGetFeeHistogram,
     MempoolGetInfo,
+    MempoolRecent,
 }
 
 impl Request {
@@ -3123,19 +3536,30 @@ pub enum Method {
     BlockchainScriptHashGetMempool,
     BlockchainScriptHashSubscribe,
     BlockchainScriptHashUnsubscribe,
+    BlockchainScriptPubKeyGetHistory,
+    BlockchainScriptPubKeyGetBalance,
+    BlockchainScriptPubKeyListUnspent,
+    BlockchainScriptPubKeyGetMempool,
+    BlockchainScriptPubKeySubscribe,
+    BlockchainScriptPubKeyUnsubscribe,
+    BlockchainOutpointGetStatus,
+    BlockchainOutpointSubscribe,
+    BlockchainOutpointUnsubscribe,
     BlockchainTransactionGet,
     BlockchainTransactionGetMerkle,
     BlockchainTransactionIdFromPos,
     BlockchainTransactionBroadcast,
     BlockchainTransactionBroadcastPackage,
+    BlockchainTransactionTestMempoolAccept,
     BlockchainEstimateFee,
     BlockchainRelayFee,
     MempoolGetFeeHistogram,
     MempoolGetInfo,
+    MempoolRecent,
 }
 
 impl Method {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 35] = [
         Self::ServerVersion,
         Self::ServerBanner,
         Self::ServerDonationAddress,
@@ -3151,15 +3575,26 @@ impl Method {
         Self::BlockchainScriptHashGetMempool,
         Self::BlockchainScriptHashSubscribe,
         Self::BlockchainScriptHashUnsubscribe,
+        Self::BlockchainScriptPubKeyGetHistory,
+        Self::BlockchainScriptPubKeyGetBalance,
+        Self::BlockchainScriptPubKeyListUnspent,
+        Self::BlockchainScriptPubKeyGetMempool,
+        Self::BlockchainScriptPubKeySubscribe,
+        Self::BlockchainScriptPubKeyUnsubscribe,
+        Self::BlockchainOutpointGetStatus,
+        Self::BlockchainOutpointSubscribe,
+        Self::BlockchainOutpointUnsubscribe,
         Self::BlockchainTransactionGet,
         Self::BlockchainTransactionGetMerkle,
         Self::BlockchainTransactionIdFromPos,
         Self::BlockchainTransactionBroadcast,
         Self::BlockchainTransactionBroadcastPackage,
+        Self::BlockchainTransactionTestMempoolAccept,
         Self::BlockchainEstimateFee,
         Self::BlockchainRelayFee,
         Self::MempoolGetFeeHistogram,
         Self::MempoolGetInfo,
+        Self::MempoolRecent,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -3179,6 +3614,15 @@ impl Method {
             Self::BlockchainScriptHashGetMempool => "blockchain.scripthash.get_mempool",
             Self::BlockchainScriptHashSubscribe => "blockchain.scripthash.subscribe",
             Self::BlockchainScriptHashUnsubscribe => "blockchain.scripthash.unsubscribe",
+            Self::BlockchainScriptPubKeyGetHistory => "blockchain.scriptpubkey.get_history",
+            Self::BlockchainScriptPubKeyGetBalance => "blockchain.scriptpubkey.get_balance",
+            Self::BlockchainScriptPubKeyListUnspent => "blockchain.scriptpubkey.listunspent",
+            Self::BlockchainScriptPubKeyGetMempool => "blockchain.scriptpubkey.get_mempool",
+            Self::BlockchainScriptPubKeySubscribe => "blockchain.scriptpubkey.subscribe",
+            Self::BlockchainScriptPubKeyUnsubscribe => "blockchain.scriptpubkey.unsubscribe",
+            Self::BlockchainOutpointGetStatus => "blockchain.outpoint.get_status",
+            Self::BlockchainOutpointSubscribe => "blockchain.outpoint.subscribe",
+            Self::BlockchainOutpointUnsubscribe => "blockchain.outpoint.unsubscribe",
             Self::BlockchainTransactionGet => "blockchain.transaction.get",
             Self::BlockchainTransactionGetMerkle => "blockchain.transaction.get_merkle",
             Self::BlockchainTransactionIdFromPos => "blockchain.transaction.id_from_pos",
@@ -3186,10 +3630,14 @@ impl Method {
             Self::BlockchainTransactionBroadcastPackage => {
                 "blockchain.transaction.broadcast_package"
             }
+            Self::BlockchainTransactionTestMempoolAccept => {
+                "blockchain.transaction.testmempoolaccept"
+            }
             Self::BlockchainEstimateFee => "blockchain.estimatefee",
             Self::BlockchainRelayFee => "blockchain.relayfee",
             Self::MempoolGetFeeHistogram => "mempool.get_fee_histogram",
             Self::MempoolGetInfo => "mempool.get_info",
+            Self::MempoolRecent => "mempool.recent",
         }
     }
 
@@ -3210,6 +3658,15 @@ impl Method {
             "blockchain.scripthash.get_mempool" => Some(Self::BlockchainScriptHashGetMempool),
             "blockchain.scripthash.subscribe" => Some(Self::BlockchainScriptHashSubscribe),
             "blockchain.scripthash.unsubscribe" => Some(Self::BlockchainScriptHashUnsubscribe),
+            "blockchain.scriptpubkey.get_history" => Some(Self::BlockchainScriptPubKeyGetHistory),
+            "blockchain.scriptpubkey.get_balance" => Some(Self::BlockchainScriptPubKeyGetBalance),
+            "blockchain.scriptpubkey.listunspent" => Some(Self::BlockchainScriptPubKeyListUnspent),
+            "blockchain.scriptpubkey.get_mempool" => Some(Self::BlockchainScriptPubKeyGetMempool),
+            "blockchain.scriptpubkey.subscribe" => Some(Self::BlockchainScriptPubKeySubscribe),
+            "blockchain.scriptpubkey.unsubscribe" => Some(Self::BlockchainScriptPubKeyUnsubscribe),
+            "blockchain.outpoint.get_status" => Some(Self::BlockchainOutpointGetStatus),
+            "blockchain.outpoint.subscribe" => Some(Self::BlockchainOutpointSubscribe),
+            "blockchain.outpoint.unsubscribe" => Some(Self::BlockchainOutpointUnsubscribe),
             "blockchain.transaction.get" => Some(Self::BlockchainTransactionGet),
             "blockchain.transaction.get_merkle" => Some(Self::BlockchainTransactionGetMerkle),
             "blockchain.transaction.id_from_pos" => Some(Self::BlockchainTransactionIdFromPos),
@@ -3217,10 +3674,14 @@ impl Method {
             "blockchain.transaction.broadcast_package" => {
                 Some(Self::BlockchainTransactionBroadcastPackage)
             }
+            "blockchain.transaction.testmempoolaccept" => {
+                Some(Self::BlockchainTransactionTestMempoolAccept)
+            }
             "blockchain.estimatefee" => Some(Self::BlockchainEstimateFee),
             "blockchain.relayfee" => Some(Self::BlockchainRelayFee),
             "mempool.get_fee_histogram" => Some(Self::MempoolGetFeeHistogram),
             "mempool.get_info" => Some(Self::MempoolGetInfo),
+            "mempool.recent" => Some(Self::MempoolRecent),
             _ => None,
         }
     }
@@ -3274,7 +3735,7 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                 Some(version) => ProtocolVersion::negotiate(version).ok_or_else(|| {
                     RpcError::new(
                         ERR_ELECTRUM,
-                        "unsupported protocol version; supported range is 1.4 to 1.6",
+                        "unsupported protocol version; supported range is 1.4 to 1.7",
                     )
                 })?,
                 None => ProtocolVersion::MIN,
@@ -3378,6 +3839,67 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                 &params[0],
             )?))
         }
+        Method::BlockchainScriptPubKeyGetHistory => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeyGetHistory(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainScriptPubKeyGetBalance => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeyGetBalance(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainScriptPubKeyListUnspent => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeyListUnspent(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainScriptPubKeyGetMempool => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeyGetMempool(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainScriptPubKeySubscribe => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeySubscribe(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainScriptPubKeyUnsubscribe => {
+            check_params_range(params, 1, 1)?;
+            Ok(Request::ScriptPubKeyUnsubscribe(parse_script_pubkey(
+                &params[0],
+                "scriptpubkey",
+            )?))
+        }
+        Method::BlockchainOutpointGetStatus | Method::BlockchainOutpointSubscribe => {
+            check_params_range(params, 2, 3)?;
+            let outpoint = parse_outpoint(&params[0], &params[1])?;
+            let spk_hint = match params.get(2) {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_script_pubkey(value, "spk_hint")?),
+            };
+            if method == Method::BlockchainOutpointSubscribe {
+                Ok(Request::OutpointSubscribe { outpoint, spk_hint })
+            } else {
+                Ok(Request::OutpointGetStatus { outpoint, spk_hint })
+            }
+        }
+        Method::BlockchainOutpointUnsubscribe => {
+            check_params_range(params, 2, 2)?;
+            Ok(Request::OutpointUnsubscribe(parse_outpoint(
+                &params[0], &params[1],
+            )?))
+        }
         Method::BlockchainTransactionGet => {
             check_params_range(params, 1, 2)?;
             let txid = parse_txid(&params[0])?;
@@ -3421,6 +3943,11 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             let package = parse_transaction_package(&params[0])?;
             Ok(Request::TransactionBroadcastPackage { package, verbose })
         }
+        Method::BlockchainTransactionTestMempoolAccept => {
+            check_params_range(params, 1, 1)?;
+            let package = parse_transaction_package(&params[0])?;
+            Ok(Request::TransactionTestMempoolAccept { package })
+        }
         Method::BlockchainEstimateFee => {
             check_params_range(params, 1, 2)?;
             let target = parse_usize_param(&params[0], "number")?;
@@ -3441,6 +3968,10 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         Method::MempoolGetInfo => {
             check_params_range(params, 0, 0)?;
             Ok(Request::MempoolGetInfo)
+        }
+        Method::MempoolRecent => {
+            check_params_range(params, 0, 0)?;
+            Ok(Request::MempoolRecent)
         }
     }
 }
@@ -3655,7 +4186,7 @@ impl From<RpcError> for ExecuteError {
 async fn handle_request_line(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     line: &[u8],
 ) -> String {
     assert!(line.len() <= REQUEST_LINE_BYTES_MAX);
@@ -3777,7 +4308,7 @@ async fn handle_request_line(
 async fn dispatch_single(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     value: &Value,
     budget: ResponseBudget<'_>,
 ) -> (String, bool) {
@@ -3873,7 +4404,7 @@ fn error_response(id: RequestId<'_>, code: i64, message: &str, bytes_max: usize)
 async fn execute_request(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     id: RequestId<'_>,
     item_budget: usize,
     request: Request,
@@ -3895,7 +4426,7 @@ async fn execute_request(
         Request::ServerDonationAddress => Value::String(String::new()),
         Request::ServerPeersSubscribe => Value::Array(Vec::new()),
         Request::ServerPing => Value::Null,
-        Request::ServerFeatures => server_features_json(server),
+        Request::ServerFeatures => server_features_json(server, state.protocol.active()),
         Request::HeadersSubscribe => {
             return handle_headers_subscribe(server, state, id, item_budget).await;
         }
@@ -3919,15 +4450,28 @@ async fn execute_request(
         Request::ScriptHashGetHistory(script_hash) => {
             handle_scripthash_get_history(server, script_hash).await?
         }
-        Request::ScriptHashGetBalance(script_hash) => {
+        Request::ScriptPubKeyGetHistory(script_hash) => Value::Object(vec![(
+            String::from("history"),
+            handle_scripthash_get_history(server, script_hash).await?,
+        )]),
+        Request::ScriptHashGetBalance(script_hash)
+        | Request::ScriptPubKeyGetBalance(script_hash) => {
             handle_scripthash_get_balance(server, script_hash).await?
         }
         Request::ScriptHashListUnspent(script_hash) => {
             handle_scripthash_listunspent(server, script_hash).await?
         }
+        Request::ScriptPubKeyListUnspent(script_hash) => Value::Object(vec![(
+            String::from("utxos"),
+            handle_scripthash_listunspent(server, script_hash).await?,
+        )]),
         Request::ScriptHashGetMempool(script_hash) => {
             handle_scripthash_get_mempool(server, script_hash).await?
         }
+        Request::ScriptPubKeyGetMempool(script_hash) => Value::Object(vec![(
+            String::from("history"),
+            handle_scripthash_get_mempool(server, script_hash).await?,
+        )]),
         Request::ScriptHashSubscribe(script_hash) => {
             return handle_scripthash_subscribe(
                 server,
@@ -3941,6 +4485,38 @@ async fn execute_request(
         }
         Request::ScriptHashUnsubscribe(script_hash) => {
             return handle_scripthash_unsubscribe(state, deltas_rx, script_hash, id, item_budget);
+        }
+        Request::ScriptPubKeySubscribe(script_hash) => {
+            return handle_scriptpubkey_subscribe(
+                server,
+                state,
+                deltas_rx,
+                script_hash,
+                id,
+                item_budget,
+            )
+            .await;
+        }
+        Request::ScriptPubKeyUnsubscribe(script_hash) => {
+            return handle_scriptpubkey_unsubscribe(state, deltas_rx, script_hash, id, item_budget);
+        }
+        Request::OutpointGetStatus { outpoint, spk_hint } => {
+            handle_outpoint_get_status(server, outpoint, spk_hint).await?
+        }
+        Request::OutpointSubscribe { outpoint, spk_hint } => {
+            return handle_outpoint_subscribe(
+                server,
+                state,
+                deltas_rx,
+                outpoint,
+                spk_hint,
+                id,
+                item_budget,
+            )
+            .await;
+        }
+        Request::OutpointUnsubscribe(outpoint) => {
+            return handle_outpoint_unsubscribe(state, deltas_rx, outpoint, id, item_budget);
         }
         Request::TransactionGet { txid, verbose } => {
             handle_transaction_get(server, txid, verbose).await?
@@ -3959,10 +4535,14 @@ async fn execute_request(
         Request::TransactionBroadcastPackage { package, verbose } => {
             handle_transaction_broadcast_package(server, package, verbose).await?
         }
+        Request::TransactionTestMempoolAccept { package } => {
+            handle_transaction_testmempoolaccept(server, package).await?
+        }
         Request::EstimateFee { target, mode } => handle_estimatefee(server, target, mode).await?,
         Request::RelayFee => sat_per_kvb_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
         Request::MempoolGetFeeHistogram => handle_mempool_fee_histogram(server).await?,
         Request::MempoolGetInfo => handle_mempool_get_info(server).await?,
+        Request::MempoolRecent => handle_mempool_recent(server).await?,
     };
     let encoded = encode_result_envelope(id, &result, item_budget)
         .map_err(|_| ExecuteError::ResponseOversized)?;
@@ -4040,40 +4620,45 @@ fn sat_per_kvb_value(sat_per_kvb: u64) -> Value {
 
 fn handle_scripthash_unsubscribe(
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     script_hash: crate::mempool::ScriptHash,
     id: RequestId<'_>,
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
-    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    let removed = state.script_subscriptions.contains_key(&script_hash);
-    let encoded = encode_result_envelope(id, &Value::Bool(removed), item_budget)
-        .map_err(|_| ExecuteError::ResponseOversized)?;
-    let was_removed = state.script_subscriptions.remove(&script_hash).is_some();
-    assert_eq!(was_removed, removed);
-    if was_removed {
-        state.peer_guard.release_subscription();
-    }
-    state
-        .peer_guard
-        .assert_subscription_count(state.script_subscriptions.len());
-    state.dirty_scripts.remove(&script_hash);
-    state.pending_notifications.remove(&script_hash);
-    if state.script_subscriptions.is_empty() {
-        *deltas_rx = None;
-        state.last_electrum_state = None;
-        state.pending_electrum_state = None;
-        assert!(state.pending_notifications.is_empty());
-        assert!(state.dirty_scripts.is_empty());
-    } else {
-        state.maybe_advance_electrum_state();
-    }
-    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    assert!(encoded.len() <= item_budget);
+    let (encoded, removed) = state
+        .scripthashes
+        .unsubscribe(script_hash, id, item_budget)?;
+    state.finish_unsubscribe(deltas_rx, removed);
     Ok(encoded)
 }
 
-fn server_features_json(server: &Server) -> Value {
+fn handle_scriptpubkey_unsubscribe(
+    state: &mut ConnectionState,
+    deltas_rx: &mut Option<DeltaReceiver>,
+    script_hash: crate::mempool::ScriptHash,
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
+    let (encoded, removed) = state
+        .scriptpubkeys
+        .unsubscribe(script_hash, id, item_budget)?;
+    state.finish_unsubscribe(deltas_rx, removed);
+    Ok(encoded)
+}
+
+fn handle_outpoint_unsubscribe(
+    state: &mut ConnectionState,
+    deltas_rx: &mut Option<DeltaReceiver>,
+    outpoint: crate::transaction::OutPoint,
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
+    let (encoded, removed) = state.outpoints.unsubscribe(outpoint, id, item_budget)?;
+    state.finish_unsubscribe(deltas_rx, removed);
+    Ok(encoded)
+}
+
+fn server_features_json(server: &Server, protocol: ProtocolVersion) -> Value {
     let genesis_hash = server.chain.network().genesis().hash();
     let hosts = match &server.advertised_host {
         Some(advertised) => {
@@ -4096,7 +4681,7 @@ fn server_features_json(server: &Server) -> Value {
         }
         None => Value::Object(Vec::new()),
     };
-    Value::Object(vec![
+    let mut features = vec![
         (
             String::from("genesis_hash"),
             Value::String(crate::chain::hash_display(genesis_hash).to_string()),
@@ -4115,11 +4700,14 @@ fn server_features_json(server: &Server) -> Value {
             String::from("server_version"),
             Value::String(String::from(SERVER_VERSION)),
         ),
-        (
+    ];
+    if protocol < ProtocolVersion::V1_7 {
+        features.push((
             String::from("hash_function"),
             Value::String(String::from("sha256")),
-        ),
-    ])
+        ));
+    }
+    Value::Object(features)
 }
 
 fn encode_header_hex(header: &crate::block::BlockHeader) -> String {
@@ -4176,6 +4764,46 @@ fn parse_usize_param(value: &Value, name: &str) -> Result<usize, RpcError> {
             format!("{name} must be a non-negative integer"),
         )
     })
+}
+
+fn parse_outpoint(
+    tx_hash: &Value,
+    txout_idx: &Value,
+) -> Result<crate::transaction::OutPoint, RpcError> {
+    let txid = parse_txid(tx_hash)?;
+    let vout = txout_idx
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            RpcError::new(
+                ERR_INVALID_PARAMS,
+                "txout_idx must be a non-negative 32-bit integer",
+            )
+        })?;
+    Ok(crate::transaction::OutPoint { txid, vout })
+}
+
+fn parse_script_pubkey(value: &Value, name: &str) -> Result<crate::mempool::ScriptHash, RpcError> {
+    let Some(raw_hex) = value.as_str() else {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("{name} must be a hex string"),
+        ));
+    };
+    if raw_hex.len() > crate::script::SCRIPT_SIZE_MAX * 2 {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("{name} exceeds maximum length"),
+        ));
+    }
+    let Some(bytes) = hex_bytes(raw_hex) else {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("{name} contains invalid hex"),
+        ));
+    };
+    assert!(bytes.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(crate::txindex::script_hash(&bytes))
 }
 
 fn parse_optional_checkpoint(
@@ -4497,7 +5125,7 @@ fn map_index_error(error: crate::chain::ReadIndexError) -> RpcError {
         }
         crate::chain::ReadIndexError::Index(index_error) => {
             if index_error.is_script_history_too_long() {
-                RpcError::new(ERR_ELECTRUM, "history too large")
+                RpcError::new(ERR_HISTORY_TOO_LARGE, "history too large")
             } else {
                 RpcError::new(ERR_INTERNAL, format!("index error: {index_error}"))
             }
@@ -4629,11 +5257,7 @@ async fn handle_scripthash_get_balance(
     let combined = load_combined_script_hash(server, script_hash).await?;
     let mut confirmed_sats: u64 = 0;
     for output in &combined.confirmed.outputs {
-        let outpoint = crate::transaction::OutPoint {
-            txid: output.txid,
-            vout: output.vout,
-        };
-        if !combined.confirmed.spent_outpoints.contains(&outpoint) {
+        if combined.confirmed.spender(output).is_none() {
             confirmed_sats = confirmed_sats
                 .checked_add(output.value_sats)
                 .expect("confirmed script balance fits in u64");
@@ -4675,25 +5299,21 @@ async fn handle_scripthash_listunspent(
         .collect();
     let mut utxos = Vec::new();
     for output in &combined.confirmed.outputs {
-        let outpoint = crate::transaction::OutPoint {
-            txid: output.txid,
-            vout: output.vout,
-        };
-        if !combined.confirmed.spent_outpoints.contains(&outpoint)
-            && !mempool_spent.contains(&outpoint)
+        if combined.confirmed.spender(output).is_none() && !mempool_spent.contains(&output.outpoint)
         {
+            let funding = combined.confirmed.funder(output);
             utxos.push(Value::Object(vec![
                 (
                     String::from("tx_hash"),
-                    Value::String(crate::chain::hash_display(output.txid).to_string()),
+                    Value::String(crate::chain::hash_display(funding.txid).to_string()),
                 ),
                 (
                     String::from("tx_pos"),
-                    Value::unsigned(u64::from(output.vout)),
+                    Value::unsigned(u64::from(output.outpoint.vout)),
                 ),
                 (
                     String::from("height"),
-                    Value::unsigned(usize_to_u64(output.height)),
+                    Value::unsigned(usize_to_u64(funding.height)),
                 ),
                 (String::from("value"), Value::unsigned(output.value_sats)),
             ]));
@@ -4737,49 +5357,282 @@ async fn handle_scripthash_get_mempool(
 async fn handle_scripthash_subscribe(
     server: &Server,
     state: &mut ConnectionState,
-    deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
+    deltas_rx: &mut Option<DeltaReceiver>,
     script_hash: crate::mempool::ScriptHash,
     id: RequestId<'_>,
     item_budget: usize,
 ) -> Result<String, ExecuteError> {
-    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    let is_new = !state.script_subscriptions.contains_key(&script_hash);
-    if is_new && state.script_subscriptions.len() >= server.subscriptions_max {
-        return Err(
-            RpcError::new(ERR_ELECTRUM, "subscription limit reached for connection").into(),
-        );
-    }
-    if is_new && state.peer_guard.is_subscription_limit_reached() {
-        return Err(RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into());
-    }
-    let pending_deltas_rx = if deltas_rx.is_none() {
-        Some(server.chain.watch_mempool_deltas())
-    } else {
-        None
-    };
-    let snapshot_before = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
+    let is_new = !state.scripthashes.active.contains_key(&script_hash);
+    let pending = PendingSubscription::prepare(server, state, is_new)?;
     let combined = load_combined_script_hash(server, script_hash).await?;
     let status = script_hash_status(&combined);
     let encoded = encode_result_envelope(id, &status_to_json(status), item_budget)
         .map_err(|_| ExecuteError::ResponseOversized)?;
-    if is_new && !state.peer_guard.try_acquire_subscription() {
-        return Err(RpcError::new(ERR_ELECTRUM, "subscription limit reached for IP").into());
+    pending.commit(state, deltas_rx, |state| {
+        state.scripthashes.subscribe(script_hash, status)
+    })?;
+    Ok(encoded)
+}
+
+async fn handle_scriptpubkey_subscribe(
+    server: &Server,
+    state: &mut ConnectionState,
+    deltas_rx: &mut Option<DeltaReceiver>,
+    script_hash: crate::mempool::ScriptHash,
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
+    let is_new = !state.scriptpubkeys.active.contains_key(&script_hash);
+    let pending = PendingSubscription::prepare(server, state, is_new)?;
+    let combined = load_combined_script_hash(server, script_hash).await?;
+    let status = scriptpubkey_status(&combined);
+    let encoded = encode_result_envelope(
+        id,
+        &status_to_json(status.map(|value| value.digest)),
+        item_budget,
+    )
+    .map_err(|_| ExecuteError::ResponseOversized)?;
+    pending.commit(state, deltas_rx, |state| {
+        state.scriptpubkeys.subscribe(script_hash, status)
+    })?;
+    Ok(encoded)
+}
+
+fn outpoint_status_json(status: OutpointStatus) -> Value {
+    let OutpointStatus::Funded {
+        funder, spender, ..
+    } = status
+    else {
+        return Value::Object(Vec::new());
+    };
+    let mut fields = vec![(String::from("funder_height"), funder.json())];
+    if let Some((txid, height)) = spender {
+        fields.push((
+            String::from("spender_txhash"),
+            Value::String(crate::chain::hash_display(txid).to_string()),
+        ));
+        fields.push((String::from("spender_height"), height.json()));
     }
-    if let Some(rx) = pending_deltas_rx {
-        *deltas_rx = Some(rx);
+    Value::Object(fields)
+}
+
+enum OutpointResolveError {
+    ChainUnavailable,
+    Index(crate::chain::ReadIndexError),
+}
+
+impl OutpointResolveError {
+    fn into_rpc_error(self) -> RpcError {
+        match self {
+            Self::ChainUnavailable => RpcError::new(ERR_INTERNAL, "chain unavailable"),
+            Self::Index(error) => map_index_error(error),
+        }
     }
-    state.script_subscriptions.insert(script_hash, status);
-    state.dirty_scripts.remove(&script_hash);
-    state.pending_notifications.remove(&script_hash);
-    if state.last_electrum_state.is_none() {
-        state.last_electrum_state = Some(snapshot_before);
+
+    fn into_notification_outcome(self) -> Result<OutpointNotificationOutcome, ConnectionClose> {
+        match self {
+            Self::ChainUnavailable => Err(ConnectionClose::Clean),
+            Self::Index(
+                crate::chain::ReadIndexError::CommitInFlight
+                | crate::chain::ReadIndexError::ElectrumIndexSyncing,
+            ) => Ok(OutpointNotificationOutcome::Retry),
+            Self::Index(_) => Ok(OutpointNotificationOutcome::Skip),
+        }
     }
-    state.maybe_advance_electrum_state();
-    assert!(state.script_subscriptions.len() <= server.subscriptions_max);
-    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
-    state
-        .peer_guard
-        .assert_subscription_count(state.script_subscriptions.len());
+}
+
+fn confirmed_outpoint_status(
+    confirmed: &crate::chain::ConfirmedScriptHashState,
+    outpoint: crate::transaction::OutPoint,
+    script_hash: crate::mempool::ScriptHash,
+    mempool_spender: Option<crate::mempool::MempoolSpender>,
+) -> Option<OutpointStatus> {
+    let output = confirmed
+        .outputs
+        .iter()
+        .rev()
+        .find(|output| output.outpoint == outpoint)?;
+    let funding = confirmed.funder(output);
+    let spender = match confirmed.spender(output) {
+        Some(tx) => {
+            assert!(tx.tx_num > funding.tx_num);
+            Some((tx.txid, OutpointHeight::confirmed(tx)))
+        }
+        None => mempool_spender.map(|tx| {
+            (
+                tx.txid,
+                OutpointHeight::Mempool {
+                    has_unconfirmed_parent: tx.has_unconfirmed_parent,
+                },
+            )
+        }),
+    };
+    Some(OutpointStatus::Funded {
+        script_hash,
+        funder: OutpointHeight::confirmed(funding),
+        spender,
+    })
+}
+
+async fn resolve_outpoint_status(
+    server: &Server,
+    outpoint: crate::transaction::OutPoint,
+    spk_hint: Option<crate::mempool::ScriptHash>,
+) -> Result<OutpointStatus, OutpointResolveError> {
+    use crate::chain::ReadIndexError;
+    use crate::mempool::MempoolOutpointStatus;
+    let snapshot = server.chain.snapshot();
+    let spender = match server
+        .chain
+        .mempool_outpoint_status(outpoint)
+        .await
+        .map_err(|_| OutpointResolveError::ChainUnavailable)?
+    {
+        MempoolOutpointStatus::MissingOutput => return Ok(OutpointStatus::Unknown),
+        MempoolOutpointStatus::Funded {
+            script_hash,
+            has_unconfirmed_parent,
+            spender,
+        } => {
+            return Ok(OutpointStatus::Funded {
+                script_hash,
+                funder: OutpointHeight::Mempool {
+                    has_unconfirmed_parent,
+                },
+                spender: spender.map(|txid| {
+                    (
+                        txid,
+                        OutpointHeight::Mempool {
+                            has_unconfirmed_parent: true,
+                        },
+                    )
+                }),
+            });
+        }
+        MempoolOutpointStatus::LookupConfirmed { spender } => spender,
+    };
+    let permit = std::sync::Arc::new(
+        std::sync::Arc::clone(&server.read_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| OutpointResolveError::ChainUnavailable)?,
+    );
+    let lookup = async |script_hash| {
+        let confirmed = server
+            .chain
+            .lookup_script_hash(
+                script_hash,
+                server.candidates_max,
+                std::sync::Arc::clone(&permit),
+            )
+            .await
+            .map_err(|_| OutpointResolveError::ChainUnavailable)?
+            .map_err(OutpointResolveError::Index)?;
+        Ok::<_, OutpointResolveError>(confirmed_outpoint_status(
+            &confirmed,
+            outpoint,
+            script_hash,
+            spender,
+        ))
+    };
+    let hinted = match spk_hint {
+        Some(hash) => lookup(hash).await?,
+        None => None,
+    };
+    let status = if let Some(status) = hinted {
+        status
+    } else {
+        let funding = server
+            .chain
+            .read_indexed_transaction(
+                outpoint.txid,
+                std::sync::Arc::clone(&permit),
+                move |indexed| {
+                    indexed
+                        .transaction
+                        .transaction()
+                        .outputs()
+                        .get(outpoint.vout as usize)
+                        .map(|output| crate::txindex::script_hash(&output.script_pubkey))
+                },
+            )
+            .await
+            .map_err(|_| OutpointResolveError::ChainUnavailable)?;
+        match funding {
+            Ok(Some(hash)) => lookup(hash).await?.ok_or(OutpointResolveError::Index(
+                ReadIndexError::ElectrumIndexSyncing,
+            ))?,
+            Ok(None) => OutpointStatus::Unknown,
+            Err(ReadIndexError::TransactionNotFound) => {
+                if snapshot.block_count() > 0
+                    && snapshot.indexes.txid != Some(snapshot.block_count())
+                {
+                    return Err(OutpointResolveError::Index(
+                        ReadIndexError::ElectrumIndexSyncing,
+                    ));
+                }
+                OutpointStatus::Unknown
+            }
+            Err(error) => return Err(OutpointResolveError::Index(error)),
+        }
+    };
+    if snapshot.best_block_hash() != server.chain.snapshot().best_block_hash() {
+        return Err(OutpointResolveError::Index(
+            ReadIndexError::ElectrumIndexSyncing,
+        ));
+    }
+    Ok(status)
+}
+
+async fn compute_outpoint_status_for_notify(
+    server: &Server,
+    outpoint: crate::transaction::OutPoint,
+    spk_hint: Option<crate::mempool::ScriptHash>,
+) -> Result<OutpointNotificationOutcome, ConnectionClose> {
+    match resolve_outpoint_status(server, outpoint, spk_hint).await {
+        Ok(status) => Ok(OutpointNotificationOutcome::Status(status)),
+        Err(error) => error.into_notification_outcome(),
+    }
+}
+
+async fn handle_outpoint_get_status(
+    server: &Server,
+    outpoint: crate::transaction::OutPoint,
+    spk_hint: Option<crate::mempool::ScriptHash>,
+) -> Result<Value, RpcError> {
+    let status = resolve_outpoint_status(server, outpoint, spk_hint)
+        .await
+        .map_err(OutpointResolveError::into_rpc_error)?;
+    Ok(outpoint_status_json(status))
+}
+
+async fn handle_outpoint_subscribe(
+    server: &Server,
+    state: &mut ConnectionState,
+    deltas_rx: &mut Option<DeltaReceiver>,
+    outpoint: crate::transaction::OutPoint,
+    spk_hint: Option<crate::mempool::ScriptHash>,
+    id: RequestId<'_>,
+    item_budget: usize,
+) -> Result<String, ExecuteError> {
+    let is_new = !state.outpoints.active.contains_key(&outpoint);
+    let pending = PendingSubscription::prepare(server, state, is_new)?;
+    let effective_hint = spk_hint.or_else(|| {
+        state
+            .outpoints
+            .active
+            .get(&outpoint)
+            .copied()
+            .and_then(OutpointStatus::script_hash)
+    });
+    let status = resolve_outpoint_status(server, outpoint, effective_hint)
+        .await
+        .map_err(OutpointResolveError::into_rpc_error)?;
+    let encoded = encode_result_envelope(id, &outpoint_status_json(status), item_budget)
+        .map_err(|_| ExecuteError::ResponseOversized)?;
+    pending.commit(state, deltas_rx, |state| {
+        state.outpoints.subscribe(outpoint, status)
+    })?;
     Ok(encoded)
 }
 
@@ -4971,6 +5824,74 @@ async fn handle_transaction_broadcast_package(
     }
 }
 
+async fn handle_transaction_testmempoolaccept(
+    server: &Server,
+    package: TransactionPackage,
+) -> Result<Value, RpcError> {
+    let transactions = package.into_vec();
+    let mut results: Vec<_> = transactions
+        .iter()
+        .map(|tx| {
+            vec![
+                (
+                    String::from("txid"),
+                    Value::String(crate::chain::hash_display(tx.txid()).to_string()),
+                ),
+                (
+                    String::from("wtxid"),
+                    Value::String(crate::chain::hash_display(tx.wtxid()).to_string()),
+                ),
+            ]
+        })
+        .collect();
+    assert!(!results.is_empty());
+    assert!(results.len() <= crate::mempool_accept::PACKAGE_COUNT_MAX);
+    match crate::mempool_accept::check_package(&transactions) {
+        Err(error) => {
+            for fields in &mut results {
+                fields.push((
+                    String::from("reason"),
+                    Value::String(String::from(error.name())),
+                ));
+            }
+        }
+        Ok(()) => {
+            let tests = server
+                .chain
+                .test_transactions(transactions, (server.clock)())
+                .await
+                .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
+                .map_err(|fault| {
+                    RpcError::new(ERR_INTERNAL, format!("mempool fault: {}", fault.kind()))
+                })?;
+            assert!(!tests.is_empty());
+            assert!(tests.len() <= results.len());
+            for (fields, test) in results.iter_mut().zip(tests) {
+                let rejection = match test {
+                    Err(crate::mempool_accept::Reject::Rule(
+                        crate::mempool_accept::Rule::MissingInputs,
+                    )) => Some(String::from("missing-inputs")),
+                    Err(reject) => Some(reject.reason()),
+                    Ok(tested) => crate::mempool_accept::FeeTooHigh::check_base(
+                        tested,
+                        std::num::NonZeroU64::new(FEE_RATE_SAT_PER_KVB_MAX_DEFAULT),
+                    )
+                    .err()
+                    .map(|_| String::from("max-fee-exceeded")),
+                };
+                fields.push((String::from("allowed"), Value::Bool(rejection.is_none())));
+                if let Some(reason) = rejection {
+                    fields.push((String::from("reason"), Value::String(reason)));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Value::Array(
+        results.into_iter().map(Value::Object).collect(),
+    ))
+}
+
 fn package_compact_json(result: &crate::mempool_accept::PackageResult) -> Value {
     match result {
         crate::mempool_accept::PackageResult::Invalid { .. } => {
@@ -5131,6 +6052,33 @@ async fn handle_mempool_get_info(server: &Server) -> Result<Value, RpcError> {
     ]))
 }
 
+async fn handle_mempool_recent(server: &Server) -> Result<Value, RpcError> {
+    let recent = server
+        .chain
+        .mempool_recent()
+        .await
+        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?;
+    assert!(recent.len() <= MEMPOOL_RECENT_COUNT_MAX);
+    Ok(Value::Array(
+        recent
+            .into_iter()
+            .map(|tx| {
+                Value::Object(vec![
+                    (
+                        String::from("txid"),
+                        Value::String(crate::chain::hash_display(tx.txid).to_string()),
+                    ),
+                    (String::from("fee"), Value::unsigned(tx.fee_sats)),
+                    (
+                        String::from("vsize"),
+                        Value::unsigned(usize_to_u64(tx.vsize)),
+                    ),
+                ])
+            })
+            .collect(),
+    ))
+}
+
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub mod fuzz {
@@ -5255,9 +6203,27 @@ pub mod fuzz {
                     | Request::ScriptHashListUnspent(hash)
                     | Request::ScriptHashGetMempool(hash)
                     | Request::ScriptHashSubscribe(hash)
-                    | Request::ScriptHashUnsubscribe(hash) => {
+                    | Request::ScriptHashUnsubscribe(hash)
+                    | Request::ScriptPubKeyGetHistory(hash)
+                    | Request::ScriptPubKeyGetBalance(hash)
+                    | Request::ScriptPubKeyListUnspent(hash)
+                    | Request::ScriptPubKeyGetMempool(hash)
+                    | Request::ScriptPubKeySubscribe(hash)
+                    | Request::ScriptPubKeyUnsubscribe(hash) => {
                         Value::String(format_script_hash(hash))
                     }
+                    Request::OutpointGetStatus { outpoint, .. }
+                    | Request::OutpointSubscribe { outpoint, .. }
+                    | Request::OutpointUnsubscribe(outpoint) => Value::Object(vec![
+                        (
+                            String::from("tx_hash"),
+                            Value::String(crate::chain::hash_display(outpoint.txid).to_string()),
+                        ),
+                        (
+                            String::from("txout_idx"),
+                            Value::unsigned(u64::from(outpoint.vout)),
+                        ),
+                    ]),
                     Request::TransactionGet { txid, .. }
                     | Request::TransactionGetMerkle { txid, .. } => {
                         Value::String(crate::chain::hash_display(txid).to_string())
@@ -5273,6 +6239,9 @@ pub mod fuzz {
                             ),
                             (String::from("verbose"), Value::Bool(verbose)),
                         ])
+                    }
+                    Request::TransactionTestMempoolAccept { package } => {
+                        Value::unsigned(usize_to_u64(package.into_vec().len()))
                     }
                     _ => Value::Null,
                 };
@@ -5334,6 +6303,7 @@ mod tests {
         let v142 = ProtocolVersion::from_supported((1, 4, 2)).unwrap();
         let v150 = ProtocolVersion::from_supported((1, 5, 0)).unwrap();
         let v160 = ProtocolVersion::from_supported((1, 6, 0)).unwrap();
+        let v170 = ProtocolVersion::from_supported((1, 7, 0)).unwrap();
 
         assert_eq!(ProtocolVersion::MIN.format(), PROTOCOL_VERSION_MIN);
         assert_eq!(ProtocolVersion::MAX.format(), PROTOCOL_VERSION_MAX);
@@ -5341,8 +6311,9 @@ mod tests {
         assert!(!v142.uses_headers_array());
         assert!(!v150.uses_headers_array());
         assert!(v160.uses_headers_array());
+        assert!(v170.uses_headers_array());
         assert_eq!(ProtocolVersion::from_supported((1, 3, 9)), None);
-        assert_eq!(ProtocolVersion::from_supported((1, 6, 1)), None);
+        assert_eq!(ProtocolVersion::from_supported((1, 7, 1)), None);
 
         assert_eq!(
             ProtocolVersion::negotiate(&Value::String(String::from("1.4"))),
@@ -5363,6 +6334,10 @@ mod tests {
         assert_eq!(
             ProtocolVersion::negotiate(&Value::String(String::from("1.6"))),
             Some(v160)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::String(String::from("1.7"))),
+            Some(v170)
         );
         assert_eq!(
             ProtocolVersion::negotiate(&Value::Array(vec![
@@ -5387,24 +6362,31 @@ mod tests {
         );
         assert_eq!(
             ProtocolVersion::negotiate(&Value::Array(vec![
+                Value::String(String::from("1.4")),
+                Value::String(String::from("1.7")),
+            ])),
+            Some(v170)
+        );
+        assert_eq!(
+            ProtocolVersion::negotiate(&Value::Array(vec![
                 Value::String(String::from("1.5")),
                 Value::String(String::from("1.9")),
             ])),
-            Some(v160)
+            Some(v170)
         );
         assert_eq!(
             ProtocolVersion::negotiate(&Value::Array(vec![
                 Value::String(String::from("1.2")),
                 Value::String(String::from("1.9")),
             ])),
-            Some(v160)
+            Some(v170)
         );
         assert_eq!(
             ProtocolVersion::negotiate(&Value::String(String::from("1.3"))),
             None
         );
         assert_eq!(
-            ProtocolVersion::negotiate(&Value::String(String::from("1.6.1"))),
+            ProtocolVersion::negotiate(&Value::String(String::from("1.7.1"))),
             None
         );
         assert_eq!(
@@ -5417,7 +6399,7 @@ mod tests {
         );
         assert_eq!(
             ProtocolVersion::negotiate(&Value::Array(vec![
-                Value::String(String::from("1.7")),
+                Value::String(String::from("1.8")),
                 Value::String(String::from("1.9")),
             ])),
             None
@@ -5905,7 +6887,7 @@ mod tests {
                 Some("sha256")
             );
             assert_eq!(field(features_result, "protocol_min").as_str(), Some("1.4"));
-            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.6"));
+            assert_eq!(field(features_result, "protocol_max").as_str(), Some("1.7"));
 
             let sub_headers = send_rpc(
                 &mut reader,
@@ -7070,7 +8052,7 @@ mod tests {
             };
             assert_eq!(error.code, ERR_INTERNAL);
             assert_eq!(error.message, "electrum index is syncing");
-            assert!(state.script_subscriptions.is_empty());
+            assert!(state.scripthashes.active.is_empty());
             assert!(deltas_rx.is_none());
 
             owner.shutdown_without_flush().await.unwrap();
@@ -8312,7 +9294,7 @@ mod tests {
                 field(field(&replies_a[1], "error"), "message").as_str(),
                 Some("response exceeds maximum size (max 250 bytes)")
             );
-            assert!(state.script_subscriptions.contains_key(&sh_hash));
+            assert!(state.scripthashes.active.contains_key(&sh_hash));
             assert!(deltas_rx.is_some());
             assert!(state.header_subscription.is_none());
 
@@ -8348,7 +9330,7 @@ mod tests {
                 Some("response exceeds maximum size (max 350 bytes)")
             );
             assert!(state.header_subscription.is_some());
-            assert!(state.script_subscriptions.contains_key(&sh_hash));
+            assert!(state.scripthashes.active.contains_key(&sh_hash));
             assert!(deltas_rx.is_some());
 
             let mut fresh_state = ConnectionState::new(PeerConnectionGuard::Excluded);
@@ -8387,7 +9369,7 @@ mod tests {
                 Some("response exceeds maximum size (max 350 bytes)")
             );
             assert!(fresh_state.header_subscription.is_some());
-            assert!(fresh_state.script_subscriptions.is_empty());
+            assert!(fresh_state.scripthashes.active.is_empty());
             assert!(fresh_deltas_rx.is_none());
 
             owner.shutdown_without_flush().await.unwrap();
@@ -8433,7 +9415,7 @@ mod tests {
                 Some("response exceeds maximum size (max 256 bytes)")
             );
             assert!(state.header_subscription.is_none());
-            assert!(state.script_subscriptions.is_empty());
+            assert!(state.scripthashes.active.is_empty());
             assert!(deltas_rx.is_none());
 
             owner.shutdown_without_flush().await.unwrap();
@@ -9920,7 +10902,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             index_runner.run_all_to_height(indexes, 0).await;
 
             let unadvertised = Server::new(handle.clone(), test_clock);
-            let features_without_host = server_features_json(&unadvertised);
+            let features_without_host = server_features_json(&unadvertised, ProtocolVersion::MIN);
             assert_eq!(field(&features_without_host, "hosts"), &Value::Object(Vec::new()));
 
             let (tcp_listener, tcp_bound) = listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -10966,7 +11948,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             };
             assert_eq!(error.code, ERR_ELECTRUM);
             assert_eq!(error.message, "subscription limit reached for IP");
-            assert!(!state_b.script_subscriptions.contains_key(&sh4));
+            assert!(!state_b.scripthashes.active.contains_key(&sh4));
 
             assert!(
                 handle_scripthash_unsubscribe(
@@ -11015,6 +11997,1230 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             );
             drop(state_b);
             assert_eq!(tracker.tracked_ip_count(), 0);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    fn mine_regtest_block_with_txs(
+        prev: crate::block::BlockHeader,
+        height: usize,
+        coinbase_script: Vec<u8>,
+        rest: Vec<crate::transaction::Transaction>,
+        extra_nonce: u8,
+    ) -> (crate::block::Block, Vec<u8>) {
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&[0x42, extra_nonce]);
+        let mut coinbase_outputs = vec![crate::transaction::TxOut {
+            value: 5_000_000_000,
+            script_pubkey: coinbase_script,
+        }];
+        let has_witness = rest
+            .iter()
+            .any(|tx| tx.inputs().iter().any(|input| !input.witness.is_empty()));
+        let witness_nonce = if has_witness {
+            let mut wtxids = vec![[0u8; 32]];
+            for tx in &rest {
+                wtxids.push(*tx.wtxid().as_byte_array());
+            }
+            let witness_root = crate::merkle::root(wtxids);
+            let mut preimage = [0u8; 64];
+            preimage[..32].copy_from_slice(&witness_root.hash);
+            let commitment = bitcoin_hashes::sha256d::Hash::hash(&preimage);
+            let mut commitment_script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+            commitment_script.extend_from_slice(commitment.as_byte_array());
+            coinbase_outputs.push(crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: commitment_script,
+            });
+            crate::mempool_accept::support::witness(&[vec![0u8; 32]])
+        } else {
+            crate::transaction::Witness::default()
+        };
+        let coinbase = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: witness_nonce,
+            }],
+            coinbase_outputs,
+            0,
+        )
+        .unwrap();
+        let mut txids = vec![*coinbase.txid().as_byte_array()];
+        for tx in &rest {
+            txids.push(*tx.txid().as_byte_array());
+        }
+        let merkle_root = crate::merkle::root(txids).hash;
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root,
+            time: prev.time + 20,
+            ..prev
+        });
+        let block = crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest,
+            }),
+        };
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        (block, raw)
+    }
+
+    fn p2wsh_op_true_spend(
+        prev_txid: bitcoin_hashes::sha256d::Hash,
+        prev_vout: u32,
+        outputs: Vec<(i64, Vec<u8>)>,
+    ) -> crate::transaction::Transaction {
+        let script = crate::mempool_accept::support::OP_TRUE;
+        crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: prev_txid,
+                    vout: prev_vout,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX - 2,
+                witness: crate::mempool_accept::support::witness(&[vec![script]]),
+            }],
+            outputs
+                .into_iter()
+                .map(|(value, script_pubkey)| crate::transaction::TxOut {
+                    value,
+                    script_pubkey,
+                })
+                .collect(),
+            0,
+        )
+        .unwrap()
+    }
+
+    fn encode_tx_hex(tx: &crate::transaction::Transaction) -> String {
+        let mut raw = Vec::new();
+        tx.encode(&mut raw);
+        hex_lower(&raw)
+    }
+
+    fn assert_keys(value: &Value, expected: &[&str]) {
+        let Value::Object(fields) = value else {
+            panic!("expected object, got {value:?}");
+        };
+        assert_eq!(fields.len(), expected.len());
+        for key in expected {
+            assert!(
+                find_field(fields, key).is_some(),
+                "missing {key} in {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn electrum_1_7_version_scriptpubkey_history_code_and_param_validation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let spk = crate::mempool_accept::support::witness_script_hash(&[
+                crate::mempool_accept::support::OP_TRUE,
+            ]);
+            let spk_hex = hex_lower(&spk);
+            let sh = format_script_hash(crate::txindex::script_hash(&spk));
+
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let submit_clock = u64::from(genesis.time) + 600;
+            let mut prev = genesis;
+            for height in 1..=3 {
+                let (block, raw) = mine_regtest_coinbase_block(prev, height, spk.clone(), height as u8);
+                prev = block.header;
+                handle
+                    .submit_block(raw, submit_clock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let indexes = crate::index::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+                electrumindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 3).await;
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            let ver = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":1,"method":"server.version","params":["electrum-1.7",["1.4","1.7"]]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&ver, "result"),
+                &Value::Array(vec![
+                    Value::String(String::from(SERVER_VERSION)),
+                    Value::String(String::from("1.7")),
+                ])
+            );
+
+            let features = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":2,"method":"server.features","params":[]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&features, "result"), "protocol_max").as_str(),
+                Some("1.7")
+            );
+
+            let Value::Object(features) = field(&features, "result") else {
+                panic!("expected features object");
+            };
+            assert!(find_field(features, "hash_function").is_none());
+
+            let sh_bal = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.scripthash.get_balance","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            let spk_bal = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":4,"method":"blockchain.scriptpubkey.get_balance","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&sh_bal, "result"), field(&spk_bal, "result"));
+
+            let sh_hist = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":5,"method":"blockchain.scripthash.get_history","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            let spk_hist = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":6,"method":"blockchain.scriptpubkey.get_history","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_keys(field(&spk_hist, "result"), &["history"]);
+            assert_eq!(field(&sh_hist, "result"), field(field(&spk_hist, "result"), "history"));
+
+            let sh_utxo = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"blockchain.scripthash.listunspent","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            let spk_utxo = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":8,"method":"blockchain.scriptpubkey.listunspent","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_keys(field(&spk_utxo, "result"), &["utxos"]);
+            assert_eq!(field(&sh_utxo, "result"), field(field(&spk_utxo, "result"), "utxos"));
+
+            let sh_mem = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"method":"blockchain.scripthash.get_mempool","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            let spk_mem = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":10,"method":"blockchain.scriptpubkey.get_mempool","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_keys(field(&spk_mem, "result"), &["history"]);
+            assert_eq!(field(&sh_mem, "result"), field(field(&spk_mem, "result"), "history"));
+
+            let spk_sub = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":11,"method":"blockchain.scriptpubkey.subscribe","params":["{}"]}}"#,
+                    spk_hex.to_ascii_uppercase()
+                ),
+            )
+            .await;
+            let sh_sub = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":12,"method":"blockchain.scripthash.subscribe","params":["{sh}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&spk_sub, "result"), field(&sh_sub, "result"));
+
+            let (mut block4, raw4) = mine_regtest_coinbase_block(prev, 4, spk.clone(), 4);
+            handle
+                .submit_block(raw4, submit_clock + 60)
+                .await
+                .unwrap()
+                .unwrap();
+            runner.run_all_to_height(indexes, 4).await;
+
+            let mut saw_scripthash_notify = false;
+            let mut script_status = None;
+            for _ in 0..2 {
+                let mut line = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    reader.read_line(&mut line),
+                )
+                .await
+                .expect("subscription notification timed out")
+                .unwrap();
+                let note = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+                let method = field(&note, "method").as_str().unwrap();
+                let Value::Array(params) = field(&note, "params") else {
+                    panic!("expected notification params array");
+                };
+                if method == "blockchain.scripthash.subscribe" {
+                    assert_eq!(params[0].as_str(), Some(sh.as_str()));
+                    saw_scripthash_notify = true;
+                } else if method == "blockchain.scriptpubkey.subscribe" {
+                    assert_eq!(params[0].as_str(), Some(sh.as_str()));
+                    script_status = Some(params[1].clone());
+                }
+            }
+            assert!(saw_scripthash_notify);
+            let script_status = script_status.unwrap();
+            let txid = crate::chain::hash_display(block4.transactions.as_ref().unwrap().first.txid()).to_string();
+            let outpoint = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":24,"method":"blockchain.outpoint.subscribe","params":["{txid}",0,"{spk_hex}"]}}"#),
+            ).await;
+            assert_eq!(field(field(&outpoint, "result"), "funder_height").as_i64(), Some(4));
+
+            let missing = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":25,"method":"blockchain.outpoint.get_status","params":["{txid}",1,"{spk_hex}"]}}"#),
+            ).await;
+            assert_keys(field(&missing, "result"), &[]);
+
+            let old_hash = block4.header.hash();
+            block4.header.time += 1;
+            block4.header = crate::pow::mined_for_regtest(block4.header);
+            assert_ne!(old_hash, block4.header.hash());
+            let mut replacement = Vec::new();
+            block4.encode(&mut replacement);
+            assert_eq!(
+                handle.submit_block(replacement, submit_clock + 70).await.unwrap(),
+                Err(crate::submission::SubmitError::Reject(crate::submission::Reject::Inconclusive))
+            );
+            let (_, raw5) = mine_regtest_coinbase_block(block4.header, 5, vec![0x51], 5);
+            handle.submit_block(raw5, submit_clock + 80).await.unwrap().unwrap();
+            runner.run_all_to_height(indexes, 5).await;
+
+            let mut saw_outpoint = false;
+            let mut saw_script = false;
+            for _ in 0..2 {
+                let mut line = String::new();
+                tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line))
+                    .await.expect("same-height reorg notification timed out").unwrap();
+                let note = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+                match field(&note, "method").as_str() {
+                    Some("blockchain.outpoint.subscribe") => {
+                        assert_eq!(field(&note, "params"), &Value::Array(vec![
+                            Value::String(txid.clone()), Value::unsigned(0), field(&outpoint, "result").clone()
+                        ]));
+                        saw_outpoint = true;
+                    }
+                    Some("blockchain.scriptpubkey.subscribe") => {
+                        assert_eq!(field(&note, "params"), &Value::Array(vec![
+                            Value::String(sh.clone()), script_status.clone()
+                        ]));
+                        saw_script = true;
+                    }
+                    other => panic!("unexpected reorg notification {other:?}"),
+                }
+            }
+            assert!(saw_outpoint);
+            assert!(saw_script);
+
+            let unsub = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":13,"method":"blockchain.scriptpubkey.unsubscribe","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&unsub, "result"), &Value::Bool(true));
+            let unsub_again = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":14,"method":"blockchain.scriptpubkey.unsubscribe","params":["{spk_hex}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&unsub_again, "result"), &Value::Bool(false));
+
+            let bad_spk = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":15,"method":"blockchain.scriptpubkey.get_balance","params":["zz"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&bad_spk, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+            let odd_spk = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":16,"method":"blockchain.scriptpubkey.get_history","params":["001"]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&odd_spk, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+
+            shutdown_tx.send(true).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let tiny_server =
+                Server::new(handle.clone(), test_clock).with_limits(1, 16, RESPONSE_BYTES_MAX);
+            let (listener2, bound2) = listen(addr).unwrap();
+            let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+            let serve_task2 = tokio::task::spawn_local(tiny_server.serve(listener2, shutdown_rx2));
+
+            let stream2 = tokio::net::TcpStream::connect(bound2).await.unwrap();
+            let (read_half2, mut writer2) = stream2.into_split();
+            let mut reader2 = tokio::io::BufReader::new(read_half2);
+
+            for (idx, req) in [
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":20,"method":"blockchain.scripthash.get_history","params":["{sh}"]}}"#
+                ),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":21,"method":"blockchain.scripthash.subscribe","params":["{sh}"]}}"#
+                ),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":22,"method":"blockchain.scriptpubkey.get_history","params":["{spk_hex}"]}}"#
+                ),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":23,"method":"blockchain.scriptpubkey.subscribe","params":["{spk_hex}"]}}"#
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let resp = send_rpc(&mut reader2, &mut writer2, &req).await;
+                assert_eq!(
+                    field(field(&resp, "error"), "code").as_i64(),
+                    Some(ERR_HISTORY_TOO_LARGE),
+                    "expected error code 10001 for request index {idx}"
+                );
+            }
+
+            shutdown_tx2.send(true).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task2)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(reader);
+            drop(writer);
+            drop(reader2);
+            drop(writer2);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_1_7_outpoint_lifecycle_testmempoolaccept_and_mempool_recent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let spk = crate::mempool_accept::support::witness_script_hash(&[
+                crate::mempool_accept::support::OP_TRUE,
+            ]);
+            let spk_hex = hex_lower(&spk);
+            let other_spk = vec![0x51, 0x01, 0x99];
+
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let submit_clock = u64::from(genesis.time) + 600;
+
+            let mut prev = genesis;
+            let mut mature_coinbase_txids = Vec::new();
+            for height in 1..=115 {
+                let target_spk = if height <= 15 {
+                    spk.clone()
+                } else {
+                    other_spk.clone()
+                };
+                let (block, raw) =
+                    mine_regtest_coinbase_block(prev, height, target_spk, height as u8);
+                if height <= 15 {
+                    mature_coinbase_txids
+                        .push(block.transactions.as_ref().unwrap().first.txid());
+                }
+                prev = block.header;
+                handle
+                    .submit_block(raw, submit_clock + height as u64)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let indexes = crate::index::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+                electrumindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 115).await;
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::task::spawn_local(server.serve(listener, shutdown_rx));
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            let version = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":0,"method":"server.version","params":["wallet","1.7"]}"#,
+            ).await;
+            assert_eq!(field(&version, "result"), &Value::Array(vec![Value::String(SERVER_VERSION.into()), Value::String("1.7".into())]));
+
+            let empty_recent = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":1,"method":"mempool.recent","params":[]}"#,
+            )
+            .await;
+            assert_eq!(field(&empty_recent, "result"), &Value::Array(Vec::new()));
+
+            let parent_tx = p2wsh_op_true_spend(
+                mature_coinbase_txids[0],
+                0,
+                vec![(4_999_990_000, spk.clone())],
+            );
+            let child_tx = p2wsh_op_true_spend(
+                parent_tx.txid(),
+                0,
+                vec![(4_999_980_000, spk.clone())],
+            );
+            let parent_hex = encode_tx_hex(&parent_tx);
+            let child_hex = encode_tx_hex(&child_tx);
+
+            let dry_single = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.transaction.testmempoolaccept","params":[["{parent_hex}"]]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(dry_single_arr) = field(&dry_single, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(dry_single_arr.len(), 1);
+            assert_keys(&dry_single_arr[0], &["txid", "wtxid", "allowed"]);
+            assert_eq!(field(&dry_single_arr[0], "txid").as_str(), Some(crate::chain::hash_display(parent_tx.txid()).to_string().as_str()));
+            assert_eq!(field(&dry_single_arr[0], "wtxid").as_str(), Some(crate::chain::hash_display(parent_tx.wtxid()).to_string().as_str()));
+            assert_eq!(field(&dry_single_arr[0], "allowed"), &Value::Bool(true));
+
+            let dry_pkg = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.transaction.testmempoolaccept","params":[["{parent_hex}","{child_hex}"]]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(dry_pkg_arr) = field(&dry_pkg, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(dry_pkg_arr.len(), 2);
+            assert_eq!(field(&dry_pkg_arr[0], "allowed"), &Value::Bool(true));
+            assert_eq!(field(&dry_pkg_arr[1], "allowed"), &Value::Bool(true));
+
+            let dry_orphan = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":4,"method":"blockchain.transaction.testmempoolaccept","params":[["{child_hex}"]]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(dry_orphan_arr) = field(&dry_orphan, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(field(&dry_orphan_arr[0], "allowed"), &Value::Bool(false));
+            assert_eq!(
+                field(&dry_orphan_arr[0], "reason").as_str(),
+                Some("missing-inputs")
+            );
+
+            let duplicate = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":40,"method":"blockchain.transaction.testmempoolaccept","params":[["{parent_hex}","{parent_hex}"]]}}"#),
+            ).await;
+            let Value::Array(results) = field(&duplicate, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(results.len(), 2);
+            for result in results {
+                assert_keys(result, &["txid", "wtxid", "reason"]);
+                assert_eq!(field(result, "reason").as_str(), Some("package-contains-duplicates"));
+            }
+
+            let still_empty_recent = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":5,"method":"mempool.recent","params":[]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(&still_empty_recent, "result"),
+                &Value::Array(Vec::new())
+            );
+
+            let unknown_txid = crate::chain::hash_display(parent_tx.txid()).to_string();
+            for (req_id, hint_part) in [(6, ""), (7, &format!(r#","{spk_hex}""#))] {
+                let status = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",0{hint_part}]}}"#
+                    ),
+                )
+                .await;
+                let res = field(&status, "result");
+                assert_keys(res, &[]);
+            }
+
+            let sub_outpoint = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":8,"method":"blockchain.outpoint.subscribe","params":["{unknown_txid}",0]}}"#
+                ),
+            )
+            .await;
+            assert_keys(field(&sub_outpoint, "result"), &[]);
+
+            handle
+                .send_transaction(
+                    parent_tx.clone(),
+                    FEE_RATE_SAT_PER_KVB_MAX_DEFAULT,
+                    submit_clock + 200,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("mempool funding notification timed out")
+            .unwrap();
+            let note1 = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&note1, "method").as_str(),
+                Some("blockchain.outpoint.subscribe")
+            );
+            let Value::Array(params1) = field(&note1, "params") else {
+                panic!("expected params array");
+            };
+            assert_eq!(params1[0].as_str(), Some(unknown_txid.as_str()));
+            assert_eq!(params1[1].as_i64(), Some(0));
+            assert_eq!(field(&params1[2], "funder_height").as_i64(), Some(0));
+            assert_keys(&params1[2], &["funder_height"]);
+
+            for (req_id, hint_part) in [(9, ""), (10, &format!(r#","{spk_hex}""#))] {
+                let status = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",0{hint_part}]}}"#
+                    ),
+                )
+                .await;
+                let res = field(&status, "result");
+                assert_eq!(field(res, "funder_height").as_i64(), Some(0));
+                assert_keys(res, &["funder_height"]);
+            }
+
+            let missing_output = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":41,"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",1]}}"#),
+            ).await;
+            assert_keys(field(&missing_output, "result"), &[]);
+
+            let (block116, raw116) = mine_regtest_block_with_txs(
+                prev,
+                116,
+                other_spk.clone(),
+                vec![parent_tx.clone()],
+                116,
+            );
+            handle
+                .submit_block(raw116, submit_clock + 210)
+                .await
+                .unwrap()
+                .unwrap();
+            let syncing = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":42,"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",0]}}"#),
+            ).await;
+            assert_eq!(field(field(&syncing, "error"), "code").as_i64(), Some(ERR_INTERNAL));
+            runner.run_all_to_height(indexes, 116).await;
+
+            line.clear();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("confirmed funding notification timed out")
+            .unwrap();
+            let note2 = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+            let Value::Array(params2) = field(&note2, "params") else {
+                panic!("expected params array");
+            };
+            assert_eq!(
+                field(&params2[2], "funder_height").as_i64(),
+                Some(116)
+            );
+            assert_keys(&params2[2], &["funder_height"]);
+
+            for (req_id, hint_part) in [(11, ""), (12, &format!(r#","{spk_hex}""#))] {
+                let status = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",0{hint_part}]}}"#
+                    ),
+                )
+                .await;
+                let res = field(&status, "result");
+                assert_eq!(field(res, "funder_height").as_i64(), Some(116));
+                assert_keys(res, &["funder_height"]);
+            }
+
+            handle
+                .send_transaction(
+                    child_tx.clone(),
+                    FEE_RATE_SAT_PER_KVB_MAX_DEFAULT,
+                    submit_clock + 220,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+            line.clear();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("mempool spend notification timed out")
+            .unwrap();
+            let note3 = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+            let Value::Array(params3) = field(&note3, "params") else {
+                panic!("expected params array");
+            };
+            let child_txid_str = crate::chain::hash_display(child_tx.txid()).to_string();
+            assert_keys(&params3[2], &["funder_height", "spender_txhash", "spender_height"]);
+            assert_eq!(
+                field(&params3[2], "spender_txhash").as_str(),
+                Some(child_txid_str.as_str())
+            );
+            assert_eq!(
+                field(&params3[2], "spender_height").as_i64(),
+                Some(0)
+            );
+
+            let (_, raw117) = mine_regtest_block_with_txs(
+                block116.header,
+                117,
+                other_spk.clone(),
+                vec![child_tx.clone()],
+                117,
+            );
+            handle
+                .submit_block(raw117, submit_clock + 230)
+                .await
+                .unwrap()
+                .unwrap();
+            runner.run_all_to_height(indexes, 117).await;
+
+            line.clear();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("confirmed spend notification timed out")
+            .unwrap();
+            let note4 = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+            let Value::Array(params4) = field(&note4, "params") else {
+                panic!("expected params array");
+            };
+            assert_eq!(
+                field(&params4[2], "spender_txhash").as_str(),
+                Some(child_txid_str.as_str())
+            );
+            assert_eq!(
+                field(&params4[2], "spender_height").as_i64(),
+                Some(117)
+            );
+
+            for (req_id, hint_part) in [(13, ""), (14, &format!(r#","{spk_hex}""#))] {
+                let status = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{req_id},"method":"blockchain.outpoint.get_status","params":["{unknown_txid}",0{hint_part}]}}"#
+                    ),
+                )
+                .await;
+                let res = field(&status, "result");
+                assert_eq!(field(res, "funder_height").as_i64(), Some(116));
+                assert_eq!(
+                    field(res, "spender_txhash").as_str(),
+                    Some(child_txid_str.as_str())
+                );
+                assert_eq!(field(res, "spender_height").as_i64(), Some(117));
+            }
+
+            let (alt117, raw_alt117) =
+                mine_regtest_coinbase_block(block116.header, 117, other_spk.clone(), 0x77);
+            let (_alt118, raw_alt118) =
+                mine_regtest_coinbase_block(alt117.header, 118, other_spk.clone(), 0x78);
+            assert_eq!(
+                handle
+                    .submit_block(raw_alt117, submit_clock + 240)
+                    .await
+                    .unwrap(),
+                Err(crate::submission::SubmitError::Reject(
+                    crate::submission::Reject::Inconclusive
+                ))
+            );
+            handle
+                .submit_block(raw_alt118, submit_clock + 250)
+                .await
+                .unwrap()
+                .unwrap();
+            runner.run_all_to_height(indexes, 118).await;
+
+            line.clear();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("reorg outpoint notification timed out")
+            .unwrap();
+            let note5 = crate::json::parse(line.trim_end().as_bytes()).unwrap();
+            let Value::Array(params5) = field(&note5, "params") else {
+                panic!("expected params array");
+            };
+            assert_eq!(
+                field(&params5[2], "funder_height").as_i64(),
+                Some(116)
+            );
+            assert_eq!(
+                field(&params5[2], "spender_txhash").as_str(),
+                Some(child_txid_str.as_str())
+            );
+            assert_eq!(
+                field(&params5[2], "spender_height").as_i64(),
+                Some(0)
+            );
+
+            let unsub = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":15,"method":"blockchain.outpoint.unsubscribe","params":["{unknown_txid}",0]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&unsub, "result"), &Value::Bool(true));
+            let unsub2 = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":16,"method":"blockchain.outpoint.unsubscribe","params":["{unknown_txid}",0]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&unsub2, "result"), &Value::Bool(false));
+
+            let mut expected_recent = Vec::new();
+            for (offset, &coinbase_txid) in mature_coinbase_txids[1..=12].iter().enumerate() {
+                let index = i64::try_from(offset + 1).unwrap();
+                let tx = p2wsh_op_true_spend(
+                    coinbase_txid,
+                    0,
+                    vec![(4_999_990_000 - (index * 1000), spk.clone())],
+                );
+                expected_recent.push((tx.txid(), 10_000 + index * 1000));
+                handle
+                    .send_transaction(
+                        tx,
+                        FEE_RATE_SAT_PER_KVB_MAX_DEFAULT,
+                        crate::fixtures::CLOCK + 100 + u64::try_from(index).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let recent = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":17,"method":"mempool.recent","params":[]}"#,
+            )
+            .await;
+            let Value::Array(recent_arr) = field(&recent, "result") else {
+                panic!("expected array result");
+            };
+            assert_eq!(recent_arr.len(), 10);
+            for (item, &(txid, fee)) in recent_arr.iter().zip(expected_recent.iter().rev()) {
+                let expected_txid = crate::chain::hash_display(txid).to_string();
+                assert_eq!(field(item, "txid").as_str(), Some(expected_txid.as_str()));
+                assert_eq!(field(item, "fee").as_i64(), Some(fee));
+                assert!(field(item, "vsize").as_i64().unwrap() > 0);
+                assert_keys(item, &["txid", "fee", "vsize"]);
+            }
+
+            let (funding, fee) = *expected_recent.last().unwrap();
+            let spend = p2wsh_op_true_spend(funding, 0, vec![(4_999_990_000 - fee, spk.clone())]);
+            let spender = crate::chain::hash_display(spend.txid()).to_string();
+            handle.send_transaction(spend, FEE_RATE_SAT_PER_KVB_MAX_DEFAULT, crate::fixtures::CLOCK + 113)
+                .await.unwrap().unwrap();
+            let funding = crate::chain::hash_display(funding).to_string();
+            let status = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(r#"{{"jsonrpc":"2.0","id":18,"method":"blockchain.outpoint.get_status","params":["{funding}",0]}}"#),
+            ).await;
+            let status = field(&status, "result");
+            assert_eq!(field(status, "funder_height").as_i64(), Some(0));
+            assert_eq!(field(status, "spender_txhash").as_str(), Some(spender.as_str()));
+            assert_eq!(field(status, "spender_height").as_i64(), Some(-1));
+
+            shutdown_tx.send(true).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(reader);
+            drop(writer);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn scriptpubkey_and_outpoint_parameters_enforce_wire_bounds() {
+        let script = Value::String("aB".repeat(crate::script::SCRIPT_SIZE_MAX));
+        let expected = crate::txindex::script_hash(&vec![0xab; crate::script::SCRIPT_SIZE_MAX]);
+        assert_eq!(
+            parse_script_pubkey(&script, "scriptpubkey").unwrap(),
+            expected
+        );
+        let too_long = Value::String("ab".repeat(crate::script::SCRIPT_SIZE_MAX + 1));
+        let txid = Value::String("a0".repeat(32));
+        let index = Value::unsigned(u64::from(u32::MAX));
+        let method = "blockchain.outpoint.subscribe";
+        let request =
+            parse_method_request(method, &[txid.clone(), index.clone(), script.clone()]).unwrap();
+        let Request::OutpointSubscribe { outpoint, spk_hint } = request else {
+            panic!("expected subscription");
+        };
+        assert_eq!(outpoint.vout, u32::MAX);
+        assert_eq!(spk_hint, Some(expected));
+        for bad in [
+            Value::integer(-1),
+            Value::unsigned(u64::from(u32::MAX) + 1),
+            Value::String("1".into()),
+            Value::Null,
+        ] {
+            let error = parse_method_request(method, &[txid.clone(), bad]).unwrap_err();
+            assert_eq!(error.code, ERR_INVALID_PARAMS);
+        }
+        for bad in [too_long, Value::String("zz".into()), Value::Bool(false)] {
+            let error =
+                parse_method_request(method, &[txid.clone(), index.clone(), bad]).unwrap_err();
+            assert_eq!(error.code, ERR_INVALID_PARAMS);
+        }
+        let error = parse_method_request("blockchain.outpoint.unsubscribe", &[txid, index, script])
+            .unwrap_err();
+        assert_eq!(error.code, ERR_INVALID_PARAMS);
+    }
+
+    #[test]
+    fn notifications_filter_unknown_outpoints_and_rotate_busy_queues() {
+        let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
+        let hash = crate::txindex::script_hash(b"script");
+        let outpoint = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+            vout: 0,
+        };
+        state.scripthashes.active.insert(hash, None);
+        state.scriptpubkeys.active.insert(hash, None);
+        state
+            .outpoints
+            .active
+            .insert(outpoint, OutpointStatus::Unknown);
+        handle_mempool_delta(
+            &mut state,
+            Ok(crate::mempool::ScriptDelta::Affected {
+                scripts: [hash].into(),
+                txids: [bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32])].into(),
+            }),
+        )
+        .unwrap();
+        assert!(state.outpoints.pending.is_empty());
+        assert_eq!(state.scripthashes.pending.len(), 1);
+        assert_eq!(state.scriptpubkeys.pending.len(), 1);
+        handle_mempool_delta(
+            &mut state,
+            Ok(crate::mempool::ScriptDelta::Affected {
+                scripts: [hash].into(),
+                txids: [outpoint.txid].into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(state.outpoints.pending.len(), 1);
+        for _ in 0..2 {
+            assert_eq!(state.next_notification_kind(), NotificationKind::ScriptHash);
+            assert_eq!(
+                state.next_notification_kind(),
+                NotificationKind::ScriptPubKey
+            );
+            assert_eq!(state.next_notification_kind(), NotificationKind::Outpoint);
+        }
+    }
+
+    #[test]
+    fn outpoint_and_scriptpubkey_subscriptions_share_connection_and_ip_limits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (owner, handle) = spawn_tls_test_chain_owner();
+            let limits = PerIpLimits::new(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                std::num::NonZeroUsize::new(2).unwrap(),
+                Vec::new(),
+            );
+            let server = Server::new(handle, test_clock)
+                .with_per_ip_limits(limits)
+                .with_limits(SCRIPT_HASH_CANDIDATES_MAX, 2, RESPONSE_BYTES_MAX);
+            let ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+            let guard = server.try_acquire_peer(ip).unwrap();
+            let mut state = ConnectionState::new(guard);
+            let mut deltas = None;
+
+            let op1 = crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+                vout: 0,
+            };
+            let op2 = crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]),
+                vout: 0,
+            };
+            assert!(
+                handle_outpoint_subscribe(
+                    &server,
+                    &mut state,
+                    &mut deltas,
+                    op1,
+                    None,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                handle_scriptpubkey_subscribe(
+                    &server,
+                    &mut state,
+                    &mut deltas,
+                    crate::txindex::script_hash(&[0x51, 0x01, 0xaa]),
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(state.subscription_count(), 2);
+
+            let Err(ExecuteError::Rpc(err)) = handle_outpoint_subscribe(
+                &server,
+                &mut state,
+                &mut deltas,
+                op2,
+                None,
+                RequestId::Null,
+                server.response_bytes_max,
+            )
+            .await
+            else {
+                panic!("expected connection subscription limit error");
+            };
+            assert_eq!(err.code, ERR_ELECTRUM);
+            assert_eq!(err.message, "subscription limit reached for connection");
+
+            let mut second = ConnectionState::new(server.try_acquire_peer(ip).unwrap());
+            let mut second_deltas = None;
+            let Err(ExecuteError::Rpc(err)) = handle_outpoint_subscribe(
+                &server,
+                &mut second,
+                &mut second_deltas,
+                op2,
+                None,
+                RequestId::Null,
+                server.response_bytes_max,
+            )
+            .await
+            else {
+                panic!("expected IP subscription limit error");
+            };
+            assert_eq!(err.message, "subscription limit reached for IP");
+            assert_eq!(second.subscription_count(), 0);
+            assert!(second_deltas.is_none());
+
+            assert!(
+                handle_outpoint_unsubscribe(
+                    &mut state,
+                    &mut deltas,
+                    op1,
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert!(
+                handle_scriptpubkey_unsubscribe(
+                    &mut state,
+                    &mut deltas,
+                    crate::txindex::script_hash(&[0x51, 0x01, 0xaa]),
+                    RequestId::Null,
+                    server.response_bytes_max,
+                )
+                .is_ok()
+            );
+            assert_eq!(state.subscription_count(), 0);
+            assert!(deltas.is_none());
+            assert!(
+                handle_outpoint_subscribe(
+                    &server,
+                    &mut second,
+                    &mut second_deltas,
+                    op2,
+                    None,
+                    RequestId::Null,
+                    server.response_bytes_max
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(second.subscription_count(), 1);
+            assert!(second_deltas.is_some());
+
+            drop(state);
             owner.shutdown_without_flush().await.unwrap();
         });
     }
@@ -11156,9 +13362,9 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
         for index in 0..SUBSCRIPTIONS_PER_CONNECTION_MAX {
             let script = crate::txindex::script_hash(&index.to_le_bytes());
-            state.script_subscriptions.insert(script, None);
+            state.scripthashes.active.insert(script, None);
         }
-        let mut expected: Vec<_> = state.script_subscriptions.keys().copied().collect();
+        let mut expected: Vec<_> = state.scripthashes.active.keys().copied().collect();
         handle_mempool_delta(
             &mut state,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(1)),
@@ -11166,22 +13372,25 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         .unwrap();
         handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
         assert_eq!(
-            state.pending_notifications.len(),
+            state.scripthashes.pending.len(),
             SUBSCRIPTIONS_PER_CONNECTION_MAX
         );
 
         let removed = expected.remove(NOTIFY_BATCH_MAX - 1);
-        state.pending_notifications.remove(&removed);
+        state.scripthashes.pending.remove(&removed);
         handle_mempool_delta(
             &mut state,
-            Ok(crate::mempool::ScriptDelta::Affected([removed].into())),
+            Ok(crate::mempool::ScriptDelta::Affected {
+                scripts: [removed].into(),
+                txids: [].into(),
+            }),
         )
         .unwrap();
         expected.push(removed);
         for batch in expected.chunks(NOTIFY_BATCH_MAX) {
-            assert_eq!(state.pending_notifications.pop_batch(), batch);
+            assert_eq!(state.scripthashes.pending.pop_batch(), batch);
         }
-        assert!(state.pending_notifications.is_empty());
+        assert!(state.scripthashes.pending.is_empty());
     }
 
     #[test]
@@ -11196,7 +13405,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let (sender, mut deltas) = tokio::sync::broadcast::channel(1);
             let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             let script = crate::txindex::script_hash(b"queued");
-            state.script_subscriptions.insert(script, None);
+            state.scripthashes.active.insert(script, None);
             handle_mempool_delta(&mut state, Ok(crate::mempool::ScriptDelta::Reset)).unwrap();
             let (mut reader, mut writer) = tokio::io::duplex(1);
             let mut idle = std::pin::pin!(tokio::time::sleep(state.idle_timeout()));
@@ -11226,7 +13435,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                     assert!(matches!(event, ConnectionEvent::MempoolDelta(Ok(_))));
                 }
             }
-            assert_eq!(state.pending_notifications.pop_batch(), [script]);
+            assert_eq!(state.scripthashes.pending.pop_batch(), [script]);
             owner.shutdown_without_flush().await.unwrap();
         });
     }
@@ -11239,7 +13448,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             .unwrap();
         runtime.block_on(async {
             let script = crate::txindex::script_hash(b"panic");
-            evaluate_notification_batch(&[script], |_| async {
+            evaluate_batch::<_, NotificationOutcome, _, _>(&[script], |_| async {
                 panic!("notification lookup invariant")
             })
             .await
@@ -11277,8 +13486,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             let mut newline_state = ConnectionState::new(PeerConnectionGuard::Excluded);
             for &script_hash in &scripts {
-                newline_state.script_subscriptions.insert(script_hash, None);
-                newline_state.pending_notifications.enqueue(script_hash);
+                newline_state.scripthashes.active.insert(script_hash, None);
+                newline_state.scripthashes.pending.enqueue(script_hash);
             }
             let mut newline_writer = RecordingWriter::new();
             let mut newline_stream = MessageStream::new(&mut newline_writer, Framing::Newline);
@@ -11326,7 +13535,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             }
 
             for &script_hash in &scripts[5..] {
-                newline_state.pending_notifications.enqueue(script_hash);
+                newline_state.scripthashes.pending.enqueue(script_hash);
             }
             let mut noop_writer = RecordingWriter::new();
             let mut noop_stream = MessageStream::new(&mut noop_writer, Framing::Newline);
@@ -11343,8 +13552,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
 
             let mut ws_state = ConnectionState::new(PeerConnectionGuard::Excluded);
             for &script_hash in &scripts[..5] {
-                ws_state.script_subscriptions.insert(script_hash, None);
-                ws_state.pending_notifications.enqueue(script_hash);
+                ws_state.scripthashes.active.insert(script_hash, None);
+                ws_state.scripthashes.pending.enqueue(script_hash);
             }
             let mut ws_writer = RecordingWriter::new();
             let mut ws_stream = MessageStream::new(&mut ws_writer, Framing::WebSocket);
@@ -11391,6 +13600,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         runtime.block_on(async {
             let state_0 = ElectrumSnapshotState {
                 txpos_height: Some(10),
+                txid_height: Some(10),
                 electrum_height: Some(10),
                 best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x10; 32]),
             };
@@ -11405,7 +13615,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             state.last_electrum_state = Some(state_0);
             for script_hash in [sh0, sh1, sh2] {
-                state.script_subscriptions.insert(script_hash, None);
+                state.scripthashes.active.insert(script_hash, None);
             }
             let mut writer = RecordingWriter::new();
             let mut stream = MessageStream::new(&mut writer, Framing::Newline);
@@ -11414,12 +13624,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .unwrap();
             handle_mempool_delta(
                 &mut state,
-                Ok(crate::mempool::ScriptDelta::Affected(
-                    [sh1, crate::txindex::script_hash(b"unsubscribed")].into(),
-                )),
+                Ok(crate::mempool::ScriptDelta::Affected {
+                    scripts: [sh1, crate::txindex::script_hash(b"unsubscribed")].into(),
+                    txids: [].into(),
+                }),
             )
             .unwrap();
-            assert_eq!(state.pending_notifications.len(), 3);
+            assert_eq!(state.scripthashes.pending.len(), 3);
             assert_eq!(state.pending_electrum_state, Some(state_1));
             drain_pending_notification_batch_with(
                 &mut state,
@@ -11439,10 +13650,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             )
             .await
             .unwrap();
-            assert!(state.pending_notifications.is_empty());
-            assert!(state.dirty_scripts.contains(&sh1));
-            assert!(!state.dirty_scripts.contains(&sh0));
-            assert!(!state.dirty_scripts.contains(&sh2));
+            assert!(state.scripthashes.pending.is_empty());
+            assert!(state.scripthashes.dirty.contains(&sh1));
+            assert!(!state.scripthashes.dirty.contains(&sh0));
+            assert!(!state.scripthashes.dirty.contains(&sh2));
             assert_eq!(state.last_electrum_state, Some(state_0));
             assert_eq!(state.pending_electrum_state, Some(state_1));
             assert_eq!(stream.stream.writes.len(), 1);
@@ -11450,8 +13661,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             handle_snapshot_change(&server, &mut state, &mut stream)
                 .await
                 .unwrap();
-            assert_eq!(state.pending_notifications.len(), 1);
-            assert!(state.pending_notifications.contains(&sh1));
+            assert_eq!(state.scripthashes.pending.len(), 1);
+            assert!(state.scripthashes.pending.contains(&sh1));
             drain_pending_notification_batch_with(
                 &mut state,
                 &mut stream,
@@ -11465,12 +13676,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             )
             .await
             .unwrap();
-            assert!(state.pending_notifications.is_empty());
-            assert!(state.dirty_scripts.is_empty());
+            assert!(state.scripthashes.pending.is_empty());
+            assert!(state.scripthashes.dirty.is_empty());
             assert_eq!(state.last_electrum_state, Some(state_1));
             assert_eq!(state.pending_electrum_state, None);
 
-            state.pending_notifications.enqueue(sh0);
+            state.scripthashes.pending.enqueue(sh0);
             let close = drain_pending_notification_batch_with(
                 &mut state,
                 &mut stream,
@@ -11504,9 +13715,9 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             handle_snapshot_change(&server, &mut live_state, &mut stream)
                 .await
                 .unwrap();
-            assert!(live_state.pending_notifications.contains(&sh_a));
-            assert!(live_state.pending_notifications.contains(&sh_b));
-            assert!(live_state.pending_notifications.contains(&sh_c));
+            assert!(live_state.scripthashes.pending.contains(&sh_a));
+            assert!(live_state.scripthashes.pending.contains(&sh_b));
+            assert!(live_state.scripthashes.pending.contains(&sh_c));
 
             assert!(
                 handle_scripthash_unsubscribe(
@@ -11518,8 +13729,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 )
                 .is_ok()
             );
-            assert!(!live_state.pending_notifications.contains(&sh_a));
-            assert!(live_state.pending_notifications.contains(&sh_b));
+            assert!(!live_state.scripthashes.pending.contains(&sh_a));
+            assert!(live_state.scripthashes.pending.contains(&sh_b));
             assert_eq!(live_state.pending_electrum_state, Some(state_1));
 
             assert!(
@@ -11534,8 +13745,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .await
                 .is_ok()
             );
-            assert!(!live_state.pending_notifications.contains(&sh_b));
-            assert!(live_state.pending_notifications.contains(&sh_c));
+            assert!(!live_state.scripthashes.pending.contains(&sh_b));
+            assert!(live_state.scripthashes.pending.contains(&sh_c));
 
             assert!(
                 handle_scripthash_unsubscribe(
@@ -11547,7 +13758,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 )
                 .is_ok()
             );
-            assert!(live_state.pending_notifications.is_empty());
+            assert!(live_state.scripthashes.pending.is_empty());
             assert_eq!(live_state.last_electrum_state, Some(state_1));
             assert_eq!(live_state.pending_electrum_state, None);
 
@@ -11561,8 +13772,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 )
                 .is_ok()
             );
-            assert!(live_state.script_subscriptions.is_empty());
-            assert!(live_state.pending_notifications.is_empty());
+            assert!(live_state.scripthashes.active.is_empty());
+            assert!(live_state.scripthashes.pending.is_empty());
             assert!(live_state.last_electrum_state.is_none());
             assert!(live_state.pending_electrum_state.is_none());
             assert!(deltas_rx.is_none());
@@ -11754,6 +13965,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 .collect();
             let target_snapshot = ElectrumSnapshotState {
                 txpos_height: Some(100),
+                txid_height: Some(100),
                 electrum_height: Some(100),
                 best_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x77; 32]),
             };
@@ -11790,8 +14002,8 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             let mut state = ConnectionState::new(PeerConnectionGuard::Excluded);
             state.pending_electrum_state = Some(target_snapshot);
             for &script_hash in &scripts {
-                state.script_subscriptions.insert(script_hash, None);
-                state.pending_notifications.enqueue(script_hash);
+                state.scripthashes.active.insert(script_hash, None);
+                state.scripthashes.pending.enqueue(script_hash);
             }
             let mut batched_writer = RecordingWriter::new();
             let mut batched_stream = MessageStream::new(&mut batched_writer, Framing::Newline);

@@ -2764,19 +2764,19 @@ fn drift_checks_detect_removed_interfaces() {
 
     for (from, to) in [
         (
+            "protocol versions `1.4` through `1.7`",
             "protocol versions `1.4` through `1.6`",
-            "protocol versions `1.4` through `1.5`",
         ),
         (
+            "negotiates protocol `1.4` through `1.7`",
             "negotiates protocol `1.4` through `1.6`",
-            "negotiates protocol `1.4` through `1.5`",
         ),
         (", `server.features`", ""),
         ("`server.features`", "`server.features`, `server.stale`"),
         ("`server.features`", "`server.features`, `server.features`"),
         (
-            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |",
-            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features`, `blockchain.relayfee` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee` |",
+            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.estimatefee`, `blockchain.relayfee` |",
+            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features`, `blockchain.relayfee` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.estimatefee` |",
         ),
         (
             "| Concurrent connections | `64` |",

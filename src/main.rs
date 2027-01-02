@@ -148,14 +148,14 @@ Options:
       Disable the REST interface (overrides config).
       Mutually exclusive with --rest.
   --electrum [<ip>:]<port>
-      Serve the Electrum 1.4 JSON-RPC protocol over plain TCP. Port alone binds
-      127.0.0.1:<port>. Requires --electrumindex.
+      Serve the Electrum 1.4-1.7 JSON-RPC protocol over plain TCP.
+      Port alone binds 127.0.0.1:<port>. Requires --electrumindex.
       Mutually exclusive with --no-electrum.
   --no-electrum
       Clear the configured Electrum server address (overrides config).
       Mutually exclusive with --electrum.
   --electrum-tls [<ip>:]<port>
-      Serve the Electrum 1.4-1.6 JSON-RPC protocol over TLS (TLS 1.2/1.3).
+      Serve the Electrum 1.4-1.7 JSON-RPC protocol over TLS (TLS 1.2/1.3).
       Port alone binds 127.0.0.1:<port>. Requires --electrumindex,
       --electrum-tls-cert, and --electrum-tls-key.
       Mutually exclusive with --no-electrum-tls.
@@ -169,14 +169,14 @@ Options:
       Path to the PEM private key file for --electrum-tls.
       Requires --electrum-tls.
   --electrum-ws [<ip>:]<port>
-      Serve the Electrum 1.4-1.6 JSON-RPC protocol over cleartext WebSocket
+      Serve the Electrum 1.4-1.7 JSON-RPC protocol over cleartext WebSocket
       (RFC 6455). Port alone binds 127.0.0.1:<port>. Requires --electrumindex.
       Mutually exclusive with --no-electrum-ws.
   --no-electrum-ws
       Clear the configured Electrum WebSocket address (overrides config).
       Mutually exclusive with --electrum-ws.
   --electrum-wss [<ip>:]<port>
-      Serve the Electrum 1.4-1.6 JSON-RPC protocol over encrypted WebSocket
+      Serve the Electrum 1.4-1.7 JSON-RPC protocol over encrypted WebSocket
       (RFC 6455 over TLS 1.2/1.3). Port alone binds 127.0.0.1:<port>. Requires
       --electrumindex, --electrum-wss-cert, and --electrum-wss-key.
       Mutually exclusive with --no-electrum-wss.
@@ -203,7 +203,7 @@ Options:
       Requires --electrum, --electrum-tls, --electrum-ws, or --electrum-wss.
       Default: 12.
   --electrum-max-subscriptions-per-ip <count>
-      Maximum active Electrum script hash subscriptions per remote IP
+      Maximum active Electrum script and outpoint subscriptions per IP
       (1..=262144). Requires --electrum, --electrum-tls, --electrum-ws, or
       --electrum-wss. Default: 16384.
   --electrum-limit-exclude <ip|cidr>
