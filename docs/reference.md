@@ -1557,7 +1557,8 @@ These operational limits are fixed at compile time:
 
 ## Transaction relay
 
-elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
+elo keeps valid standard transactions in its mempool. It follows Bitcoin Core 31.1 policy with
+an additional limit on how many transactions a replacement can remove. It
 exchanges them with the full outbound, manual, and inbound peers that ask for relay in their
 `version`. The 2 block-relay-only connections and the feelers carry no transactions, and with
 `--blocksonly` no connection does.
@@ -1587,9 +1588,13 @@ These limits are fixed at compile time:
 | Package limits (`submitpackage`, `testmempoolaccept`) | At most 25 transactions and 404,000 weight units |
 
 A transaction can replace the mempool transactions that spend the same outputs. It must pay more
-than all of them and their descendants, plus the incremental relay fee for its own size, touch at
-most 100 clusters, and make the fee rate diagram of the mempool strictly better. No opt-in signal is
-necessary.
+than all of them and their descendants, plus the incremental relay fee for its own size, and make
+the fee rate diagram of the mempool strictly better. No opt-in signal is necessary.
+
+Bitcoin Core 31.1 limits a replacement to 100 conflicting clusters. elo also limits it to 100
+transactions, including descendants. For a one-parent-one-child replacement, elo counts each
+transaction only once across both sets of conflicts. A replacement that would remove 101 transactions
+from two clusters gets `too many potential replacements`.
 
 A version 3 (TRUC, BIP431) transaction has at most 10,000 virtual bytes. It has at most 1 unconfirmed
 parent and 1 unconfirmed child, both also of version 3, and a child has at most 1,000 virtual bytes. A
