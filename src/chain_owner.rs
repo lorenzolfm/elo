@@ -793,6 +793,7 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::Cluster { .. }
                 | crate::mempool_desk::MempoolCommand::FeerateDiagram { .. }
                 | crate::mempool_desk::MempoolCommand::SpendingPrevouts { .. }
+                | crate::mempool_desk::MempoolCommand::Contains { .. }
                 | crate::mempool_desk::MempoolCommand::Raw { .. }
                 | crate::mempool_desk::MempoolCommand::EstimateFee { .. }
                 | crate::mempool_desk::MempoolCommand::FindUnknown { .. }
@@ -2838,6 +2839,14 @@ impl ChainHandle {
             |reply| crate::mempool_desk::MempoolCommand::SpendingPrevouts { outpoints, reply },
         )
         .await
+    }
+
+    pub(crate) async fn mempool_contains(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<bool, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Contains { txid, reply })
+            .await
     }
 
     pub(crate) async fn raw_mempool_transaction(
