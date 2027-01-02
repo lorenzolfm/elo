@@ -6938,6 +6938,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let result = self.handle_get_block_from_peer(block_hash, peer_id).await?;
                 reply.send(result);
             }
+            Command::SubmitHeader {
+                header,
+                clock,
+                reply,
+            } => {
+                self.handle_submit_header(header, clock, reply, on_log)
+                    .await?;
+            }
             Command::RewindPeers { fork_height, reply } => {
                 self.finish_single_in_flight_connect(on_log).await?;
                 self.finish_compaction(on_log).await?;
@@ -9227,6 +9235,56 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             totals,
         })
         .map_err(RunStop::Stdout)
+    }
+
+    async fn handle_submit_header(
+        &mut self,
+        header: crate::block::BlockHeader,
+        clock: u64,
+        reply: crate::peer_control::Reply<Result<(), crate::submission::HeaderSubmitError>>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        self.finish_single_in_flight_connect(on_log).await?;
+        self.finish_compaction(on_log).await?;
+        if self.in_flight_connect.is_some() || self.swiftsync.is_some() {
+            reply.send(Err(crate::submission::HeaderSubmitError::Reject(
+                crate::submission::HeaderReject::Inconclusive,
+            )));
+            return Ok(());
+        }
+        assert!(self.deferred_chain_work.is_empty());
+        let submitted = self
+            .chain
+            .submit_header(header, clock)
+            .await
+            .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?;
+        self.compaction.observe_start();
+        match submitted {
+            Ok(crate::submission::HeaderAccepted::Duplicate) => {
+                reply.send(Ok(()));
+                self.assert_sync_invariants();
+                Ok(())
+            }
+            Ok(crate::submission::HeaderAccepted::Extended) => {
+                reply.send(Ok(()));
+                let now = tokio::time::Instant::now();
+                let now_secs = self.now_secs(now);
+                self.peer_manager.record_tip_update(now_secs);
+                self.rpc_stale_tip.set(self.peer_manager.is_stale_tip());
+                self.refresh_metrics(now.into_std());
+                self.assert_sync_invariants();
+                Ok(())
+            }
+            Err(crate::submission::HeaderSubmitError::Reject(reject)) => {
+                reply.send(Err(crate::submission::HeaderSubmitError::Reject(reject)));
+                self.assert_sync_invariants();
+                Ok(())
+            }
+            Err(crate::submission::HeaderSubmitError::Storage(error)) => {
+                reply.send(Err(crate::submission::HeaderSubmitError::Storage(error)));
+                Err(self.storage_stop(error))
+            }
+        }
     }
 
     async fn handle_get_block_from_peer(
@@ -30235,6 +30293,119 @@ mod tests {
                 rx_missing_header.await.unwrap(),
                 Err(crate::peer_control::GetBlockFromPeerError::HeaderMissing)
             );
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn handle_peer_command_submit_header_extends_tip_and_rejects_during_swiftsync() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let block_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: genesis.hash(),
+                merkle_root: [0x61; 32],
+                time: genesis.time + 1,
+                ..genesis
+            });
+            let block_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: block_1.hash(),
+                merkle_root: [0x62; 32],
+                time: block_1.time + 1,
+                ..genesis
+            });
+            let clock = u64::from(block_2.time);
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let handle = chain.handle.clone();
+            let net_group = crate::netgroup::NetGroupManager::new(None);
+            let addrman = crate::addrman::AddrMan::new([9u8; 32], network, net_group);
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 8,
+                    block_relay_slots: 2,
+                    manual_peers: Vec::new(),
+                    anchors: Vec::new(),
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let metrics = Box::leak(Box::new(crate::metrics::Metrics::from_handle(&handle)));
+            let rpc_peers = Box::leak(Box::new(super::RpcPeers::default()));
+            let rpc_stale_tip = Box::leak(Box::new(super::RpcStaleTip::new(false)));
+            let mut node = super::Node::new_with_handle(
+                handle,
+                peer_manager,
+                DetRng(78),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                metrics,
+                rpc_peers,
+                rpc_stale_tip,
+                None,
+            )
+            .unwrap();
+            let mut on_log = |_event: &crate::logging::Event<'_>| Ok(());
+
+            let (tx1, rx1) = tokio::sync::oneshot::channel();
+            node.handle_peer_command(
+                crate::peer_control::Command::SubmitHeader {
+                    header: block_1,
+                    clock,
+                    reply: crate::peer_control::Reply::new(tx1),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rx1.await.unwrap(), Ok(()));
+            assert_eq!(node.tip().hash(), block_1.hash());
+            assert_eq!(node.tip().height(), 1);
+
+            let (tx_dup, rx_dup) = tokio::sync::oneshot::channel();
+            node.handle_peer_command(
+                crate::peer_control::Command::SubmitHeader {
+                    header: block_1,
+                    clock,
+                    reply: crate::peer_control::Reply::new(tx_dup),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rx_dup.await.unwrap(), Ok(()));
+
+            let mut node = node.with_swiftsync(super::SwiftSyncRunConfig::new(
+                std::path::PathBuf::from("/nonexistent-hints"),
+                10,
+                network.magic(),
+            ));
+            let (tx_swift, rx_swift) = tokio::sync::oneshot::channel();
+            node.handle_peer_command(
+                crate::peer_control::Command::SubmitHeader {
+                    header: block_2,
+                    clock,
+                    reply: crate::peer_control::Reply::new(tx_swift),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rx_swift.await.unwrap(),
+                Err(crate::submission::HeaderSubmitError::Reject(
+                    crate::submission::HeaderReject::Inconclusive
+                ))
+            );
+            assert_eq!(node.tip().hash(), block_1.hash());
 
             node.drain_background().await;
         });

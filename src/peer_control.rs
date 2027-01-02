@@ -240,6 +240,11 @@ pub(crate) enum Command {
         peer_id: crate::peer_manager::PeerId,
         reply: Reply<Result<(), GetBlockFromPeerError>>,
     },
+    SubmitHeader {
+        header: crate::block::BlockHeader,
+        clock: u64,
+        reply: Reply<Result<(), crate::submission::HeaderSubmitError>>,
+    },
     RewindPeers {
         fork_height: usize,
         reply: Reply<()>,

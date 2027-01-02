@@ -30,12 +30,13 @@ impl BlockHeader {
     }
 
     pub(crate) fn decode_exact(raw: &[u8]) -> Option<Self> {
-        let mut input = raw;
-        let header = Self::decode(&mut input).ok()?;
-        if !input.is_empty() {
+        if raw.len() != BLOCK_HEADER_SIZE {
             return None;
         }
-        assert_eq!(raw.len(), BLOCK_HEADER_SIZE);
+        let mut input = raw;
+        let header = Self::decode(&mut input).expect("80-byte slice decodes as a block header");
+        assert!(input.is_empty());
+        assert_eq!(header.to_bytes(), raw);
         Some(header)
     }
 }

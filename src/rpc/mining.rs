@@ -690,20 +690,40 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [hex_value] = super::take_params(params, &SUBMIT_HEADER_ARGS)?;
         let hex = super::require_str_param(hex_value.as_ref(), "hexdata")?;
-        let header = super::hex_bytes(hex)
-            .and_then(|raw| crate::block::BlockHeader::decode_exact(&raw))
-            .ok_or_else(|| {
-                super::RpcError::new(
-                    super::RPC_DESERIALIZATION_ERROR,
-                    "Block header decode failed",
-                )
-            })?;
+        let header = decode_header_hex(hex).ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_DESERIALIZATION_ERROR,
+                "Block header decode failed",
+            )
+        })?;
         let clock = crate::net::clock();
-        self.chain
-            .submit_header(header, clock)
-            .await
-            .map_err(super::chain_unavailable)?
-            .map_err(|reject| super::RpcError::new(super::RPC_VERIFY_ERROR, reject.to_string()))?;
+        let outcome = if let Some(controller) = &self.peer_controller {
+            controller
+                .call(|reply| crate::peer_control::Command::SubmitHeader {
+                    header,
+                    clock,
+                    reply,
+                })
+                .await
+                .ok_or_else(|| {
+                    super::RpcError::new(super::RPC_INTERNAL_ERROR, "Peer service unavailable")
+                })?
+        } else {
+            self.chain
+                .submit_header(header, clock)
+                .await
+                .map_err(super::chain_unavailable)?
+                .map(|_| ())
+        };
+        outcome.map_err(|error| match error {
+            crate::submission::HeaderSubmitError::Reject(reject) => {
+                super::RpcError::new(super::RPC_VERIFY_ERROR, reject.to_string())
+            }
+            crate::submission::HeaderSubmitError::Storage(error) => super::RpcError::new(
+                super::RPC_INTERNAL_ERROR,
+                format!("Failed to submit header: {error}"),
+            ),
+        })?;
         Ok(crate::json::Value::Null)
     }
 
@@ -740,6 +760,24 @@ impl super::Server {
         }
         Ok(crate::json::Value::Object(items))
     }
+}
+
+fn decode_header_hex(hex: &str) -> Option<crate::block::BlockHeader> {
+    const HEADER_HEX_LEN: usize = crate::block::BLOCK_HEADER_SIZE * 2;
+    let bytes: &[u8; HEADER_HEX_LEN] = hex.as_bytes().try_into().ok()?;
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    assert_eq!(remainder.len(), 0);
+    assert_eq!(pairs.len(), crate::block::BLOCK_HEADER_SIZE);
+    let mut raw = [0_u8; crate::block::BLOCK_HEADER_SIZE];
+    for (&[high_byte, low_byte], slot) in pairs.iter().zip(raw.iter_mut()) {
+        let high = super::hex_nibble(high_byte)?;
+        let low = super::hex_nibble(low_byte)?;
+        *slot = (high << 4) | low;
+    }
+    let header = crate::block::BlockHeader::decode_exact(&raw)
+        .expect("exact 80-byte buffer decodes as a block header");
+    assert_eq!(header.to_bytes(), raw);
+    Some(header)
 }
 
 fn format_block_template(
@@ -2765,6 +2803,7 @@ mod tests {
             String::from("zz"),
             super::hex_lower(&valid_header.to_bytes()[..79]),
             format!("{valid_hex}00"),
+            "00".repeat(crate::block::BLOCK_HEADER_SIZE * 4),
         ] {
             let (code, message) = rpc_error(&server, "submitheader", &format!(r#"["{bad_hex}"]"#));
             assert_eq!(code, super::super::RPC_DESERIALIZATION_ERROR);
@@ -2786,6 +2825,46 @@ mod tests {
         assert_eq!(orphan_code, super::super::RPC_VERIFY_ERROR);
         assert_eq!(orphan_message, "prev-blk-not-found");
 
+        let competing_valid = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: valid_header.version,
+            prev: valid_header.prev,
+            merkle_root: [0x99; 32],
+            time: valid_header.time,
+            bits: valid_header.bits,
+            nonce: 0,
+        });
+        assert_ne!(competing_valid.hash(), valid_header.hash());
+        let competing_valid_hex = super::hex_lower(&competing_valid.to_bytes());
+        let (fork_code, fork_message) = rpc_error(
+            &server,
+            "submitheader",
+            &format!(r#"["{competing_valid_hex}"]"#),
+        );
+        assert_eq!(fork_code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(fork_message, "inconclusive");
+
+        let mut competing_bad_pow = competing_valid;
+        competing_bad_pow.merkle_root = [0x9a; 32];
+        for nonce in 0..=u32::MAX {
+            competing_bad_pow.nonce = nonce;
+            if crate::pow::proven(&competing_bad_pow, crate::chainparams::Network::Regtest)
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert!(
+            crate::pow::proven(&competing_bad_pow, crate::chainparams::Network::Regtest).is_none()
+        );
+        let competing_bad_pow_hex = super::hex_lower(&competing_bad_pow.to_bytes());
+        let (fork_pow_code, fork_pow_message) = rpc_error(
+            &server,
+            "submitheader",
+            &format!(r#"["{competing_bad_pow_hex}"]"#),
+        );
+        assert_eq!(fork_pow_code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(fork_pow_message, "high-hash");
+
         let mut bad_pow_header = valid_header;
         bad_pow_header.prev = valid_header.hash();
         bad_pow_header.time = valid_header.time + 1;
@@ -2795,10 +2874,97 @@ mod tests {
                 break;
             }
         }
+        assert!(
+            crate::pow::proven(&bad_pow_header, crate::chainparams::Network::Regtest).is_none()
+        );
         let bad_pow_hex = super::hex_lower(&bad_pow_header.to_bytes());
         let (pow_code, pow_message) =
             rpc_error(&server, "submitheader", &format!(r#"["{bad_pow_hex}"]"#));
         assert_eq!(pow_code, super::super::RPC_VERIFY_ERROR);
         assert_eq!(pow_message, "high-hash");
+    }
+
+    #[test]
+    fn submitheader_rejects_below_work_min_and_maps_storage_errors_via_peer_controller() {
+        let low_work_chain = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::new(crate::chainparams::Network::Mainnet),
+        );
+        let low_work_server =
+            start_server(&low_work_chain, temp_cookie("submitheader-low-work")).unwrap();
+        let mainnet_genesis_hex =
+            super::hex_lower(&crate::chainparams::Network::Mainnet.genesis().to_bytes());
+        let (code, message) = rpc_error(
+            &low_work_server,
+            "submitheader",
+            &format!(r#"["{mainnet_genesis_hex}"]"#),
+        );
+        assert_eq!(code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(message, "inconclusive");
+
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let (controller, mut commands) = crate::peer_control::channel();
+        let server = start_server(&chain, temp_cookie("submitheader-peer-control"))
+            .unwrap()
+            .with_peer_controller(controller);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x51; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let header_hex = super::hex_lower(&header_1.to_bytes());
+
+        let responder = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut seen = 0_usize;
+                while let Some(command) = std::future::poll_fn(|cx| commands.poll_next(cx)).await {
+                    if let crate::peer_control::Command::SubmitHeader { header, reply, .. } =
+                        command
+                    {
+                        assert_eq!(header, header_1);
+                        seen += 1;
+                        match seen {
+                            1 => reply.send(Ok(())),
+                            2 => reply.send(Err(crate::submission::HeaderSubmitError::Reject(
+                                crate::submission::HeaderReject::Inconclusive,
+                            ))),
+                            3 => reply.send(Err(crate::submission::HeaderSubmitError::Storage(
+                                crate::storage::StorageError::needs_recovery(),
+                            ))),
+                            _ => unreachable!("unexpected SubmitHeader call count {seen}"),
+                        }
+                        if seen == 3 {
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+
+        assert_eq!(
+            rpc_result(&server, "submitheader", &format!(r#"["{header_hex}"]"#)),
+            crate::json::Value::Null
+        );
+        let (reject_code, reject_message) =
+            rpc_error(&server, "submitheader", &format!(r#"["{header_hex}"]"#));
+        assert_eq!(reject_code, super::super::RPC_VERIFY_ERROR);
+        assert_eq!(reject_message, "inconclusive");
+
+        let (storage_code, storage_message) =
+            rpc_error(&server, "submitheader", &format!(r#"["{header_hex}"]"#));
+        assert_eq!(storage_code, super::super::RPC_INTERNAL_ERROR);
+        assert!(
+            storage_message.starts_with("Failed to submit header:"),
+            "unexpected storage error message: {storage_message}"
+        );
+
+        responder.join().unwrap();
     }
 }

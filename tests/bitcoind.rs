@@ -9633,7 +9633,7 @@ fn submitheader_enables_getblockfrompeer_and_matches_bitcoind_error_codes() {
     let peer_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
     let peer_id = loop {
         let peers = elo_cli(&["getpeerinfo"]);
-        if peers.contains("\"id\":") {
+        if peers.contains("\"id\":") && raw_field(&peers, "synced_headers") != "-1" {
             break u64_field(&peers, "id").to_string();
         }
         assert!(std::time::Instant::now() < peer_deadline);
@@ -9656,7 +9656,7 @@ fn submitheader_enables_getblockfrompeer_and_matches_bitcoind_error_codes() {
     assert_eq!(u64_field(&header_info, "height"), 1);
 
     let fetched = elo_cli(&["getblockfrompeer", mined_hash, &peer_id]);
-    assert_eq!(fetched.trim(), "{}");
+    assert_eq!(fetched, "{\n}\n");
 
     let bad_hex_ours = elo_rpc(&["submitheader", "00"]);
     let bad_hex_core = bitcoind.rpc(&["submitheader", "00"]);
@@ -9681,13 +9681,16 @@ fn submitheader_enables_getblockfrompeer_and_matches_bitcoind_error_codes() {
     bad_pow[36..68].copy_from_slice(&[0x22; 32]);
     bad_pow[68..72].copy_from_slice(&(tip_time + 1).to_le_bytes());
     bad_pow[72..76].copy_from_slice(&0x207f_ffff_u32.to_le_bytes());
+    let mut found_bad_pow = false;
     for nonce in 0..=u32::MAX {
         bad_pow[76..80].copy_from_slice(&nonce.to_le_bytes());
         let hash = bitcoin_hashes::sha256d::Hash::hash(&bad_pow).to_byte_array();
         if hash[31] >= 0x7f {
+            found_bad_pow = true;
             break;
         }
     }
+    assert!(found_bad_pow);
     let bad_pow_hex = hex_bytes(&bad_pow);
     let pow_ours = elo_rpc(&["submitheader", &bad_pow_hex]);
     let pow_core = bitcoind.rpc(&["submitheader", &bad_pow_hex]);
