@@ -4484,7 +4484,9 @@ const HANDSHAKE_CORE_SENT_COUNT_MAX: usize = 5;
 const fn handshake_core_sent_count(relay: crate::tx_relay::Relay, peer_relay: bool) -> usize {
     match (relay, peer_relay) {
         (crate::tx_relay::Relay::Transactions, true) => HANDSHAKE_CORE_SENT_COUNT_MAX,
-        _ => HANDSHAKE_CORE_SENT_COUNT_MIN,
+        (crate::tx_relay::Relay::Transactions, false) | (crate::tx_relay::Relay::BlocksOnly, _) => {
+            HANDSHAKE_CORE_SENT_COUNT_MIN
+        }
     }
 }
 
@@ -4578,6 +4580,9 @@ async fn drive_handshake_machine(
                     traffic.sent.len(),
                     handshake_core_sent_count(relay, version.relay())
                 );
+                if relay == crate::tx_relay::Relay::BlocksOnly || !version.relay() {
+                    assert!(!tx_relay.supports_package_relay());
+                }
                 assert!(traffic.received.len() >= 2);
                 assert!(
                     traffic.received.len()

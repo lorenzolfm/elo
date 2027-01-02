@@ -2445,19 +2445,23 @@ mod utreexo_p2p {
             let peer_services = u64::from_le_bytes(first_payload[4..12].try_into().unwrap());
             let mut saw_wtxidrelay = false;
             let mut saw_sendaddrv2 = false;
-            loop {
+            let mut saw_verack = false;
+            for _ in 0..3 {
                 let (cmd, payload) = self.recv().unwrap();
                 match cmd.as_str() {
                     "wtxidrelay" => {
                         assert!(payload.is_empty());
+                        assert!(!saw_wtxidrelay, "duplicate wtxidrelay before verack");
                         saw_wtxidrelay = true;
                     }
                     "sendaddrv2" => {
                         assert!(payload.is_empty());
+                        assert!(!saw_sendaddrv2, "duplicate sendaddrv2 before verack");
                         saw_sendaddrv2 = true;
                     }
                     "verack" => {
                         assert!(payload.is_empty());
+                        saw_verack = true;
                         break;
                     }
                     other => panic!("unexpected pre-verack message for relay=false peer: {other}"),
@@ -2465,6 +2469,10 @@ mod utreexo_p2p {
             }
             assert!(saw_wtxidrelay, "expected wtxidrelay before verack");
             assert!(saw_sendaddrv2, "expected sendaddrv2 before verack");
+            assert!(
+                saw_verack,
+                "expected verack within 3 messages after version"
+            );
             self.send("verack", &[]);
             peer_services
         }

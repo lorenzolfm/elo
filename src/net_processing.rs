@@ -379,6 +379,13 @@ enum HandshakeRole {
     Inbound(Vec<u8>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageRelayNegotiation {
+    Disabled,
+    Offered,
+    Negotiated,
+}
+
 #[derive(Debug)]
 enum State {
     AwaitingVersion {
@@ -391,7 +398,7 @@ enum State {
         relay: crate::tx_relay::Relay,
         addr_format: crate::addr_relay::AddrFormat,
         tx_id_kind: crate::tx_relay::IdKind,
-        send_packages: bool,
+        package_relay: PackageRelayNegotiation,
         messages_left: std::num::NonZeroU32,
     },
 }
@@ -493,13 +500,19 @@ impl HandshakeMachine {
                 }
                 let require_services = matches!(role, HandshakeRole::Outbound);
                 let theirs = receive_version(message, nonce, require_services)?;
-                let send_packages = relay == crate::tx_relay::Relay::Transactions && theirs.relay();
+                let offer_send_packages =
+                    relay == crate::tx_relay::Relay::Transactions && theirs.relay();
+                let package_relay = if offer_send_packages {
+                    PackageRelayNegotiation::Offered
+                } else {
+                    PackageRelayNegotiation::Disabled
+                };
                 let machine = HandshakeMachine(State::AwaitingVerack {
                     theirs,
                     relay,
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     tx_id_kind: crate::tx_relay::IdKind::Txid,
-                    send_packages: false,
+                    package_relay,
                     messages_left: const { std::num::NonZeroU32::new(MESSAGE_COUNT_MAX - 1).unwrap() },
                 });
                 let outbound = match role {
@@ -507,12 +520,12 @@ impl HandshakeMachine {
                         assert!(!payload.is_empty());
                         HandshakeOutbound::VersionAndFeaturesAndVerack {
                             payload,
-                            send_packages,
+                            send_packages: offer_send_packages,
                         }
                     }
-                    HandshakeRole::Outbound => {
-                        HandshakeOutbound::FeaturesAndVerack { send_packages }
-                    }
+                    HandshakeRole::Outbound => HandshakeOutbound::FeaturesAndVerack {
+                        send_packages: offer_send_packages,
+                    },
                 };
                 Ok(HandshakeMachineStep::Reply(machine, outbound))
             }
@@ -521,18 +534,20 @@ impl HandshakeMachine {
                 relay,
                 mut addr_format,
                 mut tx_id_kind,
-                mut send_packages,
+                mut package_relay,
                 messages_left,
             } => {
                 match message.msg_type() {
                     crate::protocol::VERACK => {
-                        if send_packages {
+                        let negotiated_packages =
+                            package_relay == PackageRelayNegotiation::Negotiated;
+                        if negotiated_packages {
                             assert_eq!(relay, crate::tx_relay::Relay::Transactions);
                             assert!(theirs.relay());
                         }
                         let tx_relay = crate::tx_relay::PeerProtocol::from_negotiated(
                             tx_id_kind,
-                            send_packages,
+                            negotiated_packages,
                         );
                         return Ok(HandshakeMachineStep::Done {
                             version: theirs,
@@ -545,13 +560,12 @@ impl HandshakeMachine {
                     }
                     crate::protocol::WTXIDRELAY => tx_id_kind = crate::tx_relay::IdKind::Wtxid,
                     crate::protocol::SENDPACKAGES => {
-                        if relay == crate::tx_relay::Relay::Transactions
-                            && theirs.relay()
+                        if package_relay == PackageRelayNegotiation::Offered
                             && let Ok(parsed) =
                                 crate::protocol::SendPackages::from_bytes(message.payload())
                             && parsed.version >= crate::protocol::SENDPACKAGES_VERSION_1
                         {
-                            send_packages = true;
+                            package_relay = PackageRelayNegotiation::Negotiated;
                         }
                     }
                     crate::protocol::SENDTXRCNCL => {}
@@ -565,7 +579,7 @@ impl HandshakeMachine {
                         relay,
                         addr_format,
                         tx_id_kind,
-                        send_packages,
+                        package_relay,
                         messages_left,
                     },
                 )))
@@ -5292,11 +5306,16 @@ pub(crate) mod fuzz {
 
         fn version_payload(&mut self, our_nonce: u64, services_selector: u8) -> Vec<u8> {
             let their_nonce = our_nonce.wrapping_add(u64::from(self.byte()));
+            let their_relay = if (services_selector & 16) == 0 {
+                crate::tx_relay::Relay::Transactions
+            } else {
+                crate::tx_relay::Relay::BlocksOnly
+            };
             let mut theirs = super::our_version(
                 PEER_ADDRESS,
                 0,
                 their_nonce,
-                crate::tx_relay::Relay::Transactions,
+                their_relay,
                 crate::protocol::ServiceFlags::NONE,
                 0,
             );

@@ -1355,6 +1355,8 @@ struct OwnerInbox {
 }
 
 impl OwnerInbox {
+    const BUFFERED_MAX: usize = crate::net::OWNER_INBOX_CAPACITY;
+
     fn new(rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>) -> Self {
         Self {
             rx,
@@ -1363,6 +1365,7 @@ impl OwnerInbox {
     }
 
     async fn recv(&mut self) -> Option<crate::net::ConnToOwner> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
         if let Some(event) = self.buffered.pop_front() {
             return Some(event);
         }
@@ -1373,6 +1376,7 @@ impl OwnerInbox {
     fn try_recv(
         &mut self,
     ) -> Result<crate::net::ConnToOwner, tokio::sync::mpsc::error::TryRecvError> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
         if let Some(event) = self.buffered.pop_front() {
             return Ok(event);
         }
@@ -1383,6 +1387,7 @@ impl OwnerInbox {
         &mut self,
         peer_id: crate::peer_manager::PeerId,
     ) -> Option<crate::net::RunError> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
         if let Some(pos) = self.buffered.iter().position(|event| {
             matches!(
                 event,
@@ -1396,17 +1401,26 @@ impl OwnerInbox {
             };
             return Some(error);
         }
-        for _ in 0..crate::net::OWNER_INBOX_CAPACITY {
+        let remaining = Self::BUFFERED_MAX - self.buffered.len();
+        for _ in 0..remaining {
             match self.rx.try_recv() {
                 Ok(crate::net::ConnToOwner::Disconnected { peer_id: id, error })
                     if id == peer_id =>
                 {
+                    assert!(self.buffered.len() <= Self::BUFFERED_MAX);
                     return Some(error);
                 }
-                Ok(event) => self.buffered.push_back(event),
-                Err(_) => break,
+                Ok(event) => {
+                    assert!(self.buffered.len() < Self::BUFFERED_MAX);
+                    self.buffered.push_back(event);
+                }
+                Err(
+                    tokio::sync::mpsc::error::TryRecvError::Empty
+                    | tokio::sync::mpsc::error::TryRecvError::Disconnected,
+                ) => break,
             }
         }
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
         None
     }
 }
@@ -5905,6 +5919,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         peer_id: crate::peer_manager::PeerId,
         error: SendError,
     ) -> crate::net::RunError {
+        assert!(self.connected.contains_key(&peer_id));
         match error {
             SendError::Full => {
                 crate::net::RunError::Io(std::io::Error::other("peer send queue full"))
@@ -5925,13 +5940,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         error: SendError,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
+        assert!(self.connected.contains_key(&peer_id));
         let run_error = self.resolve_send_error(peer_id, error);
         let end = PeerEnd::Run(run_error);
         if let Some(stop) = end.stop(self.is_single_connect) {
             end.record_metrics(self.metrics);
             return Err(stop);
         }
-        self.drop_connected_peer(peer_id, &end, on_log)
+        let result = self.drop_connected_peer(peer_id, &end, on_log);
+        assert!(!self.connected.contains_key(&peer_id));
+        result
     }
 
     fn reserve_block_serve_slot(
@@ -17058,6 +17076,81 @@ mod tests {
             assert!(scraped.contains("elo_peer_misbehavior_total 1\n"));
 
             node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn owner_inbox_take_disconnect_error_bounds_buffered_events_and_preserves_order() {
+        runtime().block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::channel(crate::net::OWNER_INBOX_CAPACITY);
+            let mut inbox = super::OwnerInbox::new(rx);
+            let peer_other = crate::peer_manager::PeerId::new(10);
+            let peer_missing = crate::peer_manager::PeerId::new(11);
+            let peer_late = crate::peer_manager::PeerId::new(12);
+
+            for index in 0..crate::net::OWNER_INBOX_CAPACITY {
+                tx.try_send(crate::net::ConnToOwner::Sent {
+                    peer_id: peer_other,
+                    msg_type: crate::protocol::PING,
+                    wire_length: index,
+                    traffic: crate::net::ConnTraffic::default(),
+                })
+                .unwrap();
+            }
+            assert!(inbox.take_disconnect_error(peer_missing).is_none());
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX);
+
+            tx.try_send(crate::net::ConnToOwner::Sent {
+                peer_id: peer_other,
+                msg_type: crate::protocol::PONG,
+                wire_length: crate::net::OWNER_INBOX_CAPACITY,
+                traffic: crate::net::ConnTraffic::default(),
+            })
+            .unwrap();
+            tx.try_send(crate::net::ConnToOwner::Disconnected {
+                peer_id: peer_late,
+                error: crate::net::RunError::Closed,
+            })
+            .unwrap();
+
+            assert!(inbox.take_disconnect_error(peer_late).is_none());
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX);
+
+            let first = inbox.recv().await.unwrap();
+            assert!(matches!(
+                first,
+                crate::net::ConnToOwner::Sent {
+                    peer_id,
+                    wire_length: 0,
+                    ..
+                } if peer_id == peer_other
+            ));
+            let second = inbox.recv().await.unwrap();
+            assert!(matches!(
+                second,
+                crate::net::ConnToOwner::Sent {
+                    peer_id,
+                    wire_length: 1,
+                    ..
+                } if peer_id == peer_other
+            ));
+
+            let late_error = inbox.take_disconnect_error(peer_late);
+            assert!(matches!(late_error, Some(crate::net::RunError::Closed)));
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX - 1);
+
+            for expected_length in 2..=crate::net::OWNER_INBOX_CAPACITY {
+                let event = inbox.recv().await.unwrap();
+                assert!(matches!(
+                    event,
+                    crate::net::ConnToOwner::Sent {
+                        peer_id,
+                        wire_length,
+                        ..
+                    } if peer_id == peer_other && wire_length == expected_length
+                ));
+            }
+            assert!(inbox.try_recv().is_err());
         });
     }
 
