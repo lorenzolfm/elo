@@ -34,6 +34,11 @@ const _: () = assert!(PARTIAL_FRAME_PROGRESS_TIMEOUT.as_secs() < HANDSHAKE_TIMEO
 
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
+const BULK_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+
+const _: () = assert!(!BULK_SEND_TIMEOUT.is_zero());
+const _: () = assert!(BULK_SEND_TIMEOUT.as_secs() < SEND_TIMEOUT.as_secs());
+
 const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const ADDRESSES_COUNT_MAX: usize = 256;
@@ -1682,9 +1687,7 @@ pub(crate) enum RunError {
 impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunError::SendTimeout => {
-                write!(f, "a send took longer than {} s", SEND_TIMEOUT.as_secs())
-            }
+            RunError::SendTimeout => f.write_str("a send timed out"),
             RunError::PartialFrameTimeout => {
                 write!(
                     f,
@@ -2575,6 +2578,13 @@ struct LaneBytes {
 }
 
 impl LaneBytes {
+    fn lane(self, lane: OutboundLane) -> usize {
+        match lane {
+            OutboundLane::Reply => self.reply,
+            OutboundLane::Bulk => self.bulk,
+        }
+    }
+
     fn lane_mut(&mut self, lane: OutboundLane) -> &mut usize {
         match lane {
             OutboundLane::Reply => &mut self.reply,
@@ -2587,49 +2597,198 @@ impl LaneBytes {
     }
 }
 
+fn budget_now() -> std::time::Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        std::time::Instant::now()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PeerOutboundBudget {
+    bytes: LaneBytes,
+    role: Option<crate::peer_manager::PeerRole>,
+    bulk_held_since: Option<std::time::Instant>,
+    bulk_seq: u64,
+    eviction_requested: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChargeOutcome {
+    Charged,
+    PeerLimit,
+    GlobalLimit,
+}
+
 #[derive(Default)]
 struct OutboundSendBudgetState {
     global: LaneBytes,
-    peers: std::collections::BTreeMap<crate::peer_manager::PeerId, LaneBytes>,
+    peers: std::collections::BTreeMap<crate::peer_manager::PeerId, PeerOutboundBudget>,
+    next_bulk_seq: u64,
 }
 
 impl OutboundSendBudgetState {
+    fn next_seq(&mut self) -> u64 {
+        self.next_bulk_seq += 1;
+        self.next_bulk_seq
+    }
+
+    fn register_peer(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        role: crate::peer_manager::PeerRole,
+    ) {
+        let peer = self.peers.entry(peer_id).or_default();
+        peer.role = Some(role);
+        peer.eviction_requested = false;
+    }
+
+    fn unregister_peer(&mut self, peer_id: crate::peer_manager::PeerId) {
+        let remove = if let Some(peer) = self.peers.get_mut(&peer_id) {
+            peer.role = None;
+            peer.eviction_requested = false;
+            peer.bytes.total() == 0
+        } else {
+            false
+        };
+        if remove {
+            self.peers.remove(&peer_id);
+        }
+    }
+
     fn try_charge(
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         lane: OutboundLane,
         bytes: usize,
         per_peer_max: usize,
-    ) -> bool {
+    ) -> ChargeOutcome {
         assert!(bytes > 0);
-        let mut peer = self.peers.get(&peer_id).copied().unwrap_or_default();
-        let peer_used = peer.lane_mut(lane);
-        let global_used = self.global.lane_mut(lane);
-        assert!(*global_used >= *peer_used);
-        let next_peer = *peer_used + bytes;
-        let next_global = *global_used + bytes;
-        if next_peer > per_peer_max || next_global > lane.global_max() {
-            return false;
+        let peer_used = self
+            .peers
+            .get(&peer_id)
+            .map_or(0, |peer| peer.bytes.lane(lane));
+        let global_used = self.global.lane(lane);
+        assert!(global_used >= peer_used);
+        let next_peer = peer_used + bytes;
+        if next_peer > per_peer_max {
+            return ChargeOutcome::PeerLimit;
         }
-        *peer_used = next_peer;
-        *global_used = next_global;
-        self.peers.insert(peer_id, peer);
-        true
+        let next_global = global_used + bytes;
+        if next_global > lane.global_max() {
+            return ChargeOutcome::GlobalLimit;
+        }
+        let started_bulk = lane == OutboundLane::Bulk && peer_used == 0;
+        let now = started_bulk.then(budget_now);
+        let seq = started_bulk.then(|| self.next_seq());
+        let peer = self.peers.entry(peer_id).or_default();
+        *peer.bytes.lane_mut(lane) = next_peer;
+        if let (Some(now), Some(seq)) = (now, seq) {
+            peer.bulk_held_since = Some(now);
+            peer.bulk_seq = seq;
+        }
+        *self.global.lane_mut(lane) = next_global;
+        ChargeOutcome::Charged
     }
 
-    fn release(&mut self, peer_id: crate::peer_manager::PeerId, lane: OutboundLane, bytes: usize) {
+    fn select_inbound_evictions(
+        &mut self,
+        requester: crate::peer_manager::PeerId,
+        needed: usize,
+    ) -> Vec<crate::peer_manager::PeerId> {
+        assert!(needed > 0);
+        let mut pending_bytes: usize = self
+            .peers
+            .values()
+            .filter(|peer| peer.eviction_requested)
+            .map(|peer| peer.bytes.bulk)
+            .sum();
+        if pending_bytes >= needed {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(
+            std::time::Instant,
+            std::cmp::Reverse<usize>,
+            u64,
+            crate::peer_manager::PeerId,
+            usize,
+        )> = self
+            .peers
+            .iter()
+            .filter_map(|(&peer_id, peer)| {
+                if peer_id == requester
+                    || peer.role != Some(crate::peer_manager::PeerRole::Inbound)
+                    || peer.bytes.bulk == 0
+                    || peer.eviction_requested
+                {
+                    return None;
+                }
+                let held_since = peer.bulk_held_since?;
+                Some((
+                    held_since,
+                    std::cmp::Reverse(peer.bytes.bulk),
+                    peer.bulk_seq,
+                    peer_id,
+                    peer.bytes.bulk,
+                ))
+            })
+            .collect();
+        candidates.sort_unstable();
+        let mut selected = Vec::new();
+        for (_, _, _, victim_id, bulk_bytes) in candidates {
+            if let Some(peer) = self.peers.get_mut(&victim_id) {
+                peer.eviction_requested = true;
+            }
+            selected.push(victim_id);
+            pending_bytes += bulk_bytes;
+            if pending_bytes >= needed {
+                break;
+            }
+        }
+        selected
+    }
+
+    fn clear_eviction_requested(&mut self, peer_id: crate::peer_manager::PeerId) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            peer.eviction_requested = false;
+        }
+    }
+
+    fn release(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        lane: OutboundLane,
+        bytes: usize,
+        progress: bool,
+    ) {
         assert!(bytes > 0);
         let global_used = self.global.lane_mut(lane);
         assert!(*global_used >= bytes);
         *global_used -= bytes;
+        let next_seq = if lane == OutboundLane::Bulk && progress {
+            Some(self.next_seq())
+        } else {
+            None
+        };
         let peer = self
             .peers
             .get_mut(&peer_id)
             .expect("peer queued outbound bytes tracked");
-        let peer_used = peer.lane_mut(lane);
+        let peer_used = peer.bytes.lane_mut(lane);
         assert!(*peer_used >= bytes);
         *peer_used -= bytes;
-        if peer.total() == 0 {
+        if lane == OutboundLane::Bulk {
+            if peer.bytes.bulk == 0 {
+                peer.bulk_held_since = None;
+                peer.bulk_seq = 0;
+                peer.eviction_requested = false;
+            } else if let Some(seq) = next_seq {
+                peer.bulk_held_since = Some(budget_now());
+                peer.bulk_seq = seq;
+            }
+        }
+        if peer.bytes.total() == 0 && peer.role.is_none() {
             self.peers.remove(&peer_id);
         }
     }
@@ -2638,6 +2797,7 @@ impl OutboundSendBudgetState {
 struct OutboundSendBudgetInner {
     state: std::sync::Mutex<OutboundSendBudgetState>,
     notify: tokio::sync::Notify,
+    evict_tx: Option<tokio::sync::mpsc::Sender<ConnToOwner>>,
 }
 
 #[derive(Clone)]
@@ -2646,13 +2806,37 @@ pub(crate) struct OutboundSendBudget {
 }
 
 impl OutboundSendBudget {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             inner: std::sync::Arc::new(OutboundSendBudgetInner {
                 state: std::sync::Mutex::new(OutboundSendBudgetState::default()),
                 notify: tokio::sync::Notify::new(),
+                evict_tx: None,
             }),
         }
+    }
+
+    pub(crate) fn with_eviction_sender(evict_tx: tokio::sync::mpsc::Sender<ConnToOwner>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(OutboundSendBudgetInner {
+                state: std::sync::Mutex::new(OutboundSendBudgetState::default()),
+                notify: tokio::sync::Notify::new(),
+                evict_tx: Some(evict_tx),
+            }),
+        }
+    }
+
+    pub(crate) fn register_peer(
+        &self,
+        peer_id: crate::peer_manager::PeerId,
+        role: crate::peer_manager::PeerRole,
+    ) {
+        self.lock_state().register_peer(peer_id, role);
+    }
+
+    pub(crate) fn unregister_peer(&self, peer_id: crate::peer_manager::PeerId) {
+        self.lock_state().unregister_peer(peer_id);
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, OutboundSendBudgetState> {
@@ -2675,20 +2859,45 @@ impl OutboundSendBudget {
         assert!(bytes <= bulk_per_peer_max);
         let mut state = self.lock_state();
         let takes_reply_lane = match class {
-            OutboundClass::Message => state.try_charge(
-                peer_id,
-                OutboundLane::Reply,
-                bytes,
-                OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
-            ),
+            OutboundClass::Message => {
+                state.try_charge(
+                    peer_id,
+                    OutboundLane::Reply,
+                    bytes,
+                    OUTBOUND_REPLY_BYTES_PER_PEER_MAX,
+                ) == ChargeOutcome::Charged
+            }
             OutboundClass::UProof => false,
         };
         let lane = if takes_reply_lane {
             OutboundLane::Reply
-        } else if state.try_charge(peer_id, OutboundLane::Bulk, bytes, bulk_per_peer_max) {
-            OutboundLane::Bulk
         } else {
-            return None;
+            match state.try_charge(peer_id, OutboundLane::Bulk, bytes, bulk_per_peer_max) {
+                ChargeOutcome::Charged => OutboundLane::Bulk,
+                ChargeOutcome::PeerLimit => return None,
+                ChargeOutcome::GlobalLimit => {
+                    let victims = if self.inner.evict_tx.is_some() {
+                        let needed = (state.global.bulk + bytes) - OUTBOUND_BULK_BYTES_GLOBAL_MAX;
+                        state.select_inbound_evictions(peer_id, needed)
+                    } else {
+                        Vec::new()
+                    };
+                    drop(state);
+                    if let Some(evict_tx) = &self.inner.evict_tx {
+                        for victim_id in victims {
+                            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = evict_tx
+                                .try_send(ConnToOwner::DisconnectPolicy {
+                                    peer_id: victim_id,
+                                    reason: crate::peer_manager::DisconnectReason::InboundEvicted,
+                                })
+                            {
+                                self.lock_state().clear_eviction_requested(victim_id);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
         };
         drop(state);
         Some(OutboundQueuedPermit {
@@ -2773,7 +2982,7 @@ impl OutboundSendBudget {
         self.lock_state()
             .peers
             .get(&peer_id)
-            .map_or(0, |peer| peer.total())
+            .map_or(0, |peer| peer.bytes.total())
     }
 
     #[cfg(test)]
@@ -2823,6 +3032,10 @@ impl OutboundQueuedPermit {
         self.bytes
     }
 
+    pub(crate) fn is_bulk(&self) -> bool {
+        self.lane == OutboundLane::Bulk
+    }
+
     pub(crate) fn shrink(&mut self, new_bytes: usize) {
         assert!(new_bytes > 0);
         assert!(new_bytes <= self.bytes);
@@ -2832,7 +3045,7 @@ impl OutboundQueuedPermit {
         }
         self.budget
             .lock_state()
-            .release(self.peer_id, self.lane, release);
+            .release(self.peer_id, self.lane, release, false);
         self.bytes = new_bytes;
         self.budget.inner.notify.notify_waiters();
     }
@@ -2842,7 +3055,7 @@ impl Drop for OutboundQueuedPermit {
     fn drop(&mut self) {
         self.budget
             .lock_state()
-            .release(self.peer_id, self.lane, self.bytes);
+            .release(self.peer_id, self.lane, self.bytes, true);
         self.budget.inner.notify.notify_waiters();
     }
 }
@@ -3883,16 +4096,23 @@ impl PeerSocket {
                 (msg_type, payload, permit)
             }
         };
-        let read_deadline = self.receive_progress.deadline();
-        let send = self.send_owned(msg_type, payload, permit);
-        let result = match read_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, send).await,
-            None => tokio::time::timeout(SEND_TIMEOUT, send).await,
+        let send_timeout = if permit.as_ref().is_some_and(OutboundQueuedPermit::is_bulk) {
+            BULK_SEND_TIMEOUT
+        } else {
+            SEND_TIMEOUT
         };
+        let send_deadline = tokio::time::Instant::now() + send_timeout;
+        let read_deadline = self.receive_progress.deadline();
+        let (deadline, hit_read_deadline) = match read_deadline {
+            Some(read_deadline) if read_deadline < send_deadline => (read_deadline, true),
+            _ => (send_deadline, false),
+        };
+        let send = self.send_owned(msg_type, payload, permit);
+        let result = tokio::time::timeout_at(deadline, send).await;
         match result {
             Ok(Ok(wire_length)) => Ok((msg_type, wire_length)),
             Ok(Err(error)) => Err(RunError::Io(error)),
-            Err(_elapsed) if read_deadline.is_some() => Err(RunError::Io(std::io::Error::new(
+            Err(_elapsed) if hit_read_deadline => Err(RunError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "send blocked a partial frame read",
             ))),
@@ -9535,6 +9755,180 @@ mod tests {
 
             let _ = honest_tx.send(super::OwnerToConn::Disconnect).await;
             honest_task.await.unwrap();
+            assert_eq!(budget.global_queued_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn bulk_send_times_out_faster_than_control_send_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || listener.accept().unwrap().0);
+
+        let (result, elapsed) = block_on(async {
+            let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
+            let _peer_stream = peer_thread.join().unwrap();
+            let mut socket = super::PeerSocket::v1(stream, crate::chainparams::Network::Regtest);
+            socket.stream.get_ref().writable().await.unwrap();
+            let filler = [0; 1 << 16];
+            let full = loop {
+                if let Err(error) = socket.stream.get_ref().try_write(&filler) {
+                    break error;
+                }
+            };
+            assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+            let budget = super::OutboundSendBudget::new();
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let bulk_bytes = super::OUTBOUND_REPLY_BYTES_PER_PEER_MAX + 1024;
+            let permit = budget.try_acquire(peer_id, bulk_bytes).unwrap();
+            assert!(permit.is_bulk());
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let send = socket.send_peer_outbound(
+                crate::net_processing::PeerOutbound::Block(vec![0xab; bulk_bytes]),
+                Some(permit),
+            );
+            let result = tokio::time::timeout(super::SEND_TIMEOUT, send).await;
+            (result, start.elapsed())
+        });
+        assert!(
+            matches!(result, Ok(Err(super::RunError::SendTimeout))),
+            "{result:?}"
+        );
+        assert_eq!(elapsed.as_secs(), super::BULK_SEND_TIMEOUT.as_secs());
+        assert!(elapsed < super::SEND_TIMEOUT);
+    }
+
+    #[test]
+    fn outbound_send_budget_evicts_stalled_inbound_peers_and_protects_outbound_peers() {
+        block_on(async {
+            tokio::time::pause();
+            let (evict_tx, mut evict_rx) = tokio::sync::mpsc::channel(super::OWNER_INBOX_CAPACITY);
+            let budget = super::OutboundSendBudget::with_eviction_sender(evict_tx);
+
+            let outbound_count = 6u64;
+            let mut outbound_permits = Vec::new();
+            let chunk = 7_500_000usize;
+            for i in 1..=outbound_count {
+                let peer_id = crate::peer_manager::PeerId::new(i);
+                budget.register_peer(peer_id, crate::peer_manager::PeerRole::OutboundFull);
+                let remaining =
+                    super::OUTBOUND_BULK_BYTES_GLOBAL_MAX - budget.global_queued_bytes();
+                let take = remaining.min(chunk);
+                if take > 0 {
+                    outbound_permits.push(budget.try_acquire(peer_id, take).unwrap());
+                }
+            }
+            let inbound_requester = crate::peer_manager::PeerId::new(99);
+            budget.register_peer(inbound_requester, crate::peer_manager::PeerRole::Inbound);
+            assert!(
+                budget
+                    .try_acquire(
+                        inbound_requester,
+                        super::OUTBOUND_REPLY_BYTES_PER_PEER_MAX + 1
+                    )
+                    .is_none()
+            );
+            assert!(evict_rx.try_recv().is_err());
+            drop(outbound_permits);
+            for i in 1..=outbound_count {
+                budget.unregister_peer(crate::peer_manager::PeerId::new(i));
+            }
+            budget.unregister_peer(inbound_requester);
+            assert_eq!(budget.global_queued_bytes(), 0);
+
+            let block_size = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let mut inbound_permits: std::collections::BTreeMap<
+                crate::peer_manager::PeerId,
+                Vec<super::OutboundQueuedPermit>,
+            > = std::collections::BTreeMap::new();
+            for i in 10..16u64 {
+                let peer_id = crate::peer_manager::PeerId::new(i);
+                budget.register_peer(peer_id, crate::peer_manager::PeerRole::Inbound);
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                let mut permits = Vec::new();
+                for _ in 0..2 {
+                    if let Some(permit) = budget.try_acquire(peer_id, block_size) {
+                        permits.push(permit);
+                    }
+                    assert!(
+                        budget.global_queued_bytes() <= super::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX
+                    );
+                }
+                inbound_permits.insert(peer_id, permits);
+            }
+            let oldest_victim = match evict_rx.try_recv().unwrap() {
+                super::ConnToOwner::DisconnectPolicy { peer_id, reason } => {
+                    assert_eq!(
+                        reason,
+                        crate::peer_manager::DisconnectReason::InboundEvicted
+                    );
+                    peer_id
+                }
+                other => panic!("expected DisconnectPolicy, got {other:?}"),
+            };
+            assert_eq!(oldest_victim, crate::peer_manager::PeerId::new(10));
+            budget.unregister_peer(oldest_victim);
+            inbound_permits.remove(&oldest_victim);
+
+            let honest_peer = crate::peer_manager::PeerId::new(200);
+            budget.register_peer(honest_peer, crate::peer_manager::PeerRole::OutboundFull);
+            let honest_permit = budget
+                .try_acquire(honest_peer, block_size)
+                .expect("honest peer acquires bulk after stalled inbound eviction");
+            assert!(budget.global_queued_bytes() <= super::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+            drop(honest_permit);
+            drop(inbound_permits);
+            for i in 11..16u64 {
+                budget.unregister_peer(crate::peer_manager::PeerId::new(i));
+            }
+            assert_eq!(budget.global_queued_bytes(), 0);
+
+            let mut uproof_permits: std::collections::BTreeMap<
+                crate::peer_manager::PeerId,
+                super::OutboundQueuedPermit,
+            > = std::collections::BTreeMap::new();
+            for i in 20..23u64 {
+                let peer_id = crate::peer_manager::PeerId::new(i);
+                budget.register_peer(peer_id, crate::peer_manager::PeerRole::Inbound);
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                if let Some(permit) =
+                    budget.try_acquire_uproof(peer_id, super::UPROOF_QUEUED_BYTES_PER_PEER_MAX)
+                {
+                    uproof_permits.insert(peer_id, permit);
+                }
+                assert!(budget.global_queued_bytes() <= super::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+            }
+            let uproof_victim = match evict_rx.try_recv().unwrap() {
+                super::ConnToOwner::DisconnectPolicy { peer_id, reason } => {
+                    assert_eq!(
+                        reason,
+                        crate::peer_manager::DisconnectReason::InboundEvicted
+                    );
+                    peer_id
+                }
+                other => panic!("expected DisconnectPolicy, got {other:?}"),
+            };
+            assert_eq!(uproof_victim, crate::peer_manager::PeerId::new(20));
+            budget.unregister_peer(uproof_victim);
+            uproof_permits.remove(&uproof_victim);
+
+            let (honest_tx, _honest_rx) = tokio::sync::mpsc::channel(4);
+            let honest_uproof = budget
+                .acquire_uproof_unless_closed(
+                    honest_peer,
+                    super::UPROOF_QUEUED_BYTES_PER_PEER_MAX,
+                    &honest_tx,
+                )
+                .await
+                .expect("honest peer acquires uproof after stalled inbound eviction");
+            assert!(budget.global_queued_bytes() <= super::OUTBOUND_QUEUED_BYTES_GLOBAL_MAX);
+            drop(honest_uproof);
+            drop(uproof_permits);
+            for i in 21..23u64 {
+                budget.unregister_peer(crate::peer_manager::PeerId::new(i));
+            }
+            budget.unregister_peer(honest_peer);
             assert_eq!(budget.global_queued_bytes(), 0);
         });
     }

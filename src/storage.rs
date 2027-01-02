@@ -11502,6 +11502,15 @@ impl StoredBlockReadPlan {
         }
     }
 
+    pub(crate) fn block_len(&mut self) -> Result<std::num::NonZeroUsize, ReadBlockError> {
+        let meta = self.resolve_meta()?;
+        self.meta = StoredBlockMetaSource::Inline(meta);
+        let len = usize::try_from(meta.blk_len).map_err(|_| ReadBlockError::Corrupt)?;
+        assert!(len >= BLOCK_RAW_SIZE_MIN as usize);
+        assert!(len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        std::num::NonZeroUsize::new(len).ok_or(ReadBlockError::Corrupt)
+    }
+
     pub(crate) fn read(&self) -> Result<Vec<u8>, ReadBlockError> {
         let meta = self.resolve_meta()?;
         let payload = self.reader.read_block_payload(&meta)?;
