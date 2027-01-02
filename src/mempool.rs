@@ -1256,21 +1256,19 @@ impl Mempool {
                 changed = true;
                 continue;
             }
-            let conflicts: Vec<TxId> = transaction
-                .inputs()
-                .filter_map(|input| self.entries.spender(input.previous_output().outpoint()))
-                .collect();
-            let conflict_txids = self.txids(conflicts.iter().copied());
-            let evicted = self.evict_with_descendants(&conflicts)?;
-            if evicted > 0 {
+            for input in transaction.inputs() {
+                let Some(id) = self.entries.spender(input.previous_output().outpoint()) else {
+                    continue;
+                };
+                let conflict = self.entry(id).expect("indexed spender exists in mempool");
+                let conflict_txid = conflict.transaction.txid();
+                let evicted = self.evict_with_descendants(&[id])?;
+                assert!(evicted > 0);
+                assert!(self.entry(id).is_none());
+                self.fee_deltas.remove(&conflict_txid);
+                self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
                 changed = true;
             }
-            for conflict_txid in conflict_txids {
-                if self.fee_deltas.remove(&conflict_txid).is_some() {
-                    changed = true;
-                }
-            }
-            self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
         }
         if changed {
             self.updates = self.updates.saturating_add(1);
@@ -3906,7 +3904,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_block_clears_direct_conflict_fee_deltas_and_keeps_descendants() {
+    fn connect_block_clears_direct_conflict_deltas_and_keeps_descendant_deltas() {
         let mut pool = pool(10_000_000);
         let parent = spend(&[(txid(1), 0), (txid(2), 0)], 1, 0);
         let child = spend(&[(parent.txid(), 0)], 1, 0);
@@ -3917,14 +3915,16 @@ mod tests {
         pool.prioritise_transaction(child.txid(), 25_000).unwrap();
 
         let conflicting = spend(&[(txid(1), 0), (txid(2), 0)], 2, 0);
-        let block_txs = vec![
-            crate::transaction::HashedTransaction::new(conflicting)
-                .into_checked_regular(&mut std::collections::HashSet::new())
-                .unwrap(),
-        ];
-        pool.connect_block(101, &block_txs, 1_700_000_100).unwrap();
+        let conflicting = crate::transaction::HashedTransaction::new(conflicting)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let updates = pool.updates;
+        pool.connect_block(101, &[conflicting], 1_700_000_100)
+            .unwrap();
 
         assert_eq!(has(&pool, &[&parent, &child]), [false, false]);
+        assert_eq!(pool.evictions.conflict, 2);
+        assert_eq!(pool.updates, updates + 1);
         assert_eq!(
             pool.prioritised_transactions(),
             vec![super::PrioritisedTransaction {

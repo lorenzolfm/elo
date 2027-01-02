@@ -433,6 +433,44 @@ mod tests {
     }
 
     #[test]
+    fn block_conflicts_clear_fee_deltas_in_input_order() {
+        for [first, second] in [[0, 1], [1, 0]] {
+            let mut node = Node::new();
+            let parent = pay(&[node.coin(0)], &[VALUE - 1_000]);
+            let child = pay(
+                &[output(&parent, u32::MAX), node.coin(1)],
+                &[2 * VALUE - 2_000],
+            );
+            for transaction in [&parent, &child] {
+                node.accept(transaction);
+                node.mempool
+                    .prioritise_transaction(transaction.txid(), -500)
+                    .unwrap();
+            }
+
+            let winner = pay(&[node.coin(first), node.coin(second)], &[2 * VALUE]);
+            node.mine(vec![winner]);
+
+            assert!(!node.has(&parent));
+            assert!(!node.has(&child));
+            assert_eq!(node.evictions().conflict, 2);
+            let deltas = node.mempool.prioritised_transactions();
+            if first == 0 {
+                assert_eq!(
+                    deltas,
+                    [crate::mempool::PrioritisedTransaction {
+                        txid: child.txid(),
+                        fee_delta: -500,
+                        modified_fee: None,
+                    }]
+                );
+            } else {
+                assert!(deltas.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_reorg_returns_disconnected_transactions_that_are_still_valid() {
         let mut node = Node::new();
         let returned = pay(&[node.coin(0)], &[VALUE - 1_000]);

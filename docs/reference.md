@@ -1391,8 +1391,11 @@ valid or a reject reason string otherwise.
 entries) that adjusts transaction priority for block template assembly and updates `fees.modified`
 in mempool RPCs. The minimum fee and replacement checks of the mempool also use the modified fee. A
 transaction in the mempool that has a dust output gives error `-8`. A delta set before such a
-transaction arrives makes the mempool refuse it, unless the delta is zero. `getprioritisedtransactions` lists all active fee deltas and whether each
-transaction is currently in the mempool. Deltas are cleared when their transaction confirms.
+transaction arrives makes the mempool refuse it, unless the delta is zero. `getprioritisedtransactions`
+lists all active fee deltas and whether each transaction is currently in the mempool. A block clears
+the deltas of confirmed transactions. For each input in order, elo also clears the delta of the
+mempool transaction spending the same output and evicts it with its descendants. Transactions
+evicted as descendants keep their deltas.
 
 `getmininginfo` returns chain height, difficulty, target, network hash rate, mempool size, next
 block target parameters, and warnings. Its `blockmintxfee` field gives the minimum fee rate for
