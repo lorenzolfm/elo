@@ -13985,11 +13985,14 @@ impl HeaderStore {
         &mut self,
         cursor: Option<SnapshotUndoCursor>,
     ) {
+        assert!(self.assumeutxo.is_snapshot_backed());
         match cursor {
             Some(cursor) => {
-                if let Some(staged) = &mut self.staged_snapshot_undo {
-                    staged.cursor = cursor;
-                }
+                let staged = self
+                    .staged_snapshot_undo
+                    .as_mut()
+                    .expect("snapshot-backed store has staged snapshot undo");
+                staged.cursor = cursor;
             }
             None => {
                 self.staged_snapshot_undo = None;

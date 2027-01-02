@@ -8930,41 +8930,71 @@ impl ChainInner {
             }
         }
 
+        enum VerifySource {
+            SnapshotUndo {
+                cursor: crate::storage::SnapshotUndoCursor,
+                expected_end_out_num: Option<u64>,
+            },
+            SnapshotStandardFallback,
+            Standard {
+                expected_end_out_num: Option<u64>,
+            },
+        }
+
         const { assert!(usize::BITS <= u64::BITS) };
         let guard = lock_header_store(store);
         let prune_height = guard.prune_state().prune_height();
-        let is_snapshot_backed = self.mode.is_snapshot_backed();
         let staged_blocks_height = guard.staged_blocks_height();
-        let mut snapshot_undo = if is_snapshot_backed {
-            let cursor = guard.staged_snapshot_undo();
-            if let Some(cursor) = cursor
-                && cursor.height.get() != connected_height as u64
-            {
-                return false;
-            }
-            cursor
-        } else {
-            None
-        };
-        let mut in_snapshot_undo = snapshot_undo.is_some();
-        let mut expected_end_out_num = if check_level.get() >= 4 {
-            if is_snapshot_backed {
-                if let Some(cursor) = snapshot_undo {
-                    if self.utxo.next_out_num() != cursor.next_out_num {
-                        return false;
-                    }
-                    Some(cursor.next_out_num)
-                } else {
-                    None
-                }
-            } else {
-                if self.utxo.next_out_num() != guard.staged_next_out_num() {
+        let mut verify_source = match &self.mode {
+            ChainStateMode::Standard => {
+                assert!(!guard.assumeutxo().is_snapshot_backed());
+                assert!(guard.staged_snapshot_undo().is_none());
+                if staged_blocks_height != connected_height {
                     return false;
                 }
-                Some(self.utxo.next_out_num())
+                let expected_end_out_num = if check_level.get() >= 4 {
+                    if self.utxo.next_out_num() != guard.staged_next_out_num() {
+                        return false;
+                    }
+                    Some(self.utxo.next_out_num())
+                } else {
+                    None
+                };
+                VerifySource::Standard {
+                    expected_end_out_num,
+                }
             }
-        } else {
-            None
+            ChainStateMode::SnapshotBacked {
+                snapshot_height, ..
+            } => {
+                assert!(guard.assumeutxo().is_snapshot_backed());
+                if let Some(cursor) = guard.staged_snapshot_undo() {
+                    if !cursor.is_valid()
+                        || cursor.height.get() != connected_height as u64
+                        || cursor.base_height.get() != snapshot_height.get() as u64
+                    {
+                        return false;
+                    }
+                    let expected_end_out_num = if check_level.get() >= 4 {
+                        if self.utxo.next_out_num() != cursor.next_out_num {
+                            return false;
+                        }
+                        Some(cursor.next_out_num)
+                    } else {
+                        None
+                    };
+                    if cursor.height > cursor.base_height {
+                        VerifySource::SnapshotUndo {
+                            cursor,
+                            expected_end_out_num,
+                        }
+                    } else {
+                        VerifySource::SnapshotStandardFallback
+                    }
+                } else {
+                    VerifySource::SnapshotStandardFallback
+                }
+            }
         };
 
         for height in (stop_height..=connected_height).rev() {
@@ -8978,29 +9008,77 @@ impl ChainInner {
             if header.prev != self.header_at(height - 1).hash() {
                 return false;
             }
-            let record = if let Some(cursor) = snapshot_undo.as_mut()
-                && (height as u64) > cursor.base_height.get()
-            {
-                assert_eq!(cursor.height.get(), height as u64);
-                let Ok(record) = guard.read_snapshot_undo(cursor) else {
-                    return false;
-                };
-                VerifiedBlockRecord::Snapshot(record)
-            } else {
-                if is_snapshot_backed && height > staged_blocks_height {
-                    break;
+            let (record, step_expected_end_out_num) = match verify_source {
+                VerifySource::SnapshotUndo {
+                    mut cursor,
+                    expected_end_out_num,
+                } => {
+                    assert!(cursor.is_valid());
+                    assert!(cursor.height > cursor.base_height);
+                    assert_eq!(cursor.height.get(), height as u64);
+                    let Ok(record) = guard.read_snapshot_undo(&mut cursor) else {
+                        return false;
+                    };
+                    assert!(cursor.is_valid());
+                    assert_eq!(cursor.height.get(), (height - 1) as u64);
+                    let next_expected_end =
+                        (check_level.get() >= 4).then_some(record.out_range.first_out_num());
+                    verify_source = if cursor.height > cursor.base_height {
+                        VerifySource::SnapshotUndo {
+                            cursor,
+                            expected_end_out_num: next_expected_end,
+                        }
+                    } else {
+                        VerifySource::SnapshotStandardFallback
+                    };
+                    (VerifiedBlockRecord::Snapshot(record), expected_end_out_num)
                 }
-                if in_snapshot_undo {
-                    expected_end_out_num = None;
-                    in_snapshot_undo = false;
+                VerifySource::SnapshotStandardFallback => {
+                    if height > staged_blocks_height {
+                        break;
+                    }
+                    let step_expected_end = (check_level.get() >= 4
+                        && height == staged_blocks_height)
+                        .then_some(guard.staged_next_out_num());
+                    let Ok((meta, raw_block, raw_undo)) = guard.read_block_and_undo(height_nz)
+                    else {
+                        return false;
+                    };
+                    let next_expected_end =
+                        (check_level.get() >= 4).then_some(meta.out_range().first_out_num());
+                    verify_source = VerifySource::Standard {
+                        expected_end_out_num: next_expected_end,
+                    };
+                    (
+                        VerifiedBlockRecord::Standard {
+                            meta,
+                            raw_block,
+                            raw_undo,
+                        },
+                        step_expected_end,
+                    )
                 }
-                let Ok((meta, raw_block, raw_undo)) = guard.read_block_and_undo(height_nz) else {
-                    return false;
-                };
-                VerifiedBlockRecord::Standard {
-                    meta,
-                    raw_block,
-                    raw_undo,
+                VerifySource::Standard {
+                    expected_end_out_num,
+                } => {
+                    assert!(height <= staged_blocks_height);
+                    let Ok((meta, raw_block, raw_undo)) = guard.read_block_and_undo(height_nz)
+                    else {
+                        return false;
+                    };
+                    let next_expected_end =
+                        (check_level.get() >= 4).then_some(meta.out_range().first_out_num());
+                    verify_source = VerifySource::Standard {
+                        expected_end_out_num: next_expected_end,
+                    };
+                    (
+                        VerifiedBlockRecord::Standard {
+                            meta,
+                            raw_block,
+                            raw_undo,
+                        },
+                        expected_end_out_num,
+                    )
                 }
             };
             let Some(position) = self.block_position(height_nz) else {
@@ -9028,7 +9106,7 @@ impl ChainInner {
 
             let out_range = record.out_range();
             if out_range.out_count().get() != checked.outputs_count()
-                || record.tx_count() as usize != checked.transactions_count().get()
+                || u32::try_from(checked.transactions_count().get()) != Ok(record.tx_count())
             {
                 return false;
             }
@@ -9074,7 +9152,7 @@ impl ChainInner {
             }
 
             if check_level.get() >= 4 {
-                if let Some(expected_end) = expected_end_out_num
+                if let Some(expected_end) = step_expected_end_out_num
                     && out_range.end_out_num() != expected_end
                 {
                     return false;
@@ -9082,7 +9160,6 @@ impl ChainInner {
                 if height == 1 && out_range.first_out_num() != 0 {
                     return false;
                 }
-                expected_end_out_num = Some(out_range.first_out_num());
             }
         }
         true
@@ -27184,6 +27261,37 @@ mod tests {
             let super::StoreState::Persistent(store) = &inner.store else {
                 panic!("expected persistent store");
             };
+            let mut wrong_base_height = valid_cursor;
+            wrong_base_height.base_height = std::num::NonZeroU64::new(9).unwrap();
+            super::lock_header_store(store)
+                .set_staged_snapshot_undo_cursor_for_test(Some(wrong_base_height));
+        }
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(0).unwrap(),
+            super::VerifyChainBlocks::All,
+        ));
+
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut invalid_cursor = valid_cursor;
+            invalid_cursor.tip_len = 0;
+            assert!(!invalid_cursor.is_valid());
+            super::lock_header_store(store)
+                .set_staged_snapshot_undo_cursor_for_test(Some(invalid_cursor));
+        }
+        assert!(!target.inner.borrow().verify_chain(
+            super::VerifyChainLevel::new(0).unwrap(),
+            super::VerifyChainBlocks::from_count(1),
+        ));
+
+        {
+            let inner = target.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
             let mut wrong_out_num = valid_cursor;
             wrong_out_num.next_out_num += 1;
             super::lock_header_store(store)
@@ -27216,6 +27324,15 @@ mod tests {
     fn verify_chain_falls_back_to_staged_blocks_below_snapshot_boundary() {
         let network = crate::chainparams::Network::Regtest;
         let (mut target, target_shared, base_blocks, clock) = persistent_snapshot();
+        for level in 0..=super::VERIFY_CHAIN_LEVEL_MAX {
+            let level = super::VerifyChainLevel::new(level).unwrap();
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+        }
         let branch = coinbase_branch_from(network, base_blocks[9].header, 11, 2, 300);
         let headers: Vec<_> = branch.iter().map(|block| block.header).collect();
         target
@@ -27261,6 +27378,12 @@ mod tests {
                     .inner
                     .borrow()
                     .verify_chain(level, super::VerifyChainBlocks::All)
+            );
+            assert!(
+                target
+                    .inner
+                    .borrow()
+                    .verify_chain(level, super::VerifyChainBlocks::from_count(3))
             );
         }
 
