@@ -4423,12 +4423,15 @@ impl ChainInner {
         if height > self.connected_height() || height >= store.filter_count() {
             return None;
         }
-        let expected_hash = self.header_at(height).hash();
+        let header = self.header_at(height);
+        let expected_hash = header.hash();
+        let header_time = header.time;
         let epoch = store.filter_read_epoch();
         let plan = store.filter_read_plan(height);
         Some(FilterReadPlan {
             height,
             expected_hash,
+            header_time,
             epoch,
             plan,
         })
@@ -4454,11 +4457,13 @@ impl ChainInner {
         if height >= store.filter_count() {
             return Err(ReadIndexError::FilterNotFound);
         }
+        let header_time = self.header_at(height).time;
         let epoch = store.filter_read_epoch();
         let plan = store.filter_read_plan(height);
         Ok(FilterReadPlan {
             height,
             expected_hash: hash,
+            header_time,
             epoch,
             plan,
         })
@@ -4578,12 +4583,17 @@ impl ChainInner {
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfheaders_count(count).is_ok());
         let mut plans = Vec::with_capacity(count);
+        let mut min_header_time = active.chain.header_at(start).time;
         for height in start..=stop_height {
+            min_header_time = min_header_time.min(active.chain.header_at(height).time);
             plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
+        assert!(min_header_time <= active.chain.header_at(start).time);
+        assert!(min_header_time <= active.chain.header_at(stop_height).time);
         Ok(Some(FilterHeadersReadPlan {
             epoch: active.epoch,
+            header_time: min_header_time,
             prev_plan,
             plans,
         }))
@@ -4642,15 +4652,22 @@ impl ChainInner {
         if crate::p2p_bounds::check_cfcheckpt_count(count).is_err() {
             return None;
         }
+        let mut header_time = self.header_at(stop_height).time;
         let mut plans = Vec::with_capacity(count);
         for index in 1..=count {
             let height = index * crate::p2p_bounds::CFCHECKPT_INTERVAL;
             assert!(height <= stop_height);
+            header_time = header_time.min(self.header_at(height).time);
             plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
+        assert!(header_time <= self.header_at(stop_height).time);
+        if count >= 1 {
+            assert!(header_time <= self.header_at(crate::p2p_bounds::CFCHECKPT_INTERVAL).time);
+        }
         Some(FilterCheckpointsReadPlan {
             epoch: active.epoch,
+            header_time,
             plans,
         })
     }
@@ -6087,7 +6104,7 @@ impl ChainInner {
         Ok((prev, work))
     }
 
-    fn header_at(&self, height: usize) -> &crate::block::BlockHeader {
+    pub(crate) fn header_at(&self, height: usize) -> &crate::block::BlockHeader {
         header_at(&self.below_tip, &self.tip, height)
     }
 
@@ -10556,9 +10573,11 @@ impl ActiveFilterStore<'_> {
     fn filter_read_plan(&self, height: usize) -> FilterReadPlan {
         assert!(height <= self.stop_height);
         assert!(height < self.store.filter_count());
+        let header = self.chain.header_at(height);
         FilterReadPlan {
             height,
-            expected_hash: self.chain.header_at(height).hash(),
+            expected_hash: header.hash(),
+            header_time: header.time,
             epoch: self.epoch,
             plan: self.store.filter_read_plan(height),
         }
@@ -10579,6 +10598,7 @@ impl ActiveFilterStore<'_> {
 pub(crate) struct FilterReadPlan {
     height: usize,
     expected_hash: bitcoin_hashes::sha256d::Hash,
+    header_time: u32,
     epoch: crate::storage::FilterReadEpoch,
     plan: crate::storage::StoredFilterReadPlan,
 }
@@ -10590,6 +10610,10 @@ impl FilterReadPlan {
 
     pub(crate) fn expected_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.expected_hash
+    }
+
+    pub(crate) fn header_time(&self) -> u32 {
+        self.header_time
     }
 
     pub(crate) fn read(
@@ -10710,6 +10734,7 @@ pub(crate) struct FilterHeadersResult {
 #[derive(Debug)]
 pub(crate) struct FilterHeadersReadPlan {
     epoch: crate::storage::FilterReadEpoch,
+    header_time: u32,
     prev_plan: Option<FilterMetaReadPlan>,
     plans: Vec<FilterMetaReadPlan>,
 }
@@ -10719,10 +10744,15 @@ impl FilterHeadersReadPlan {
         self.epoch
     }
 
+    pub(crate) fn header_time(&self) -> u32 {
+        self.header_time
+    }
+
     #[cfg(test)]
     pub(crate) fn into_checkpoints_plan_for_test(self) -> FilterCheckpointsReadPlan {
         FilterCheckpointsReadPlan {
             epoch: self.epoch,
+            header_time: self.header_time,
             plans: self.plans,
         }
     }
@@ -10787,12 +10817,17 @@ impl ConnectedFilterHeadersReadPlan {
 #[derive(Debug)]
 pub(crate) struct FilterCheckpointsReadPlan {
     epoch: crate::storage::FilterReadEpoch,
+    header_time: u32,
     plans: Vec<FilterMetaReadPlan>,
 }
 
 impl FilterCheckpointsReadPlan {
     pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
         self.epoch
+    }
+
+    pub(crate) fn header_time(&self) -> u32 {
+        self.header_time
     }
 
     pub(crate) fn read(
