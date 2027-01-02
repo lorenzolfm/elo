@@ -3831,67 +3831,58 @@ impl Server {
         self.require_regtest()?;
         let [blocks_value, address_value, tries_value] =
             take_params(params, &GENERATE_TO_ADDRESS_ARGS)?;
-        let blocks_count = blocks_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: nblocks"))
-            .and_then(|value| {
-                bounded_integer_param(&value, "nblocks", usize_to_u64(GENERATE_BLOCKS_MAX))
-            })?;
-        let address = address_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: address"))?;
-        let tries = match tries_value.filter(|value| !value.is_null()) {
-            None => GENERATE_TRIES_DEFAULT,
-            Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
-        };
-        let script_pubkey = crate::address::regtest_script_pubkey(parse_str_param(&address)?)
+        let (blocks_count, address_text, tries_max) = parse_generate_params(
+            blocks_value,
+            address_value,
+            tries_value,
+            "nblocks",
+            "address",
+        )?;
+        let script_pubkey = crate::address::regtest_script_pubkey(&address_text)
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
+        let request = GenerateBlocksRequest::new(blocks_count, tries_max, script_pubkey);
 
-        self.generate_to_script(blocks_count, script_pubkey, tries)
-            .await
+        self.generate_to_script(request).await
     }
 
     async fn generate_to_descriptor(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         self.require_regtest()?;
         let [blocks_value, descriptor_value, tries_value] =
             take_params(params, &GENERATE_TO_DESCRIPTOR_ARGS)?;
-        let blocks_count = blocks_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: num_blocks"))
-            .and_then(|value| {
-                bounded_integer_param(&value, "num_blocks", usize_to_u64(GENERATE_BLOCKS_MAX))
-            })?;
-        let descriptor = descriptor_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: descriptor"))?;
-        let tries = match tries_value.filter(|value| !value.is_null()) {
-            None => GENERATE_TRIES_DEFAULT,
-            Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
-        };
-        let descriptor_text = parse_str_param(&descriptor)?.to_owned();
+        let (blocks_count, descriptor_text, tries_max) = parse_generate_params(
+            blocks_value,
+            descriptor_value,
+            tries_value,
+            "num_blocks",
+            "descriptor",
+        )?;
         let script_pubkey =
             run_blocking(move || descriptor_script_pubkey(&descriptor_text)).await??;
+        let request = GenerateBlocksRequest::new(blocks_count, tries_max, script_pubkey);
 
-        self.generate_to_script(blocks_count, script_pubkey, tries)
-            .await
+        self.generate_to_script(request).await
     }
 
     async fn generate_to_script(
         &self,
-        blocks_count: u64,
-        script_pubkey: Vec<u8>,
-        tries: u64,
+        request: GenerateBlocksRequest,
     ) -> Result<crate::json::Value, RpcError> {
+        assert_eq!(self.chain.network(), crate::chainparams::Network::Regtest);
+        assert!(request.blocks_count <= GENERATE_BLOCKS_MAX);
+        assert!(request.tries_max <= GENERATE_TRIES_MAX);
+        assert!(!request.script_pubkey.is_empty());
+        assert!(request.script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
         let _generating = self.generating.lock().await;
         let clock = crate::net::clock();
         let base = self.mining_base_at(clock).await?;
-        let blocks_count =
-            usize::try_from(blocks_count).expect("blocks_count is at most GENERATE_BLOCKS_MAX");
-        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
         let mined = run_blocking(move || {
             let mut base = base;
-            let mut tries = tries;
-            let mut raw_blocks = Vec::with_capacity(blocks_count);
-            let mut hashes = Vec::with_capacity(blocks_count);
-            for _ in 0..blocks_count {
+            let mut tries = request.tries_max;
+            let mut raw_blocks = Vec::with_capacity(request.blocks_count);
+            let mut hashes = Vec::with_capacity(request.blocks_count);
+            for _ in 0..request.blocks_count {
                 let template =
-                    crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
+                    crate::mining::Template::new(base, request.script_pubkey.clone(), Vec::new());
                 let Some(block) = template.mine(crate::transaction::Amount::ZERO, &mut tries)
                 else {
                     break;
@@ -3903,6 +3894,7 @@ impl Server {
                 raw_blocks.push(crate::mining::encode_block(&block));
             }
             assert_eq!(raw_blocks.len(), hashes.len());
+            assert!(raw_blocks.len() <= request.blocks_count);
             crate::submission::RawBranch::new(raw_blocks).map(|branch| (branch, hashes))
         })
         .await?;
@@ -3928,8 +3920,10 @@ impl Server {
                 RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
             })?,
         };
-        let output_text = parse_str_param(&output)?.to_owned();
+        let output_text = into_str_param(output)?;
         let script_pubkey = run_blocking(move || output_script_pubkey(&output_text)).await??;
+        assert!(!script_pubkey.is_empty());
+        assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
         let transactions = self.listed_transactions(transactions).await?;
         let has_transactions = !transactions.is_empty();
 
@@ -5140,6 +5134,16 @@ fn parse_str_param(value: &crate::json::Value) -> Result<&str, RpcError> {
     value
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected"))
+}
+
+fn into_str_param(mut value: crate::json::Value) -> Result<String, RpcError> {
+    match &mut value {
+        crate::json::Value::String(text) => Ok(std::mem::take(text)),
+        _ => Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not a string as expected",
+        )),
+    }
 }
 
 fn require_str_param<'a>(
@@ -7024,47 +7028,106 @@ pub(crate) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn descriptor_script_pubkey(descriptor: &str) -> Result<Vec<u8>, RpcError> {
+struct GenerateBlocksRequest {
+    blocks_count: usize,
+    tries_max: u64,
+    script_pubkey: Vec<u8>,
+}
+
+impl GenerateBlocksRequest {
+    fn new(blocks_count: usize, tries_max: u64, script_pubkey: Vec<u8>) -> Self {
+        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+        assert!(tries_max <= GENERATE_TRIES_MAX);
+        assert!(!script_pubkey.is_empty());
+        assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+        Self {
+            blocks_count,
+            tries_max,
+            script_pubkey,
+        }
+    }
+}
+
+fn parse_generate_params(
+    blocks_value: Option<crate::json::Value>,
+    target_value: Option<crate::json::Value>,
+    tries_value: Option<crate::json::Value>,
+    blocks_name: &str,
+    target_name: &str,
+) -> Result<(usize, String, u64), RpcError> {
+    assert!(!blocks_name.is_empty());
+    assert!(!target_name.is_empty());
+    let blocks_count = blocks_value
+        .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {blocks_name}")))
+        .and_then(|value| {
+            bounded_integer_param(&value, blocks_name, usize_to_u64(GENERATE_BLOCKS_MAX))
+        })?;
+    let blocks_count =
+        usize::try_from(blocks_count).expect("blocks_count is at most GENERATE_BLOCKS_MAX");
+    let target = target_value
+        .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {target_name}")))
+        .and_then(into_str_param)?;
+    let tries_max = match tries_value.filter(|value| !value.is_null()) {
+        None => GENERATE_TRIES_DEFAULT,
+        Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
+    };
+    assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+    assert!(tries_max <= GENERATE_TRIES_MAX);
+    Ok((blocks_count, target, tries_max))
+}
+
+fn resolve_descriptor_script(
+    descriptor: &str,
+) -> Result<Vec<u8>, crate::descriptor::SingleScriptError> {
     let parsed = crate::descriptor::Descriptor::parse(
         descriptor,
         crate::chainparams::Network::Regtest,
         false,
     )
-    .map_err(|error| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, error.to_string()))?;
-    if parsed.is_range() {
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            "Ranged descriptor not accepted. Maybe pass through deriveaddresses first?",
-        ));
-    }
-    let mut expanded = parsed
-        .expand_single(0)
-        .map_err(|error| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, error.to_string()))?;
-    let selected = match expanded.len() {
-        1 => 0,
-        2 => 1,
-        4 => 2,
-        _ => {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Unexpected number of scripts for descriptor",
-            ));
+    .map_err(crate::descriptor::SingleScriptError::Descriptor)?;
+    let script_pubkey = parsed.single_script_pubkey()?;
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
+}
+
+fn ranged_descriptor_rpc_error() -> RpcError {
+    RpcError::new(
+        RPC_INVALID_PARAMETER,
+        "Ranged descriptor not accepted. Maybe pass through deriveaddresses first?",
+    )
+}
+
+fn descriptor_script_pubkey(descriptor: &str) -> Result<Vec<u8>, RpcError> {
+    let script_pubkey = resolve_descriptor_script(descriptor).map_err(|error| match error {
+        crate::descriptor::SingleScriptError::Ranged => ranged_descriptor_rpc_error(),
+        crate::descriptor::SingleScriptError::Descriptor(error) => {
+            RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, error.to_string())
         }
-    };
-    Ok(expanded.swap_remove(selected).script_pubkey)
+    })?;
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
 }
 
 fn output_script_pubkey(output: &str) -> Result<Vec<u8>, RpcError> {
-    match descriptor_script_pubkey(output) {
-        Ok(script_pubkey) => Ok(script_pubkey),
-        Err(error) if error.code == RPC_INVALID_PARAMETER => Err(error),
-        Err(_) => crate::address::regtest_script_pubkey(output).ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_ADDRESS_OR_KEY,
-                "Error: Invalid address or descriptor",
-            )
-        }),
-    }
+    let script_pubkey = match resolve_descriptor_script(output) {
+        Ok(script_pubkey) => script_pubkey,
+        Err(crate::descriptor::SingleScriptError::Ranged) => {
+            return Err(ranged_descriptor_rpc_error());
+        }
+        Err(crate::descriptor::SingleScriptError::Descriptor(_)) => {
+            crate::address::regtest_script_pubkey(output).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    "Error: Invalid address or descriptor",
+                )
+            })?
+        }
+    };
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
 }
 
 enum ListedTransaction {
@@ -15119,9 +15182,33 @@ mod tests {
             ),
             (
                 "generatetodescriptor",
+                String::from(r#"[1,123]"#),
+                super::RPC_TYPE_ERROR,
+                "not a string",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw(51)",-1]"#),
+                super::RPC_INVALID_PARAMETER,
+                "maxtries must be from 0 through 10000000",
+            ),
+            (
+                "generatetodescriptor",
                 String::from(r#"[1,"raw(51)",10000001]"#),
                 super::RPC_INVALID_PARAMETER,
                 "maxtries must be from 0 through 10000000",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw()"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid hex in raw()",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"addr(bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4)"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid prefix for Bech32 address",
             ),
             (
                 "generatetodescriptor",
@@ -15139,6 +15226,14 @@ mod tests {
                 "generatetodescriptor",
                 String::from(
                     r#"[1,"wpkh(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/0/*)"]"#,
+                ),
+                super::RPC_INVALID_PARAMETER,
+                "Ranged descriptor not accepted",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(
+                    r#"[1,"combo(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/*)"]"#,
                 ),
                 super::RPC_INVALID_PARAMETER,
                 "Ranged descriptor not accepted",
@@ -15274,6 +15369,12 @@ mod tests {
             field(&reply, "result"),
             &crate::json::Value::Array(Vec::new())
         );
+        let null_tries_named = r#"{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":{"num_blocks":0,"descriptor":"raw(51)","maxtries":null}}"#;
+        let reply = ok_json(post(&server, Some(&auth), null_tries_named));
+        assert_eq!(
+            field(&reply, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
         assert_eq!(chain.handle.snapshot().tip().height(), 0);
     }
 
@@ -15400,21 +15501,33 @@ mod tests {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":[2,"combo({compressed})"]}}"#
         );
-        let response = tokio::runtime::Builder::new_current_thread()
+        let (response, submitted_hashes) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
+                let expected_script = wpkh_script.clone();
                 let accept = tokio::spawn(async move {
                     let submission = std::future::poll_fn(|cx| submissions.poll_next(cx))
                         .await
                         .unwrap();
                     let (payload, reply) = submission.into_parts();
-                    assert!(matches!(
-                        payload,
-                        crate::submission::SubmissionPayload::Branch(_)
-                    ));
+                    let crate::submission::SubmissionPayload::Branch(branch) = payload else {
+                        panic!("expected branch submission");
+                    };
+                    assert_eq!(branch.blocks().len(), 2);
+                    let mut branch_hashes = Vec::with_capacity(branch.blocks().len());
+                    for raw in branch.blocks() {
+                        let block = crate::block::Block::decode_exact(raw).unwrap();
+                        assert_eq!(
+                            block.transactions.unwrap().first.outputs()[0].script_pubkey,
+                            expected_script
+                        );
+                        branch_hashes
+                            .push(crate::chain::hash_display(block.header.hash()).to_string());
+                    }
                     reply.send(Ok(()));
+                    branch_hashes
                 });
                 let response = match server
                     .answer(crate::http::Request {
@@ -15428,19 +15541,24 @@ mod tests {
                     crate::http::Answer::Reply(response) => response,
                     crate::http::Answer::Wait(_) => panic!("unexpected wait"),
                 };
-                accept.await.unwrap();
-                response
+                let branch_hashes = accept.await.unwrap();
+                (response, branch_hashes)
             });
         let reply = ok_json(response);
         let crate::json::Value::Array(hashes) = field(&reply, "result") else {
             panic!("expected hash array");
         };
         assert_eq!(hashes.len(), 2);
-        for hash_value in hashes {
-            let hash = hash_value.as_str().unwrap();
-            assert_eq!(hash.len(), 64);
-            assert!(super::hex_bytes(hash).is_some());
-        }
+        let returned_hashes: Vec<&str> = hashes
+            .iter()
+            .map(|hash_value| {
+                let hash = hash_value.as_str().unwrap();
+                assert_eq!(hash.len(), 64);
+                assert!(super::hex_bytes(hash).is_some());
+                hash
+            })
+            .collect();
+        assert_eq!(returned_hashes, submitted_hashes);
     }
 
     #[test]

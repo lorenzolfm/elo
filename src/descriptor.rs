@@ -142,6 +142,12 @@ impl std::fmt::Display for DescriptorError {
 
 impl std::error::Error for DescriptorError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SingleScriptError {
+    Ranged,
+    Descriptor(DescriptorError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DerivationRange {
     start: u32,
@@ -2359,6 +2365,41 @@ impl Descriptor {
         self.expr.is_range()
     }
 
+    pub(crate) fn single_script_pubkey(&self) -> Result<Vec<u8>, SingleScriptError> {
+        if self.is_range() {
+            return Err(SingleScriptError::Ranged);
+        }
+        let script_pubkey = match &self.expr {
+            TopDescriptor::Combo(key_expr) => {
+                let (key, _, _) = key_expr
+                    .derive(0, &mut KeyExport::PublicOnly)
+                    .map_err(SingleScriptError::Descriptor)?;
+                if key.is_compressed() {
+                    let script = build_wpkh_script(key.as_bytes());
+                    assert_eq!(script.len(), 22);
+                    script
+                } else {
+                    let script = build_pkh_script(key.as_bytes());
+                    assert_eq!(script.len(), 25);
+                    script
+                }
+            }
+            _ => {
+                let mut expanded = self
+                    .expand_single(0, &mut KeyExport::PublicOnly)
+                    .map_err(SingleScriptError::Descriptor)?;
+                assert_eq!(expanded.len(), 1);
+                expanded
+                    .pop()
+                    .expect("non-combo descriptor expands to one script")
+                    .script_pubkey
+            }
+        };
+        assert!(!script_pubkey.is_empty());
+        assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+        Ok(script_pubkey)
+    }
+
     pub(crate) fn info(&self) -> Result<DescriptorInfo, DescriptorError> {
         let canonical = self.expr.canonical_public()?;
         let canonical_checksum = descriptor_checksum(&canonical)?;
@@ -3562,5 +3603,68 @@ mod tests {
         let (scripts, keys) = expand_scan_objects_with_keys(&combo, Network::Regtest).unwrap();
         assert_eq!(scripts.len(), 4);
         assert_eq!(keys.len(), 1);
+    }
+
+    #[test]
+    fn single_script_pubkey_selects_expected_script_and_rejects_ranged() {
+        let compressed_combo = Descriptor::parse(
+            &format!("combo({SAMPLE_PUBKEY_COMPRESSED})"),
+            Network::Regtest,
+            false,
+        )
+        .unwrap();
+        let expanded_compressed = compressed_combo
+            .expand_single(0, &mut KeyExport::PublicOnly)
+            .unwrap();
+        assert_eq!(expanded_compressed.len(), 4);
+        assert_eq!(
+            compressed_combo.single_script_pubkey().unwrap(),
+            expanded_compressed[2].script_pubkey
+        );
+
+        let uncompressed_combo = Descriptor::parse(
+            &format!("combo({SAMPLE_PUBKEY_UNCOMPRESSED})"),
+            Network::Regtest,
+            false,
+        )
+        .unwrap();
+        let expanded_uncompressed = uncompressed_combo
+            .expand_single(0, &mut KeyExport::PublicOnly)
+            .unwrap();
+        assert_eq!(expanded_uncompressed.len(), 2);
+        assert_eq!(
+            uncompressed_combo.single_script_pubkey().unwrap(),
+            expanded_uncompressed[1].script_pubkey
+        );
+
+        for text in [
+            format!("pk({SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("pkh({SAMPLE_PUBKEY_UNCOMPRESSED})"),
+            format!("wpkh({SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("sh(wpkh({SAMPLE_PUBKEY_COMPRESSED}))"),
+            format!("tr({SAMPLE_PUBKEY_COMPRESSED})"),
+            format!("wpkh({BIP32_VECTOR1_XPUB}/0/0)"),
+            String::from("raw(51)"),
+        ] {
+            let parsed = Descriptor::parse(&text, Network::Regtest, false).unwrap();
+            let expanded = parsed.expand_single(0, &mut KeyExport::PublicOnly).unwrap();
+            assert_eq!(expanded.len(), 1);
+            assert_eq!(
+                parsed.single_script_pubkey().unwrap(),
+                expanded[0].script_pubkey
+            );
+        }
+
+        for ranged in [
+            format!("wpkh({BIP32_VECTOR1_XPUB}/0/*)"),
+            format!("combo({BIP32_VECTOR1_XPUB}/*)"),
+            format!("tr({BIP32_VECTOR1_XPUB}/0/*)"),
+        ] {
+            let parsed = Descriptor::parse(&ranged, Network::Regtest, false).unwrap();
+            assert_eq!(
+                parsed.single_script_pubkey(),
+                Err(SingleScriptError::Ranged)
+            );
+        }
     }
 }
