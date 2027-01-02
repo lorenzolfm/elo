@@ -4481,10 +4481,12 @@ async fn connect_plan_for_task(
 const HANDSHAKE_CORE_SENT_COUNT_MIN: usize = 4;
 const HANDSHAKE_CORE_SENT_COUNT_MAX: usize = 5;
 
-const fn handshake_core_sent_count(relay: crate::tx_relay::Relay) -> usize {
-    match relay {
-        crate::tx_relay::Relay::Transactions => HANDSHAKE_CORE_SENT_COUNT_MAX,
-        crate::tx_relay::Relay::BlocksOnly => HANDSHAKE_CORE_SENT_COUNT_MIN,
+const fn handshake_core_sent_count(relay: crate::tx_relay::Relay, peer_relay: bool) -> usize {
+    match (relay, peer_relay) {
+        (crate::tx_relay::Relay::Transactions, true) => HANDSHAKE_CORE_SENT_COUNT_MAX,
+        (crate::tx_relay::Relay::Transactions, false) | (crate::tx_relay::Relay::BlocksOnly, _) => {
+            HANDSHAKE_CORE_SENT_COUNT_MIN
+        }
     }
 }
 
@@ -4574,7 +4576,13 @@ async fn drive_handshake_machine(
                 addr_format,
                 tx_relay,
             } => {
-                assert_eq!(traffic.sent.len(), handshake_core_sent_count(relay));
+                assert_eq!(
+                    traffic.sent.len(),
+                    handshake_core_sent_count(relay, version.relay())
+                );
+                if relay == crate::tx_relay::Relay::BlocksOnly || !version.relay() {
+                    assert!(!tx_relay.supports_package_relay());
+                }
                 assert!(traffic.received.len() >= 2);
                 assert!(
                     traffic.received.len()
@@ -4667,9 +4675,12 @@ async fn run_connection_handshake(
         traffic.received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
     );
-    if let Ok((ref socket, _)) = result {
+    if let Ok((ref socket, ref negotiated)) = result {
         assert_eq!(socket.session_id().is_some(), try_v2 && !v2_fallback);
-        assert_eq!(traffic.sent.len(), handshake_core_sent_count(relay) + 1);
+        assert_eq!(
+            traffic.sent.len(),
+            handshake_core_sent_count(relay, negotiated.version.relay()) + 1
+        );
         assert!(traffic.received.len() >= 2);
     }
     HandshakeOutcome {
@@ -9660,6 +9671,137 @@ mod tests {
                 }
             ),
             "{block_event:?}"
+        );
+    }
+
+    #[test]
+    fn sendpackages_is_omitted_on_wire_when_peer_sets_relay_false() {
+        use crate::serialize::Encode;
+
+        let make_relay_false_version = |addr: std::net::SocketAddr, nonce: u64| {
+            let ver = crate::net_processing::our_version(
+                super::NetSocketAddr::from(addr),
+                1_700_000_000,
+                nonce,
+                crate::tx_relay::Relay::BlocksOnly,
+                crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                0,
+            );
+            assert!(!ver.relay());
+            let mut payload = Vec::new();
+            ver.encode(&mut payload);
+            crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                crate::protocol::VERSION,
+                &payload,
+            )
+        };
+        let mut sp_payload = Vec::new();
+        crate::protocol::SendPackages::V1.encode(&mut sp_payload);
+        let sp_frame = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDPACKAGES,
+            &sp_payload,
+        );
+
+        let outbound_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let outbound_addr = outbound_listener.local_addr().unwrap();
+        let outbound_ver_frame = make_relay_false_version(outbound_addr, 0x4444);
+        let outbound_sp_frame = sp_frame.clone();
+        let outbound_peer = std::thread::spawn(move || {
+            let (mut stream, _) = outbound_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            read_frame(&mut stream);
+            stream.write_all(&outbound_ver_frame).unwrap();
+            read_empty(&mut stream, crate::protocol::WTXIDRELAY);
+            read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_empty(&mut stream, crate::protocol::VERACK);
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::WTXIDRELAY_FRAME))
+                .unwrap();
+            stream.write_all(&outbound_sp_frame).unwrap();
+            stream
+                .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
+                .unwrap();
+            let _ = read_message(&mut stream);
+        });
+
+        let outbound_event = block_on(async {
+            let (cmd_tx, mut rx, handle) =
+                spawn_test_connection(outbound_addr, super::Transport::V1Only);
+            let event = rx.recv().await.unwrap();
+            let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
+            handle.await.unwrap();
+            event
+        });
+        outbound_peer.join().unwrap();
+        assert!(
+            matches!(
+                outbound_event,
+                super::ConnToOwner::Connected {
+                    tx_relay: crate::tx_relay::PeerProtocol::Wtxid,
+                    ..
+                }
+            ),
+            "{outbound_event:?}"
+        );
+
+        let inbound_event = block_on(async {
+            let listener = super::listen_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let inbound_ver_frame = make_relay_false_version(listen_addr, 0x5555);
+            let inbound_sp_frame = sp_frame;
+            let client = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(listen_addr).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                stream.write_all(&inbound_ver_frame).unwrap();
+                let our_ver = read_message(&mut stream);
+                assert_eq!(our_ver.msg_type(), crate::protocol::VERSION);
+                read_empty(&mut stream, crate::protocol::WTXIDRELAY);
+                read_empty(&mut stream, crate::protocol::SENDADDRV2);
+                read_empty(&mut stream, crate::protocol::VERACK);
+                stream
+                    .write_all(&crate::fixtures::hex(crate::fixtures::WTXIDRELAY_FRAME))
+                    .unwrap();
+                stream.write_all(&inbound_sp_frame).unwrap();
+                stream
+                    .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
+                    .unwrap();
+                stream
+            });
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            let (to_owner, mut rx) = tokio::sync::mpsc::channel(64);
+            let (cmd_tx, handle) = super::spawn_inbound_connection(
+                crate::peer_manager::PeerId::new(11),
+                stream,
+                peer_addr,
+                crate::tx_relay::Relay::Transactions,
+                crate::chainparams::Network::Regtest,
+                super::Transport::V2FallbackV1,
+                crate::protocol::ServiceFlags::NONE,
+                0,
+                to_owner,
+                super::ReceiveBudget::new(),
+            );
+            let event = rx.recv().await.unwrap();
+            let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
+            handle.await.unwrap();
+            let _client_stream = client.join().unwrap();
+            event
+        });
+        assert!(
+            matches!(
+                inbound_event,
+                super::ConnToOwner::Connected {
+                    tx_relay: crate::tx_relay::PeerProtocol::Wtxid,
+                    ..
+                }
+            ),
+            "{inbound_event:?}"
         );
     }
 

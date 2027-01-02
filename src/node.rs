@@ -1343,6 +1343,88 @@ enum SendOutcome {
     BudgetFull,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendError {
+    Full,
+    Closed,
+}
+
+struct OwnerInbox {
+    rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
+    buffered: std::collections::VecDeque<crate::net::ConnToOwner>,
+}
+
+impl OwnerInbox {
+    const BUFFERED_MAX: usize = crate::net::OWNER_INBOX_CAPACITY;
+
+    fn new(rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>) -> Self {
+        Self {
+            rx,
+            buffered: std::collections::VecDeque::new(),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<crate::net::ConnToOwner> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
+        if let Some(event) = self.buffered.pop_front() {
+            return Some(event);
+        }
+        self.rx.recv().await
+    }
+
+    #[cfg(test)]
+    fn try_recv(
+        &mut self,
+    ) -> Result<crate::net::ConnToOwner, tokio::sync::mpsc::error::TryRecvError> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
+        if let Some(event) = self.buffered.pop_front() {
+            return Ok(event);
+        }
+        self.rx.try_recv()
+    }
+
+    fn take_disconnect_error(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+    ) -> Option<crate::net::RunError> {
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
+        if let Some(pos) = self.buffered.iter().position(|event| {
+            matches!(
+                event,
+                crate::net::ConnToOwner::Disconnected { peer_id: id, .. } if *id == peer_id
+            )
+        }) {
+            let Some(crate::net::ConnToOwner::Disconnected { error, .. }) =
+                self.buffered.remove(pos)
+            else {
+                unreachable!("position matched ConnToOwner::Disconnected");
+            };
+            return Some(error);
+        }
+        let remaining = Self::BUFFERED_MAX - self.buffered.len();
+        for _ in 0..remaining {
+            match self.rx.try_recv() {
+                Ok(crate::net::ConnToOwner::Disconnected { peer_id: id, error })
+                    if id == peer_id =>
+                {
+                    assert!(self.buffered.len() <= Self::BUFFERED_MAX);
+                    return Some(error);
+                }
+                Ok(event) => {
+                    assert!(self.buffered.len() < Self::BUFFERED_MAX);
+                    self.buffered.push_back(event);
+                }
+                Err(
+                    tokio::sync::mpsc::error::TryRecvError::Empty
+                    | tokio::sync::mpsc::error::TryRecvError::Disconnected,
+                ) => break,
+            }
+        }
+        assert!(self.buffered.len() <= Self::BUFFERED_MAX);
+        None
+    }
+}
+
 async fn send_worker_outbound(
     peer_id: crate::peer_manager::PeerId,
     peer_tx: &tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
@@ -3702,7 +3784,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     last_logged_tip: Option<crate::chain::Tip>,
     next_peer_id: u64,
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
-    inbox_rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
+    inbox_rx: OwnerInbox,
     receive_budget: crate::net::ReceiveBudget,
     upload_target: UploadTargetPolicy,
     block_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
@@ -3874,7 +3956,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 inbox_tx.clone(),
             ),
             inbox_tx,
-            inbox_rx,
+            inbox_rx: OwnerInbox::new(inbox_rx),
             receive_budget,
             upload_target: UploadTargetPolicy::new(
                 crate::peer_control::UploadTarget::Unlimited,
@@ -5470,7 +5552,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             if let Err(error) =
                 self.send_to_peer(peer_id, crate::net_processing::PeerOutbound::Addr(reply))
             {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
             }
         }
         Ok(())
@@ -5617,7 +5699,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     if let Err(error) =
                         self.send_to_peer(peer, crate::net_processing::PeerOutbound::GetAddr)
                     {
-                        self.drop_connected_peer(peer, &PeerEnd::Run(error), on_log)?;
+                        self.drop_peer_on_send_error(peer, error, on_log)?;
                     }
                 }
                 crate::peer_manager::PeerAction::Disconnect { peer, reason } => {
@@ -5745,7 +5827,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             let outbound = crate::net_processing::PeerOutbound::Relay(outbound);
             if let Err(error) = self.send_to_peer(peer_id, outbound) {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
                 has_dropped = true;
             }
         }
@@ -5806,7 +5888,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &self,
         peer_id: crate::peer_manager::PeerId,
         outbound: crate::net_processing::PeerOutbound,
-    ) -> Result<SendOutcome, crate::net::RunError> {
+    ) -> Result<SendOutcome, SendError> {
         let session = self
             .connected
             .get(&peer_id)
@@ -5826,13 +5908,48 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .tx
             .try_send(crate::net::OwnerToConn::Send(outbound, permit))
             .map(|()| SendOutcome::Sent)
-            .map_err(|error| {
-                let message = match error {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => "peer send queue full",
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "peer send queue closed",
-                };
-                crate::net::RunError::Io(std::io::Error::other(message))
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => SendError::Full,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => SendError::Closed,
             })
+    }
+
+    fn resolve_send_error(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        error: SendError,
+    ) -> crate::net::RunError {
+        assert!(self.connected.contains_key(&peer_id));
+        match error {
+            SendError::Full => {
+                crate::net::RunError::Io(std::io::Error::other("peer send queue full"))
+            }
+            SendError::Closed => {
+                self.inbox_rx
+                    .take_disconnect_error(peer_id)
+                    .unwrap_or_else(|| {
+                        crate::net::RunError::Io(std::io::Error::other("connection closed"))
+                    })
+            }
+        }
+    }
+
+    fn drop_peer_on_send_error(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        error: SendError,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        assert!(self.connected.contains_key(&peer_id));
+        let run_error = self.resolve_send_error(peer_id, error);
+        let end = PeerEnd::Run(run_error);
+        if let Some(stop) = end.stop(self.is_single_connect) {
+            end.record_metrics(self.metrics);
+            return Err(stop);
+        }
+        let result = self.drop_connected_peer(peer_id, &end, on_log);
+        assert!(!self.connected.contains_key(&peer_id));
+        result
     }
 
     fn reserve_block_serve_slot(
@@ -6097,7 +6214,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             peer_id,
             crate::net_processing::PeerOutbound::NotFound(not_found),
         ) {
-            self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+            self.drop_peer_on_send_error(peer_id, error, on_log)?;
             return self.recover_after_peer_drop(on_log).await;
         }
         Ok(())
@@ -6542,7 +6659,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_id,
                     crate::net_processing::PeerOutbound::GetData(get_data),
                 ) {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(peer_id, error, on_log)?;
                     any_dropped = true;
                     continue;
                 }
@@ -6557,7 +6674,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_id,
                     crate::net_processing::PeerOutbound::GetBlockSpent(req),
                 ) {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(peer_id, error, on_log)?;
                     any_dropped = true;
                     continue;
                 }
@@ -6804,7 +6921,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             Ok(SendOutcome::Sent) => counters.record_notfound(transport, reason),
             Ok(SendOutcome::BudgetFull) => {}
             Err(error) => {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
                 return self.recover_after_peer_drop(on_log).await;
             }
         }
@@ -7019,7 +7136,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 Ok(SendOutcome::BudgetFull) => {}
                 Err(error) => {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(peer_id, error, on_log)?;
                     any_dropped = true;
                 }
             }
@@ -7915,7 +8032,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         assert!(dropped.len() <= self.connected.len());
         if !dropped.is_empty() {
             for (peer_id, error) in dropped {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
             }
             self.recover_after_peer_drop(on_log).await?;
         }
@@ -8870,7 +8987,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 && let Err(error) =
                     self.send_to_peer(peer_id, crate::net_processing::PeerOutbound::Addr(reply))
             {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
                 return self.recover_after_peer_drop(on_log).await;
             }
             return Ok(());
@@ -9013,7 +9130,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     )),
                 )
             {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
                 return self.recover_after_peer_drop(on_log).await;
             }
             return Ok(());
@@ -9554,7 +9671,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             peer_id,
                             crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn),
                         ) {
-                            self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                            self.drop_peer_on_send_error(peer_id, error, on_log)?;
                             self.recover_after_peer_drop(on_log).await?;
                             return Ok(());
                         }
@@ -9563,7 +9680,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         if let Err(error) = self
                             .send_to_peer(peer_id, crate::net_processing::PeerOutbound::Pong(nonce))
                         {
-                            self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                            self.drop_peer_on_send_error(peer_id, error, on_log)?;
                             self.recover_after_peer_drop(on_log).await?;
                             return Ok(());
                         }
@@ -10518,7 +10635,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     request.peer,
                     crate::net_processing::PeerOutbound::GetData(request.get_data),
                 ) {
-                    self.drop_connected_peer(request.peer, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(request.peer, error, on_log)?;
                     dropped_in_pass = true;
                     any_dropped = true;
                     continue;
@@ -10789,7 +10906,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     ),
                 )
             {
-                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                self.drop_peer_on_send_error(peer_id, error, on_log)?;
                 any_dropped = true;
                 continue;
             }
@@ -10830,7 +10947,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 Ok(SendOutcome::BudgetFull) => {}
                 Err(error) => {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(peer_id, error, on_log)?;
                     any_dropped = true;
                 }
             }
@@ -10996,7 +11113,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 Ok(SendOutcome::BudgetFull) => {}
                 Err(error) => {
-                    self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                    self.drop_peer_on_send_error(peer_id, error, on_log)?;
                     any_dropped = true;
                 }
             }
@@ -11545,7 +11662,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 for outbound in outbounds {
                     if let Err(error) = self.send_to_peer(peer_id, outbound) {
-                        self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                        self.drop_peer_on_send_error(peer_id, error, on_log)?;
                         return Ok(PeerTickOutcome::Dropped);
                     }
                 }
@@ -12025,7 +12142,7 @@ async fn next_bridge_change(
     reason = "the owner loop waits for each event source in one place"
 )]
 async fn next_owner_event(
-    inbox: &mut tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
+    inbox: &mut OwnerInbox,
     filter_serve_errors: &mut tokio::sync::mpsc::Receiver<FilterServeFault>,
     in_flight_save: &mut Option<AddrmanSaveHandle>,
     in_flight_connect: &mut Option<
@@ -12065,7 +12182,7 @@ async fn next_owner_event(
     reason = "the owner loop waits for each event source in one place"
 )]
 async fn next_owner_event_with_swiftsync(
-    inbox: &mut tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
+    inbox: &mut OwnerInbox,
     filter_serve_errors: &mut tokio::sync::mpsc::Receiver<FilterServeFault>,
     in_flight_save: &mut Option<AddrmanSaveHandle>,
     in_flight_connect: &mut Option<
@@ -16817,6 +16934,223 @@ mod tests {
             assert!(!node.connected.contains_key(&id5));
 
             node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn closed_send_queue_uses_pending_disconnect_reason_and_preserves_other_events() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let stale = super::RpcStaleTip::default();
+            let config = super::PeerMode::Standalone
+                .build_policy(Vec::new())
+                .unwrap()
+                .with_inbound_slots(4)
+                .unwrap();
+            let addrman =
+                crate::addrman::AddrMan::new([7; 32], network, LoopbackOctetGroup::distinct());
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(config, addrman),
+                DetRng(79),
+                &super::PeerMode::Standalone,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &stale,
+                None,
+            );
+
+            let id1 = crate::peer_manager::PeerId::new(1);
+            let id2 = crate::peer_manager::PeerId::new(2);
+            let id3 = crate::peer_manager::PeerId::new(3);
+            let addr1: std::net::SocketAddr = "127.0.0.81:41001".parse().unwrap();
+            let addr2: std::net::SocketAddr = "127.0.0.82:41002".parse().unwrap();
+            let addr3: std::net::SocketAddr = "127.0.0.83:41003".parse().unwrap();
+            let rx1 = insert_synthetic_peer(
+                &mut node,
+                id1,
+                addr1,
+                crate::peer_manager::PeerRole::Inbound,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([1, 2], 0),
+                )),
+            );
+            let _rx2 = insert_synthetic_peer(
+                &mut node,
+                id2,
+                addr2,
+                crate::peer_manager::PeerRole::Inbound,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([3, 4], 0),
+                )),
+            );
+            let rx3 = insert_synthetic_peer(
+                &mut node,
+                id3,
+                addr3,
+                crate::peer_manager::PeerRole::Inbound,
+                None,
+                super::PeerSync::Synced(crate::net_processing::SyncedState::new_inbound(
+                    crate::pow::Work::ZERO,
+                    crate::headerssync::Salt::new([5, 6], 0),
+                )),
+            );
+
+            node.inbox_tx
+                .send(crate::net::ConnToOwner::Sent {
+                    peer_id: id2,
+                    msg_type: crate::protocol::PING,
+                    wire_length: 32,
+                    traffic: crate::net::ConnTraffic::default(),
+                })
+                .await
+                .unwrap();
+            node.inbox_tx
+                .send(crate::net::ConnToOwner::Disconnected {
+                    peer_id: id1,
+                    error: crate::net::RunError::Closed,
+                })
+                .await
+                .unwrap();
+            drop(rx1);
+
+            let mut reasons = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                if let crate::logging::Event::End { reason, .. } = event {
+                    reasons.push(reason.to_string());
+                }
+                Ok(())
+            };
+            node.execute_peer_actions(
+                vec![crate::peer_manager::PeerAction::SendGetAddr { peer: id1 }],
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(reasons, ["the peer closed the connection"]);
+            assert!(!node.connected.contains_key(&id1));
+            let preserved = node.inbox_rx.try_recv().unwrap();
+            assert!(
+                matches!(
+                    preserved,
+                    crate::net::ConnToOwner::Sent { peer_id, .. } if peer_id == id2
+                ),
+                "{preserved:?}"
+            );
+
+            node.inbox_tx
+                .send(crate::net::ConnToOwner::Disconnected {
+                    peer_id: id3,
+                    error: crate::net::RunError::Transport(crate::net::TransportError::TooLarge(
+                        10_000_000,
+                    )),
+                })
+                .await
+                .unwrap();
+            drop(rx3);
+
+            node.execute_peer_actions(
+                vec![crate::peer_manager::PeerAction::SendGetAddr { peer: id3 }],
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(reasons.len(), 2);
+            assert!(
+                reasons[1].starts_with("frame: payload of 10000000 bytes"),
+                "{}",
+                reasons[1]
+            );
+            assert!(node.peer_manager.discouraged().contains(addr3.ip()));
+
+            let scraped = metrics.render_for_test();
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"remote\"} 1\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"io\"} 0\n"));
+            assert!(scraped.contains("elo_peer_misbehavior_total 1\n"));
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn owner_inbox_take_disconnect_error_bounds_buffered_events_and_preserves_order() {
+        runtime().block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::channel(crate::net::OWNER_INBOX_CAPACITY);
+            let mut inbox = super::OwnerInbox::new(rx);
+            let peer_other = crate::peer_manager::PeerId::new(10);
+            let peer_missing = crate::peer_manager::PeerId::new(11);
+            let peer_late = crate::peer_manager::PeerId::new(12);
+
+            for index in 0..crate::net::OWNER_INBOX_CAPACITY {
+                tx.try_send(crate::net::ConnToOwner::Sent {
+                    peer_id: peer_other,
+                    msg_type: crate::protocol::PING,
+                    wire_length: index,
+                    traffic: crate::net::ConnTraffic::default(),
+                })
+                .unwrap();
+            }
+            assert!(inbox.take_disconnect_error(peer_missing).is_none());
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX);
+
+            tx.try_send(crate::net::ConnToOwner::Sent {
+                peer_id: peer_other,
+                msg_type: crate::protocol::PONG,
+                wire_length: crate::net::OWNER_INBOX_CAPACITY,
+                traffic: crate::net::ConnTraffic::default(),
+            })
+            .unwrap();
+            tx.try_send(crate::net::ConnToOwner::Disconnected {
+                peer_id: peer_late,
+                error: crate::net::RunError::Closed,
+            })
+            .unwrap();
+
+            assert!(inbox.take_disconnect_error(peer_late).is_none());
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX);
+
+            let first = inbox.recv().await.unwrap();
+            assert!(matches!(
+                first,
+                crate::net::ConnToOwner::Sent {
+                    peer_id,
+                    wire_length: 0,
+                    ..
+                } if peer_id == peer_other
+            ));
+            let second = inbox.recv().await.unwrap();
+            assert!(matches!(
+                second,
+                crate::net::ConnToOwner::Sent {
+                    peer_id,
+                    wire_length: 1,
+                    ..
+                } if peer_id == peer_other
+            ));
+
+            let late_error = inbox.take_disconnect_error(peer_late);
+            assert!(matches!(late_error, Some(crate::net::RunError::Closed)));
+            assert_eq!(inbox.buffered.len(), super::OwnerInbox::BUFFERED_MAX - 1);
+
+            for expected_length in 2..=crate::net::OWNER_INBOX_CAPACITY {
+                let event = inbox.recv().await.unwrap();
+                assert!(matches!(
+                    event,
+                    crate::net::ConnToOwner::Sent {
+                        peer_id,
+                        wire_length,
+                        ..
+                    } if peer_id == peer_other && wire_length == expected_length
+                ));
+            }
+            assert!(inbox.try_recv().is_err());
         });
     }
 

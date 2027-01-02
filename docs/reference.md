@@ -88,8 +88,8 @@ A reply to an earlier block request is still solicited after a reorganization.
 If another request would leave more than 32 block replies outstanding on one
 connection, elo disconnects the peer and keeps its IP eligible for dialing.
 
-elo expects `version` first, then allows `wtxidrelay` and `sendaddrv2` until
-`verack`. An unexpected message during the handshake disconnects the peer and
+elo expects `version` first, then allows `wtxidrelay`, `sendaddrv2`, and
+`sendpackages` until `verack`. An unexpected message during the handshake disconnects the peer and
 discourages its IP. elo remembers up to 50,000 discouraged IPs in memory and
 evicts the oldest when it adds a new one. Manual peers are exempt from IP
 discouragement. The [`setban` and `clearbanned` RPCs](#peer-control) can end it.
@@ -108,9 +108,11 @@ sync, a peer shows elo a tip when a `headers` of the peer ends on that tip. When
 the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
 `getheaders` from the parent of its tip. It drops the peer if the peer then
 shows no such tip within 2 min. A tip at genesis never starts this timer. It
-also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
+also drops a peer that sends `wtxidrelay`, `sendaddrv2`, or `sendpackages` after the handshake.
 elo ignores a `sendtxrcncl` (BIP330) before the `verack` of a peer.
-elo sends `wtxidrelay` and `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
+After receiving the peer's `version`, elo sends `wtxidrelay` and `sendaddrv2` before its `verack`
+(and `sendpackages` version 1 before `verack` only on transaction-relay connections whose peer
+`version` allows transaction relay), and `getaddr` after the `verack` of
 the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4,
 IPv6, and Tor v3 addresses. It ignores the addresses from an anchor. It disconnects and
 discourages a peer that sends more than 1000 addresses in one message. It accepts 1 address each 10 s
@@ -1694,14 +1696,19 @@ than 336 h. The others keep their time of entry, and elo announces those that no
 A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
 unless the file is missing. Without `--datadir`, a restart empties the mempool.
 
-On transaction-relay connections, elo negotiates BIP331 version 1 package relay by sending
-`sendpackages` (version 1) before `verack` alongside `wtxidrelay` (BIP339) and rejects
-`sendpackages` received after `verack`. Block-relay-only connections do not negotiate or send
-`sendpackages`. When both `wtxidrelay` and `sendpackages` version 1 are negotiated, elo accepts
-`ancpkginfo` announcements (bounded per peer) to fetch unknown 1p1c children and their missing
-parents via `getdata` and submit matched 1p1c pairs through `accept_package`, and emits `ancpkginfo`
-for local 1p1c packages whose parent alone falls below the peer's fee filter. Multi-transaction
-BIP331 messages (`getpkgtxns`, `pkgtxns`, `pckginfo`) are not supported.
+On transaction-relay connections where the peer's `version` allows transaction relay (`relay=true`,
+or the `relay` field is absent), elo negotiates BIP331 version 1 package relay by sending
+`sendpackages` (version 1) before `verack` alongside `wtxidrelay` (BIP339) and `sendaddrv2`
+(BIP155), and rejects `sendpackages` received after `verack`. Block-relay-only connections,
+`--blocksonly` connections, and connections to peers whose `version` sets `relay=false` do not
+send or negotiate `sendpackages` (an incoming `sendpackages` before `verack` from such a peer is
+ignored per BIP331, while `wtxidrelay` and `sendaddrv2` are still sent for peers with protocol
+version `70016` or higher, matching Bitcoin Core). When both `wtxidrelay` and `sendpackages`
+version 1 are negotiated, elo accepts `ancpkginfo` announcements (bounded per peer) to fetch
+unknown 1p1c children and their missing parents via `getdata` and submit matched 1p1c pairs through
+`accept_package`, and emits `ancpkginfo` for local 1p1c packages whose parent alone falls below the
+peer's fee filter. Multi-transaction BIP331 messages (`getpkgtxns`, `pkgtxns`, `pckginfo`) are not
+supported.
 
 ## Build
 
