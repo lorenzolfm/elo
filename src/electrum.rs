@@ -3793,6 +3793,61 @@ impl TransactionPackage {
     }
 }
 
+mod history_height_range {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct HistoryHeightRange {
+        from_height: usize,
+        to_height: Option<usize>,
+    }
+
+    impl HistoryHeightRange {
+        pub(super) const ALL: Self = Self {
+            from_height: 0,
+            to_height: None,
+        };
+
+        pub(super) fn new(from_height: usize, to_height: Option<usize>) -> Option<Self> {
+            if let Some(to) = to_height
+                && to < from_height
+            {
+                return None;
+            }
+            let range = Self {
+                from_height,
+                to_height,
+            };
+            assert!(range.to_height.is_none_or(|to| to >= range.from_height));
+            Some(range)
+        }
+
+        pub(super) const fn start_height(self) -> usize {
+            self.from_height
+        }
+
+        pub(super) const fn end_height(self) -> Option<usize> {
+            self.to_height
+        }
+
+        pub(super) fn contains_confirmed(self, height: usize) -> bool {
+            assert!(self.to_height.is_none_or(|to| to >= self.from_height));
+            if height < self.from_height {
+                return false;
+            }
+            match self.to_height {
+                Some(to) => height < to,
+                None => true,
+            }
+        }
+
+        pub(super) fn includes_mempool(self) -> bool {
+            assert!(self.to_height.is_none_or(|to| to >= self.from_height));
+            self.to_height.is_none()
+        }
+    }
+}
+
+use history_height_range::HistoryHeightRange;
+
 #[derive(Debug)]
 enum Request {
     ServerVersion {
@@ -3816,8 +3871,7 @@ enum Request {
     ScriptHashGetFirstUse(crate::mempool::ScriptHash),
     ScriptHashGetHistory {
         script_hash: crate::mempool::ScriptHash,
-        from_height: usize,
-        to_height: Option<usize>,
+        range: HistoryHeightRange,
     },
     ScriptHashGetStatus(crate::mempool::ScriptHash),
     ScriptHashGetBalance(crate::mempool::ScriptHash),
@@ -4289,19 +4343,8 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         Method::BlockchainScriptHashGetHistory => {
             check_params_range(params, 1, 3)?;
             let script_hash = parse_script_hash(&params[0])?;
-            let from_height = match params.get(1) {
-                Some(value) => parse_usize_param(value, "from_height")?,
-                None => 0,
-            };
-            let to_height = match params.get(2) {
-                Some(value) => parse_history_to_height(value, from_height)?,
-                None => None,
-            };
-            Ok(Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            })
+            let range = parse_history_height_range(params.get(1), params.get(2))?;
+            Ok(Request::ScriptHashGetHistory { script_hash, range })
         }
         Method::BlockchainScriptHashGetStatus => {
             check_params_range(params, 1, 1)?;
@@ -4979,17 +5022,15 @@ async fn execute_request(
         Request::ScriptHashGetFirstUse(script_hash) => {
             handle_scripthash_get_first_use(server, script_hash).await?
         }
-        Request::ScriptHashGetHistory {
-            script_hash,
-            from_height,
-            to_height,
-        } => handle_scripthash_get_history(server, script_hash, from_height, to_height).await?,
+        Request::ScriptHashGetHistory { script_hash, range } => {
+            handle_scripthash_get_history(server, script_hash, range).await?
+        }
         Request::ScriptHashGetStatus(script_hash) => {
             handle_scripthash_get_status(server, script_hash).await?
         }
         Request::ScriptPubKeyGetHistory(script_hash) => Value::Object(vec![(
             String::from("history"),
-            handle_scripthash_get_history(server, script_hash, 0, None).await?,
+            handle_scripthash_get_history(server, script_hash, HistoryHeightRange::ALL).await?,
         )]),
         Request::ScriptHashGetBalance(script_hash)
         | Request::ScriptPubKeyGetBalance(script_hash) => {
@@ -5379,29 +5420,47 @@ fn parse_optional_checkpoint(
     Ok(std::num::NonZeroUsize::new(cp_height))
 }
 
-fn parse_history_to_height(value: &Value, from_height: usize) -> Result<Option<usize>, RpcError> {
-    let Some(number) = value.as_i64() else {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            "to_height must be -1 or a non-negative integer",
-        ));
+fn parse_history_height_range(
+    from_param: Option<&Value>,
+    to_param: Option<&Value>,
+) -> Result<HistoryHeightRange, RpcError> {
+    let from_height = match from_param {
+        Some(value) => parse_usize_param(value, "from_height")?,
+        None => 0,
     };
-    if number == -1 {
-        return Ok(None);
-    }
-    let to_height = usize::try_from(number).map_err(|_| {
-        RpcError::new(
-            ERR_INVALID_PARAMS,
-            "to_height must be -1 or a non-negative integer",
-        )
-    })?;
-    if to_height < from_height {
+    let to_height = match to_param {
+        None => None,
+        Some(value) => {
+            let Some(number) = value.as_i64() else {
+                return Err(RpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "to_height must be -1 or a non-negative integer",
+                ));
+            };
+            if number == -1 {
+                None
+            } else {
+                Some(usize::try_from(number).map_err(|_| {
+                    RpcError::new(
+                        ERR_INVALID_PARAMS,
+                        "to_height must be -1 or a non-negative integer",
+                    )
+                })?)
+            }
+        }
+    };
+    let Some(range) = HistoryHeightRange::new(from_height, to_height) else {
         return Err(RpcError::new(
             ERR_INVALID_PARAMS,
             "to_height must be at least from_height",
         ));
+    };
+    assert_eq!(range.start_height(), from_height);
+    assert_eq!(range.end_height(), to_height);
+    if to_param.is_none() {
+        assert!(range.includes_mempool());
     }
-    Ok(Some(to_height))
+    Ok(range)
 }
 
 fn parse_bool_param(value: &Value, name: &str) -> Result<bool, RpcError> {
@@ -5814,66 +5873,116 @@ fn script_hash_status(combined: &CombinedScriptHash) -> Option<bitcoin_hashes::s
     Some(bitcoin_hashes::sha256::Hash::hash(payload.as_bytes()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptHashFirstUse {
+    Confirmed {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        height: usize,
+        txid: bitcoin_hashes::sha256d::Hash,
+    },
+    Mempool {
+        txid: bitcoin_hashes::sha256d::Hash,
+    },
+}
+
+fn select_scripthash_first_use(combined: &CombinedScriptHash) -> Option<ScriptHashFirstUse> {
+    if let Some(first) = combined.confirmed.history.first() {
+        let last = combined
+            .confirmed
+            .history
+            .last()
+            .expect("non-empty history has a last element");
+        assert!(first.height <= last.height);
+        assert!(first.tx_num <= last.tx_num);
+        return Some(ScriptHashFirstUse::Confirmed {
+            block_hash: first.block_hash,
+            height: first.height,
+            txid: first.txid,
+        });
+    }
+    let mempool_first = combined
+        .mempool
+        .iter()
+        .find(|tx| !tx.outputs.is_empty() && tx.spent_inputs.is_empty())
+        .or_else(|| combined.mempool.iter().find(|tx| !tx.outputs.is_empty()));
+    let tx = mempool_first?;
+    assert!(!tx.outputs.is_empty());
+    Some(ScriptHashFirstUse::Mempool { txid: tx.txid })
+}
+
+fn scripthash_first_use_to_json(first_use: Option<ScriptHashFirstUse>) -> Value {
+    let Some(first_use) = first_use else {
+        return Value::Null;
+    };
+    let (block_hash, height, txid) = match first_use {
+        ScriptHashFirstUse::Confirmed {
+            block_hash,
+            height,
+            txid,
+        } => (block_hash, usize_to_u64(height), txid),
+        ScriptHashFirstUse::Mempool { txid } => (
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+            0,
+            txid,
+        ),
+    };
+    let block_hash_hex = crate::chain::hash_display(block_hash).to_string();
+    let tx_hash_hex = crate::chain::hash_display(txid).to_string();
+    assert_eq!(block_hash_hex.len(), 64);
+    assert_eq!(tx_hash_hex.len(), 64);
+    Value::Object(vec![
+        (String::from("block_hash"), Value::String(block_hash_hex)),
+        (String::from("height"), Value::unsigned(height)),
+        (String::from("block_height"), Value::unsigned(height)),
+        (String::from("tx_hash"), Value::String(tx_hash_hex)),
+    ])
+}
+
 async fn handle_scripthash_get_first_use(
     server: &Server,
     script_hash: crate::mempool::ScriptHash,
 ) -> Result<Value, RpcError> {
     let combined = load_combined_script_hash(server, script_hash).await?;
-    if let Some(tx) = combined.confirmed.history.first() {
-        let height = usize_to_u64(tx.height);
-        return Ok(Value::Object(vec![
-            (
-                String::from("block_hash"),
-                Value::String(crate::chain::hash_display(tx.block_hash).to_string()),
-            ),
-            (String::from("height"), Value::unsigned(height)),
-            (String::from("block_height"), Value::unsigned(height)),
-            (
-                String::from("tx_hash"),
-                Value::String(crate::chain::hash_display(tx.txid).to_string()),
-            ),
-        ]));
+    assert!(combined.confirmed.history.len() <= server.candidates_max);
+    let first_use = select_scripthash_first_use(&combined);
+    if !combined.confirmed.history.is_empty() {
+        assert!(matches!(
+            first_use,
+            Some(ScriptHashFirstUse::Confirmed { .. })
+        ));
     }
-    if let Some(tx) = combined.mempool.first() {
-        return Ok(Value::Object(vec![
-            (
-                String::from("block_hash"),
-                Value::String(String::from(
-                    "0000000000000000000000000000000000000000000000000000000000000000",
-                )),
-            ),
-            (String::from("height"), Value::unsigned(0)),
-            (String::from("block_height"), Value::unsigned(0)),
-            (
-                String::from("tx_hash"),
-                Value::String(crate::chain::hash_display(tx.txid).to_string()),
-            ),
-        ]));
-    }
-    Ok(Value::Null)
+    Ok(scripthash_first_use_to_json(first_use))
 }
 
 async fn handle_scripthash_get_history(
     server: &Server,
     script_hash: crate::mempool::ScriptHash,
-    from_height: usize,
-    to_height: Option<usize>,
+    range: HistoryHeightRange,
 ) -> Result<Value, RpcError> {
-    assert!(to_height.is_none_or(|to| to >= from_height));
     let combined = load_combined_script_hash(server, script_hash).await?;
-    let mempool_len = if to_height.is_none() {
+    assert!(combined.confirmed.history.len() <= server.candidates_max);
+    let mut previous_height: Option<usize> = None;
+    let mut confirmed_len = 0usize;
+    for tx in &combined.confirmed.history {
+        if let Some(prev) = previous_height {
+            assert!(prev <= tx.height);
+        }
+        previous_height = Some(tx.height);
+        if range.contains_confirmed(tx.height) {
+            confirmed_len += 1;
+        }
+    }
+    let mempool_len = if range.includes_mempool() {
         combined.mempool.len()
     } else {
         0
     };
-    let mut items = Vec::with_capacity(combined.confirmed.history.len() + mempool_len);
+    let total_len = confirmed_len
+        .checked_add(mempool_len)
+        .expect("history item count fits in usize");
+    let mut items = Vec::with_capacity(total_len);
     for tx in &combined.confirmed.history {
-        if tx.height < from_height {
-            continue;
-        }
-        if let Some(to) = to_height
-            && tx.height > to
-        {
+        if !range.contains_confirmed(tx.height) {
             continue;
         }
         items.push(Value::Object(vec![
@@ -5887,11 +5996,12 @@ async fn handle_scripthash_get_history(
             ),
         ]));
     }
-    if to_height.is_none() {
+    if range.includes_mempool() {
         for tx in &combined.mempool {
             items.push(mempool_tx_json(tx));
         }
     }
+    assert_eq!(items.len(), total_len);
     Ok(Value::Array(items))
 }
 
@@ -5900,7 +6010,13 @@ async fn handle_scripthash_get_status(
     script_hash: crate::mempool::ScriptHash,
 ) -> Result<Value, RpcError> {
     let combined = load_combined_script_hash(server, script_hash).await?;
-    Ok(status_to_json(script_hash_status(&combined)))
+    assert!(combined.confirmed.history.len() <= server.candidates_max);
+    let status = script_hash_status(&combined);
+    assert_eq!(
+        status.is_none(),
+        combined.confirmed.history.is_empty() && combined.mempool.is_empty()
+    );
+    Ok(status_to_json(status))
 }
 
 async fn handle_scripthash_get_balance(
@@ -7077,10 +7193,22 @@ pub mod fuzz {
                         Value::String(String::from(SERVER_VERSION)),
                         Value::String(protocol_version.format()),
                     ]),
-                    Request::ScriptHashGetFirstUse(hash)
-                    | Request::ScriptHashGetHistory {
-                        script_hash: hash, ..
+                    Request::ScriptHashGetHistory { script_hash, range } => {
+                        assert!(
+                            range
+                                .end_height()
+                                .is_none_or(|to| to >= range.start_height())
+                        );
+                        if let Some(to) = range.end_height() {
+                            assert!(!range.contains_confirmed(to));
+                            assert!(!range.includes_mempool());
+                        } else {
+                            assert!(range.contains_confirmed(range.start_height()));
+                            assert!(range.includes_mempool());
+                        }
+                        Value::String(format_script_hash(script_hash))
                     }
+                    Request::ScriptHashGetFirstUse(hash)
                     | Request::ScriptHashGetStatus(hash)
                     | Request::ScriptHashGetBalance(hash)
                     | Request::ScriptHashListUnspent(hash)
@@ -16651,14 +16779,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         )
         .unwrap()
         {
-            Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            } => {
+            Request::ScriptHashGetHistory { script_hash, range } => {
                 assert_eq!(script_hash, expected_hash);
-                assert_eq!(from_height, 0);
-                assert_eq!(to_height, None);
+                assert_eq!(range, HistoryHeightRange::ALL);
+                assert_eq!(range.start_height(), 0);
+                assert_eq!(range.end_height(), None);
+                assert!(range.includes_mempool());
+                assert!(range.contains_confirmed(0));
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -16669,14 +16796,13 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         )
         .unwrap()
         {
-            Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            } => {
+            Request::ScriptHashGetHistory { script_hash, range } => {
                 assert_eq!(script_hash, expected_hash);
-                assert_eq!(from_height, 5);
-                assert_eq!(to_height, None);
+                assert_eq!(range.start_height(), 5);
+                assert_eq!(range.end_height(), None);
+                assert!(range.includes_mempool());
+                assert!(!range.contains_confirmed(4));
+                assert!(range.contains_confirmed(5));
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -16687,14 +16813,11 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         )
         .unwrap()
         {
-            Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            } => {
+            Request::ScriptHashGetHistory { script_hash, range } => {
                 assert_eq!(script_hash, expected_hash);
-                assert_eq!(from_height, 5);
-                assert_eq!(to_height, None);
+                assert_eq!(range.start_height(), 5);
+                assert_eq!(range.end_height(), None);
+                assert!(range.includes_mempool());
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -16705,14 +16828,12 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         )
         .unwrap()
         {
-            Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            } => {
+            Request::ScriptHashGetHistory { script_hash, range } => {
                 assert_eq!(script_hash, expected_hash);
-                assert_eq!(from_height, 5);
-                assert_eq!(to_height, Some(5));
+                assert_eq!(range.start_height(), 5);
+                assert_eq!(range.end_height(), Some(5));
+                assert!(!range.includes_mempool());
+                assert!(!range.contains_confirmed(5));
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -16723,14 +16844,31 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         )
         .unwrap()
         {
-            Request::ScriptHashGetHistory {
-                script_hash,
-                from_height,
-                to_height,
-            } => {
+            Request::ScriptHashGetHistory { script_hash, range } => {
                 assert_eq!(script_hash, expected_hash);
-                assert_eq!(from_height, 0);
-                assert_eq!(to_height, Some(0));
+                assert_eq!(range.start_height(), 0);
+                assert_eq!(range.end_height(), Some(0));
+                assert!(!range.includes_mempool());
+                assert!(!range.contains_confirmed(0));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        match parse_method_request(
+            "blockchain.scripthash.get_history",
+            &[sh_val.clone(), Value::unsigned(1), Value::unsigned(3)],
+        )
+        .unwrap()
+        {
+            Request::ScriptHashGetHistory { script_hash, range } => {
+                assert_eq!(script_hash, expected_hash);
+                assert_eq!(range.start_height(), 1);
+                assert_eq!(range.end_height(), Some(3));
+                assert!(!range.includes_mempool());
+                assert!(!range.contains_confirmed(0));
+                assert!(range.contains_confirmed(1));
+                assert!(range.contains_confirmed(2));
+                assert!(!range.contains_confirmed(3));
             }
             other => panic!("unexpected request: {other:?}"),
         }
@@ -16805,6 +16943,91 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             .code,
             ERR_INVALID_PARAMS
         );
+    }
+
+    #[test]
+    fn scripthash_first_use_prefers_unconfirmed_funder_over_earlier_txid_spender() {
+        let spender_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x01; 32]);
+        let reuse_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x02; 32]);
+        let funder_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0xff; 32]);
+
+        let spender_only = crate::mempool::ScriptHashTx {
+            txid: spender_txid,
+            fee_sats: 1_000,
+            has_unconfirmed_parent: true,
+            outputs: Vec::new(),
+            spent_inputs: vec![(
+                crate::transaction::OutPoint {
+                    txid: funder_txid,
+                    vout: 0,
+                },
+                50_000,
+            )],
+        };
+        let reuse_spender = crate::mempool::ScriptHashTx {
+            txid: reuse_txid,
+            fee_sats: 1_000,
+            has_unconfirmed_parent: true,
+            outputs: vec![crate::mempool::ScriptHashOutput {
+                vout: 0,
+                value_sats: 49_000,
+                is_spent_in_mempool: false,
+            }],
+            spent_inputs: vec![(
+                crate::transaction::OutPoint {
+                    txid: funder_txid,
+                    vout: 0,
+                },
+                50_000,
+            )],
+        };
+        let funder = crate::mempool::ScriptHashTx {
+            txid: funder_txid,
+            fee_sats: 1_000,
+            has_unconfirmed_parent: true,
+            outputs: vec![crate::mempool::ScriptHashOutput {
+                vout: 0,
+                value_sats: 50_000,
+                is_spent_in_mempool: true,
+            }],
+            spent_inputs: Vec::new(),
+        };
+
+        let combined_spend = combine_script_hash_state(
+            crate::chain::ConfirmedScriptHashState::default(),
+            vec![funder.clone(), spender_only.clone()],
+        );
+        assert_eq!(combined_spend.mempool[0].txid, spender_txid);
+        assert_eq!(
+            select_scripthash_first_use(&combined_spend),
+            Some(ScriptHashFirstUse::Mempool { txid: funder_txid })
+        );
+
+        let combined_reuse = combine_script_hash_state(
+            crate::chain::ConfirmedScriptHashState::default(),
+            vec![funder, reuse_spender.clone()],
+        );
+        assert_eq!(combined_reuse.mempool[0].txid, reuse_txid);
+        assert_eq!(
+            select_scripthash_first_use(&combined_reuse),
+            Some(ScriptHashFirstUse::Mempool { txid: funder_txid })
+        );
+
+        let combined_fallback = combine_script_hash_state(
+            crate::chain::ConfirmedScriptHashState::default(),
+            vec![reuse_spender],
+        );
+        assert_eq!(
+            select_scripthash_first_use(&combined_fallback),
+            Some(ScriptHashFirstUse::Mempool { txid: reuse_txid })
+        );
+
+        let combined_spender_only = combine_script_hash_state(
+            crate::chain::ConfirmedScriptHashState::default(),
+            vec![spender_only],
+        );
+        assert_eq!(select_scripthash_first_use(&combined_spender_only), None);
+        assert!(scripthash_first_use_to_json(None).is_null());
     }
 
     #[test]
@@ -17047,12 +17270,41 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 ),
             )
             .await;
-            let Value::Array(ref bounded_items) = *field(&bounded_1_3, "result") else {
+            let Value::Array(ref bounded_1_3_items) = *field(&bounded_1_3, "result") else {
                 panic!("expected array");
             };
-            assert_eq!(bounded_items.len(), 2);
-            assert_eq!(field(&bounded_items[0], "height").as_i64(), Some(1));
-            assert_eq!(field(&bounded_items[1], "height").as_i64(), Some(3));
+            assert_eq!(bounded_1_3_items.len(), 1);
+            assert_eq!(field(&bounded_1_3_items[0], "height").as_i64(), Some(1));
+
+            let bounded_1_4 = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":21,"method":"blockchain.scripthash.get_history","params":["{sh_p2wsh}",1,4]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(ref bounded_1_4_items) = *field(&bounded_1_4, "result") else {
+                panic!("expected array");
+            };
+            assert_eq!(bounded_1_4_items.len(), 2);
+            assert_eq!(field(&bounded_1_4_items[0], "height").as_i64(), Some(1));
+            assert_eq!(field(&bounded_1_4_items[1], "height").as_i64(), Some(3));
+
+            let page_second = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":22,"method":"blockchain.scripthash.get_history","params":["{sh_p2wsh}",3,-1]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(ref page_second_items) = *field(&page_second, "result") else {
+                panic!("expected array");
+            };
+            let mut stitched = bounded_1_3_items.clone();
+            stitched.extend(page_second_items.iter().cloned());
+            assert_eq!(&stitched, full_items);
 
             let bounded_1_1 = send_rpc(
                 &mut reader,
@@ -17062,17 +17314,23 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
                 ),
             )
             .await;
-            let Value::Array(ref b11_items) = *field(&bounded_1_1, "result") else {
-                panic!("expected array");
-            };
-            assert_eq!(b11_items.len(), 1);
-            assert_eq!(field(&b11_items[0], "height").as_i64(), Some(1));
+            assert_eq!(field(&bounded_1_1, "result"), &Value::Array(Vec::new()));
+
+            let bounded_0_0 = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":23,"method":"blockchain.scripthash.get_history","params":["{sh_p2wsh}",0,0]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&bounded_0_0, "result"), &Value::Array(Vec::new()));
 
             let bounded_empty = send_rpc(
                 &mut reader,
                 &mut writer,
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":8,"method":"blockchain.scripthash.get_history","params":["{sh_p2wsh}",4,101]}}"#
+                    r#"{{"jsonrpc":"2.0","id":8,"method":"blockchain.scripthash.get_history","params":["{sh_p2wsh}",4,102]}}"#
                 ),
             )
             .await;

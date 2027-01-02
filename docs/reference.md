@@ -1538,6 +1538,14 @@ methods take a hex script. The history and mempool results contain a `history` a
 `listunspent` returns a `utxos` array. Script notifications identify the script by its script hash.
 The `blockchain.scripthash.*` methods remain available with their original response shapes.
 
+`blockchain.scripthash.get_history` accepts optional `from_height` (inclusive, default `0`) and
+`to_height` (exclusive, or `-1` for the chain tip and mempool, default `-1`). Passing a non-negative
+`to_height` omits mempool transactions and requires `to_height >= from_height`.
+`blockchain.scripthash.get_first_use` returns `null` for an unused script hash or an object with
+`block_hash`, `height`, `block_height`, and `tx_hash` for its earliest use (using an all-zero
+`block_hash` and height `0` when first seen in the mempool). `blockchain.scripthash.get_status`
+returns the script hash status digest (or `null`) without creating a subscription.
+
 Outpoint queries take a transaction ID, an output index and an optional hex script hint.
 An unknown output returns `{}` and can still be subscribed to. A known output has a
 `funder_height` and, once spent, both `spender_txhash` and `spender_height`.
