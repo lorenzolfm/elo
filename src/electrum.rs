@@ -516,30 +516,44 @@ fn usize_to_u64(value: usize) -> u64 {
 
 const PEM_CERT_HEADER: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const PEM_ENCRYPTED_KEY_HEADER: &[u8] = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
-const PEM_LEGACY_ENCRYPTED_HEADER: &[u8] = b"Proc-Type: 4,ENCRYPTED";
+const PEM_RSA_KEY_HEADER: &[u8] = b"-----BEGIN RSA PRIVATE KEY-----";
+const PEM_EC_KEY_HEADER: &[u8] = b"-----BEGIN EC PRIVATE KEY-----";
 const PEM_PRIVATE_KEY_HEADERS: [&[u8]; 4] = [
     b"-----BEGIN PRIVATE KEY-----",
-    b"-----BEGIN RSA PRIVATE KEY-----",
-    b"-----BEGIN EC PRIVATE KEY-----",
+    PEM_RSA_KEY_HEADER,
+    PEM_EC_KEY_HEADER,
     PEM_ENCRYPTED_KEY_HEADER,
 ];
 
-fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
-    assert!(!needle.is_empty());
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn pem_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    assert!(usize_to_u64(bytes.len()) <= PEM_FILE_BYTES_MAX);
+    bytes
+        .split(|byte| matches!(byte, b'\n' | b'\r'))
+        .map(<[u8]>::trim_ascii_end)
+        .filter(|line| !line.is_empty())
 }
 
-fn pem_contains_private_key_header(bytes: &[u8]) -> bool {
-    PEM_PRIVATE_KEY_HEADERS
-        .iter()
-        .any(|header| bytes_contain(bytes, header))
+fn legacy_encrypted_key(bytes: &[u8], error: &rustls::pki_types::pem::Error) -> bool {
+    if !matches!(error, rustls::pki_types::pem::Error::Base64Decode(_)) {
+        return false;
+    }
+    let mut lines = pem_lines(bytes);
+    match lines.find(|line| line.starts_with(b"-----BEGIN ")) {
+        Some(PEM_RSA_KEY_HEADER | PEM_EC_KEY_HEADER) => {
+            lines.next() == Some(b"Proc-Type: 4,ENCRYPTED".as_slice())
+        }
+        _ => false,
+    }
 }
 
-fn pem_contains_encrypted_key_header(bytes: &[u8]) -> bool {
-    bytes_contain(bytes, PEM_ENCRYPTED_KEY_HEADER)
-        || bytes_contain(bytes, PEM_LEGACY_ENCRYPTED_HEADER)
+fn describe_pem_error(error: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error;
+
+    match error {
+        Error::IllegalSectionStart { .. } => "invalid PEM section start".to_owned(),
+        Error::MissingSectionEnd { .. } => "missing PEM section end marker".to_owned(),
+        _ => error.to_string(),
+    }
 }
 
 fn describe_key_pem_error(
@@ -548,18 +562,27 @@ fn describe_key_pem_error(
     key_bytes: &[u8],
     error: &rustls::pki_types::pem::Error,
 ) -> String {
-    if pem_contains_encrypted_key_header(key_bytes) {
-        return "passphrase-encrypted private keys are not supported; decrypt the key to an unencrypted PEM file first".to_owned();
-    }
-    if matches!(error, rustls::pki_types::pem::Error::NoItemsFound) {
-        if bytes_contain(key_bytes, PEM_CERT_HEADER) {
-            return format!(
-                "file contains a PEM certificate instead of a private key (did you swap {cert_flag} and {key_flag}?)"
-            );
+    use rustls::pki_types::pem::Error;
+
+    const ENCRYPTED: &str = "passphrase-encrypted keys are unsupported. Use a decrypted PEM file readable only by the service account";
+    match error {
+        Error::NoItemsFound => {
+            let mut certificate = false;
+            for line in pem_lines(key_bytes) {
+                match line {
+                    PEM_ENCRYPTED_KEY_HEADER => return ENCRYPTED.to_owned(),
+                    PEM_CERT_HEADER => certificate = true,
+                    _ => {}
+                }
+            }
+            if certificate {
+                return format!("found a certificate (did you swap {cert_flag} and {key_flag}?)");
+            }
+            "no PEM private key found. Expected -----BEGIN PRIVATE KEY-----, -----BEGIN RSA PRIVATE KEY-----, or -----BEGIN EC PRIVATE KEY-----".to_owned()
         }
-        return "no PEM private key found; expected a PEM private key starting with -----BEGIN PRIVATE KEY-----, -----BEGIN RSA PRIVATE KEY-----, or -----BEGIN EC PRIVATE KEY-----".to_owned();
+        _ if legacy_encrypted_key(key_bytes, error) => ENCRYPTED.to_owned(),
+        _ => describe_pem_error(error),
     }
-    error.to_string()
 }
 
 #[derive(Debug)]
@@ -613,7 +636,11 @@ impl std::fmt::Display for TlsConfigError {
                 path.display()
             ),
             Self::InvalidCertPem { flag, path, detail } => {
-                write!(f, "{flag}: invalid PEM in '{}': {detail}", path.display())
+                write!(
+                    f,
+                    "{flag}: invalid PEM: {detail} (file '{}')",
+                    path.display()
+                )
             }
             Self::EmptyCertChain {
                 flag,
@@ -621,7 +648,7 @@ impl std::fmt::Display for TlsConfigError {
                 swapped_key_flag: Some(key_flag),
             } => write!(
                 f,
-                "{flag}: no PEM certificates found in '{}'; file contains a PEM private key (did you swap {flag} and {key_flag}?)",
+                "{flag}: found a PEM private key instead of a certificate (did you swap {flag} and {key_flag}?) in '{}'",
                 path.display()
             ),
             Self::EmptyCertChain {
@@ -630,7 +657,7 @@ impl std::fmt::Display for TlsConfigError {
                 swapped_key_flag: None,
             } => write!(
                 f,
-                "{flag}: no PEM certificates found in '{}'; expected a PEM certificate starting with -----BEGIN CERTIFICATE-----",
+                "{flag}: no PEM certificates found. Expected -----BEGIN CERTIFICATE----- in '{}'",
                 path.display()
             ),
             Self::TooManyCerts { flag, path } => write!(
@@ -640,7 +667,7 @@ impl std::fmt::Display for TlsConfigError {
             ),
             Self::InvalidKeyPem { flag, path, detail } => write!(
                 f,
-                "{flag}: invalid PEM private key in '{}': {detail}",
+                "{flag}: invalid PEM private key: {detail} (file '{}')",
                 path.display()
             ),
             Self::ServerConfig {
@@ -649,26 +676,32 @@ impl std::fmt::Display for TlsConfigError {
                 key_flag,
                 key_path,
                 source,
-            } => match source.as_ref() {
-                rustls::Error::InconsistentKeys(_) => write!(
+            } => {
+                write!(
                     f,
-                    "invalid TLS certificate ({cert_flag} '{}') and key ({key_flag} '{}'): private key does not match certificate public key; verify both files belong to the same key pair",
+                    "invalid TLS certificate and key ({cert_flag}, {key_flag}): "
+                )?;
+                match source.as_ref() {
+                    rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch) => {
+                        f.write_str(
+                            "private key does not match certificate public key. Check the key pair",
+                        )?;
+                    }
+                    rustls::Error::NoCertificatesPresented => {
+                        write!(
+                            f,
+                            "empty certificate chain. Check {cert_flag} for -----BEGIN CERTIFICATE-----"
+                        )?;
+                    }
+                    _ => write!(f, "{source}")?,
+                }
+                write!(
+                    f,
+                    " (certificate '{}', key '{}')",
                     cert_path.display(),
                     key_path.display()
-                ),
-                rustls::Error::NoCertificatesPresented => write!(
-                    f,
-                    "invalid TLS certificate ({cert_flag} '{}') and key ({key_flag} '{}'): certificate chain is empty; verify {cert_flag} contains a PEM certificate starting with -----BEGIN CERTIFICATE-----",
-                    cert_path.display(),
-                    key_path.display()
-                ),
-                _ => write!(
-                    f,
-                    "invalid TLS certificate ({cert_flag} '{}') and key ({key_flag} '{}'): {source}",
-                    cert_path.display(),
-                    key_path.display()
-                ),
-            },
+                )
+            }
         }
     }
 }
@@ -735,10 +768,19 @@ fn load_tls_acceptor_for(
     let cert_bytes = read_pem_file(cert_flag, cert_path)?;
     let mut certs = Vec::new();
     for entry in rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes) {
-        let cert = entry.map_err(|error| TlsConfigError::InvalidCertPem {
-            flag: cert_flag,
-            path: cert_path.to_path_buf(),
-            detail: error.to_string(),
+        let cert = entry.map_err(|error| {
+            if legacy_encrypted_key(&cert_bytes, &error) {
+                return TlsConfigError::EmptyCertChain {
+                    flag: cert_flag,
+                    path: cert_path.to_path_buf(),
+                    swapped_key_flag: Some(key_flag),
+                };
+            }
+            TlsConfigError::InvalidCertPem {
+                flag: cert_flag,
+                path: cert_path.to_path_buf(),
+                detail: describe_pem_error(&error),
+            }
         })?;
         if certs.len() >= TLS_CERT_CHAIN_MAX {
             return Err(TlsConfigError::TooManyCerts {
@@ -752,7 +794,9 @@ fn load_tls_acceptor_for(
         return Err(TlsConfigError::EmptyCertChain {
             flag: cert_flag,
             path: cert_path.to_path_buf(),
-            swapped_key_flag: pem_contains_private_key_header(&cert_bytes).then_some(key_flag),
+            swapped_key_flag: pem_lines(&cert_bytes)
+                .any(|line| PEM_PRIVATE_KEY_HEADERS.contains(&line))
+                .then_some(key_flag),
         });
     }
     assert!(certs.len() <= TLS_CERT_CHAIN_MAX);
@@ -766,26 +810,21 @@ fn load_tls_acceptor_for(
         }
     })?;
 
+    let server_config_error = |source| TlsConfigError::ServerConfig {
+        cert_flag,
+        cert_path: cert_path.to_path_buf(),
+        key_flag,
+        key_path: key_path.to_path_buf(),
+        source: Box::new(source),
+    };
     #[expect(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|source| TlsConfigError::ServerConfig {
-            cert_flag,
-            cert_path: cert_path.to_path_buf(),
-            key_flag,
-            key_path: key_path.to_path_buf(),
-            source: Box::new(source),
-        })?
+        .map_err(server_config_error)?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|source| TlsConfigError::ServerConfig {
-            cert_flag,
-            cert_path: cert_path.to_path_buf(),
-            key_flag,
-            key_path: key_path.to_path_buf(),
-            source: Box::new(source),
-        })?;
+        .map_err(server_config_error)?;
 
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
@@ -10287,7 +10326,7 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         assert!(!msg.contains("no items found"), "{msg}");
 
         for (name, content) in [
-            ("swapped-pkcs8.crt", TEST_TLS_KEY_A),
+            ("swapped-pkcs8.crt", TEST_TLS_KEY_B),
             (
                 "swapped-rsa.crt",
                 "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
@@ -10299,6 +10338,10 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             (
                 "swapped-encrypted.crt",
                 "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            ),
+            (
+                "swapped-legacy.crt",
+                "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n",
             ),
         ] {
             let swapped_cert = dir.join(name);
@@ -10415,20 +10458,84 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         assert!(msg.contains("--electrum-tls-key"), "{msg}");
         assert!(msg.contains("-----BEGIN CERTIFICATE-----"), "{msg}");
 
-        let general_err = TlsConfigError::ServerConfig {
-            cert_flag: "--electrum-tls-cert",
-            cert_path: cert_path.clone(),
-            key_flag: "--electrum-tls-key",
-            key_path: key_path.clone(),
-            source: Box::new(rustls::Error::General(
-                "synthetic rustls failure".to_owned(),
-            )),
-        };
-        let msg = general_err.to_string();
-        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
-        assert!(msg.contains("--electrum-tls-key"), "{msg}");
-        assert!(msg.contains("synthetic rustls failure"), "{msg}");
+        for source in [
+            rustls::Error::General("synthetic rustls failure".to_owned()),
+            rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown),
+        ] {
+            let detail = source.to_string();
+            let error = TlsConfigError::ServerConfig {
+                cert_flag: "--electrum-tls-cert",
+                cert_path: cert_path.clone(),
+                key_flag: "--electrum-tls-key",
+                key_path: key_path.clone(),
+                source: Box::new(source),
+            };
+            let msg = error.to_string();
+            assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+            assert!(msg.contains("--electrum-tls-key"), "{msg}");
+            assert!(msg.contains(&detail), "{msg}");
+            assert!(!msg.contains("does not match"), "{msg}");
+        }
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pem_hints_ignore_unrelated_text_and_preserve_parse_failures() {
+        let dir = temp_dir("tls-pem-hints");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let bad = dir.join("invalid.pem");
+        std::fs::write(&bad, "example: -----BEGIN PRIVATE KEY-----\n").unwrap();
+        let error = load_tls_acceptor(&bad, &key_path).err().unwrap();
+        assert!(!error.to_string().contains("did you swap"), "{error}");
+
+        for text in [
+            "example: -----BEGIN CERTIFICATE-----\n",
+            "example: -----BEGIN ENCRYPTED PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+        ] {
+            std::fs::write(&bad, text).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(
+                error.to_string().contains("no PEM private key found"),
+                "{error}"
+            );
+        }
+
+        for extra in [
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        ] {
+            let corrupt = "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n";
+            std::fs::write(&bad, format!("{corrupt}{extra}")).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(error.to_string().contains("base64 decode error"), "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_pem_labels_do_not_echo_file_contents() {
+        let dir = temp_dir("tls-pem-labels");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let bad = dir.join("invalid.pem");
+        for (input, expected) in [
+            (
+                "-----BEGIN PRIVATE KEY-----secret",
+                "invalid PEM section start",
+            ),
+            ("-----BEGIN secret-----\n", "missing PEM section end marker"),
+        ] {
+            std::fs::write(&bad, input).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(
+                matches!(error, TlsConfigError::InvalidKeyPem { detail, .. } if detail == expected)
+            );
+            let error = load_wss_tls_acceptor(&bad, &key_path).err().unwrap();
+            assert!(
+                matches!(error, TlsConfigError::InvalidCertPem { detail, .. } if detail == expected)
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

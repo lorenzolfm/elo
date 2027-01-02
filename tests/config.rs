@@ -1152,7 +1152,7 @@ fn electrum_tls_non_loopback_omits_exposed_warning_and_rejects_mismatched_key() 
     let dir = temp_dir("electrum-tls-startup");
     let cert_path = dir.join("electrum.crt");
     let key_path = dir.join("electrum.key");
-    let mismatch_key_path = dir.join("mismatch.key");
+    let mismatch_key_path = dir.join(format!("{}.key", "mismatch".repeat(24)));
     std::fs::write(&cert_path, TEST_ELECTRUM_TLS_CERT).unwrap();
     std::fs::write(&key_path, TEST_ELECTRUM_TLS_KEY).unwrap();
     std::fs::write(&mismatch_key_path, TEST_ELECTRUM_TLS_MISMATCH_KEY).unwrap();
@@ -1179,6 +1179,18 @@ fn electrum_tls_non_loopback_omits_exposed_warning_and_rejects_mismatched_key() 
     let mismatch_stdout = String::from_utf8(mismatch.stdout).unwrap();
     assert!(
         mismatch_stdout.contains("level=error event=exit reason=\"electrum-tls: "),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("--electrum-tls-cert"),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("--electrum-tls-key"),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("private key does not match certificate public key"),
         "{mismatch_stdout}"
     );
 
@@ -1285,6 +1297,18 @@ fn electrum_ws_and_wss_startup_logs_and_exposed_warning() {
     let mismatch_stdout = String::from_utf8(mismatch.stdout).unwrap();
     assert!(
         mismatch_stdout.contains("level=error event=exit reason=\"electrum-wss: "),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("--electrum-wss-cert"),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("--electrum-wss-key"),
+        "{mismatch_stdout}"
+    );
+    assert!(
+        mismatch_stdout.contains("private key does not match certificate public key"),
         "{mismatch_stdout}"
     );
 
