@@ -579,24 +579,38 @@ impl ReadTarget<'_> {
     where
         S: tokio::io::AsyncRead + Unpin,
     {
+        self.read_up_to(stream, usize::MAX).await
+    }
+
+    pub(crate) async fn read_up_to<S>(
+        self,
+        stream: &mut S,
+        max_bytes: usize,
+    ) -> std::io::Result<usize>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        assert!(max_bytes > 0);
         match self {
             Self::Prefix { buf, filled } => {
                 assert!(!buf.is_empty());
-                let count = stream.read(buf).await?;
+                let limit = buf.len().min(max_bytes);
+                let count = stream.read(&mut buf[..limit]).await?;
                 *filled += count;
                 Ok(count)
             }
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
+                let allowed = remaining.min(max_bytes);
                 if buf.len() == buf.capacity() {
-                    let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(remaining);
+                    let grow = buf.capacity().max(PAYLOAD_ALLOC_CHUNK_BYTES).min(allowed);
                     assert!(grow > 0);
-                    assert!(grow <= remaining);
+                    assert!(grow <= allowed);
                     buf.reserve_exact(grow);
                 }
                 let spare = buf.capacity() - buf.len();
                 assert!(spare > 0);
-                let limit = u64::try_from(remaining.min(spare)).unwrap_or(u64::MAX);
+                let limit = u64::try_from(allowed.min(spare)).unwrap_or(u64::MAX);
                 stream.take(limit).read_buf(buf).await
             }
         }
@@ -614,6 +628,7 @@ impl ReadTarget<'_> {
             Self::Payload { buf, remaining } => {
                 assert!(remaining > 0);
                 let (head, tail) = input.split_at(remaining.min(input.len()));
+                buf.reserve_exact(head.len());
                 buf.extend_from_slice(head);
                 *input = tail;
             }
@@ -1159,6 +1174,16 @@ impl V2Transport {
         }
     }
 
+    pub(crate) fn buffered_wire_bytes(&self) -> Option<usize> {
+        match &self.packet {
+            PartialV2Packet::Length { .. } => None,
+            PartialV2Packet::PendingPayload { .. } => Some(crate::bip324::LENGTH_LEN),
+            PartialV2Packet::Payload { ciphertext, .. } => {
+                Some(crate::bip324::LENGTH_LEN + ciphertext.len())
+            }
+        }
+    }
+
     #[cfg(test)]
     fn next_message(&mut self) -> Result<Option<Message>, Error> {
         while self.has_unread() {
@@ -1174,6 +1199,14 @@ impl V2Transport {
     }
 
     pub(crate) fn feed_unread_step(&mut self) -> Result<Option<Message>, Error> {
+        self.feed_unread_step_up_to(usize::MAX)
+    }
+
+    pub(crate) fn feed_unread_step_up_to(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<Message>, Error> {
+        assert!(max_bytes > 0);
         let Unread::Buffered { bytes, pos } = &mut self.unread else {
             unreachable!("buffered step requires unread data");
         };
@@ -1182,7 +1215,12 @@ impl V2Transport {
             unreachable!("v2 receive cipher must be present when feeding unread data");
         };
         let remaining = &bytes[*pos..];
-        let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
+        let step_len = self
+            .packet
+            .next_read_len()
+            .min(remaining.len())
+            .min(max_bytes);
+        let mut slice = &remaining[..step_len];
         let start_len = slice.len();
         let result = feed_app(
             recv,
@@ -1273,6 +1311,13 @@ impl PartialV1Frame {
 
     pub(crate) fn at_boundary(&self) -> bool {
         matches!(self, Self::Header { filled: 0, .. })
+    }
+
+    pub(crate) fn buffered_wire_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Header { .. } => None,
+            Self::Payload { payload, .. } => Some(MESSAGE_HEADER_SIZE + payload.len()),
+        }
     }
 
     pub(crate) fn read_target(&mut self) -> ReadTarget<'_> {
@@ -1387,6 +1432,16 @@ impl PeerFraming {
 
     pub(crate) fn v2(transport: Box<V2Transport>) -> Self {
         Self::V2(transport)
+    }
+
+    pub(crate) fn discard_partial_frame(&mut self) {
+        match self {
+            Self::V1 { frame, .. } => *frame = PartialV1Frame::new(),
+            Self::V2(transport) => {
+                transport.packet = PartialV2Packet::new();
+                transport.unread = Unread::Empty;
+            }
+        }
     }
 
     pub(crate) fn wire_version(&self) -> WireVersion {
@@ -4152,6 +4207,33 @@ mod tests {
             error.to_string(),
             "wrong network: peer sent signet, expected signet_a5df2dcb"
         );
+    }
+
+    #[test]
+    fn bounded_reads_never_allocate_past_the_charged_chunk() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let chunk = super::PAYLOAD_ALLOC_CHUNK_BYTES;
+            let mut payload = vec![0; chunk * 2];
+            let mut input = &[1_u8; super::PAYLOAD_ALLOC_CHUNK_BYTES + 1][..];
+            let target = super::ReadTarget::Payload {
+                buf: &mut payload,
+                remaining: chunk * 4,
+            };
+            assert_eq!(target.read_up_to(&mut input, chunk).await.unwrap(), chunk);
+            assert_eq!(input.len(), 1);
+            assert_eq!(payload.len(), chunk * 3);
+            assert_eq!(payload.capacity(), payload.len());
+            super::ReadTarget::Payload {
+                buf: &mut payload,
+                remaining: chunk * 3,
+            }
+            .fill(&mut input);
+            assert!(input.is_empty());
+            assert_eq!(payload.capacity(), chunk * 3 + 1);
+        });
     }
 
     #[test]

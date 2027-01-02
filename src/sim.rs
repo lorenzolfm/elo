@@ -3213,7 +3213,8 @@ impl SimPeerManager {
             | crate::misbehavior::Violation::InvalidSpentCoins
             | crate::misbehavior::Violation::BlockStall
             | crate::misbehavior::Violation::HeadersTimeout
-            | crate::misbehavior::Violation::HeadersSyncTimeout => {}
+            | crate::misbehavior::Violation::HeadersSyncTimeout
+            | crate::misbehavior::Violation::PartialFrameTimeout => {}
         }
     }
 
@@ -16036,5 +16037,295 @@ mod tests {
                 .values()
                 .any(|(addr, _)| *addr == honest_addr)
         );
+    }
+
+    #[test]
+    fn stalled_inbound_max_frames_do_not_block_honest_outbound_or_exceed_bounds() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use crate::bip324::{Bip324Cipher, Role};
+            use tokio::io::AsyncWriteExt;
+
+            let network = crate::chainparams::Network::Regtest;
+            let budget = crate::net::ReceiveBudget::new();
+            let max_payload = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let v1_max_frame =
+                crate::transport::encode(network, crate::protocol::BLOCK, &vec![0xaa; max_payload]);
+            let v1_header = v1_max_frame[..crate::transport::MESSAGE_HEADER_SIZE].to_vec();
+
+            let v2_cipher = |seed: u8, role: Role| {
+                crate::transport::V2Transport::new(Bip324Cipher::from_shared_secret(
+                    &[seed; crate::bip324::KEY_LEN],
+                    network,
+                    role,
+                ))
+            };
+
+            let v1_stalled_count = 18_u64;
+            let v2_stalled_count = 18_u64;
+            let total_stalled = v1_stalled_count + v2_stalled_count;
+            assert!(total_stalled >= 34);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut stalled_remotes = Vec::with_capacity(usize::try_from(total_stalled).unwrap());
+            let mut stalled_sockets = Vec::with_capacity(usize::try_from(total_stalled).unwrap());
+            for idx in 0..v1_stalled_count {
+                let peer_id = super::PeerId::new(1_000 + idx);
+                let accept = tokio::spawn({
+                    let header = v1_header.clone();
+                    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    async move { (stream, header) }
+                });
+                let (mut remote, _) = listener.accept().await.unwrap();
+                let (client, header) = accept.await.unwrap();
+                remote.write_all(&header).await.unwrap();
+                let peer_budget = budget
+                    .register_peer(peer_id, crate::peer_manager::PeerRole::Inbound)
+                    .await;
+                let socket = crate::net::PeerSocket::v1(client, network);
+                stalled_remotes.push(remote);
+                stalled_sockets.push((peer_id, socket, peer_budget));
+            }
+            for idx in 0..v2_stalled_count {
+                let peer_id = super::PeerId::new(2_000 + idx);
+                let seed = u8::try_from(idx + 1).unwrap();
+                let mut sender = v2_cipher(seed, Role::Responder);
+                let v2_frame = sender.encode(crate::protocol::BLOCK, &vec![0xbb; max_payload]);
+                let length_prefix = v2_frame[..crate::bip324::LENGTH_LEN].to_vec();
+                let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (mut remote, _) = listener.accept().await.unwrap();
+                remote.write_all(&length_prefix).await.unwrap();
+                let peer_budget = budget
+                    .register_peer(peer_id, crate::peer_manager::PeerRole::Inbound)
+                    .await;
+                let socket =
+                    crate::net::PeerSocket::v2(client, Box::new(v2_cipher(seed, Role::Initiator)));
+                stalled_remotes.push(remote);
+                stalled_sockets.push((peer_id, socket, peer_budget));
+            }
+
+            tokio::time::pause();
+            let mut stalled_tasks = Vec::with_capacity(stalled_sockets.len());
+            for (peer_id, mut socket, peer_budget) in stalled_sockets {
+                stalled_tasks.push(tokio::spawn(async move {
+                    let result = socket.receive_bounded(&peer_budget).await;
+                    (peer_id, result)
+                }));
+            }
+
+            let v1_chunk_max =
+                crate::transport::MESSAGE_HEADER_SIZE + crate::transport::PAYLOAD_ALLOC_CHUNK_BYTES;
+            let v2_chunk_max =
+                crate::bip324::LENGTH_LEN + crate::transport::PAYLOAD_ALLOC_CHUNK_BYTES;
+            let expected_inbound_total = usize::try_from(v1_stalled_count).unwrap() * v1_chunk_max
+                + usize::try_from(v2_stalled_count).unwrap() * v2_chunk_max;
+            for _ in 0..64 {
+                if budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Inbound)
+                    == expected_inbound_total
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Inbound),
+                expected_inbound_total
+            );
+            assert!(
+                budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Inbound)
+                    <= crate::p2p_bounds::INBOUND_RECEIVE_MEMORY_BYTES_MAX
+            );
+            assert!(budget.global_receive_bytes() <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+            for idx in 0..v1_stalled_count {
+                assert_eq!(
+                    budget.peer_receive_bytes(super::PeerId::new(1_000 + idx)),
+                    v1_chunk_max
+                );
+            }
+            for idx in 0..v2_stalled_count {
+                assert_eq!(
+                    budget.peer_receive_bytes(super::PeerId::new(2_000 + idx)),
+                    v2_chunk_max
+                );
+            }
+
+            let honest_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut honest_remote, _) = listener.accept().await.unwrap();
+            let honest_peer = super::PeerId::new(9_001);
+            let honest_budget = budget
+                .register_peer(honest_peer, crate::peer_manager::PeerRole::OutboundFull)
+                .await;
+            let mut honest_socket = crate::net::PeerSocket::v1(honest_client, network);
+
+            let pong_frame =
+                crate::transport::encode(network, crate::protocol::PONG, &77_u64.to_le_bytes());
+            let headers_frame = crate::transport::encode(network, crate::protocol::HEADERS, &[0u8]);
+            let block_frame = v1_max_frame.clone();
+            let writer = tokio::spawn(async move {
+                honest_remote.write_all(&pong_frame).await.unwrap();
+                honest_remote.write_all(&headers_frame).await.unwrap();
+                honest_remote.write_all(&block_frame).await.unwrap();
+                honest_remote
+            });
+
+            let (pong_msg, pong_permit) =
+                honest_socket.receive_bounded(&honest_budget).await.unwrap();
+            assert_eq!(pong_msg.msg_type(), crate::protocol::PONG);
+            assert_eq!(pong_permit.bytes(), pong_msg.wire_length());
+            drop(pong_permit);
+
+            let (headers_msg, headers_permit) =
+                honest_socket.receive_bounded(&honest_budget).await.unwrap();
+            assert_eq!(headers_msg.msg_type(), crate::protocol::HEADERS);
+            assert_eq!(headers_permit.bytes(), headers_msg.wire_length());
+            drop(headers_permit);
+
+            let (block_msg, block_permit) =
+                honest_socket.receive_bounded(&honest_budget).await.unwrap();
+            assert_eq!(block_msg.msg_type(), crate::protocol::BLOCK);
+            assert_eq!(block_msg.payload().len(), max_payload);
+            assert_eq!(block_permit.bytes(), block_msg.wire_length());
+            assert!(budget.global_receive_bytes() <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+            drop(block_permit);
+            let _honest_remote = writer.await.unwrap();
+
+            tokio::time::advance(
+                crate::net::PARTIAL_FRAME_PROGRESS_TIMEOUT + std::time::Duration::from_secs(1),
+            )
+            .await;
+            let mut discouraged = crate::misbehavior::Discouraged::new();
+            for (index, task) in stalled_tasks.into_iter().enumerate() {
+                let (_peer_id, result) = task.await.unwrap();
+                let err = result.unwrap_err();
+                assert!(matches!(err, crate::net::ReceiveError::PartialFrameTimeout));
+                let run_err = crate::net::RunError::from(err);
+                let violation = crate::misbehavior::Violation::of_run(&run_err);
+                assert_eq!(
+                    violation,
+                    Some(crate::misbehavior::Violation::PartialFrameTimeout)
+                );
+                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    198,
+                    51,
+                    100,
+                    u8::try_from(index + 1).unwrap(),
+                ));
+                discouraged.punish(ip, violation);
+                assert!(discouraged.contains(ip));
+            }
+            drop(stalled_remotes);
+            assert_eq!(
+                budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Inbound),
+                0
+            );
+            assert_eq!(budget.global_receive_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn saturated_inbound_pool_streaming_max_frames_cannot_stall_outbound_reads() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tokio::io::AsyncWriteExt;
+
+            let network = crate::chainparams::Network::Regtest;
+            let budget = crate::net::ReceiveBudget::new();
+            let max_payload = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let max_frame =
+                crate::transport::encode(network, crate::protocol::BLOCK, &vec![0xcc; max_payload]);
+
+            let inbound_count = 36_u64;
+            let mut inbound_budgets = Vec::with_capacity(usize::try_from(inbound_count).unwrap());
+            let mut inbound_permits = Vec::new();
+            let mut remaining = crate::p2p_bounds::INBOUND_RECEIVE_MEMORY_BYTES_MAX;
+            for idx in 0..inbound_count {
+                let peer_id = super::PeerId::new(5_000 + idx);
+                let peer_budget = budget
+                    .register_peer(peer_id, crate::peer_manager::PeerRole::Inbound)
+                    .await;
+                if remaining > 0 {
+                    let take = remaining.min(max_frame.len());
+                    inbound_permits.push(peer_budget.acquire(take).await);
+                    remaining -= take;
+                }
+                inbound_budgets.push(peer_budget);
+            }
+            assert_eq!(
+                budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Inbound),
+                crate::p2p_bounds::INBOUND_RECEIVE_MEMORY_BYTES_MAX
+            );
+            assert_eq!(
+                budget.pool_receive_bytes(crate::p2p_bounds::ReceivePool::Outbound),
+                0
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut remote, _) = listener.accept().await.unwrap();
+
+            let outbound_peer = super::PeerId::new(9_999);
+            let outbound_budget = budget
+                .register_peer(outbound_peer, crate::peer_manager::PeerRole::BlockRelayOnly)
+                .await;
+            let mut outbound_socket = crate::net::PeerSocket::v1(client, network);
+
+            let pong_frame =
+                crate::transport::encode(network, crate::protocol::PONG, &99_u64.to_le_bytes());
+            let headers_frame = crate::transport::encode(network, crate::protocol::HEADERS, &[0u8]);
+            let block_frame = max_frame.clone();
+            let writer = tokio::spawn(async move {
+                remote.write_all(&pong_frame).await.unwrap();
+                remote.write_all(&headers_frame).await.unwrap();
+                remote.write_all(&block_frame).await.unwrap();
+            });
+
+            let (pong, p1) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                outbound_socket.receive_bounded(&outbound_budget),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(pong.msg_type(), crate::protocol::PONG);
+            drop(p1);
+
+            let (headers, p2) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                outbound_socket.receive_bounded(&outbound_budget),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(headers.msg_type(), crate::protocol::HEADERS);
+            drop(p2);
+
+            let (block, p3) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                outbound_socket.receive_bounded(&outbound_budget),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(block.msg_type(), crate::protocol::BLOCK);
+            assert_eq!(block.payload().len(), max_payload);
+            assert_eq!(p3.bytes(), max_frame.len());
+            assert!(budget.global_receive_bytes() <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+            drop(p3);
+            writer.await.unwrap();
+
+            drop(inbound_permits);
+            drop(inbound_budgets);
+            drop(outbound_budget);
+            assert_eq!(budget.global_receive_bytes(), 0);
+        });
     }
 }

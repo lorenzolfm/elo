@@ -31,6 +31,7 @@ pub enum Violation {
     BlockStall,
     HeadersTimeout,
     HeadersSyncTimeout,
+    PartialFrameTimeout,
 }
 
 impl std::fmt::Display for Violation {
@@ -57,6 +58,7 @@ impl std::fmt::Display for Violation {
             Violation::BlockStall => "block stall",
             Violation::HeadersTimeout => "headers timeout",
             Violation::HeadersSyncTimeout => "headers sync timeout",
+            Violation::PartialFrameTimeout => "partial frame timeout",
         };
         f.write_str(text)
     }
@@ -84,7 +86,8 @@ impl Violation {
             | Violation::InvalidSpentCoins
             | Violation::BlockStall
             | Violation::HeadersTimeout
-            | Violation::HeadersSyncTimeout => Penalty::DisconnectAndDiscourage,
+            | Violation::HeadersSyncTimeout
+            | Violation::PartialFrameTimeout => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -92,6 +95,7 @@ impl Violation {
     pub(crate) fn of_handshake(error: &crate::net::HandshakeError) -> Option<Violation> {
         match error {
             crate::net::HandshakeError::Transport(error) => Violation::of_transport(*error),
+            crate::net::HandshakeError::PartialFrameTimeout => Some(Violation::PartialFrameTimeout),
             crate::net::HandshakeError::NetProcessing(
                 crate::net_processing::HandshakeError::PreHandshakeMessage
                 | crate::net_processing::HandshakeError::TooManyMessages,
@@ -116,6 +120,7 @@ impl Violation {
         match error {
             crate::net::RunError::Transport(error) => Violation::of_transport(*error),
             crate::net::RunError::NetProcessing(error) => Violation::of_peer(*error),
+            crate::net::RunError::PartialFrameTimeout => Some(Violation::PartialFrameTimeout),
             crate::net::RunError::SendTimeout
             | crate::net::RunError::Io(_)
             | crate::net::RunError::Closed
@@ -402,6 +407,10 @@ mod tests {
                 super::Violation::HeadersSyncTimeout,
                 super::Penalty::DisconnectAndDiscourage,
             ),
+            (
+                super::Violation::PartialFrameTimeout,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
         ] {
             assert_eq!(violation.penalty(), penalty, "{violation:?}");
             let mut discouraged = super::Discouraged::new();
@@ -678,6 +687,14 @@ mod tests {
             )),
             Some(super::Violation::PreHandshakeMessage)
         );
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::PartialFrameTimeout),
+            Some(super::Violation::PartialFrameTimeout)
+        );
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::PartialFrameTimeout),
+            Some(super::Violation::PartialFrameTimeout)
+        );
     }
 
     #[test]
@@ -708,6 +725,7 @@ mod tests {
             super::Violation::BlockStall,
             super::Violation::HeadersTimeout,
             super::Violation::HeadersSyncTimeout,
+            super::Violation::PartialFrameTimeout,
         ];
         let mut texts = std::collections::BTreeSet::new();
         for violation in all {
