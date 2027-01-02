@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(node.evictions().reorg, 0);
         assert!(matches!(
             deltas.try_recv(),
-            Ok(crate::mempool::ScriptDelta::Affected(_))
+            Ok(crate::mempool::ScriptDelta::Affected { .. })
         ));
         assert_eq!(
             deltas.try_recv(),
@@ -818,7 +818,7 @@ mod tests {
         assert!(node.mempool.watch_stats().borrow().bytes <= bytes_max.get());
         assert!(matches!(
             deltas.try_recv(),
-            Ok(crate::mempool::ScriptDelta::Affected(_))
+            Ok(crate::mempool::ScriptDelta::Affected { .. })
         ));
         assert_eq!(
             deltas.try_recv(),

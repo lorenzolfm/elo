@@ -271,7 +271,7 @@ while `--rpc-whitelist-default` restores the default of allowing all methods (ov
 configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
-`--electrum [<ip>:]<port>` serves the [Electrum 1.4](#electrum) JSON-RPC protocol over plain TCP and requires
+`--electrum [<ip>:]<port>` serves the [Electrum 1.4–1.7](#electrum) JSON-RPC protocol over plain TCP and requires
 `--electrumindex` (which requires `--txindex` and `--datadir`). Keep `--electrum` on loopback or use `--electrum-tls` for encrypted remote wallet access.
 `--no-electrum` clears `electrum` set in configuration (mutually exclusive with `--electrum`).
 `--electrum-tls [<ip>:]<port>` serves the [Electrum](#electrum) JSON-RPC protocol over native TLS (TLS 1.2 and TLS 1.3) and requires
@@ -286,7 +286,7 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--electrum-public-host <host>` advertises `<host>` with the bound `ssl_port`, `tcp_port`, `ws_port`, and/or `wss_port` in the Electrum server features `hosts` map and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`. `<host>` is a host name or an IP address, without a scheme, brackets or a port.
 `--no-electrum-public-host` clears `electrum-public-host` set in configuration (mutually exclusive with `--electrum-public-host`).
 `--electrum-max-connections-per-ip <count>` caps concurrent Electrum connections from each non-excluded remote IP (`1..=64`, default `12`) and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
-`--electrum-max-subscriptions-per-ip <count>` caps active Electrum script hash subscriptions across all connections from each non-excluded remote IP (`1..=262144`, default `16384`) and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
+`--electrum-max-subscriptions-per-ip <count>` caps active Electrum script hash, scriptPubKey and outpoint subscriptions across all connections from each non-excluded remote IP (`1..=262144`, default `16384`) and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
 `--electrum-limit-exclude <ip|cidr>` excludes an IPv4/IPv6 address, CIDR prefix, or IP/netmask from Electrum per-IP connection and subscription limits. The flag may be repeated up to 64 times, replaces the loopback-only default (`127.0.0.0/8` and `::1/128`), and requires `--electrum`, `--electrum-tls`, `--electrum-ws`, or `--electrum-wss`.
 `--no-electrum-limit-exclude` clears `electrum-limit-exclude` set in configuration and restores the loopback-only default (mutually exclusive with `--electrum-limit-exclude`, and also accepted when Electrum is not enabled).
 `--zmqpubrawblock <endpoint>`, `--zmqpubhashblock <endpoint>`,
@@ -705,7 +705,7 @@ level=info event=stop signal=SIGTERM
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `zmq_dropped` | `warn` | `topic` `reason` `dropped`: ZMQ dropped `dropped` notifications for active subscribers on `topic` because the internal channel (`channel`) or a subscriber queue (`queue`) was full, at most one line each 5 s per `topic` and `reason` |
-| `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
+| `electrum` | `info` | `address`: elo serves Electrum 1.4–1.7 there |
 | `electrum_tls` | `info` | `address`: elo serves the Electrum protocol over TLS there |
 | `electrum_ws` | `info` | `address`: elo serves the Electrum protocol over cleartext WebSocket there |
 | `electrum_wss` | `info` | `address`: elo serves the Electrum protocol over encrypted WebSocket there |
@@ -1507,6 +1507,16 @@ these Electrum method families:
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
 | `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.estimatefee`, `blockchain.relayfee` |
 | `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info`, `mempool.recent` |
+
+For Electrum 1.7, `server.features` omits `hash_function`. The `blockchain.scriptpubkey.*`
+methods take a hex script. The history and mempool results contain a `history` array, and
+`listunspent` returns a `utxos` array. Script notifications identify the script by its script hash.
+The `blockchain.scripthash.*` methods remain available with their original response shapes.
+
+Outpoint queries take a transaction ID, an output index and an optional hex script hint.
+An unknown output returns `{}` and can still be subscribed to. A known output has a
+`funder_height` and, once spent, both `spender_txhash` and `spender_height`.
+Script and outpoint subscriptions share the connection and IP limits.
 
 Setting `--electrum-public-host <host>` makes `server.features` populate `hosts.<host>.ssl_port`
 (when `--electrum-tls` is bound), `hosts.<host>.tcp_port` (when `--electrum` is bound),

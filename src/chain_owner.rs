@@ -2919,10 +2919,8 @@ impl ChainHandle {
 
     pub(crate) async fn mempool_recent(
         &self,
-        count_max: usize,
     ) -> Result<Vec<crate::mempool::RecentTx>, ChainCallError> {
-        assert!(count_max >= 1);
-        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Recent { count_max, reply })
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Recent { reply })
             .await
     }
 

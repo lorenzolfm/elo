@@ -223,7 +223,6 @@ pub(crate) enum MempoolCommand {
         reply: Reply<crate::mempool::MempoolOutpointStatus>,
     },
     Recent {
-        count_max: usize,
         reply: Reply<Vec<crate::mempool::RecentTx>>,
     },
     FeeHistogram {
@@ -615,8 +614,8 @@ impl MempoolDesk {
             MempoolCommand::OutpointStatus { outpoint, reply } => {
                 let _ = reply.send(self.mempool.outpoint_status(outpoint));
             }
-            MempoolCommand::Recent { count_max, reply } => {
-                let _ = reply.send(self.mempool.recent_txs(count_max));
+            MempoolCommand::Recent { reply } => {
+                let _ = reply.send(self.mempool.recent_txs());
             }
             MempoolCommand::FeeHistogram { reply } => {
                 let _ = reply.send(self.mempool.fee_histogram_entries());

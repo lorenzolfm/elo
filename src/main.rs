@@ -148,8 +148,8 @@ Options:
       Disable the REST interface (overrides config).
       Mutually exclusive with --rest.
   --electrum [<ip>:]<port>
-      Serve the Electrum 1.4 JSON-RPC protocol over plain TCP. Port alone binds
-      127.0.0.1:<port>. Requires --electrumindex.
+      Serve the Electrum 1.4-1.7 JSON-RPC protocol over plain TCP.
+      Port alone binds 127.0.0.1:<port>. Requires --electrumindex.
       Mutually exclusive with --no-electrum.
   --no-electrum
       Clear the configured Electrum server address (overrides config).
@@ -203,7 +203,7 @@ Options:
       Requires --electrum, --electrum-tls, --electrum-ws, or --electrum-wss.
       Default: 12.
   --electrum-max-subscriptions-per-ip <count>
-      Maximum active Electrum script hash subscriptions per remote IP
+      Maximum active Electrum script and outpoint subscriptions per IP
       (1..=262144). Requires --electrum, --electrum-tls, --electrum-ws, or
       --electrum-wss. Default: 16384.
   --electrum-limit-exclude <ip|cidr>
