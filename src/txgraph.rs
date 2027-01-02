@@ -1199,41 +1199,6 @@ impl TxGraph {
         Ok(Some(result))
     }
 
-    fn relatives(
-        &mut self,
-        ids: &[TxId],
-        level: Level,
-        relatives_of: impl Fn(
-            &crate::cluster_linearize::DepGraph,
-            usize,
-        ) -> crate::cluster_linearize::TxSet,
-    ) -> Result<std::collections::BTreeSet<TxId>, Error> {
-        let mut scope = self.scope(level);
-        scope.settled()?;
-        let mut relatives = std::collections::BTreeSet::new();
-        for location in ids.iter().filter_map(|&id| scope.find(id)) {
-            let Some(cluster) = scope.cluster(location.cluster) else {
-                continue;
-            };
-            let positions = relatives_of(&cluster.depgraph, location.position);
-            relatives.extend(
-                positions
-                    .into_iter()
-                    .filter_map(|position| cluster.members.get(position))
-                    .map(|member| member.id),
-            );
-        }
-        Ok(relatives)
-    }
-
-    pub(crate) fn ancestors(
-        &mut self,
-        ids: &[TxId],
-        level: Level,
-    ) -> Result<std::collections::BTreeSet<TxId>, Error> {
-        self.relatives(ids, level, crate::cluster_linearize::DepGraph::ancestors)
-    }
-
     fn relatives_bounded(
         &mut self,
         ids: &[TxId],
@@ -1265,12 +1230,29 @@ impl TxGraph {
         Ok(Some(relatives))
     }
 
+    pub(crate) fn ancestors(
+        &mut self,
+        ids: &[TxId],
+        level: Level,
+    ) -> Result<std::collections::BTreeSet<TxId>, Error> {
+        Ok(self
+            .relatives_bounded(
+                ids,
+                level,
+                usize::MAX,
+                crate::cluster_linearize::DepGraph::ancestors,
+            )?
+            .expect("a set length fits in usize"))
+    }
+
     pub(crate) fn descendants(
         &mut self,
         ids: &[TxId],
         level: Level,
     ) -> Result<std::collections::BTreeSet<TxId>, Error> {
-        self.relatives(ids, level, crate::cluster_linearize::DepGraph::descendants)
+        Ok(self
+            .descendants_bounded(ids, level, usize::MAX)?
+            .expect("a set length fits in usize"))
     }
 
     pub(crate) fn descendants_bounded(
@@ -3158,6 +3140,15 @@ mod tests {
         let mut graph = TxGraph::new(LIMITS, 1);
         let chain_a = chain(&mut graph, &[(10, 10); 60]);
         let chain_b = chain(&mut graph, &[(10, 10); 50]);
+
+        assert_eq!(
+            graph.descendants_bounded(&[], Level::Main, 0),
+            Ok(Some(std::collections::BTreeSet::new()))
+        );
+        assert_eq!(
+            graph.descendants_bounded(&[chain_a[0]], Level::Main, 0),
+            Ok(None)
+        );
 
         let exact = graph
             .descendants_bounded(&[chain_a[0], chain_b[0]], Level::Main, 110)

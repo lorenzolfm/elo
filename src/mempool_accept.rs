@@ -1096,7 +1096,7 @@ fn check_replacement_fee(
     changes: &mut crate::mempool::ChangeSet<'_>,
     conflicts: &[crate::mempool::Hash],
     tested: Tested,
-) -> Result<(), Error> {
+) -> Result<crate::mempool::Replacements, Error> {
     assert!(!conflicts.is_empty());
     assert!(tested.virtual_size > 0);
     let replaced = match changes.conflict_totals(conflicts)? {
@@ -1110,58 +1110,43 @@ fn check_replacement_fee(
         crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB,
         tested.virtual_size,
     );
-    let additional = i128::from(tested.modified_fee_sats) - i128::from(replaced.fee_sats);
+    let additional = i128::from(tested.modified_fee_sats) - i128::from(replaced.total.fee_sats);
     if additional >= i128::from(relay_fee) {
-        return Ok(());
+        return Ok(replaced);
     }
     Err(RejectDetail::ReplacementFeeTooLow {
         fee_sats: tested.modified_fee_sats,
-        replaced_fee_sats: replaced.fee_sats,
+        replaced_fee_sats: replaced.total.fee_sats,
         additional_fee_sats_min: relay_fee,
     }
     .into())
 }
 
-fn stage(
+fn stage<const N: usize>(
     changes: &mut crate::mempool::ChangeSet<'_>,
-    entry: crate::mempool::Entry,
-    conflicts: &[crate::mempool::Hash],
+    entries: [ScriptCheckedEntry; N],
+    replacements: Option<crate::mempool::Replacements>,
 ) -> Result<(), Error> {
-    for &txid in conflicts {
-        changes.remove(txid)?;
+    const { assert!(N == 1 || N == 2) };
+    let replacing = replacements.is_some();
+    if let Some(replacements) = replacements {
+        changes.remove_replacements(replacements)?;
     }
-    changes.add(entry).map_err(|error| match error {
-        crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
-        error => Error::from(error),
-    })?;
+    for ScriptCheckedEntry(entry) in entries {
+        let txid = entry.transaction.txid();
+        changes.add(entry).map_err(|error| match error {
+            crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
+            error => Error::from(error),
+        })?;
+        assert!(changes.has_txid(txid));
+    }
     if changes.is_oversized() {
         return Err(Rule::ClusterTooLarge.into());
     }
-    if !conflicts.is_empty() && !changes.improves_diagram()? {
+    if replacing && !changes.improves_diagram()? {
         return Err(Rule::DiagramNotBetter.into());
     }
     Ok(())
-}
-
-fn unconfirmed_parents<'a>(
-    changes: &'a crate::mempool::ChangeSet<'_>,
-    transaction: &crate::transaction::CheckedRegularTransaction,
-    extra_parent: Option<&'a crate::mempool::Entry>,
-) -> Vec<&'a crate::mempool::Entry> {
-    let mut parents = changes.unconfirmed_parents(transaction);
-    if let Some(parent) = extra_parent {
-        let parent_txid = parent.transaction.txid();
-        if transaction
-            .inputs()
-            .any(|input| input.previous_output().outpoint().txid == parent_txid)
-            && !parents
-                .iter()
-                .any(|entry| entry.transaction.txid() == parent_txid)
-        {
-            parents.push(parent);
-        }
-    }
-    parents
 }
 
 fn dust_outpoint(
@@ -1186,7 +1171,8 @@ fn check_dust_spends(
             .inputs()
             .any(|input| input.previous_output() == dust)
     };
-    let unspent = unconfirmed_parents(changes, transaction, extra_parent)
+    let unspent = changes
+        .unconfirmed_parents(transaction, extra_parent)
         .into_iter()
         .filter_map(|parent| dust_outpoint(parent.transaction.checked()))
         .find(|&dust| !spends(dust));
@@ -1211,7 +1197,7 @@ fn check_truc(
     extra_parent: Option<&crate::mempool::Entry>,
 ) -> Result<Option<crate::mempool::Hash>, RejectDetail> {
     assert!(virtual_size > 0);
-    let parents = unconfirmed_parents(changes, transaction, extra_parent);
+    let parents = changes.unconfirmed_parents(transaction, extra_parent);
     if let Some(parent) = parents
         .iter()
         .map(|parent| parent.transaction.checked())
@@ -1247,7 +1233,7 @@ fn check_truc(
             virtual_size,
         });
     }
-    let grandparents = changes.unconfirmed_parents(parent);
+    let grandparents = changes.unconfirmed_parents(parent, None);
     if let Some(grandparent) = grandparents.first() {
         assert_ne!(grandparent.transaction.txid(), parent.txid());
         assert_ne!(grandparent.transaction.txid(), transaction.txid());
@@ -1275,7 +1261,7 @@ fn check_truc(
     };
     assert_ne!(sibling.txid(), parent.txid());
     assert_ne!(sibling.txid(), transaction.txid());
-    let sibling_parent_count = changes.unconfirmed_parents(sibling).len();
+    let sibling_parent_count = changes.unconfirmed_parents(sibling, None).len();
     let sibling_child_count = changes.unconfirmed_children(sibling.txid()).len();
     assert!(sibling_parent_count >= 1);
     if sibling_parent_count > 1 || sibling_child_count > 0 {
@@ -1299,6 +1285,23 @@ struct PreparedEntry {
     coins: Vec<Coin>,
 }
 
+struct ScriptCheckedEntry(crate::mempool::Entry);
+
+impl PreparedEntry {
+    fn verify_scripts(
+        self,
+        chain: &mut crate::chain::ChainInner,
+    ) -> Result<ScriptCheckedEntry, Reject> {
+        check_scripts(
+            chain,
+            self.next,
+            &self.entry.transaction.checked_arc(),
+            &self.coins,
+        )?;
+        Ok(ScriptCheckedEntry(self.entry))
+    }
+}
+
 fn prepare_entry(
     changes: &crate::mempool::ChangeSet<'_>,
     chain: &mut crate::chain::ChainInner,
@@ -1316,19 +1319,13 @@ fn prepare_entry(
         return Err(Rule::NonFinal.into());
     }
     check_unknown(changes, &transaction)?;
-    let conflicts = changes.conflicts(&transaction);
-    if !allow_conflicts && !conflicts.is_empty() {
-        return Err(Rule::Conflict.into());
-    }
-
-    let unconfirmed = |outpoint: crate::transaction::NonNullOutPoint| {
-        if let Some(parent) = extra_parent
-            && outpoint.outpoint().txid == parent.transaction.txid()
-        {
-            return crate::mempool::output_coin(parent, outpoint.outpoint().vout);
-        }
-        changes.unconfirmed_coin(outpoint)
+    let conflicts = match changes.conflicts(&transaction) {
+        Some(conflicts) if allow_conflicts || conflicts.is_empty() => conflicts,
+        None if allow_conflicts => return Err(Rule::TooManyReplacements.into()),
+        _ => return Err(Rule::Conflict.into()),
     };
+
+    let unconfirmed = |outpoint| changes.unconfirmed_coin(outpoint, extra_parent);
     let Some(coins) = find_coins(unconfirmed, chain, transaction.checked())? else {
         return Err(if is_confirmed(chain, transaction.checked()) {
             Rule::Confirmed.into()
@@ -1409,14 +1406,7 @@ fn check_and_stage(
     now: u64,
     origin: Origin,
 ) -> Result<Tested, Error> {
-    let PreparedEntry {
-        entry,
-        tested,
-        dust,
-        mut conflicts,
-        next,
-        coins,
-    } = prepare_entry(
+    let prepared = prepare_entry(
         changes,
         chain,
         transaction,
@@ -1424,8 +1414,19 @@ fn check_and_stage(
         origin != Origin::PackageTestAccept,
         None,
     )?;
-    let transaction = entry.transaction.checked_arc();
-    let [checked] = &*transaction;
+    check_prepared_and_stage(changes, chain, prepared, now, origin)
+}
+
+fn check_prepared_and_stage(
+    changes: &mut crate::mempool::ChangeSet<'_>,
+    chain: &mut crate::chain::ChainInner,
+    mut prepared: PreparedEntry,
+    now: u64,
+    origin: Origin,
+) -> Result<Tested, Error> {
+    let tested = prepared.tested;
+    let checked = prepared.entry.transaction.checked();
+    let conflicts = &mut prepared.conflicts;
     if origin != Origin::Reorg {
         const { assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB > 0) };
         check_fee(
@@ -1433,34 +1434,25 @@ fn check_and_stage(
             tested.virtual_size,
             changes.min_fee_rate(now),
         )?;
-        assert!(dust.is_none());
-        if let Some(sibling) = check_truc(changes, checked, tested.virtual_size, &conflicts, None)?
-        {
+        assert!(prepared.dust.is_none());
+        if let Some(sibling) = check_truc(changes, checked, tested.virtual_size, conflicts, None)? {
             if origin == Origin::PackageTestAccept {
                 return Err(RejectDetail::TrucPackageSiblingConflict { sibling }.into());
             }
             conflicts.push(sibling);
         }
     }
-    if !conflicts.is_empty() {
-        check_replacement_fee(changes, &conflicts, tested)?;
-    }
+    let replacements = if conflicts.is_empty() {
+        None
+    } else {
+        Some(check_replacement_fee(changes, conflicts, tested)?)
+    };
     if origin != Origin::Reorg {
         check_dust_spends(changes, checked, None)?;
     }
-    check_scripts(chain, next, &transaction, &coins)?;
-    stage(changes, entry, &conflicts)?;
+    let entry = prepared.verify_scripts(chain)?;
+    stage(changes, [entry], replacements)?;
     Ok(tested)
-}
-
-struct SubPackagePrepared {
-    entry: crate::mempool::Entry,
-    tested: Tested,
-    dust: Option<crate::transaction::NonNullOutPoint>,
-    conflicts: Vec<crate::mempool::Hash>,
-    next: NextBlock,
-    transaction: std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
-    coins: Vec<Coin>,
 }
 
 fn prepare_subpackage_tx(
@@ -1469,62 +1461,35 @@ fn prepare_subpackage_tx(
     transaction: crate::transaction::Transaction,
     now: u64,
     extra_parent: Option<&crate::mempool::Entry>,
-) -> Result<SubPackagePrepared, Error> {
-    let PreparedEntry {
-        entry,
-        tested,
-        dust,
-        conflicts,
-        next,
-        coins,
-    } = prepare_entry(changes, chain, transaction, now, true, extra_parent)?;
-    let transaction = entry.transaction.checked_arc();
-    let [checked] = &*transaction;
+) -> Result<PreparedEntry, Error> {
+    let prepared = prepare_entry(changes, chain, transaction, now, true, extra_parent)?;
+    let checked = prepared.entry.transaction.checked();
     if let Some(sibling) = check_truc(
         changes,
         checked,
-        tested.virtual_size,
-        &conflicts,
+        prepared.tested.virtual_size,
+        &prepared.conflicts,
         extra_parent,
     )? {
         return Err(RejectDetail::TrucPackageSiblingConflict { sibling }.into());
     }
     check_dust_spends(changes, checked, extra_parent)?;
-    Ok(SubPackagePrepared {
-        entry,
-        tested,
-        dust,
-        conflicts,
-        next,
-        transaction,
-        coins,
-    })
-}
-
-fn stage_prepared_subpackage_tx(
-    changes: &mut crate::mempool::ChangeSet<'_>,
-    entry: crate::mempool::Entry,
-    conflicts: &[crate::mempool::Hash],
-) -> Result<(), Error> {
-    let txid = entry.transaction.txid();
-    for &conflict in conflicts {
-        changes.remove(conflict).map_err(|error| match error {
-            crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
-            error => Error::from(error),
-        })?;
-    }
-    changes.add(entry).map_err(|error| match error {
-        crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
-        error => Error::from(error),
-    })?;
-    assert!(changes.has_txid(txid));
-    Ok(())
+    Ok(prepared)
 }
 
 enum SingleAttemptError {
     Reject(Reject),
     FeeTooHigh(FeeTooHigh),
     Fault(Fault),
+}
+
+impl From<Error> for SingleAttemptError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Reject(reject) => Self::Reject(reject),
+            Error::Fault(fault) => Self::Fault(fault),
+        }
+    }
 }
 
 struct SubPackageAccepted {
@@ -1586,14 +1551,14 @@ fn package_rbf_mempool_parent(
     let parent_txid = parent.txid();
     let child_txid = child.txid();
     assert_ne!(parent_txid, child_txid);
-    if let Some(entry) = changes.unconfirmed_parents(parent).into_iter().next() {
+    if let Some(entry) = changes.unconfirmed_parents(parent, None).into_iter().next() {
         let txid = entry.transaction.txid();
         assert_ne!(txid, parent_txid);
         assert_ne!(txid, child_txid);
         return Some(txid);
     }
     let entry = changes
-        .unconfirmed_parents(child)
+        .unconfirmed_parents(child, None)
         .into_iter()
         .find(|entry| entry.transaction.txid() != parent_txid)?;
     let txid = entry.transaction.txid();
@@ -1867,14 +1832,10 @@ impl crate::mempool::Mempool {
         let mut changes = self
             .change_set()
             .map_err(|e| SingleAttemptError::Fault(e.into()))?;
-        let tested =
-            match check_and_stage(&mut changes, chain, transaction, now, now, Origin::Single) {
-                Ok(tested) => tested,
-                Err(Error::Reject(reject)) => return Err(SingleAttemptError::Reject(reject)),
-                Err(Error::Fault(fault)) => return Err(SingleAttemptError::Fault(fault)),
-            };
-        FeeTooHigh::check_modified(tested, sat_per_kvb_max)
+        let prepared = prepare_entry(&changes, chain, transaction, now, true, None)?;
+        FeeTooHigh::check_modified(prepared.tested, sat_per_kvb_max)
             .map_err(SingleAttemptError::FeeTooHigh)?;
+        let tested = check_prepared_and_stage(&mut changes, chain, prepared, now, Origin::Single)?;
         let replaced = changes.removed_txids();
         changes
             .commit_without_limit()
@@ -1962,84 +1923,48 @@ impl crate::mempool::Mempool {
         }
         FeeTooHigh::check_modified(child_prepared.tested, sat_per_kvb_max)
             .map_err(|error| SubPackageFailure::Child(PackageTxReject::FeeTooHigh(error)))?;
-        let mut all_conflicts =
-            Vec::with_capacity(parent_prepared.conflicts.len() + child_prepared.conflicts.len());
-        push_unique_hashes(
-            &mut all_conflicts,
-            parent_prepared
-                .conflicts
-                .iter()
-                .chain(&child_prepared.conflicts)
-                .copied(),
-        );
-        if !all_conflicts.is_empty() {
-            let [parent_checked] = &*parent_prepared.transaction;
-            let [child_checked] = &*child_prepared.transaction;
-            if let Some(parent) =
-                package_rbf_mempool_parent(&changes, parent_checked, child_checked)
-            {
-                return Err(SubPackageFailure::Package(Reject::Detailed(
-                    RejectDetail::PackageRbfHasMempoolParents { parent },
-                )));
-            }
-            check_replacement_fee(&mut changes, &all_conflicts, package_tested).map_err(
-                |error| match error {
-                    Error::Reject(reject) => SubPackageFailure::Package(reject),
-                    Error::Fault(fault) => SubPackageFailure::Fault(fault),
-                },
-            )?;
-            if !package_feerate_exceeds_parent(parent_prepared.tested, package_tested) {
-                return Err(SubPackageFailure::Package(Reject::Detailed(
-                    RejectDetail::PackageRbfFeerateNotHigher,
-                )));
-            }
-        }
-        check_scripts(
-            chain,
-            parent_prepared.next,
-            &parent_prepared.transaction,
-            &parent_prepared.coins,
-        )
-        .map_err(|reject| SubPackageFailure::Parent(PackageTxReject::Policy(reject)))?;
-        check_scripts(
-            chain,
-            child_prepared.next,
-            &child_prepared.transaction,
-            &child_prepared.coins,
-        )
-        .map_err(|reject| SubPackageFailure::Child(PackageTxReject::Policy(reject)))?;
-        stage_prepared_subpackage_tx(
-            &mut changes,
-            parent_prepared.entry,
-            &parent_prepared.conflicts,
-        )
-        .map_err(|error| match error {
-            Error::Reject(reject) => SubPackageFailure::Parent(PackageTxReject::Policy(reject)),
+        let package_failure = |error| match error {
+            Error::Reject(reject) => SubPackageFailure::Package(reject),
             Error::Fault(fault) => SubPackageFailure::Fault(fault),
-        })?;
-        stage_prepared_subpackage_tx(
-            &mut changes,
-            child_prepared.entry,
-            &child_prepared.conflicts,
-        )
-        .map_err(|error| match error {
-            Error::Reject(reject) => SubPackageFailure::Child(PackageTxReject::Policy(reject)),
-            Error::Fault(fault) => SubPackageFailure::Fault(fault),
-        })?;
-        if changes.is_oversized() {
-            return Err(SubPackageFailure::Package(Reject::Rule(
-                Rule::ClusterTooLarge,
-            )));
-        }
-        if !all_conflicts.is_empty()
-            && !changes
-                .improves_diagram()
-                .map_err(|e| SubPackageFailure::Fault(e.into()))?
-        {
-            return Err(SubPackageFailure::Package(Reject::Rule(
-                Rule::DiagramNotBetter,
-            )));
-        }
+        };
+        let replacements =
+            if parent_prepared.conflicts.is_empty() && child_prepared.conflicts.is_empty() {
+                None
+            } else {
+                if let Some(parent) = package_rbf_mempool_parent(
+                    &changes,
+                    parent_prepared.entry.transaction.checked(),
+                    child_prepared.entry.transaction.checked(),
+                ) {
+                    return Err(SubPackageFailure::Package(Reject::Detailed(
+                        RejectDetail::PackageRbfHasMempoolParents { parent },
+                    )));
+                }
+                let mut conflicts = [
+                    parent_prepared.conflicts.as_slice(),
+                    child_prepared.conflicts.as_slice(),
+                ]
+                .concat();
+                conflicts.sort_unstable();
+                conflicts.dedup();
+                let replacements = check_replacement_fee(&mut changes, &conflicts, package_tested)
+                    .map_err(package_failure)?;
+                if !package_feerate_exceeds_parent(parent_prepared.tested, package_tested) {
+                    return Err(SubPackageFailure::Package(Reject::Detailed(
+                        RejectDetail::PackageRbfFeerateNotHigher,
+                    )));
+                }
+                Some(replacements)
+            };
+        let parent_tested = parent_prepared.tested;
+        let child_tested = child_prepared.tested;
+        let parent_entry = parent_prepared
+            .verify_scripts(chain)
+            .map_err(|reject| SubPackageFailure::Parent(PackageTxReject::Policy(reject)))?;
+        let child_entry = child_prepared
+            .verify_scripts(chain)
+            .map_err(|reject| SubPackageFailure::Child(PackageTxReject::Policy(reject)))?;
+        stage(&mut changes, [parent_entry, child_entry], replacements).map_err(package_failure)?;
         let replaced = changes.removed_txids();
         changes
             .commit_without_limit()
@@ -2053,8 +1978,8 @@ impl crate::mempool::Mempool {
         self.count_accept();
         self.count_accept();
         Ok(SubPackageAccepted {
-            parent: parent_prepared.tested,
-            child: child_prepared.tested,
+            parent: parent_tested,
+            child: child_tested,
             package: package_tested,
             replaced,
         })
@@ -4653,6 +4578,35 @@ mod tests {
     }
 
     #[test]
+    fn only_reorg_restoration_can_skip_an_unconfirmed_parents_dust() {
+        let mut chain = chain_with(&[VALUE]);
+        let mut pool = pool(100_000_000);
+        let parent = anchored(3, &[(confirmed(1), vec![vec![OP_TRUE]])], VALUE);
+        let child = spend_version(3, &[output_of(&parent)], &[VALUE - 1_000]);
+        let dust = crate::transaction::NonNullOutPoint::from_txid_vout(parent.txid(), 1);
+        let parent = crate::mempool::UnconfirmedTransaction::new(parent).unwrap();
+        pool.restore_reorg(&mut chain, [parent.checked()], super::CoinsCheck::All, 0)
+            .unwrap();
+        assert!(pool.get(parent.txid()).is_some());
+
+        let before = pool.staging_activity();
+        assert_eq!(
+            pool.accept(&mut chain, child.clone(), 0),
+            Err(super::Error::Reject(super::Reject::Detailed(
+                super::RejectDetail::MissingEphemeralSpend { outpoint: dust }
+            )))
+        );
+        assert_eq!(pool.staging_activity(), before);
+        assert!(pool.get(child.txid()).is_none());
+
+        let child = crate::mempool::UnconfirmedTransaction::new(child).unwrap();
+        pool.restore_reorg(&mut chain, [child.checked()], super::CoinsCheck::All, 0)
+            .unwrap();
+        assert!(pool.get(child.txid()).is_some());
+        pool.assert_consistent();
+    }
+
+    #[test]
     fn a_package_spends_the_dust_of_its_parents_and_pays_for_them() {
         let mut chain = chain_with(&[VALUE; 2]);
         let mut pool = pool(100_000_000);
@@ -5331,6 +5285,7 @@ mod tests {
 
         let single = spend(&[confirmed(1)], &[VALUE - 50_000]);
         let single_vsize = single.weight().div_ceil(4);
+        let before = pool.staging_activity();
         let single_result = pool
             .accept_package(&mut chain, vec![single.clone()], max_rate.get(), 0)
             .unwrap();
@@ -5349,6 +5304,21 @@ mod tests {
             super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_single))
         );
         assert!(pool.get(single.txid()).is_none());
+
+        assert_eq!(pool.staging_activity(), before);
+        let invalid_script = spend_to(
+            &[confirmed(1)],
+            Vec::new(),
+            plain_outputs(&[VALUE - 50_000]),
+        );
+        let rejected = pool
+            .accept_package(&mut chain, vec![invalid_script], max_rate.get(), 0)
+            .unwrap();
+        assert!(matches!(
+            rejected.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(_))
+        ));
+        assert_eq!(pool.staging_activity(), before);
 
         let big_parent = spend_sized(2, confirmed(2), VALUE, 1_000);
         let big_parent_vsize = virtual_size(&big_parent);
@@ -6397,8 +6367,8 @@ mod tests {
         root: OutPoint,
         start_value: i64,
         count: usize,
-    ) -> Vec<crate::transaction::Transaction> {
-        let mut txs = Vec::with_capacity(count);
+    ) {
+        assert!(count <= crate::txgraph::LIMITS.tx_count);
         let mut prev = root;
         let mut value = start_value;
         for _ in 0..count {
@@ -6406,9 +6376,7 @@ mod tests {
             let tx = spend(&[prev], &[value]);
             assert_eq!(pool.accept(chain, tx.clone(), 0), Ok(()));
             prev = output_of(&tx);
-            txs.push(tx);
         }
-        txs
     }
 
     #[test]
@@ -6461,6 +6429,76 @@ mod tests {
         assert!(after.diagrams > before.diagrams);
         assert!(at_limit.get(single_exact.txid()).is_some());
         at_limit.assert_consistent();
+    }
+
+    #[test]
+    fn package_replaces_a_shared_conflict_and_its_descendants_once_at_the_limit() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let mut pool = pool(100_000_000);
+        let shared = spend(&[confirmed(1), confirmed(2)], &[2 * VALUE - 500]);
+        assert_eq!(pool.accept(&mut chain, shared.clone(), 0), Ok(()));
+        populate_chain(
+            &mut pool,
+            &mut chain,
+            output_of(&shared),
+            2 * VALUE - 500,
+            63,
+        );
+        populate_chain(&mut pool, &mut chain, confirmed(3), VALUE, 36);
+
+        let parent = spend(&[confirmed(1)], &[VALUE]);
+        let child = spend(
+            &[output_of(&parent), confirmed(2), confirmed(3)],
+            &[3 * VALUE - 100_000],
+        );
+        let expected = [parent.txid(), child.txid()];
+        let before = pool.staging_activity();
+        let result = pool
+            .accept_package(&mut chain, vec![parent, child], 0, 0)
+            .unwrap();
+        assert_eq!(result.accepted_txids(), expected);
+        assert_eq!(result.replaced_transactions().len(), 100);
+        assert!(result.replaced_transactions().contains(&shared.txid()));
+        assert_eq!(pool.staging_activity().removes, before.removes + 1);
+        assert_eq!(pool.watch_stats().borrow().transactions, 2);
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn direct_conflicts_are_bounded_before_resolving_inputs() {
+        let mut chain = chain_with(&[VALUE; 101]);
+        let mut pool = pool(100_000_000);
+        let mut inputs = Vec::with_capacity(102);
+        for tag in 1..=101 {
+            let input = confirmed(tag);
+            let incumbent = spend(&[input], &[VALUE - 500]);
+            assert_eq!(pool.accept(&mut chain, incumbent, 0), Ok(()));
+            inputs.push(input);
+        }
+        inputs.push(confirmed(102));
+        let before = pool.staging_activity();
+        let replacement = spend(&inputs, &[VALUE]);
+        assert_eq!(
+            pool.accept(&mut chain, replacement, 0),
+            Err(super::Error::Reject(super::Reject::Rule(
+                super::Rule::TooManyReplacements
+            )))
+        );
+        assert_eq!(pool.staging_activity(), before);
+        assert_eq!(pool.watch_stats().borrow().transactions, 101);
+        for count in [100, 101] {
+            let candidate = spend(&inputs[..count], &[VALUE]);
+            let child = spend(&[output_of(&candidate)], &[VALUE - 500]);
+            assert_eq!(
+                pool.test_accept(&mut chain, vec![candidate, child], 0),
+                Ok(vec![Err(super::Reject::Rule(super::Rule::Conflict))])
+            );
+        }
+        assert_eq!(pool.staging_activity(), before);
+        let at_limit = spend(&inputs[..100], &[VALUE]);
+        assert_eq!(pool.accept(&mut chain, at_limit, 0), Ok(()));
+        assert_eq!(pool.watch_stats().borrow().transactions, 2);
+        pool.assert_consistent();
     }
 
     #[test]

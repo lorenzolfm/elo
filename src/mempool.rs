@@ -43,7 +43,7 @@ const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
 const REPLACED_CLUSTERS_MAX: usize = 100;
 
-pub(crate) const REPLACED_TXS_MAX: usize = 100;
+const REPLACED_TXS_MAX: usize = 100;
 
 const _: () = assert!(REPLACED_TXS_MAX == 100);
 
@@ -954,7 +954,7 @@ pub(crate) fn sat_per_kvb(fee_sats: i64, virtual_size: usize) -> u64 {
     u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn output_coin(entry: &Entry, vout: u32) -> UnconfirmedCoin {
+fn output_coin(entry: &Entry, vout: u32) -> UnconfirmedCoin {
     let output = usize::try_from(vout)
         .ok()
         .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
@@ -1933,11 +1933,17 @@ impl Mempool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ConflictTotals {
     TooManyClusters,
     TooManyTransactions,
-    Replaced(Total),
+    Replaced(Replacements),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Replacements {
+    ids: std::collections::BTreeSet<TxId>,
+    pub(crate) total: Total,
 }
 
 #[derive(Debug)]
@@ -1972,17 +1978,24 @@ impl ChangeSet<'_> {
             .collect()
     }
 
-    pub(crate) fn unconfirmed_parents(
-        &self,
+    fn entry_with_parent<'a>(&'a self, txid: Hash, parent: Option<&'a Entry>) -> Option<&'a Entry> {
+        parent
+            .filter(|entry| entry.transaction.txid() == txid)
+            .or_else(|| self.entry(txid))
+    }
+
+    pub(crate) fn unconfirmed_parents<'a>(
+        &'a self,
         transaction: &crate::transaction::CheckedRegularTransaction,
-    ) -> Vec<&Entry> {
+        parent: Option<&'a Entry>,
+    ) -> Vec<&'a Entry> {
         let txids: std::collections::BTreeSet<Hash> = transaction
             .inputs()
             .map(|input| input.previous_output().outpoint().txid)
             .collect();
         txids
             .into_iter()
-            .filter_map(|txid| self.entry(txid))
+            .filter_map(|txid| self.entry_with_parent(txid, parent))
             .collect()
     }
 
@@ -2006,9 +2019,10 @@ impl ChangeSet<'_> {
     pub(crate) fn unconfirmed_coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
+        parent: Option<&Entry>,
     ) -> UnconfirmedCoin {
         let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
-        self.entry(txid)
+        self.entry_with_parent(txid, parent)
             .map_or(UnconfirmedCoin::NotInMempool, |entry| {
                 output_coin(entry, vout)
             })
@@ -2022,20 +2036,27 @@ impl ChangeSet<'_> {
         self.pool.fee_delta_sats(txid)
     }
 
-    pub(crate) fn conflicts(&self, transaction: &UnconfirmedTransaction) -> Vec<Hash> {
-        let ids: std::collections::BTreeSet<TxId> = transaction
-            .inputs()
-            .filter_map(|outpoint| self.kept(self.pool.entries.spender(outpoint)))
-            .collect();
-        self.pool.txids(ids)
+    pub(crate) fn conflicts(&self, transaction: &UnconfirmedTransaction) -> Option<Vec<Hash>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for outpoint in transaction.inputs() {
+            if let Some(id) = self.kept(self.pool.entries.spender(outpoint)) {
+                ids.insert(id);
+                if ids.len() > REPLACED_TXS_MAX {
+                    return None;
+                }
+            }
+        }
+        let conflicts = self.pool.txids(ids.iter().copied());
+        assert_eq!(ids.len(), conflicts.len());
+        Some(conflicts)
     }
 
     pub(crate) fn conflict_totals(&mut self, conflicts: &[Hash]) -> Result<ConflictTotals, Error> {
         let main = crate::txgraph::Level::Main;
         let ids: Vec<TxId> = conflicts
             .iter()
-            .filter_map(|&txid| self.pool.entries.id(txid))
-            .collect();
+            .map(|&txid| self.pool.entries.id(txid).ok_or(Error::Unknown))
+            .collect::<Result<_, _>>()?;
         let clusters = self.pool.graph.distinct_cluster_count(&ids, main)?;
         if clusters > REPLACED_CLUSTERS_MAX {
             return Ok(ConflictTotals::TooManyClusters);
@@ -2048,9 +2069,12 @@ impl ChangeSet<'_> {
             return Ok(ConflictTotals::TooManyTransactions);
         };
         assert!(replaced.len() <= REPLACED_TXS_MAX);
-        Ok(ConflictTotals::Replaced(
-            self.pool.modified_total(&replaced),
-        ))
+        let total = self.pool.modified_total(&replaced);
+        assert_eq!(total.count, replaced.len());
+        Ok(ConflictTotals::Replaced(Replacements {
+            ids: replaced,
+            total,
+        }))
     }
 
     pub(crate) fn improves_diagram(&mut self) -> Result<bool, Error> {
@@ -2065,16 +2089,22 @@ impl ChangeSet<'_> {
         )
     }
 
-    pub(crate) fn remove(&mut self, txid: Hash) -> Result<(), Error> {
+    #[cfg(any(test, fuzzing))]
+    fn remove(&mut self, txid: Hash) -> Result<(), Error> {
+        let ConflictTotals::Replaced(replacements) = self.conflict_totals(&[txid])? else {
+            unreachable!("one cluster fits within the replacement limits")
+        };
+        self.remove_replacements(replacements)
+    }
+
+    pub(crate) fn remove_replacements(&mut self, replacements: Replacements) -> Result<(), Error> {
+        let Replacements { ids, total } = replacements;
+        assert_eq!(ids.len(), total.count);
+        assert!(ids.len() <= REPLACED_TXS_MAX);
         #[cfg(test)]
         {
             self.pool.staging_activity.removes += 1;
         }
-        let id = self.pool.entries.id(txid).ok_or(Error::Unknown)?;
-        let ids = self
-            .pool
-            .graph
-            .descendants(&[id], crate::txgraph::Level::Main)?;
         let has_staged_child = ids
             .iter()
             .filter_map(|&id| self.pool.entry(id))
@@ -3445,7 +3475,7 @@ mod tests {
         };
         let mut changes = pool.change_set().unwrap();
         let parents = |changes: &super::ChangeSet<'_>| {
-            txids(changes.unconfirmed_parents(both.transaction.checked()))
+            txids(changes.unconfirmed_parents(both.transaction.checked(), None))
         };
         let children =
             |changes: &super::ChangeSet<'_>| txids(changes.unconfirmed_children(root.txid()));
@@ -4079,13 +4109,13 @@ mod tests {
         pool.prioritise_transaction(child.txid(), -3_500).unwrap();
 
         let mut changes = pool.change_set().unwrap();
-        let super::ConflictTotals::Replaced(total) =
+        let super::ConflictTotals::Replaced(replacements) =
             changes.conflict_totals(&[parent.txid()]).unwrap()
         else {
             panic!("expected replaced totals");
         };
-        assert_eq!(total.count, 2);
-        assert_eq!(total.fee_sats, 4_500);
+        assert_eq!(replacements.total.count, 2);
+        assert_eq!(replacements.total.fee_sats, 4_500);
     }
 
     #[test]
@@ -4113,13 +4143,13 @@ mod tests {
             changes.conflict_totals(&[cluster_a[0], cluster_b[0]]),
             Ok(super::ConflictTotals::TooManyTransactions)
         );
-        let super::ConflictTotals::Replaced(total) = changes
+        let super::ConflictTotals::Replaced(replacements) = changes
             .conflict_totals(&[cluster_a[0], cluster_b[1]])
             .unwrap()
         else {
             panic!("expected 100 replaced transactions to fit");
         };
-        assert_eq!(total.count, super::REPLACED_TXS_MAX);
+        assert_eq!(replacements.total.count, super::REPLACED_TXS_MAX);
         drop(changes);
 
         let mut many_clusters = pool(100_000_000);
@@ -4134,11 +4164,11 @@ mod tests {
             changes.conflict_totals(&roots),
             Ok(super::ConflictTotals::TooManyClusters)
         );
-        let super::ConflictTotals::Replaced(total) =
+        let super::ConflictTotals::Replaced(replacements) =
             changes.conflict_totals(&roots[..100]).unwrap()
         else {
             panic!("expected 100 clusters to fit");
         };
-        assert_eq!(total.count, 100);
+        assert_eq!(replacements.total.count, 100);
     }
 }
