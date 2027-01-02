@@ -8331,12 +8331,35 @@ impl ChainInner {
     pub(crate) fn record_invalid_block_and_rollback(
         &mut self,
     ) -> Result<(), crate::storage::StorageError> {
+        let connected_height = self.connected_height();
+        let height = std::num::NonZeroUsize::MIN.saturating_add(connected_height);
+        let position = self.block_position(height).expect("the next header exists");
+        assert!(!self.is_block_invalid(position.hash()));
+        let fork_height = self.record_invalid_unconnected_block_and_rollback(position)?;
+        assert_eq!(fork_height, Some(connected_height));
+        Ok(())
+    }
+
+    pub(crate) fn record_invalid_unconnected_block_and_rollback(
+        &mut self,
+        position: BlockPosition,
+    ) -> Result<Option<usize>, crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
-        let connected_height = self.connected_height();
-        assert!(connected_height < self.below_tip.len());
-        let invalid_hash = self.header_at(connected_height + 1).hash();
-        assert!(!self.is_block_invalid(invalid_hash));
+        assert_eq!(position.network(), self.network());
+        let invalid_hash = position.hash();
+        let active_height = self.header_height(invalid_hash);
+        if self.invalidated_blocks.contains(&invalid_hash) {
+            assert!(active_height.is_none());
+            return Ok(None);
+        }
+        if let Some(height) = active_height {
+            assert_eq!(height, position.height().get());
+            if height <= self.connected_height() {
+                return Ok(None);
+            }
+        }
+        let fork_height = active_height.map(|height| height - 1);
         let mut next_order = self.invalidated_order.clone();
         let evicted = if next_order.len() == INVALIDATED_BLOCKS_MAX {
             next_order.pop_front()
@@ -8347,13 +8370,10 @@ impl ChainInner {
         if let StoreState::Persistent(store) = &self.store {
             let mut store = lock_header_store(store);
             store.write_invalid_blocks(next_order.make_contiguous())?;
-            self.commit_header_truncation(&mut store, connected_height)?;
+            if let Some(height) = fork_height {
+                self.commit_header_truncation(&mut store, height)?;
+            }
         }
-        self.truncate_headers_to(connected_height);
-        self.invalidation_epoch = self
-            .invalidation_epoch
-            .checked_add(1)
-            .expect("invalidation epoch fits in u64");
         self.invalidated_order = next_order;
         if let Some(hash) = evicted {
             assert!(self.invalidated_blocks.remove(&hash));
@@ -8367,9 +8387,17 @@ impl ChainInner {
         }
         assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
         assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
-        assert_eq!(self.connected_height(), self.below_tip.len());
-        self.publish_snapshot();
-        Ok(())
+        if let Some(height) = fork_height {
+            self.truncate_headers_to(height);
+            self.invalidation_epoch = self
+                .invalidation_epoch
+                .checked_add(1)
+                .expect("invalidation epoch fits in u64");
+            assert_eq!(self.below_tip.len(), height);
+            assert!(height >= self.connected_height());
+            self.publish_snapshot();
+        }
+        Ok(fork_height)
     }
 
     pub(crate) fn invalidate_block(
@@ -25893,5 +25921,133 @@ mod tests {
         assert_eq!(full.last_height, 5);
         assert_eq!(full.checkpoint_hash, expected_hashes[5]);
         assert_eq!(full.hashes, expected_hashes);
+    }
+
+    #[test]
+    fn invalid_unconnected_block_preserves_prefix_and_persists_once() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_blocks(network, 6);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let dir = std::env::temp_dir().join(format!(
+            "elo-record-invalid-unconnected-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut chain = super::Chain::open(
+            network,
+            &dir,
+            clock,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        let checked1 = decode_checked(&chain, 1, &blocks[0]);
+        chain.connect_blocks(&checked1, &[]).unwrap();
+
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .record_invalid_unconnected_block_and_rollback(checked1.position())
+                .unwrap(),
+            None
+        );
+        assert!(chain.inner.borrow().invalidated_blocks.is_empty());
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), 0);
+
+        let pos4 = chain
+            .block_position(std::num::NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        let pos5 = chain
+            .block_position(std::num::NonZeroUsize::new(5).unwrap())
+            .unwrap();
+
+        let rolled_back = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos4)
+            .unwrap();
+        assert_eq!(rolled_back, Some(3));
+        assert_eq!(chain.tip().height(), 3);
+        assert_eq!(chain.tip().hash(), headers[2].hash());
+        assert_eq!(chain.connected_height(), 1);
+        assert_eq!(
+            chain
+                .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                .unwrap()
+                .hash(),
+            headers[1].hash()
+        );
+        assert_eq!(
+            chain
+                .block_position(std::num::NonZeroUsize::new(3).unwrap())
+                .unwrap()
+                .hash(),
+            headers[2].hash()
+        );
+        assert!(
+            chain
+                .inner
+                .borrow()
+                .invalidated_blocks
+                .contains(&pos4.hash())
+        );
+        assert_eq!(
+            chain.inner.borrow().invalidated_blocks.len(),
+            chain.inner.borrow().invalidated_order.len()
+        );
+
+        let repeat = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos4)
+            .unwrap();
+        assert_eq!(repeat, None);
+        assert_eq!(chain.tip().height(), 3);
+        assert_eq!(chain.inner.borrow().invalidated_blocks.len(), 1);
+
+        let stale = chain
+            .inner
+            .borrow_mut()
+            .record_invalid_unconnected_block_and_rollback(pos5)
+            .unwrap();
+        assert_eq!(stale, None);
+        assert_eq!(chain.tip().height(), 3);
+        assert!(
+            chain
+                .inner
+                .borrow()
+                .invalidated_blocks
+                .contains(&pos5.hash())
+        );
+        assert_eq!(chain.inner.borrow().invalidated_blocks.len(), 2);
+
+        assert_eq!(
+            chain.extend(crate::fixtures::headers_batch(&headers[3..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), 1);
+        chain.flush().unwrap();
+        drop(chain);
+
+        let mut reopened = super::Chain::open(
+            network,
+            &dir,
+            clock,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reopened.tip().height(), 3);
+        assert_eq!(reopened.tip().hash(), headers[2].hash());
+        assert_eq!(reopened.connected_height(), 1);
+        assert_eq!(
+            reopened.extend(crate::fixtures::headers_batch(&headers[3..]), clock),
+            Err(super::ExtendError::Invalidated)
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

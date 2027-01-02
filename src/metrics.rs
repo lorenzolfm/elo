@@ -856,7 +856,7 @@ impl Metrics {
         progress.forest().assert_monotonic_since(before.forest());
         assert!(progress.invalidation_epoch() >= before.invalidation_epoch());
         assert!(progress.tip().work() <= before.tip().work());
-        assert_eq!(progress.tip().height(), progress.utxo().height());
+        assert!(progress.tip().height() >= progress.utxo().height());
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
         assert!(next_height >= before_height);
@@ -4351,5 +4351,53 @@ elo_p2p_inbound_failures_total{kind=\"handshake\"} 0
         metrics.sent(crate::protocol::VERACK, 24);
         assert_eq!(metrics.total_bytes_sent(), 152);
         assert_eq!(metrics.total_bytes_recv(), 84);
+    }
+
+    #[test]
+    fn rolled_back_accepts_headers_that_stay_above_the_connected_tip() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut prev = network.genesis();
+        let headers: Vec<_> = (1..=3)
+            .map(|height| {
+                prev = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: [height; 32],
+                    time: prev.time + 1,
+                    ..prev
+                });
+                prev
+            })
+            .collect();
+        let clock = u64::from(prev.time);
+        let mut raw_chain = crate::chain::Chain::new(network);
+        raw_chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        let position = raw_chain
+            .block_position(std::num::NonZeroUsize::new(3).unwrap())
+            .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        assert_eq!(metrics.tip.get().height(), 3);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let fork_height = runtime
+            .block_on(chain.handle.record_invalid_unconnected_block(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fork_height, Some(2));
+        metrics.rolled_back(crate::net_processing::Progress::from_snapshot_with_peer(
+            chain.handle.snapshot(),
+            None,
+            0,
+            None,
+        ));
+        assert_eq!(metrics.tip.get().height(), 2);
+        assert_eq!(metrics.tip.get().hash(), headers[1].hash());
+        assert_eq!(metrics.progress.get().utxo().height(), 0);
+        assert_eq!(metrics.synced_invalidation_epoch.get(), 1);
     }
 }
