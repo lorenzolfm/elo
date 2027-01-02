@@ -13135,6 +13135,120 @@ mod tests {
     }
 
     #[test]
+    fn inbound_orphan_parent_lookup_is_bounded_with_full_orphanage_and_fee_rejects() {
+        let now = std::time::Instant::now();
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        let peer_count = 12_u64;
+        let inputs_per_orphan = 2_400_usize;
+        let peers: Vec<crate::p2p_bounds::PeerId> = (1..=peer_count)
+            .map(crate::p2p_bounds::PeerId::new)
+            .collect();
+        for &peer in &peers {
+            relay.add_peer(
+                peer,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Inbound,
+                now,
+            );
+        }
+
+        let parent_txid = |seed: u32, index: u32| {
+            let mut bytes = [0_u8; 32];
+            bytes[..4].copy_from_slice(&seed.to_le_bytes());
+            bytes[4..8].copy_from_slice(&index.to_le_bytes());
+            bitcoin_hashes::sha256d::Hash::from_byte_array(bytes)
+        };
+        let make_many_input_orphan = |seed: u32| {
+            let inputs: Vec<crate::transaction::TxIn> = (0..inputs_per_orphan)
+                .map(|index| crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent_txid(seed, u32::try_from(index).unwrap()),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                })
+                .collect();
+            crate::transaction::Transaction::new(
+                2,
+                inputs,
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let first_peer = peers[0];
+        let evicted_orphan = make_many_input_orphan(100);
+        assert!(evicted_orphan.weight() <= crate::policy::STANDARD_TX_WEIGHT_MAX);
+        relay.keep_orphan_for_test(first_peer, evicted_orphan, now);
+        assert_eq!(relay.peer_offer_count(first_peer), inputs_per_orphan);
+
+        let retained_first = make_many_input_orphan(101);
+        relay.keep_orphan_for_test(first_peer, retained_first, now);
+        assert_eq!(relay.orphan_count(), 1);
+        assert_eq!(relay.peer_offer_count(first_peer), 2 * inputs_per_orphan);
+
+        for (offset, &peer) in peers.iter().skip(1).enumerate() {
+            let seed = u32::try_from(200 + offset).unwrap();
+            let orphan = make_many_input_orphan(seed);
+            relay.keep_orphan_for_test(peer, orphan, now);
+        }
+        assert_eq!(relay.orphan_count(), usize::try_from(peer_count).unwrap());
+
+        let immediate = crate::tx_relay::Conditions {
+            now,
+            is_initial_download: false,
+            min_sat_per_kvb: 0,
+        };
+        assert!(relay.next_job(&immediate).is_none());
+
+        for index in 0..inputs_per_orphan {
+            relay.insert_fee_reject_for_test(crate::protocol::TxHash::Txid(parent_txid(
+                100,
+                u32::try_from(index).unwrap(),
+            )));
+        }
+
+        let delay = crate::tx_relay::nonpreferred_request_delay();
+        let after_delay = crate::tx_relay::Conditions {
+            now: now + delay,
+            is_initial_download: false,
+            min_sat_per_kvb: 0,
+        };
+        let job = relay.next_job(&after_delay);
+        assert_eq!(
+            relay.peer_offer_count(first_peer),
+            inputs_per_orphan - crate::p2p_bounds::TX_REQUEST_BATCH_MAX
+        );
+
+        let Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) = job else {
+            panic!("expected retained orphan parent request after evicted fee-rejected offers");
+        };
+        assert_eq!(peer, first_peer);
+        let retained_parents: std::collections::BTreeSet<crate::protocol::TxHash> = (0
+            ..inputs_per_orphan)
+            .map(|index| {
+                crate::protocol::TxHash::Txid(parent_txid(101, u32::try_from(index).unwrap()))
+            })
+            .collect();
+        let expected_hashes: Vec<crate::protocol::TxHash> = retained_parents
+            .into_iter()
+            .take(crate::p2p_bounds::TX_REQUEST_BATCH_MAX)
+            .collect();
+        assert_eq!(hashes, expected_hashes);
+
+        let fee_rejected_orphan = make_many_input_orphan(100);
+        let offers_before = relay.peer_offer_count(first_peer);
+        relay.keep_orphan_for_test(first_peer, fee_rejected_orphan, now + delay);
+        assert_eq!(relay.peer_offer_count(first_peer), offers_before);
+    }
+
+    #[test]
     fn hostile_outbound_peer_cannot_stall_honest_inbound_tx_relay() {
         let make_tx = |seed: u32, vout: u32| {
             let mut txid_bytes = [0_u8; 32];
