@@ -2850,7 +2850,7 @@ impl Drop for OutboundQueuedPermit {
 pub(crate) struct QueuedUProof {
     wire: crate::transport::WireVersion,
     payload: Vec<u8>,
-    _permit: OutboundQueuedPermit,
+    permit: OutboundQueuedPermit,
 }
 
 impl std::fmt::Debug for QueuedUProof {
@@ -2874,10 +2874,11 @@ impl QueuedUProof {
         Self {
             wire,
             payload,
-            _permit: permit,
+            permit,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn wire(&self) -> crate::transport::WireVersion {
         self.wire
     }
@@ -2889,7 +2890,7 @@ impl QueuedUProof {
 
 pub(crate) struct QueuedBspent {
     payload: Vec<u8>,
-    _permit: OutboundQueuedPermit,
+    permit: OutboundQueuedPermit,
 }
 
 impl std::fmt::Debug for QueuedBspent {
@@ -2905,12 +2906,10 @@ impl QueuedBspent {
         assert!(payload.len() >= crate::protocol::BSPENT_PAYLOAD_MIN_BYTES);
         assert!(payload.len() <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
         assert_eq!(payload.len(), permit.bytes);
-        Self {
-            payload,
-            _permit: permit,
-        }
+        Self { payload, permit }
     }
 
+    #[cfg(test)]
     pub(crate) fn payload(&self) -> &[u8] {
         &self.payload
     }
@@ -3667,16 +3666,59 @@ impl PeerSocket {
         self.framing.session_id()
     }
 
+    async fn send_frame(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        frame: &[u8],
+    ) -> Result<usize, std::io::Error> {
+        let wire_length = frame.len();
+        self.stream.get_mut().write_all(frame).await?;
+        self.traffic.record_send(msg_type, wire_length, clock());
+        Ok(wire_length)
+    }
+
     async fn send(
         &mut self,
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) -> Result<usize, std::io::Error> {
         let frame = self.framing.encode(msg_type, payload);
-        let wire_length = frame.len();
-        self.stream.get_mut().write_all(&frame).await?;
-        self.traffic.record_send(msg_type, wire_length, clock());
-        Ok(wire_length)
+        self.send_frame(msg_type, &frame).await
+    }
+
+    async fn send_owned(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        payload: Vec<u8>,
+        permit: Option<OutboundQueuedPermit>,
+    ) -> Result<usize, std::io::Error> {
+        if let Some(permit) = &permit {
+            assert_eq!(permit.bytes(), payload.len());
+        }
+        if payload.len() < OFFLOAD_PAYLOAD_BYTES_MIN {
+            return self.send(msg_type, &payload).await;
+        }
+        let (frame, _permit) = match &mut self.framing {
+            crate::transport::PeerFraming::V1 { network, .. } => {
+                let network = *network;
+                tokio::task::spawn_blocking(move || {
+                    (
+                        crate::transport::encode(network, msg_type, &payload),
+                        permit,
+                    )
+                })
+                .await
+                .map_err(std::io::Error::other)?
+            }
+            crate::transport::PeerFraming::V2(transport) => {
+                let job = transport.take_encrypt_job(msg_type, payload);
+                let (done, permit) = tokio::task::spawn_blocking(move || (job.run(), permit))
+                    .await
+                    .map_err(std::io::Error::other)?;
+                (transport.finish_encrypt(done), permit)
+            }
+        };
+        self.send_frame(msg_type, &frame).await
     }
 
     async fn send_features_and_verack(
@@ -3729,130 +3771,116 @@ impl PeerSocket {
 
     async fn send_peer_outbound(
         &mut self,
-        outbound: &crate::net_processing::PeerOutbound,
+        outbound: crate::net_processing::PeerOutbound,
+        permit: Option<OutboundQueuedPermit>,
     ) -> Result<(crate::protocol::MessageType, usize), RunError> {
-        let (msg_type, payload): (crate::protocol::MessageType, std::borrow::Cow<'_, [u8]>) =
-            match outbound {
-                crate::net_processing::PeerOutbound::Ping(nonce) => (
-                    crate::protocol::PING,
-                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
-                ),
-                crate::net_processing::PeerOutbound::Pong(nonce) => (
-                    crate::protocol::PONG,
-                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
-                ),
-                crate::net_processing::PeerOutbound::SendHeaders => (
-                    crate::protocol::SENDHEADERS,
-                    std::borrow::Cow::Borrowed(&[]),
-                ),
-                crate::net_processing::PeerOutbound::SendCmpct(send_cmpct) => {
-                    let mut payload = Vec::new();
-                    send_cmpct.encode(&mut payload);
-                    (crate::protocol::SENDCMPCT, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::GetAddr => {
-                    (crate::protocol::GETADDR, std::borrow::Cow::Borrowed(&[]))
-                }
-                crate::net_processing::PeerOutbound::Addr(reply) => (
-                    reply.msg_type(),
-                    std::borrow::Cow::Owned(reply.encode_payload()),
-                ),
-                crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
-                    let mut payload = Vec::new();
-                    get_headers.encode(&mut payload);
-                    (
-                        crate::protocol::GETHEADERS,
-                        std::borrow::Cow::Owned(payload),
-                    )
-                }
-                crate::net_processing::PeerOutbound::Headers(headers) => {
-                    let mut payload = Vec::new();
-                    headers.encode(&mut payload);
-                    (crate::protocol::HEADERS, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::BlockInv(hash) => {
-                    let mut payload = Vec::new();
-                    crate::protocol::encode_block_inv(*hash, &mut payload);
-                    (crate::protocol::INV, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::Inv(inv) => {
-                    let mut payload = Vec::new();
-                    inv.encode(&mut payload);
-                    (crate::protocol::INV, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::GetData(get_data) => {
-                    let mut payload = Vec::new();
-                    get_data.encode(&mut payload);
-                    (crate::protocol::GETDATA, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::Block(raw_block) => (
-                    crate::protocol::BLOCK,
-                    std::borrow::Cow::Borrowed(raw_block.as_slice()),
-                ),
-                crate::net_processing::PeerOutbound::CmpctBlock(cmpct_block) => {
-                    let mut payload = Vec::new();
-                    cmpct_block.encode(&mut payload);
-                    (
-                        crate::protocol::CMPCTBLOCK,
-                        std::borrow::Cow::Owned(payload),
-                    )
-                }
-                crate::net_processing::PeerOutbound::NotFound(not_found) => {
-                    let mut payload = Vec::new();
-                    not_found.encode(&mut payload);
-                    (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::UProof(queued) => {
-                    assert_eq!(self.framing.wire_version(), queued.wire());
-                    (
-                        crate::protocol::UPROOF,
-                        std::borrow::Cow::Borrowed(queued.payload()),
-                    )
-                }
-                crate::net_processing::PeerOutbound::GetBlockSpent(request) => {
-                    let mut payload = Vec::with_capacity(crate::protocol::GETBSPENT_PAYLOAD_BYTES);
-                    request.encode(&mut payload);
-                    (crate::protocol::GETBSPENT, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::BlockSpent(queued) => (
-                    crate::protocol::BSPENT,
-                    std::borrow::Cow::Borrowed(queued.payload()),
-                ),
-                crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
-                    let mut payload = Vec::new();
-                    get_block_txn.encode(&mut payload);
-                    (
-                        crate::protocol::GETBLOCKTXN,
-                        std::borrow::Cow::Owned(payload),
-                    )
-                }
-                crate::net_processing::PeerOutbound::BlockTxn(block_txn) => {
-                    let mut payload = Vec::new();
-                    block_txn.encode(&mut payload);
-                    (crate::protocol::BLOCKTXN, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::CFilter(cfilter) => {
-                    let mut payload = Vec::new();
-                    cfilter.encode(&mut payload);
-                    (crate::protocol::CFILTER, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::CFHeaders(cfheaders) => {
-                    let mut payload = Vec::new();
-                    cfheaders.encode(&mut payload);
-                    (crate::protocol::CFHEADERS, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::CFCheckPt(cfcheckpt) => {
-                    let mut payload = Vec::new();
-                    cfcheckpt.encode(&mut payload);
-                    (crate::protocol::CFCHECKPT, std::borrow::Cow::Owned(payload))
-                }
-                crate::net_processing::PeerOutbound::Relay(outbound) => {
-                    let (msg_type, payload) = outbound.payload();
-                    (msg_type, std::borrow::Cow::Owned(payload))
-                }
-            };
+        assert_eq!(
+            permit.as_ref().map(OutboundQueuedPermit::bytes),
+            outbound.budgeted_bytes().map(std::num::NonZeroUsize::get)
+        );
+        let (msg_type, payload, permit) = match outbound {
+            crate::net_processing::PeerOutbound::Ping(nonce) => {
+                (crate::protocol::PING, nonce_payload(nonce), permit)
+            }
+            crate::net_processing::PeerOutbound::Pong(nonce) => {
+                (crate::protocol::PONG, nonce_payload(nonce), permit)
+            }
+            crate::net_processing::PeerOutbound::SendHeaders => {
+                (crate::protocol::SENDHEADERS, Vec::new(), permit)
+            }
+            crate::net_processing::PeerOutbound::SendCmpct(send_cmpct) => {
+                let mut payload = Vec::new();
+                send_cmpct.encode(&mut payload);
+                (crate::protocol::SENDCMPCT, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::GetAddr => {
+                (crate::protocol::GETADDR, Vec::new(), permit)
+            }
+            crate::net_processing::PeerOutbound::Addr(reply) => {
+                (reply.msg_type(), reply.encode_payload(), permit)
+            }
+            crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
+                let mut payload = Vec::new();
+                get_headers.encode(&mut payload);
+                (crate::protocol::GETHEADERS, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::Headers(headers) => {
+                let mut payload = Vec::new();
+                headers.encode(&mut payload);
+                (crate::protocol::HEADERS, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::BlockInv(hash) => {
+                let mut payload = Vec::new();
+                crate::protocol::encode_block_inv(hash, &mut payload);
+                (crate::protocol::INV, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::Inv(inv) => {
+                let mut payload = Vec::new();
+                inv.encode(&mut payload);
+                (crate::protocol::INV, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::GetData(get_data) => {
+                let mut payload = Vec::new();
+                get_data.encode(&mut payload);
+                (crate::protocol::GETDATA, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::Block(raw_block) => {
+                (crate::protocol::BLOCK, raw_block, permit)
+            }
+            crate::net_processing::PeerOutbound::CmpctBlock(cmpct_block) => {
+                let mut payload = Vec::new();
+                cmpct_block.encode(&mut payload);
+                (crate::protocol::CMPCTBLOCK, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::NotFound(not_found) => {
+                let mut payload = Vec::new();
+                not_found.encode(&mut payload);
+                (crate::protocol::NOTFOUND, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::UProof(queued) => {
+                assert_eq!(self.framing.wire_version(), queued.wire);
+                (crate::protocol::UPROOF, queued.payload, Some(queued.permit))
+            }
+            crate::net_processing::PeerOutbound::GetBlockSpent(request) => {
+                let mut payload = Vec::with_capacity(crate::protocol::GETBSPENT_PAYLOAD_BYTES);
+                request.encode(&mut payload);
+                (crate::protocol::GETBSPENT, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::BlockSpent(queued) => {
+                (crate::protocol::BSPENT, queued.payload, Some(queued.permit))
+            }
+            crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
+                let mut payload = Vec::new();
+                get_block_txn.encode(&mut payload);
+                (crate::protocol::GETBLOCKTXN, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::BlockTxn(block_txn) => {
+                let mut payload = Vec::new();
+                block_txn.encode(&mut payload);
+                (crate::protocol::BLOCKTXN, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::CFilter(cfilter) => {
+                let mut payload = Vec::new();
+                cfilter.encode(&mut payload);
+                (crate::protocol::CFILTER, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::CFHeaders(cfheaders) => {
+                let mut payload = Vec::new();
+                cfheaders.encode(&mut payload);
+                (crate::protocol::CFHEADERS, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::CFCheckPt(cfcheckpt) => {
+                let mut payload = Vec::new();
+                cfcheckpt.encode(&mut payload);
+                (crate::protocol::CFCHECKPT, payload, permit)
+            }
+            crate::net_processing::PeerOutbound::Relay(outbound) => {
+                let (msg_type, payload) = outbound.payload();
+                (msg_type, payload, permit)
+            }
+        };
         let read_deadline = self.receive_progress.deadline();
-        let send = self.send(msg_type, &payload);
+        let send = self.send_owned(msg_type, payload, permit);
         let result = match read_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, send).await,
             None => tokio::time::timeout(SEND_TIMEOUT, send).await,
@@ -4699,14 +4727,7 @@ async fn run_connected_loop(
         match next_conn_event(&mut from_owner, &mut socket, &peer_budget).await {
             ConnLoopEvent::Command(Some(OwnerToConn::Disconnect) | None) => return,
             ConnLoopEvent::Command(Some(OwnerToConn::Send(outbound, permit))) => {
-                assert_eq!(
-                    permit.as_ref().map(OutboundQueuedPermit::bytes),
-                    outbound.budgeted_bytes().map(std::num::NonZeroUsize::get)
-                );
-                let send_result = socket.send_peer_outbound(&outbound).await;
-                drop(outbound);
-                drop(permit);
-                match send_result {
+                match socket.send_peer_outbound(outbound, permit).await {
                     Ok((msg_type, wire_length)) => {
                         if to_owner
                             .send(ConnToOwner::Sent {
@@ -4734,7 +4755,7 @@ async fn run_connected_loop(
                     && let Ok(nonce) = crate::net_processing::PingState::receive_ping(&message)
                 {
                     let pong = crate::net_processing::PeerOutbound::Pong(nonce);
-                    match socket.send_peer_outbound(&pong).await {
+                    match socket.send_peer_outbound(pong, None).await {
                         Ok((msg_type, pong_bytes)) => {
                             assert_eq!(msg_type, crate::protocol::PONG);
                             ConnToOwner::PongSent {
@@ -5347,7 +5368,8 @@ mod tests {
             assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
             tokio::time::pause();
             let start = tokio::time::Instant::now();
-            let send = socket.send_peer_outbound(&crate::net_processing::PeerOutbound::Ping(1));
+            let send =
+                socket.send_peer_outbound(crate::net_processing::PeerOutbound::Ping(1), None);
             let result = tokio::time::timeout(std::time::Duration::from_mins(30), send).await;
             (result, start.elapsed())
         });
@@ -8463,7 +8485,7 @@ mod tests {
                 socket.receive_progress,
                 super::ReceiveProgress::Offloaded(_)
             ));
-            let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
+            let (sent_type, _) = socket.send_peer_outbound(outbound, None).await.unwrap();
             assert_eq!(sent_type, crate::protocol::PING);
 
             let super::ConnLoopEvent::Incoming(Ok((block_msg, block_permit))) =
@@ -8487,7 +8509,7 @@ mod tests {
             drop(pong_permit);
 
             let (second_type, _) = socket
-                .send_peer_outbound(&crate::net_processing::PeerOutbound::SendHeaders)
+                .send_peer_outbound(crate::net_processing::PeerOutbound::SendHeaders, None)
                 .await
                 .unwrap();
             assert_eq!(second_type, crate::protocol::SENDHEADERS);
@@ -8995,7 +9017,7 @@ mod tests {
             super::ReceiveProgress::Payload(_)
         ));
         assert_eq!(budget.peer_receive_bytes(peer), split.len());
-        let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
+        let (sent_type, _) = socket.send_peer_outbound(outbound, None).await.unwrap();
         assert_eq!(sent_type, crate::protocol::PING);
 
         peer_stream.write_all(split_tail).await.unwrap();
@@ -9625,13 +9647,18 @@ mod tests {
             tokio::time::pause();
             let mut socket = super::PeerSocket::v1_with_prefix(stream, network, &network.magic());
             let start = tokio::time::Instant::now();
-            let block = crate::net_processing::PeerOutbound::Block(vec![
-                0;
-                crate::p2p_bounds::PAYLOAD_LENGTH_MAX
-                    as usize
-            ]);
+            let peer = crate::peer_manager::PeerId::new(1);
+            let budget = super::OutboundSendBudget::new();
             for _ in 0..4 {
-                if let Err(error) = socket.send_peer_outbound(&block).await {
+                let block = crate::net_processing::PeerOutbound::Block(vec![
+                    0;
+                    crate::p2p_bounds::PAYLOAD_LENGTH_MAX
+                        as usize
+                ]);
+                let permit = budget
+                    .try_acquire(peer, crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize)
+                    .unwrap();
+                if let Err(error) = socket.send_peer_outbound(block, Some(permit)).await {
                     assert!(
                         matches!(&error, super::RunError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
                     );
@@ -9999,6 +10026,318 @@ mod tests {
             ));
             loop_task.await.unwrap();
             assert_eq!(budget.peer_receive_bytes(cmd_peer), 0);
+        });
+    }
+
+    async fn occupy_blocking_thread() -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            gate.blocking_recv().unwrap();
+        });
+        ready.await.unwrap();
+        (release, blocker)
+    }
+
+    #[test]
+    fn offloaded_large_v1_and_v2_sends_keep_current_thread_reactor_responsive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let network = crate::chainparams::Network::Regtest;
+        let payload_len = super::OFFLOAD_PAYLOAD_BYTES_MIN * 64;
+        let block_payload: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(13) + 3) as u8)
+            .collect();
+
+        runtime.block_on(async {
+            for is_v2 in [false, true] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (server_stream, _) = listener.accept().await.unwrap();
+
+                let (mut socket, mut peer_framing) = if is_v2 {
+                    let shared = [0x44u8; crate::bip324::KEY_LEN];
+                    let init_cipher = crate::bip324::Bip324Cipher::from_shared_secret(
+                        &shared,
+                        network,
+                        crate::bip324::Role::Initiator,
+                    );
+                    let resp_cipher = crate::bip324::Bip324Cipher::from_shared_secret(
+                        &shared,
+                        network,
+                        crate::bip324::Role::Responder,
+                    );
+                    (
+                        super::PeerSocket::v2(
+                            client_stream,
+                            Box::new(crate::transport::V2Transport::with_utreexo(init_cipher)),
+                        ),
+                        crate::transport::PeerFraming::v2(Box::new(
+                            crate::transport::V2Transport::with_utreexo(resp_cipher),
+                        )),
+                    )
+                } else {
+                    (
+                        super::PeerSocket::v1(client_stream, network),
+                        crate::transport::PeerFraming::v1(network),
+                    )
+                };
+
+                let inline_len = super::OFFLOAD_PAYLOAD_BYTES_MIN - 1;
+                let expected = block_payload.clone();
+                let reader = tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(server_stream);
+                    let inline = peer_framing.read_message(&mut reader).await.unwrap();
+                    assert_eq!(inline.msg_type(), crate::protocol::BLOCK);
+                    assert_eq!(inline.payload(), &expected[..inline_len]);
+                    let msg = peer_framing.read_message(&mut reader).await.unwrap();
+                    assert_eq!(msg.msg_type(), crate::protocol::BLOCK);
+                    assert_eq!(msg.payload(), expected.as_slice());
+                    let small = peer_framing.read_message(&mut reader).await.unwrap();
+                    assert_eq!(small.msg_type(), crate::protocol::PING);
+                    assert_eq!(small.payload(), &99u64.to_le_bytes());
+                });
+
+                let (release, blocker) = occupy_blocking_thread().await;
+                let budget = super::OutboundSendBudget::new();
+                let peer = crate::peer_manager::PeerId::new(1);
+                let inline = crate::net_processing::PeerOutbound::Block(
+                    block_payload[..inline_len].to_vec(),
+                );
+                let permit = budget.try_acquire(peer, inline_len).unwrap();
+                let (sent_type, wire_length) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    socket.send_peer_outbound(inline, Some(permit)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(sent_type, crate::protocol::BLOCK);
+                assert_eq!(socket.traffic.bytes_sent, wire_length as u64);
+                assert_eq!(budget.peer_queued_bytes(peer), 0);
+
+                let send_payload = block_payload.clone();
+                let permit = budget.try_acquire(peer, payload_len).unwrap();
+                let send_task = tokio::spawn(async move {
+                    let (sent_type, _) = socket
+                        .send_peer_outbound(
+                            crate::net_processing::PeerOutbound::Block(send_payload),
+                            Some(permit),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(sent_type, crate::protocol::BLOCK);
+                    let (ping_type, _) = socket
+                        .send_peer_outbound(crate::net_processing::PeerOutbound::Ping(99), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(ping_type, crate::protocol::PING);
+                });
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                assert!(!send_task.is_finished());
+                assert_eq!(budget.peer_queued_bytes(peer), payload_len);
+
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                send_task.await.unwrap();
+                assert_eq!(budget.global_queued_bytes(), 0);
+                reader.await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn offloaded_uproof_and_bspent_hold_outbound_permit_until_send_completes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let network = crate::chainparams::Network::Regtest;
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server_stream, _) = listener.accept().await.unwrap();
+
+            let shared = [0x66u8; crate::bip324::KEY_LEN];
+            let init_cipher = crate::bip324::Bip324Cipher::from_shared_secret(
+                &shared,
+                network,
+                crate::bip324::Role::Initiator,
+            );
+            let resp_cipher = crate::bip324::Bip324Cipher::from_shared_secret(
+                &shared,
+                network,
+                crate::bip324::Role::Responder,
+            );
+            let mut socket = super::PeerSocket::v2(
+                client_stream,
+                Box::new(crate::transport::V2Transport::with_utreexo(init_cipher)),
+            );
+            let mut peer_framing = crate::transport::PeerFraming::v2(Box::new(
+                crate::transport::V2Transport::with_utreexo(resp_cipher),
+            ));
+
+            let uproof_len = super::OFFLOAD_PAYLOAD_BYTES_MIN + 128;
+            let bspent_len = super::OFFLOAD_PAYLOAD_BYTES_MIN + 256;
+            let uproof_payload = vec![0x51u8; uproof_len];
+            let bspent_payload = vec![0x52u8; bspent_len];
+
+            let expected_uproof = uproof_payload.clone();
+            let expected_bspent = bspent_payload.clone();
+            let reader = tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(server_stream);
+                let first = peer_framing.read_message(&mut reader).await.unwrap();
+                assert_eq!(first.msg_type(), crate::protocol::UPROOF);
+                assert_eq!(first.payload(), expected_uproof.as_slice());
+                let second = peer_framing.read_message(&mut reader).await.unwrap();
+                assert_eq!(second.msg_type(), crate::protocol::BSPENT);
+                assert_eq!(second.payload(), expected_bspent.as_slice());
+            });
+
+            let budget = super::OutboundSendBudget::new();
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let uproof_permit = budget.try_acquire_uproof(peer_id, uproof_len).unwrap();
+            let queued_uproof = super::QueuedUProof::new(
+                crate::transport::WireVersion::V2,
+                uproof_payload,
+                uproof_permit,
+            );
+            let bspent_permit = budget.try_acquire(peer_id, bspent_len).unwrap();
+            let queued_bspent = super::QueuedBspent::new(bspent_payload, bspent_permit);
+            assert_eq!(budget.peer_queued_bytes(peer_id), uproof_len + bspent_len);
+
+            for (outbound, expected_type, charged) in [
+                (
+                    crate::net_processing::PeerOutbound::UProof(queued_uproof),
+                    crate::protocol::UPROOF,
+                    uproof_len + bspent_len,
+                ),
+                (
+                    crate::net_processing::PeerOutbound::BlockSpent(queued_bspent),
+                    crate::protocol::BSPENT,
+                    bspent_len,
+                ),
+            ] {
+                let (release, blocker) = occupy_blocking_thread().await;
+                let mut send = std::pin::pin!(socket.send_peer_outbound(outbound, None));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(budget.peer_queued_bytes(peer_id), charged);
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                let (msg_type, _) = send.await.unwrap();
+                assert_eq!(msg_type, expected_type);
+            }
+            drop(socket);
+            reader.await.unwrap();
+            assert_eq!(budget.peer_queued_bytes(peer_id), 0);
+            assert_eq!(budget.global_queued_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn timed_out_sends_keep_their_budget_until_detached_framing_ends() {
+        use crate::net_processing::PeerOutbound;
+        use crate::transport::WireVersion;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let peer = crate::peer_manager::PeerId::new(1);
+            let budget = super::OutboundSendBudget::new();
+            let bytes = super::OFFLOAD_PAYLOAD_BYTES_MIN;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tokio::time::pause();
+            for wire in [WireVersion::V1, WireVersion::V2] {
+                let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (_remote, _) = listener.accept().await.unwrap();
+                let payload = vec![0xcd; bytes];
+                let (socket, command, timeout) = match wire {
+                    WireVersion::V1 => {
+                        let socket =
+                            super::PeerSocket::v1_with_prefix(stream, network, &network.magic());
+                        let permit = budget.try_acquire(peer, bytes).unwrap();
+                        let command =
+                            super::OwnerToConn::Send(PeerOutbound::Block(payload), Some(permit));
+                        (socket, command, super::PARTIAL_FRAME_PROGRESS_TIMEOUT)
+                    }
+                    WireVersion::V2 => {
+                        let cipher = crate::bip324::Bip324Cipher::from_shared_secret(
+                            &[0x77; crate::bip324::KEY_LEN],
+                            network,
+                            crate::bip324::Role::Initiator,
+                        );
+                        let socket = super::PeerSocket::v2(
+                            stream,
+                            Box::new(crate::transport::V2Transport::with_utreexo(cipher)),
+                        );
+                        let permit = budget.try_acquire_uproof(peer, bytes).unwrap();
+                        let proof = super::QueuedUProof::new(wire, payload, permit);
+                        let command = super::OwnerToConn::Send(PeerOutbound::UProof(proof), None);
+                        (socket, command, super::SEND_TIMEOUT)
+                    }
+                };
+                let receive_budget = super::ReceiveBudget::new()
+                    .register_peer(peer, crate::peer_manager::PeerRole::Inbound)
+                    .await;
+                let (commands, inbox) = tokio::sync::mpsc::channel(1);
+                let (events, mut outbox) = tokio::sync::mpsc::channel(1);
+                commands.try_send(command).unwrap();
+                let (release, blocker) = occupy_blocking_thread().await;
+                let mut connection = std::pin::pin!(super::run_connected_loop(
+                    peer,
+                    socket,
+                    inbox,
+                    events,
+                    receive_budget
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(connection.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(commands.capacity(), 1);
+                tokio::time::advance(timeout + std::time::Duration::from_millis(1)).await;
+                assert!(connection.as_mut().poll(&mut cx).is_ready());
+                let super::ConnToOwner::Disconnected { peer_id, error } =
+                    outbox.try_recv().unwrap()
+                else {
+                    panic!("expected the connection to disconnect on timeout");
+                };
+                assert_eq!(peer_id, peer);
+                match wire {
+                    WireVersion::V1 => assert!(matches!(
+                        error,
+                        super::RunError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut
+                    )),
+                    WireVersion::V2 => assert!(matches!(error, super::RunError::SendTimeout)),
+                }
+                assert_eq!(budget.peer_queued_bytes(peer), bytes);
+                assert_eq!(budget.global_queued_bytes(), bytes);
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                assert_eq!(budget.peer_queued_bytes(peer), 0);
+                assert_eq!(budget.global_queued_bytes(), 0);
+            }
         });
     }
 }

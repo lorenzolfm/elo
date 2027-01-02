@@ -472,25 +472,71 @@ fn short_id(msg_type: crate::protocol::MessageType) -> Option<u8> {
         .find_map(|(id, known)| (known == msg_type).then_some(id))
 }
 
+const V2_MESSAGE_HEADER_LEN_MAX: usize = 1 + crate::protocol::MESSAGE_TYPE_SIZE;
+
+const _: () = assert!(V2_MESSAGE_HEADER_LEN_MAX == 13);
+const _: () = assert!(V2_MESSAGE_HEADER_LEN_MAX <= crate::bip324::SEND_PREFIX_LEN_MAX);
+
+enum V2MessageHeader {
+    Short([u8; 1]),
+    Long([u8; V2_MESSAGE_HEADER_LEN_MAX]),
+}
+
+impl V2MessageHeader {
+    fn encode(msg_type: crate::protocol::MessageType) -> Self {
+        if let Some(id) = short_id(msg_type) {
+            assert_ne!(id, 0);
+            return Self::Short([id]);
+        }
+        let mut bytes = [0u8; V2_MESSAGE_HEADER_LEN_MAX];
+        bytes[1..].copy_from_slice(msg_type.as_bytes());
+        Self::Long(bytes)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Short(bytes) => bytes,
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+fn encrypt_v2_packet(
+    send: &mut crate::bip324::Bip324SendCipher,
+    msg_type: crate::protocol::MessageType,
+    payload: &[u8],
+    limit: V2PacketLimit,
+) -> Vec<u8> {
+    assert!(payload.len() <= limit.payload_limit(msg_type));
+    let header = V2MessageHeader::encode(msg_type);
+    let prefix = header.as_slice();
+    let contents_len = prefix.len() + payload.len();
+    assert!(contents_len > 0);
+    assert!(contents_len <= limit.contents_len_max());
+    let mut packet = vec![0; contents_len + crate::bip324::PACKET_EXPANSION];
+    let encrypted = send.encrypt_split(
+        prefix,
+        payload,
+        &[],
+        crate::bip324::PacketKind::Genuine,
+        &mut packet,
+    );
+    assert_eq!(encrypted, Ok(()));
+    packet
+}
+
+#[cfg(any(test, fuzzing))]
 fn encode_v2_contents(
     msg_type: crate::protocol::MessageType,
     payload: &[u8],
     limit: V2PacketLimit,
 ) -> Vec<u8> {
     assert!(payload.len() <= limit.payload_limit(msg_type));
-    let contents = if let Some(id) = short_id(msg_type) {
-        let mut contents = Vec::with_capacity(1 + payload.len());
-        contents.push(id);
-        contents.extend_from_slice(payload);
-        contents
-    } else {
-        let mut contents =
-            Vec::with_capacity(1 + crate::protocol::MESSAGE_TYPE_SIZE + payload.len());
-        contents.push(0);
-        contents.extend_from_slice(msg_type.as_bytes());
-        contents.extend_from_slice(payload);
-        contents
-    };
+    let header = V2MessageHeader::encode(msg_type);
+    let prefix = header.as_slice();
+    let mut contents = Vec::with_capacity(prefix.len() + payload.len());
+    contents.extend_from_slice(prefix);
+    contents.extend_from_slice(payload);
     assert!(!contents.is_empty());
     assert!(contents.len() <= limit.contents_len_max());
     contents
@@ -978,6 +1024,28 @@ enum Unread {
     Buffered { bytes: Vec<u8>, pos: usize },
 }
 
+pub(crate) struct V2EncryptJob {
+    send: Box<crate::bip324::Bip324SendCipher>,
+    msg_type: crate::protocol::MessageType,
+    payload: Vec<u8>,
+    limit: V2PacketLimit,
+}
+
+pub(crate) struct V2EncryptDone {
+    send: Box<crate::bip324::Bip324SendCipher>,
+    packet: Vec<u8>,
+}
+
+impl V2EncryptJob {
+    pub(crate) fn run(mut self) -> V2EncryptDone {
+        let packet = encrypt_v2_packet(&mut self.send, self.msg_type, &self.payload, self.limit);
+        V2EncryptDone {
+            send: self.send,
+            packet,
+        }
+    }
+}
+
 pub(crate) struct V2DecryptJob {
     recv: Box<crate::bip324::Bip324RecvCipher>,
     ciphertext: Vec<u8>,
@@ -1013,7 +1081,7 @@ impl V2DecryptJob {
 
 #[derive(Debug)]
 pub(crate) struct V2Transport {
-    send: crate::bip324::Bip324SendCipher,
+    send: Option<Box<crate::bip324::Bip324SendCipher>>,
     recv: Option<Box<crate::bip324::Bip324RecvCipher>>,
     packet: PartialV2Packet,
     unread: Unread,
@@ -1028,7 +1096,7 @@ impl V2Transport {
         recv: crate::bip324::Bip324RecvCipher,
     ) -> Self {
         Self {
-            send,
+            send: Some(Box::new(send)),
             recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
@@ -1052,7 +1120,7 @@ impl V2Transport {
     pub(crate) fn with_utreexo(cipher: crate::bip324::Bip324Cipher) -> Self {
         let (send, recv) = cipher.split();
         Self {
-            send,
+            send: Some(Box::new(send)),
             recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
@@ -1081,7 +1149,10 @@ impl V2Transport {
     }
 
     pub(crate) fn session_id(&self) -> &[u8; crate::bip324::SESSION_ID_LEN] {
-        self.send.session_id()
+        let Some(send) = self.send.as_ref() else {
+            unreachable!("v2 send cipher must be present when reading session id");
+        };
+        send.session_id()
     }
 
     pub(crate) fn encode(
@@ -1101,16 +1172,33 @@ impl V2Transport {
         if payload.len() > self.max_payload_len(msg_type) {
             return None;
         }
-        let contents = encode_v2_contents(msg_type, payload, self.send_limit);
-        let mut packet = vec![0; contents.len() + crate::bip324::PACKET_EXPANSION];
-        let encrypted = self.send.encrypt(
-            &contents,
-            &[],
-            crate::bip324::PacketKind::Genuine,
-            &mut packet,
-        );
-        assert_eq!(encrypted, Ok(()));
-        Some(packet)
+        let Some(send) = self.send.as_mut() else {
+            unreachable!("v2 send cipher must be present when encoding");
+        };
+        Some(encrypt_v2_packet(send, msg_type, payload, self.send_limit))
+    }
+
+    pub(crate) fn take_encrypt_job(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        payload: Vec<u8>,
+    ) -> V2EncryptJob {
+        assert!(payload.len() <= self.max_payload_len(msg_type));
+        let Some(send) = self.send.take() else {
+            unreachable!("v2 send cipher must be present when starting encrypt");
+        };
+        V2EncryptJob {
+            send,
+            msg_type,
+            payload,
+            limit: self.send_limit,
+        }
+    }
+
+    pub(crate) fn finish_encrypt(&mut self, done: V2EncryptDone) -> Vec<u8> {
+        assert!(self.send.is_none());
+        self.send = Some(done.send);
+        done.packet
     }
 
     #[cfg(test)]
@@ -2334,7 +2422,7 @@ pub(crate) mod fuzz {
         let mut theirs = transport(crate::bip324::Role::Responder);
         let mut frames: Vec<Vec<u8>> = packets
             .iter()
-            .map(|packet| packet.write(&mut theirs.send, &[]))
+            .map(|packet| packet.write(theirs.send.as_mut().unwrap(), &[]))
             .collect();
         let after_count: usize = frames[changed_index + 1..].iter().map(Vec::len).sum();
         let changed = &mut frames[changed_index];
@@ -2523,7 +2611,7 @@ pub(crate) mod fuzz {
             contents,
             is_decoy: false,
         };
-        let stream = packet.write(&mut theirs.send, &[]);
+        let stream = packet.write(theirs.send.as_mut().unwrap(), &[]);
         let expected = if length <= limit {
             let messages = packet.expected().into_iter().collect();
             (messages, V2End::BytesEnded)
@@ -4338,6 +4426,62 @@ mod tests {
                 assert!(ciphertext.capacity() <= super::PAYLOAD_ALLOC_CHUNK_BYTES);
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn v2_try_encode_and_encrypt_job_match_reference_across_boundaries() {
+        let shared = [0x3cu8; crate::bip324::KEY_LEN];
+        let network = crate::chainparams::Network::Regtest;
+        let cipher = |role| crate::bip324::Bip324Cipher::from_shared_secret(&shared, network, role);
+        let mut t_inline = super::V2Transport::with_utreexo(cipher(crate::bip324::Role::Initiator));
+        let mut t_job = super::V2Transport::with_utreexo(cipher(crate::bip324::Role::Initiator));
+        let (mut ref_send, _) = cipher(crate::bip324::Role::Initiator).split();
+        let mut receiver = super::V2Transport::with_utreexo(cipher(crate::bip324::Role::Responder));
+
+        let cases = [
+            (crate::protocol::BLOCK, 0usize),
+            (crate::protocol::BLOCK, 4095),
+            (crate::protocol::BLOCK, 4096),
+            (crate::protocol::BLOCK, super::PAYLOAD_LENGTH_MAX as usize),
+            (crate::protocol::VERSION, 0),
+            (crate::protocol::VERSION, 4095),
+            (crate::protocol::VERSION, 4096),
+            (crate::protocol::BSPENT, super::PAYLOAD_LENGTH_MAX as usize),
+            (crate::protocol::UPROOF, 0),
+            (crate::protocol::UPROOF, 4095),
+            (crate::protocol::UPROOF, 4096),
+            (crate::protocol::UPROOF, super::V2_UPROOF_PAYLOAD_LENGTH_MAX),
+        ];
+
+        for (msg_type, len) in cases {
+            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(29) + 7) as u8).collect();
+            let contents =
+                super::encode_v2_contents(msg_type, &payload, super::V2PacketLimit::Utreexo);
+            let mut ref_packet = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
+            assert_eq!(
+                ref_send.encrypt(
+                    &contents,
+                    &[],
+                    crate::bip324::PacketKind::Genuine,
+                    &mut ref_packet,
+                ),
+                Ok(())
+            );
+
+            let inline_packet = t_inline.try_encode(msg_type, &payload).unwrap();
+            assert_eq!(inline_packet, ref_packet);
+
+            let job = t_job.take_encrypt_job(msg_type, payload.clone());
+            let job_packet = t_job.finish_encrypt(job.run());
+            assert_eq!(job_packet, ref_packet);
+            assert_eq!(t_job.session_id(), t_inline.session_id());
+
+            let mut cursor: &[u8] = &job_packet;
+            let decoded = receiver.feed(&mut cursor).unwrap().unwrap();
+            assert!(cursor.is_empty());
+            assert_eq!(decoded.msg_type(), msg_type);
+            assert_eq!(decoded.payload(), payload.as_slice());
         }
     }
 }
