@@ -1854,6 +1854,7 @@ const LSM_INDEX_MAGIC: [u8; 4] = *b"ELLI";
 const LSM_FILTER_INLINE_MAGIC: [u8; 4] = *b"ELFI";
 const LSM_FILTER_INDIRECT_ROOT_MAGIC: [u8; 4] = *b"ELFR";
 const LSM_FILTER_CHUNK_MAGIC: [u8; 4] = *b"ELFK";
+const LSM_FILTER_SHARDED_ROOT_MAGIC: [u8; 4] = *b"ELFS";
 
 const FOREST_CHUNK_HEADER_SIZE: usize = 16;
 pub(crate) const FOREST_SLOTS_PER_CHUNK_MAX: usize = 2032;
@@ -1893,18 +1894,60 @@ const LSM_FILTER_CHUNK_MAX: usize = 65_456;
 const LSM_FILTER_ENCODED_MIN: usize = crate::utxo_forest::FILTER_HEADER_SIZE;
 const LSM_FILTER_ENCODED_MAX: usize = crate::utxo_forest::FILTER_ENCODED_SIZE_MAX;
 const LSM_FILTER_INDIRECT_CHUNKS_MAX: usize = LSM_FILTER_ENCODED_MAX.div_ceil(LSM_FILTER_CHUNK_MAX);
+const LSM_FILTER_SHARD_KEYS_MAX: usize = 262_144;
+const LSM_FILTER_KEYS_MAX: usize = 4_194_304;
+const LSM_FILTER_SHARDS_MAX: usize = LSM_FILTER_KEYS_MAX.div_ceil(LSM_FILTER_SHARD_KEYS_MAX);
+const LSM_FILTER_SHARD_ENTRY_SIZE: usize = 32 + GRID_BLOCK_POINTER_SIZE + 4;
+const LSM_FILTER_SHARD_ARRAY_MAX: usize = 320 * 1024;
+const LSM_FILTER_SHARD_ENCODED_MAX: usize = LSM_FILTER_ENCODED_MIN + LSM_FILTER_SHARD_ARRAY_MAX;
+const LSM_FILTER_BUILD_SCRATCH_BYTES_MAX: usize =
+    LSM_FILTER_SHARD_KEYS_MAX * (8 + 8 + 1) + LSM_FILTER_SHARD_ARRAY_MAX * (4 + 8 + 4 + 1 + 1);
+const LSM_FILTERS_BYTES_MAX: usize = 32 * 1024 * 1024;
 const LSM_LEVEL_META_ENCODED_MAX: usize =
     1 + GRID_BLOCK_POINTER_SIZE + 1 + 8 + 32 + 32 + 1 + GRID_BLOCK_POINTER_SIZE + 4;
 const LSM_INDEX_CACHE_BLOCKS_MAX: usize = 256;
+const LSM_INDEX_CACHE_BLOCK_BYTES_MAX: usize =
+    LSM_INDEX_FANOUT_MAX * size_of::<(Hash, crate::grid::BlockPointer)>() + 128;
+const LSM_INDEX_CACHE_BYTES_MAX: usize =
+    LSM_INDEX_CACHE_BLOCKS_MAX * LSM_INDEX_CACHE_BLOCK_BYTES_MAX;
 const LSM_LOOKUP_READ_BLOCKS_MAX: usize = 16 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
 const FOREST_PTR_CACHE_BLOCKS_MAX: usize = 512;
+const FOREST_PTR_CACHE_BLOCK_BYTES_MAX: usize =
+    PTR_NODE_FANOUT_MAX * size_of::<crate::grid::BlockPointer>() + 128;
+const FOREST_PTR_CACHE_BYTES_MAX: usize =
+    FOREST_PTR_CACHE_BLOCKS_MAX * FOREST_PTR_CACHE_BLOCK_BYTES_MAX;
+const FOREST_CHUNK_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
 const FOREST_CHUNK_CACHE_BYTES_MAX: usize = 448 * 1024 * 1024;
 const FOREST_CHUNK_CACHE_UPPER_BYTES_MAX: usize = 352 * 1024 * 1024;
 const GRID_FOREST_READ_WINDOW_BLOCKS_MAX: usize = 16 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
 const GRID_FOREST_READ_WORKERS_MAX: usize = 8;
 const GRID_FOREST_READ_PARALLEL_MIN: usize = 8;
-const LSM_COMPACTION_IN_MEMORY_ENTRIES_MAX: usize = 262_144;
-const LSM_COMPACTION_READ_BLOCKS_MAX: usize = 8 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
+const GRID_FOREST_READ_SCRATCH_BYTES_MAX: usize = GRID_FOREST_READ_WINDOW_BLOCKS_MAX
+    * crate::grid::BLOCK_SIZE
+    + GRID_FOREST_READ_WORKERS_MAX
+        * crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+        * crate::grid::BLOCK_SIZE;
+const LSM_COMPACTION_IN_MEMORY_ENTRIES_MAX: usize = 16_384;
+const LSM_COMPACTION_READ_BLOCKS_MAX: usize = 4 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX;
+const LSM_STREAM_BUF_BYTES_MAX: usize =
+    LSM_COMPACTION_READ_BLOCKS_MAX * LSM_DATA_ENTRIES_MAX * size_of::<(Hash, Option<u64>)>();
+const LSM_STREAM_CURSOR_BYTES_MAX: usize =
+    (LSM_TREE_HEIGHT_MAX as usize) * LSM_INDEX_CACHE_BLOCK_BYTES_MAX;
+const LSM_COMPACTION_STREAMS_BYTES_MAX: usize =
+    LSM_LEVELS_MAX * (LSM_STREAM_BUF_BYTES_MAX + LSM_STREAM_CURSOR_BYTES_MAX);
+const LSM_COMPACTION_WRITER_BYTES_MAX: usize = LSM_DATA_ENTRIES_MAX
+    * size_of::<(Hash, Option<u64>)>()
+    + crate::grid::WRITE_BATCH_BLOCKS_MAX * crate::grid::BLOCK_SIZE
+    + ((LSM_TREE_HEIGHT_MAX as usize) + 1) * LSM_INDEX_CACHE_BLOCK_BYTES_MAX
+    + LSM_FILTER_SHARDS_MAX
+        * (LSM_FILTER_SHARD_ARRAY_MAX + size_of::<(Hash, crate::utxo_forest::BinaryFuse8)>())
+    + LSM_FILTER_BUILD_SCRATCH_BYTES_MAX;
+const LSM_COMPACTION_IO_BYTES_MAX: usize = LSM_COMPACTION_READ_BLOCKS_MAX * crate::grid::BLOCK_SIZE;
+const LSM_COMPACTION_SCRATCH_BYTES_MAX: usize = LSM_COMPACTION_STREAMS_BYTES_MAX
+    + LSM_COMPACTION_WRITER_BYTES_MAX
+    + LSM_COMPACTION_IO_BYTES_MAX;
+const GRID_FOREST_DIRTY_BYTES_MAX: usize = 48 * 1024 * 1024;
+pub(crate) const GRID_FOREST_MEMORY_BYTES_MAX: usize = 608 * 1024 * 1024;
 
 const _: () = assert!(u32::BITS <= usize::BITS);
 const _: () = assert!(UNDO_HISTORY_MAX >= 288);
@@ -1947,6 +1990,21 @@ const _: () = assert!(
 );
 const _: () = assert!(LSM_FILTER_ENCODED_MIN <= LSM_FILTER_ENCODED_MAX);
 const _: () = assert!(LSM_FILTER_ENCODED_MAX <= u32::MAX as usize);
+const _: () = assert!(LSM_FILTER_SHARD_KEYS_MAX >= 1);
+const _: () = assert!(LSM_FILTER_SHARD_KEYS_MAX <= LSM_FILTER_KEYS_MAX);
+const _: () = assert!(LSM_FILTER_KEYS_MAX <= crate::utxo_forest::FILTER_KEYS_MAX as usize);
+const _: () = assert!(LSM_FILTER_SHARDS_MAX >= 2);
+const _: () = assert!(
+    LSM_FILTER_HEADER_SIZE + LSM_FILTER_SHARDS_MAX * LSM_FILTER_SHARD_ENTRY_SIZE
+        <= crate::grid::BLOCK_PAYLOAD_MAX
+);
+const _: () = assert!(LSM_FILTER_SHARD_ENCODED_MAX <= LSM_FILTER_ENCODED_MAX);
+const _: () = assert!(
+    LSM_FILTER_SHARDS_MAX
+        * (LSM_FILTER_SHARD_ARRAY_MAX + size_of::<(Hash, crate::utxo_forest::BinaryFuse8)>())
+        <= LSM_FILTERS_BYTES_MAX
+);
+const _: () = assert!(LSM_FILTER_ENCODED_MAX <= LSM_FILTERS_BYTES_MAX);
 const _: () = assert!(LSM_INDEX_CACHE_BLOCKS_MAX >= 1);
 const _: () = assert!(LSM_LOOKUP_READ_BLOCKS_MAX >= 1);
 const _: () = assert!(FOREST_PTR_CACHE_BLOCKS_MAX >= 1);
@@ -1958,6 +2016,20 @@ const _: () = assert!(GRID_FOREST_READ_WORKERS_MAX >= 1);
 const _: () = assert!(GRID_FOREST_READ_PARALLEL_MIN >= 1);
 const _: () = assert!(LSM_COMPACTION_IN_MEMORY_ENTRIES_MAX >= 1);
 const _: () = assert!(LSM_COMPACTION_READ_BLOCKS_MAX >= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+const _: () = assert!(
+    LSM_COMPACTION_IN_MEMORY_ENTRIES_MAX * 2 * size_of::<(Hash, Option<u64>)>()
+        <= LSM_COMPACTION_SCRATCH_BYTES_MAX
+);
+const _: () = assert!(
+    FOREST_CHUNK_CACHE_BYTES_MAX
+        + FOREST_PTR_CACHE_BYTES_MAX
+        + LSM_INDEX_CACHE_BYTES_MAX
+        + LSM_FILTERS_BYTES_MAX
+        + LSM_COMPACTION_SCRATCH_BYTES_MAX
+        + GRID_FOREST_READ_SCRATCH_BYTES_MAX
+        + GRID_FOREST_DIRTY_BYTES_MAX
+        <= GRID_FOREST_MEMORY_BYTES_MAX
+);
 const _: () = assert!(
     MANIFEST_FIXED_SIZE
         + UNDO_HISTORY_MAX * GRID_BLOCK_POINTER_SIZE
@@ -2044,6 +2116,13 @@ enum LsmLookupKind {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GridForestMemoryStats {
+    peak_total_bytes: usize,
+    peak_compaction_scratch_bytes: usize,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static GRID_FOREST_READ_STATS: std::cell::Cell<GridForestReadStats> =
         const { std::cell::Cell::new(GridForestReadStats {
@@ -2061,8 +2140,35 @@ std::thread_local! {
             lsm_compaction_filter_blocks: 0,
             manifest_blocks: 0,
         }) };
+    static GRID_FOREST_MEMORY_STATS: std::cell::Cell<GridForestMemoryStats> =
+        const { std::cell::Cell::new(GridForestMemoryStats {
+            peak_total_bytes: 0,
+            peak_compaction_scratch_bytes: 0,
+        }) };
     static LSM_LOOKUP_KIND: std::cell::Cell<LsmLookupKind> =
         const { std::cell::Cell::new(LsmLookupKind::Delete) };
+}
+
+#[cfg(test)]
+fn record_grid_memory(total_bytes: usize, compaction_scratch_bytes: usize) {
+    GRID_FOREST_MEMORY_STATS.with(|cell| {
+        let mut stats = cell.get();
+        stats.peak_total_bytes = stats.peak_total_bytes.max(total_bytes);
+        stats.peak_compaction_scratch_bytes = stats
+            .peak_compaction_scratch_bytes
+            .max(compaction_scratch_bytes);
+        cell.set(stats);
+    });
+}
+
+#[cfg(test)]
+fn reset_grid_forest_memory_stats() {
+    GRID_FOREST_MEMORY_STATS.with(|cell| cell.set(GridForestMemoryStats::default()));
+}
+
+#[cfg(test)]
+fn grid_forest_memory_stats() -> GridForestMemoryStats {
+    GRID_FOREST_MEMORY_STATS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -2497,8 +2603,12 @@ impl CompactHashChunk {
         usize::from(self.slot_count)
     }
 
+    fn estimated_bytes(slot_count: usize) -> usize {
+        size_of::<Self>() + slot_count * size_of::<Hash>() + FOREST_CHUNK_CACHE_ENTRY_OVERHEAD_BYTES
+    }
+
     fn byte_size(&self) -> usize {
-        size_of::<Self>() + self.hashes.len() * size_of::<Hash>()
+        Self::estimated_bytes(self.hashes.len())
     }
 
     fn get(&self, slot_idx: usize) -> Option<Hash> {
@@ -2740,6 +2850,7 @@ type ForestPtrChildren = std::sync::Arc<[crate::grid::BlockPointer]>;
 struct ForestPtrCache {
     capacity: usize,
     next_stamp: u64,
+    total_bytes: usize,
     entries: std::collections::HashMap<ForestPtrCacheKey, (u64, ForestPtrChildren)>,
     lru: std::collections::BTreeMap<u64, ForestPtrCacheKey>,
 }
@@ -2753,12 +2864,29 @@ impl Default for ForestPtrCache {
 impl ForestPtrCache {
     fn with_capacity(capacity: usize) -> Self {
         assert!(capacity >= 1);
+        assert!(capacity <= FOREST_PTR_CACHE_BLOCKS_MAX);
         Self {
             capacity,
             next_stamp: 0,
+            total_bytes: 0,
             entries: std::collections::HashMap::new(),
             lru: std::collections::BTreeMap::new(),
         }
+    }
+
+    fn entry_bytes(children: &ForestPtrChildren) -> usize {
+        assert!(children.len() <= PTR_NODE_FANOUT_MAX);
+        children.len() * size_of::<crate::grid::BlockPointer>() + 128
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
     }
 
     fn key(
@@ -2796,50 +2924,70 @@ impl ForestPtrCache {
     fn insert(&mut self, key: ForestPtrCacheKey, children: ForestPtrChildren) {
         assert!(self.entries.len() <= self.capacity);
         assert_eq!(self.entries.len(), self.lru.len());
+        let new_bytes = Self::entry_bytes(&children);
         if let Some((stamp, existing)) = self.entries.get_mut(&key) {
+            let old_bytes = Self::entry_bytes(existing);
             let old_stamp = *stamp;
             let removed = self.lru.remove(&old_stamp);
             assert_eq!(removed, Some(key));
             self.next_stamp = self.next_stamp.checked_add(1).expect("stamp fits in u64");
             *stamp = self.next_stamp;
             *existing = children;
+            self.total_bytes = self
+                .total_bytes
+                .checked_sub(old_bytes)
+                .expect("ptr cache bytes do not underflow")
+                .checked_add(new_bytes)
+                .expect("ptr cache bytes fit in usize");
             self.lru.insert(self.next_stamp, key);
+            assert!(self.total_bytes <= FOREST_PTR_CACHE_BYTES_MAX);
             assert_eq!(self.entries.len(), self.lru.len());
             return;
         }
         if self.entries.len() == self.capacity {
             let (_, oldest_key) = self.lru.pop_first().expect("non-empty lru");
-            let removed = self.entries.remove(&oldest_key);
-            assert!(removed.is_some());
+            let (_, evicted) = self
+                .entries
+                .remove(&oldest_key)
+                .expect("lru matches entries");
+            self.total_bytes = self
+                .total_bytes
+                .checked_sub(Self::entry_bytes(&evicted))
+                .expect("ptr cache bytes do not underflow");
         }
         self.next_stamp = self.next_stamp.checked_add(1).expect("stamp fits in u64");
         self.entries.insert(key, (self.next_stamp, children));
         self.lru.insert(self.next_stamp, key);
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(new_bytes)
+            .expect("ptr cache bytes fit in usize");
         assert!(self.entries.len() <= self.capacity);
+        assert!(self.total_bytes <= FOREST_PTR_CACHE_BYTES_MAX);
         assert_eq!(self.entries.len(), self.lru.len());
     }
 
-    fn retain_excluding(
-        &mut self,
-        released: &std::collections::BTreeSet<crate::grid::BlockAddress>,
-    ) {
-        if released.is_empty() || self.entries.is_empty() {
-            return;
-        }
-        let stale: Vec<(ForestPtrCacheKey, u64)> = self
-            .entries
-            .iter()
-            .filter_map(|(&key, &(stamp, _))| {
-                released
-                    .contains(&key.pointer.address)
-                    .then_some((key, stamp))
-            })
-            .collect();
-        for (key, stamp) in stale {
-            let removed_entry = self.entries.remove(&key);
-            let removed_lru = self.lru.remove(&stamp);
-            assert!(removed_entry.is_some());
-            assert_eq!(removed_lru, Some(key));
+    fn collect_matching(
+        &self,
+        mut predicate: impl FnMut(crate::grid::BlockAddress) -> bool,
+    ) -> Vec<ForestPtrCacheKey> {
+        self.entries
+            .keys()
+            .copied()
+            .filter(|key| predicate(key.pointer.address))
+            .collect()
+    }
+
+    fn remove_keys(&mut self, keys: &[ForestPtrCacheKey]) {
+        for key in keys {
+            if let Some((stamp, removed_children)) = self.entries.remove(key) {
+                let removed_lru = self.lru.remove(&stamp);
+                assert_eq!(removed_lru, Some(*key));
+                self.total_bytes = self
+                    .total_bytes
+                    .checked_sub(Self::entry_bytes(&removed_children))
+                    .expect("ptr cache bytes do not underflow");
+            }
         }
         assert_eq!(self.entries.len(), self.lru.len());
     }
@@ -2939,7 +3087,7 @@ fn compute_upper_min_row(num_leaves: u64, slots_per_chunk: usize, upper_bytes_ma
     if row_count == 0 {
         return 0;
     }
-    let chunk_est_bytes = size_of::<CompactHashChunk>() + slots_per_chunk * size_of::<Hash>();
+    let chunk_est_bytes = CompactHashChunk::estimated_bytes(slots_per_chunk);
     let max_chunks = usize_to_u64(upper_bytes_max / chunk_est_bytes.max(1));
     let spc_u64 = usize_to_u64(slots_per_chunk);
     let mut accumulated: u64 = 0;
@@ -3093,6 +3241,24 @@ impl ForestChunkCache {
             .remove_matching(|(r, c)| r == row && c >= new_chunks);
         self.lower
             .remove_matching(|(r, c)| r == row && c >= new_chunks);
+    }
+
+    fn reset_for_num_leaves(&mut self, num_leaves: u64, slots_per_chunk: usize) {
+        self.upper = ChunkCacheTier::default();
+        self.lower = ChunkCacheTier::default();
+        self.upper_min_row =
+            compute_upper_min_row(num_leaves, slots_per_chunk, self.upper_bytes_max);
+    }
+
+    fn evict_to_bytes(&mut self, max_bytes: usize) {
+        while self.total_bytes() > max_bytes {
+            if self.lower.evict_oldest().is_none() {
+                let evicted = self.upper.evict_oldest();
+                assert!(evicted.is_some());
+            }
+        }
+        assert!(self.total_bytes() <= max_bytes);
+        assert!(self.upper.total_bytes <= self.upper_bytes_max);
     }
 }
 
@@ -3278,6 +3444,7 @@ struct ForestTreeSpec {
     config: GridForestConfig,
 }
 
+#[cfg(test)]
 fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3340,27 +3507,128 @@ fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
-fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
+fn release_grid_block<S: crate::storage::Storage>(
+    grid: &mut crate::grid::Grid<S>,
+    address: crate::grid::BlockAddress,
+    reason: GridForestCorruptReason,
+) -> Result<(), GridForestError> {
+    if !grid.free_set().is_allocated(address) {
+        return Err(GridForestError::Corrupt(reason));
+    }
+    grid.release_block(address);
+    Ok(())
+}
+
+fn read_forest_ptr_for_release<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
+    spec: ForestPtrNodeSpec,
+    ptr_cache: &std::cell::RefCell<ForestPtrCache>,
+) -> Result<ForestPtrChildren, GridForestError> {
+    if let Some(children) =
+        ptr_cache
+            .borrow_mut()
+            .get(spec.ptr, spec.height, spec.row, spec.node_index)
+    {
+        return Ok(children);
+    }
+    #[cfg(test)]
+    record_grid_read(|s| s.forest_cow_ptr_blocks += 1);
+    let payload = grid.read_block(spec.ptr, crate::grid::UserBlockKind::Forest)?;
+    let decoded = decode_pointer_node(
+        &payload,
+        FOREST_PTR_NODE_MAGIC,
+        spec.height,
+        spec.row,
+        spec.node_index,
+        spec.expected_children,
+    )?;
+    Ok(std::sync::Arc::from(decoded))
+}
+
+struct ForestReleaseFrame {
+    height: u8,
+    node_index: u64,
+    children: ForestPtrChildren,
+    next_idx: usize,
+}
+
+fn release_forest_subtree<S: crate::storage::Storage>(
+    grid: &mut crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
     height: u8,
     node_index: u64,
     spec: ForestTreeSpec,
     ptr_cache: &std::cell::RefCell<ForestPtrCache>,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<(), GridForestError> {
-    let mut ptrs = Vec::new();
-    collect_forest_subtree_pointers(
-        grid,
-        ptr,
+    assert!(height <= PTR_TREE_HEIGHT_MAX);
+    if height == 0 {
+        return release_grid_block(grid, ptr.address, GridForestCorruptReason::HashChunk);
+    }
+    let expected_children = child_count_for_node(
         height,
         node_index,
-        spec,
-        Some(ptr_cache),
-        &mut ptrs,
+        spec.total_chunks,
+        spec.config.ptr_fanout,
+    );
+    let children = read_forest_ptr_for_release(
+        grid,
+        ForestPtrNodeSpec {
+            ptr,
+            height,
+            row: spec.row,
+            node_index,
+            expected_children,
+        },
+        ptr_cache,
     )?;
-    for p in ptrs {
-        to_release.push(p.address);
+    release_grid_block(grid, ptr.address, GridForestCorruptReason::PointerNode)?;
+    let fanout_u64 = usize_to_u64(spec.config.ptr_fanout);
+    let mut stack = Vec::with_capacity(usize::from(height));
+    stack.push(ForestReleaseFrame {
+        height,
+        node_index,
+        children,
+        next_idx: 0,
+    });
+    while let Some(top) = stack.last_mut() {
+        if top.next_idx >= top.children.len() {
+            stack.pop();
+            continue;
+        }
+        let child_idx = top.next_idx;
+        let child = top.children[child_idx];
+        let child_height = top.height - 1;
+        let child_node_index = top.node_index * fanout_u64 + usize_to_u64(child_idx);
+        top.next_idx += 1;
+        if child_height == 0 {
+            release_grid_block(grid, child.address, GridForestCorruptReason::HashChunk)?;
+        } else {
+            let child_expected = child_count_for_node(
+                child_height,
+                child_node_index,
+                spec.total_chunks,
+                spec.config.ptr_fanout,
+            );
+            let child_children = read_forest_ptr_for_release(
+                grid,
+                ForestPtrNodeSpec {
+                    ptr: child,
+                    height: child_height,
+                    row: spec.row,
+                    node_index: child_node_index,
+                    expected_children: child_expected,
+                },
+                ptr_cache,
+            )?;
+            release_grid_block(grid, child.address, GridForestCorruptReason::PointerNode)?;
+            assert!(stack.len() < usize::from(PTR_TREE_HEIGHT_MAX));
+            stack.push(ForestReleaseFrame {
+                height: child_height,
+                node_index: child_node_index,
+                children: child_children,
+                next_idx: 0,
+            });
+        }
     }
     Ok(())
 }
@@ -3389,7 +3657,6 @@ fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, 
         .is_some()
 }
 
-#[expect(clippy::too_many_arguments)]
 fn update_forest_subtree<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_ptr: Option<crate::grid::BlockPointer>,
@@ -3397,8 +3664,6 @@ fn update_forest_subtree<S: crate::storage::Storage>(
     cur_height: u8,
     node_index: u64,
     ctx: &ForestRowUpdateCtx<'_>,
-    staged_ptr_updates: &mut Vec<(ForestPtrCacheKey, ForestPtrChildren)>,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<crate::grid::BlockPointer, GridForestError> {
     if cur_height == 0 {
         let chunk_index = node_index;
@@ -3448,7 +3713,7 @@ fn update_forest_subtree<S: crate::storage::Storage>(
                 #[cfg(test)]
                 true,
             )?;
-            to_release.push(existing.address);
+            grid.release_block(existing.address);
             decoded
         }
         None => std::sync::Arc::from(Vec::new()),
@@ -3465,7 +3730,7 @@ fn update_forest_subtree<S: crate::storage::Storage>(
 
     for (idx, &dropped_ptr) in old_children.iter().enumerate().skip(new_child_count) {
         let child_node_index = node_index * fanout_u64 + usize_to_u64(idx);
-        collect_forest_subtree_addresses(
+        release_forest_subtree(
             grid,
             dropped_ptr,
             child_old_height,
@@ -3476,7 +3741,6 @@ fn update_forest_subtree<S: crate::storage::Storage>(
                 config: ctx.config,
             },
             ctx.ptr_cache,
-            to_release,
         )?;
     }
 
@@ -3491,8 +3755,6 @@ fn update_forest_subtree<S: crate::storage::Storage>(
             cur_height - 1,
             child_node_index,
             ctx,
-            staged_ptr_updates,
-            to_release,
         )?;
         new_children.push(child_ptr);
     }
@@ -3505,7 +3767,9 @@ fn update_forest_subtree<S: crate::storage::Storage>(
     )?;
     let new_ptr = grid.write_block(crate::grid::UserBlockKind::Forest, &encoded)?;
     let key = ForestPtrCache::key(new_ptr, cur_height, ctx.row, node_index);
-    staged_ptr_updates.push((key, std::sync::Arc::from(new_children)));
+    ctx.ptr_cache
+        .borrow_mut()
+        .insert(key, std::sync::Arc::from(new_children));
     Ok(new_ptr)
 }
 
@@ -3521,8 +3785,6 @@ struct ForestRowCacheCtx<'a> {
     ptr_cache: &'a std::cell::RefCell<ForestPtrCache>,
     chunk_cache: &'a std::cell::RefCell<ForestChunkCache>,
     read_scratch: &'a mut crate::grid::RunScratch,
-    staged_ptr_updates: &'a mut Vec<(ForestPtrCacheKey, ForestPtrChildren)>,
-    staged_chunk_updates: &'a mut Vec<(u8, u64, std::sync::Arc<CompactHashChunk>)>,
     new_upper_min_row: u8,
 }
 
@@ -3530,9 +3792,8 @@ fn update_forest_row<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_root: Option<crate::grid::BlockPointer>,
     resize: ForestRowResize,
-    dirty_slots: &std::collections::BTreeMap<u64, Option<Hash>>,
+    dirty_slots: &std::collections::BTreeMap<(u8, u64), Option<Hash>>,
     caches: &mut ForestRowCacheCtx<'_>,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<Option<crate::grid::BlockPointer>, GridForestError> {
     let ForestRowResize {
         row,
@@ -3549,7 +3810,7 @@ fn update_forest_row<S: crate::storage::Storage>(
     if new_len == 0 {
         if let Some(root) = old_root {
             let old_height = tree_height_for_leaves(old_chunks, config.ptr_fanout);
-            collect_forest_subtree_addresses(
+            release_forest_subtree(
                 grid,
                 root,
                 old_height,
@@ -3560,7 +3821,6 @@ fn update_forest_row<S: crate::storage::Storage>(
                     config,
                 },
                 caches.ptr_cache,
-                to_release,
             )?;
         }
         return Ok(None);
@@ -3572,7 +3832,7 @@ fn update_forest_row<S: crate::storage::Storage>(
     let mut dirty_by_chunk: std::collections::BTreeMap<u64, Vec<(usize, Option<Hash>)>> =
         std::collections::BTreeMap::new();
     let mut touched_chunks: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    for (&col, &val) in dirty_slots {
+    for (&(_, col), &val) in dirty_slots.range((row, 0)..=(row, u64::MAX)) {
         assert!(col < new_len);
         let chunk_index = col / spc_u64;
         let slot_idx =
@@ -3617,9 +3877,9 @@ fn update_forest_row<S: crate::storage::Storage>(
                 #[cfg(test)]
                 true,
             )?;
-            to_release.push(root.address);
+            grid.release_block(root.address);
             for (idx, &dropped_ptr) in children.iter().enumerate().skip(1) {
-                collect_forest_subtree_addresses(
+                release_forest_subtree(
                     grid,
                     dropped_ptr,
                     cur_height - 1,
@@ -3630,7 +3890,6 @@ fn update_forest_row<S: crate::storage::Storage>(
                         config,
                     },
                     caches.ptr_cache,
-                    to_release,
                 )?;
             }
             let Some(&first_child) = children.first() else {
@@ -3678,7 +3937,7 @@ fn update_forest_row<S: crate::storage::Storage>(
                     #[cfg(test)]
                     true,
                 )?;
-                to_release.push(old_ptr.address);
+                grid.release_block(old_ptr.address);
                 window_old_exists.push(true);
                 let cached = caches.chunk_cache.borrow_mut().get(row, chunk_index);
                 if cached.is_none() {
@@ -3735,11 +3994,11 @@ fn update_forest_row<S: crate::storage::Storage>(
             }
             let encoded = encode_hash_chunk(row, chunk_index, &slots)?;
             if row >= caches.new_upper_min_row || was_cached {
-                caches.staged_chunk_updates.push((
+                caches.chunk_cache.borrow_mut().insert(
                     row,
                     chunk_index,
                     std::sync::Arc::new(CompactHashChunk::from_slots(&slots)),
-                ));
+                );
             }
             write_bufs.push(encoded);
             write_indices.push(chunk_index);
@@ -3777,16 +4036,7 @@ fn update_forest_row<S: crate::storage::Storage>(
         new_chunk_ptrs: &new_chunk_ptrs,
         ptr_cache: caches.ptr_cache,
     };
-    let updated_root = update_forest_subtree(
-        grid,
-        cur_root,
-        cur_height,
-        new_height,
-        0,
-        &ctx,
-        caches.staged_ptr_updates,
-        to_release,
-    )?;
+    let updated_root = update_forest_subtree(grid, cur_root, cur_height, new_height, 0, &ctx)?;
     Ok(Some(updated_root))
 }
 
@@ -4043,7 +4293,6 @@ struct UndoStackUpdate<'a> {
 fn update_undo_stack<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     update: UndoStackUpdate<'_>,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<Vec<crate::grid::BlockPointer>, GridForestError> {
     assert!(update.retained_start <= update.retained_end);
     assert!(update.retained_end <= update.committed_ptrs.len());
@@ -4059,7 +4308,7 @@ fn update_undo_stack<S: crate::storage::Storage>(
         let mut ptrs = Vec::new();
         collect_undo_node_pointers(grid, ptr, h_u32, &mut ptrs)?;
         for p in ptrs {
-            to_release.push(p.address);
+            grid.release_block(p.address);
         }
     }
     let retained_len = update.retained_end - update.retained_start;
@@ -4121,8 +4370,57 @@ struct LsmFilterRef {
     encoded_len: LsmFilterLen,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LsmFilter {
+    Single(crate::utxo_forest::BinaryFuse8),
+    Sharded(Box<[(Hash, crate::utxo_forest::BinaryFuse8)]>),
+}
+
+impl LsmFilter {
+    fn contains(&self, key: &Hash) -> bool {
+        let prefix = u64::from_le_bytes(lsm_filter_prefix(key));
+        match self {
+            LsmFilter::Single(filter) => filter.contains(prefix),
+            LsmFilter::Sharded(shards) => {
+                let idx = shards.partition_point(|(max_key, _)| max_key < key);
+                shards
+                    .get(idx)
+                    .is_some_and(|(_, filter)| filter.contains(prefix))
+            }
+        }
+    }
+
+    fn single_memory_bytes(filter: &crate::utxo_forest::BinaryFuse8) -> usize {
+        size_of::<Self>() + filter.fingerprints_len()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            LsmFilter::Single(filter) => Self::single_memory_bytes(filter),
+            LsmFilter::Sharded(shards) => {
+                let shards_bytes: usize = shards
+                    .iter()
+                    .map(|(_, filter)| {
+                        size_of::<(Hash, crate::utxo_forest::BinaryFuse8)>()
+                            + filter.fingerprints_len()
+                    })
+                    .sum();
+                size_of::<Self>() + shards_bytes
+            }
+        }
+    }
+}
+
 type LsmLevels = [Option<LsmLevelMeta>; LSM_LEVELS_MAX];
-type LsmFilters = [Option<std::sync::Arc<crate::utxo_forest::BinaryFuse8>>; LSM_LEVELS_MAX];
+type LsmFilters = [Option<std::sync::Arc<LsmFilter>>; LSM_LEVELS_MAX];
+
+fn lsm_filters_memory_bytes(filters: &LsmFilters) -> usize {
+    filters
+        .iter()
+        .flatten()
+        .map(|filter| filter.memory_bytes())
+        .sum()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LsmIndexCacheKey {
@@ -4136,9 +4434,19 @@ type LsmIndexChildren = std::sync::Arc<[(Hash, crate::grid::BlockPointer)]>;
 struct LsmIndexCache {
     entries: std::collections::BTreeMap<LsmIndexCacheKey, LsmIndexChildren>,
     order: std::collections::VecDeque<LsmIndexCacheKey>,
+    total_bytes: usize,
 }
 
 impl LsmIndexCache {
+    fn entry_bytes(children: &LsmIndexChildren) -> usize {
+        assert!(children.len() <= LSM_INDEX_FANOUT_MAX);
+        children.len() * size_of::<(Hash, crate::grid::BlockPointer)>() + 128
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     fn key(ptr: crate::grid::BlockPointer, height: u8) -> LsmIndexCacheKey {
         LsmIndexCacheKey {
             address: ptr.address,
@@ -4158,38 +4466,57 @@ impl LsmIndexCache {
         if self.entries.contains_key(&key) {
             return;
         }
+        let new_bytes = Self::entry_bytes(&children);
         if self.entries.len() == LSM_INDEX_CACHE_BLOCKS_MAX {
-            let evicted = self.order.pop_front();
-            assert!(evicted.is_some());
-            if let Some(old_key) = evicted {
-                let removed = self.entries.remove(&old_key);
-                assert!(removed.is_some());
-            }
+            let old_key = self.order.pop_front().expect("non-empty order");
+            let evicted = self.entries.remove(&old_key).expect("order matches map");
+            self.total_bytes = self
+                .total_bytes
+                .checked_sub(Self::entry_bytes(&evicted))
+                .expect("lsm index cache bytes do not underflow");
         }
         self.entries.insert(key, children);
         self.order.push_back(key);
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(new_bytes)
+            .expect("lsm index cache bytes fit in usize");
         assert!(self.entries.len() <= LSM_INDEX_CACHE_BLOCKS_MAX);
+        assert!(self.total_bytes <= LSM_INDEX_CACHE_BYTES_MAX);
         assert_eq!(self.entries.len(), self.order.len());
     }
 
-    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_bytes = 0;
     }
 
-    fn retain_excluding(
-        &mut self,
-        released: &std::collections::BTreeSet<crate::grid::BlockAddress>,
-    ) {
-        if released.is_empty() || self.entries.is_empty() {
+    fn collect_matching(
+        &self,
+        mut predicate: impl FnMut(crate::grid::BlockAddress) -> bool,
+    ) -> Vec<LsmIndexCacheKey> {
+        self.entries
+            .keys()
+            .copied()
+            .filter(|key| predicate(key.address))
+            .collect()
+    }
+
+    fn remove_keys(&mut self, keys: &[LsmIndexCacheKey]) {
+        if keys.is_empty() || self.entries.is_empty() {
             return;
         }
+        let remove_set: std::collections::BTreeSet<LsmIndexCacheKey> =
+            keys.iter().copied().collect();
         self.order.retain(|key| {
-            let keep = !released.contains(&key.address);
+            let keep = !remove_set.contains(key);
             if !keep {
-                let removed = self.entries.remove(key);
-                assert!(removed.is_some());
+                let removed = self.entries.remove(key).expect("order matches map");
+                self.total_bytes = self
+                    .total_bytes
+                    .checked_sub(Self::entry_bytes(&removed))
+                    .expect("lsm index cache bytes do not underflow");
             }
             keep
         });
@@ -4203,28 +4530,28 @@ fn lsm_filter_prefix(hash: &Hash) -> [u8; 8] {
         .expect("hash holds an 8-byte prefix")
 }
 
-fn build_lsm_filter(entries: &[(Hash, Option<u64>)]) -> Option<crate::utxo_forest::BinaryFuse8> {
-    assert!(!entries.is_empty());
-    if entries.len() > u32_to_usize(crate::utxo_forest::FILTER_KEYS_MAX) {
-        return None;
+fn estimate_filter_build_scratch_bytes(key_count: usize) -> usize {
+    assert!(key_count <= LSM_FILTER_SHARD_KEYS_MAX);
+    if key_count == 0 {
+        return 0;
     }
-    let mut keys = crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(entries.len());
-    for (hash, _) in entries {
-        keys.push_le_bytes(lsm_filter_prefix(hash));
-    }
-    match crate::utxo_forest::BinaryFuse8::build_unique(&keys.finish()) {
-        Ok(filter) => Some(filter),
-        Err(error) => {
-            assert_eq!(error, crate::utxo_forest::FilterError::BuildFailed);
-            None
-        }
-    }
+    let array_est = (key_count.saturating_mul(123) / 100).clamp(12, LSM_FILTER_SHARD_ARRAY_MAX);
+    key_count
+        .saturating_mul(8 + 8 + 1)
+        .saturating_add(array_est.saturating_mul(4 + 8 + 4 + 1 + 1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LsmFilterShardRef {
+    max_key: Hash,
+    filter: LsmFilterRef,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum LsmFilterRootBody<'a> {
     Inline(&'a [u8]),
     Indirect(Vec<crate::grid::BlockPointer>),
+    Sharded(Vec<LsmFilterShardRef>),
 }
 
 fn encode_lsm_filter_root(encoded_len: LsmFilterLen, body: &LsmFilterRootBody<'_>) -> Vec<u8> {
@@ -4254,6 +4581,29 @@ fn encode_lsm_filter_root(encoded_len: LsmFilterLen, body: &LsmFilterRootBody<'_
             for &ptr in chunk_ptrs {
                 encode_block_pointer(&mut payload, ptr);
             }
+        }
+        LsmFilterRootBody::Sharded(shards) => {
+            assert!(shards.len() >= 2);
+            assert!(shards.len() <= LSM_FILTER_SHARDS_MAX);
+            let shard_count = u32::try_from(shards.len()).expect("filter shard count fits in u32");
+            payload.extend_from_slice(&LSM_FILTER_SHARDED_ROOT_MAGIC);
+            payload.extend_from_slice(&encoded_len.to_le_bytes());
+            payload.extend_from_slice(&shard_count.to_le_bytes());
+            payload.extend_from_slice(&[0u8; 4]);
+            let mut sum_encoded = 0usize;
+            let mut prev_max_key: Option<Hash> = None;
+            for shard in shards {
+                if let Some(prev) = prev_max_key {
+                    assert!(shard.max_key > prev);
+                }
+                prev_max_key = Some(shard.max_key);
+                assert!(shard.filter.encoded_len.bytes() <= LSM_FILTER_SHARD_ENCODED_MAX);
+                sum_encoded += shard.filter.encoded_len.bytes();
+                payload.extend_from_slice(&shard.max_key);
+                encode_block_pointer(&mut payload, shard.filter.root);
+                payload.extend_from_slice(&shard.filter.encoded_len.to_le_bytes());
+            }
+            assert_eq!(sum_encoded, encoded_len.bytes());
         }
     }
     assert!(payload.len() > LSM_FILTER_HEADER_SIZE);
@@ -4288,13 +4638,62 @@ fn decode_lsm_filter_root(
         }
         assert!(chunk_count <= LSM_FILTER_INDIRECT_CHUNKS_MAX);
         let mut chunk_ptrs = Vec::with_capacity(chunk_count);
+        let mut seen_addresses = std::collections::BTreeSet::new();
         for _ in 0..chunk_count {
-            chunk_ptrs.push(decode_block_pointer(&mut input, reason)?);
+            let ptr = decode_block_pointer(&mut input, reason)?;
+            if !seen_addresses.insert(ptr.address) {
+                return Err(GridForestError::Corrupt(reason));
+            }
+            chunk_ptrs.push(ptr);
         }
         if !input.is_empty() {
             return Err(GridForestError::Corrupt(reason));
         }
         return Ok(LsmFilterRootBody::Indirect(chunk_ptrs));
+    }
+    if magic == LSM_FILTER_SHARDED_ROOT_MAGIC {
+        if !(2..=LSM_FILTER_SHARDS_MAX).contains(&chunk_count) {
+            return Err(GridForestError::Corrupt(reason));
+        }
+        let mut shards = Vec::with_capacity(chunk_count);
+        let mut seen_addresses = std::collections::BTreeSet::new();
+        let mut prev_max_key: Option<Hash> = None;
+        let mut sum_encoded = 0usize;
+        for _ in 0..chunk_count {
+            let max_key = *take_bytes::<32>(&mut input, reason)?;
+            if let Some(prev) = prev_max_key
+                && max_key <= prev
+            {
+                return Err(GridForestError::Corrupt(reason));
+            }
+            prev_max_key = Some(max_key);
+            let root = decode_block_pointer(&mut input, reason)?;
+            if !seen_addresses.insert(root.address) {
+                return Err(GridForestError::Corrupt(reason));
+            }
+            let raw_len = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
+            let Some(shard_len) = LsmFilterLen::new(raw_len) else {
+                return Err(GridForestError::Corrupt(reason));
+            };
+            if shard_len.bytes() > LSM_FILTER_SHARD_ENCODED_MAX {
+                return Err(GridForestError::Corrupt(reason));
+            }
+            let Some(next_sum) = sum_encoded.checked_add(shard_len.bytes()) else {
+                return Err(GridForestError::Corrupt(reason));
+            };
+            sum_encoded = next_sum;
+            shards.push(LsmFilterShardRef {
+                max_key,
+                filter: LsmFilterRef {
+                    root,
+                    encoded_len: shard_len,
+                },
+            });
+        }
+        if !input.is_empty() || sum_encoded != encoded_len {
+            return Err(GridForestError::Corrupt(reason));
+        }
+        return Ok(LsmFilterRootBody::Sharded(shards));
     }
     Err(GridForestError::Corrupt(reason))
 }
@@ -4332,63 +4731,87 @@ fn read_lsm_filter_chunks<S: crate::storage::Storage>(
         chunk_ptrs.len(),
         encoded_len.bytes().div_ceil(LSM_FILTER_CHUNK_MAX)
     );
-    #[cfg(test)]
-    record_grid_read(|s| s.lsm_filter_blocks += usize_to_u64(chunk_ptrs.len()));
-    let payloads = grid.read_blocks(chunk_ptrs, crate::grid::UserBlockKind::Filter)?;
+    let mut scratch = crate::grid::RunScratch::new();
     let mut raw = Vec::with_capacity(encoded_len.bytes());
-    for (expected_index, payload) in payloads.iter().enumerate() {
-        let mut input = payload.as_slice();
-        let magic = *take_bytes::<4>(&mut input, reason)?;
-        let chunk_index = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
-        let chunk_len = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
-        let reserved = *take_bytes::<4>(&mut input, reason)?;
-        let expected_len = (encoded_len.bytes() - raw.len()).min(LSM_FILTER_CHUNK_MAX);
-        if magic != LSM_FILTER_CHUNK_MAGIC
-            || chunk_index != expected_index
-            || chunk_len != expected_len
-            || reserved != [0u8; 4]
-            || input.len() != chunk_len
-        {
-            return Err(GridForestError::Corrupt(reason));
+    let mut expected_index = 0usize;
+    for window in chunk_ptrs.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
+        #[cfg(test)]
+        record_grid_read(|s| s.lsm_filter_blocks += usize_to_u64(window.len()));
+        let payloads =
+            grid.read_blocks_into(window, crate::grid::UserBlockKind::Filter, &mut scratch)?;
+        assert_eq!(payloads.len(), window.len());
+        for payload in &payloads {
+            let mut input = payload.as_slice();
+            let magic = *take_bytes::<4>(&mut input, reason)?;
+            let chunk_index =
+                u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
+            let chunk_len = u32_to_usize(u32::from_le_bytes(*take_bytes::<4>(&mut input, reason)?));
+            let reserved = *take_bytes::<4>(&mut input, reason)?;
+            let expected_len = (encoded_len.bytes() - raw.len()).min(LSM_FILTER_CHUNK_MAX);
+            if magic != LSM_FILTER_CHUNK_MAGIC
+                || chunk_index != expected_index
+                || chunk_len != expected_len
+                || reserved != [0u8; 4]
+                || input.len() != chunk_len
+            {
+                return Err(GridForestError::Corrupt(reason));
+            }
+            raw.extend_from_slice(input);
+            expected_index += 1;
         }
-        raw.extend_from_slice(input);
     }
+    assert_eq!(expected_index, chunk_ptrs.len());
     assert_eq!(raw.len(), encoded_len.bytes());
     Ok(raw)
+}
+
+fn write_lsm_filter_with_blocks<S: crate::storage::Storage>(
+    grid: &mut crate::grid::Grid<S>,
+    filter: &crate::utxo_forest::BinaryFuse8,
+) -> Result<(LsmFilterRef, Vec<crate::grid::BlockAddress>), GridForestError> {
+    assert!(!filter.is_empty());
+    let mut raw = Vec::with_capacity(LSM_FILTER_ENCODED_MIN + filter.fingerprints_len());
+    filter.encode(&mut raw);
+    let encoded_len = LsmFilterLen::new(raw.len()).expect("encoded filter length is in bounds");
+    let mut written_blocks = Vec::new();
+    let body = if raw.len() <= LSM_FILTER_INLINE_MAX {
+        LsmFilterRootBody::Inline(&raw)
+    } else {
+        let chunk_ptrs = write_lsm_filter_chunks(grid, &raw)?;
+        written_blocks.extend(chunk_ptrs.iter().map(|ptr| ptr.address));
+        LsmFilterRootBody::Indirect(chunk_ptrs)
+    };
+    let root = grid.write_block(
+        crate::grid::UserBlockKind::Filter,
+        &encode_lsm_filter_root(encoded_len, &body),
+    )?;
+    written_blocks.push(root.address);
+    Ok((LsmFilterRef { root, encoded_len }, written_blocks))
 }
 
 fn write_lsm_filter<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     filter: &crate::utxo_forest::BinaryFuse8,
 ) -> Result<LsmFilterRef, GridForestError> {
-    assert!(!filter.is_empty());
-    let mut raw = Vec::with_capacity(LSM_FILTER_ENCODED_MIN + filter.fingerprints_len());
-    filter.encode(&mut raw);
-    let encoded_len = LsmFilterLen::new(raw.len()).expect("encoded filter length is in bounds");
-    let body = if raw.len() <= LSM_FILTER_INLINE_MAX {
-        LsmFilterRootBody::Inline(&raw)
-    } else {
-        LsmFilterRootBody::Indirect(write_lsm_filter_chunks(grid, &raw)?)
-    };
-    let root = grid.write_block(
-        crate::grid::UserBlockKind::Filter,
-        &encode_lsm_filter_root(encoded_len, &body),
-    )?;
-    Ok(LsmFilterRef { root, encoded_len })
+    let (filter_ref, _) = write_lsm_filter_with_blocks(grid, filter)?;
+    Ok(filter_ref)
 }
 
-fn read_lsm_filter<S: crate::storage::Storage>(
+fn decode_single_lsm_filter_body<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
-    filter_ref: LsmFilterRef,
+    body: LsmFilterRootBody<'_>,
+    encoded_len: LsmFilterLen,
 ) -> Result<crate::utxo_forest::BinaryFuse8, GridForestError> {
-    #[cfg(test)]
-    record_grid_read(|s| s.lsm_filter_blocks += 1);
-    let payload = grid.read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)?;
-    let decoded = match decode_lsm_filter_root(&payload, filter_ref.encoded_len)? {
+    let decoded = match body {
         LsmFilterRootBody::Inline(raw) => crate::utxo_forest::BinaryFuse8::decode(raw),
         LsmFilterRootBody::Indirect(chunk_ptrs) => crate::utxo_forest::BinaryFuse8::decode(
-            &read_lsm_filter_chunks(grid, &chunk_ptrs, filter_ref.encoded_len)?,
+            &read_lsm_filter_chunks(grid, &chunk_ptrs, encoded_len)?,
         ),
+        LsmFilterRootBody::Sharded(_) => {
+            return Err(GridForestError::Corrupt(
+                GridForestCorruptReason::LsmFilterBlock,
+            ));
+        }
     };
     match decoded {
         Ok(filter) if !filter.is_empty() => Ok(filter),
@@ -4398,17 +4821,116 @@ fn read_lsm_filter<S: crate::storage::Storage>(
     }
 }
 
+fn read_single_lsm_filter<S: crate::storage::Storage>(
+    grid: &crate::grid::Grid<S>,
+    filter_ref: LsmFilterRef,
+) -> Result<crate::utxo_forest::BinaryFuse8, GridForestError> {
+    #[cfg(test)]
+    record_grid_read(|s| s.lsm_filter_blocks += 1);
+    let payload = grid.read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)?;
+    let body = decode_lsm_filter_root(&payload, filter_ref.encoded_len)?;
+    decode_single_lsm_filter_body(grid, body, filter_ref.encoded_len)
+}
+
+fn read_lsm_filter<S: crate::storage::Storage>(
+    grid: &crate::grid::Grid<S>,
+    filter_ref: LsmFilterRef,
+) -> Result<LsmFilter, GridForestError> {
+    #[cfg(test)]
+    record_grid_read(|s| s.lsm_filter_blocks += 1);
+    let payload = grid.read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)?;
+    match decode_lsm_filter_root(&payload, filter_ref.encoded_len)? {
+        LsmFilterRootBody::Sharded(shard_refs) => {
+            assert!(shard_refs.len() >= 2);
+            let mut shards = Vec::with_capacity(shard_refs.len());
+            for shard_ref in shard_refs {
+                if shard_ref.filter.root.address == filter_ref.root.address {
+                    return Err(GridForestError::Corrupt(
+                        GridForestCorruptReason::LsmFilterBlock,
+                    ));
+                }
+                let filter = read_single_lsm_filter(grid, shard_ref.filter)?;
+                shards.push((shard_ref.max_key, filter));
+            }
+            Ok(LsmFilter::Sharded(shards.into_boxed_slice()))
+        }
+        body => Ok(LsmFilter::Single(decode_single_lsm_filter_body(
+            grid,
+            body,
+            filter_ref.encoded_len,
+        )?)),
+    }
+}
+
 fn read_lsm_filters<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     levels: &LsmLevels,
 ) -> Result<LsmFilters, GridForestError> {
     let mut filters = LsmFilters::default();
+    let mut total_bytes = 0usize;
     for (slot, level) in filters.iter_mut().zip(levels) {
-        if let Some(filter_ref) = level.and_then(|meta| meta.filter) {
-            *slot = Some(std::sync::Arc::new(read_lsm_filter(grid, filter_ref)?));
+        if let Some(meta) = level
+            && let Some(filter_ref) = meta.filter
+        {
+            let filter = read_lsm_filter(grid, filter_ref)?;
+            if let LsmFilter::Sharded(ref shards) = filter {
+                let first_ok = shards.first().is_some_and(|(k, _)| *k >= meta.min_key);
+                let last_ok = shards.last().is_some_and(|(k, _)| *k == meta.max_key);
+                if shards.len() < 2 || !first_ok || !last_ok {
+                    return Err(GridForestError::Corrupt(
+                        GridForestCorruptReason::LsmFilterBlock,
+                    ));
+                }
+            }
+            total_bytes = total_bytes.saturating_add(filter.memory_bytes());
+            if total_bytes > LSM_FILTERS_BYTES_MAX {
+                return Err(GridForestError::Corrupt(
+                    GridForestCorruptReason::LsmFilterBlock,
+                ));
+            }
+            *slot = Some(std::sync::Arc::new(filter));
         }
     }
+    assert!(lsm_filters_memory_bytes(&filters) <= LSM_FILTERS_BYTES_MAX);
     Ok(filters)
+}
+
+fn record_unique_filter_pointer(
+    ptr: crate::grid::BlockPointer,
+    seen: &mut std::collections::BTreeSet<crate::grid::BlockAddress>,
+    out: &mut Vec<crate::grid::BlockPointer>,
+) -> Result<(), GridForestError> {
+    if !seen.insert(ptr.address) {
+        return Err(GridForestError::Corrupt(
+            GridForestCorruptReason::LsmFilterBlock,
+        ));
+    }
+    out.push(ptr);
+    Ok(())
+}
+
+fn collect_single_lsm_filter_pointers<S: crate::storage::Storage>(
+    grid: &crate::grid::Grid<S>,
+    filter_ref: LsmFilterRef,
+    seen: &mut std::collections::BTreeSet<crate::grid::BlockAddress>,
+    out: &mut Vec<crate::grid::BlockPointer>,
+) -> Result<(), GridForestError> {
+    record_unique_filter_pointer(filter_ref.root, seen, out)?;
+    #[cfg(test)]
+    record_grid_read(|s| s.lsm_compaction_filter_blocks += 1);
+    let payload = grid.read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)?;
+    match decode_lsm_filter_root(&payload, filter_ref.encoded_len)? {
+        LsmFilterRootBody::Inline(_) => Ok(()),
+        LsmFilterRootBody::Indirect(chunk_ptrs) => {
+            for ptr in chunk_ptrs {
+                record_unique_filter_pointer(ptr, seen, out)?;
+            }
+            Ok(())
+        }
+        LsmFilterRootBody::Sharded(_) => Err(GridForestError::Corrupt(
+            GridForestCorruptReason::LsmFilterBlock,
+        )),
+    }
 }
 
 fn collect_lsm_filter_pointers<S: crate::storage::Storage>(
@@ -4416,14 +4938,36 @@ fn collect_lsm_filter_pointers<S: crate::storage::Storage>(
     filter_ref: LsmFilterRef,
     out: &mut Vec<crate::grid::BlockPointer>,
 ) -> Result<(), GridForestError> {
-    out.push(filter_ref.root);
+    let mut seen = std::collections::BTreeSet::new();
+    record_unique_filter_pointer(filter_ref.root, &mut seen, out)?;
     #[cfg(test)]
     record_grid_read(|s| s.lsm_compaction_filter_blocks += 1);
     let payload = grid.read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)?;
-    if let LsmFilterRootBody::Indirect(chunk_ptrs) =
-        decode_lsm_filter_root(&payload, filter_ref.encoded_len)?
-    {
-        out.extend(chunk_ptrs);
+    match decode_lsm_filter_root(&payload, filter_ref.encoded_len)? {
+        LsmFilterRootBody::Inline(_) => Ok(()),
+        LsmFilterRootBody::Indirect(chunk_ptrs) => {
+            for ptr in chunk_ptrs {
+                record_unique_filter_pointer(ptr, &mut seen, out)?;
+            }
+            Ok(())
+        }
+        LsmFilterRootBody::Sharded(shard_refs) => {
+            for shard_ref in shard_refs {
+                collect_single_lsm_filter_pointers(grid, shard_ref.filter, &mut seen, out)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn release_lsm_filter<S: crate::storage::Storage>(
+    grid: &mut crate::grid::Grid<S>,
+    filter_ref: LsmFilterRef,
+) -> Result<(), GridForestError> {
+    let mut ptrs = Vec::new();
+    collect_lsm_filter_pointers(grid, filter_ref, &mut ptrs)?;
+    for ptr in ptrs {
+        release_grid_block(grid, ptr.address, GridForestCorruptReason::LsmFilterBlock)?;
     }
     Ok(())
 }
@@ -4581,6 +5125,7 @@ fn decode_lsm_index_block(
         return Err(GridForestError::Corrupt(reason));
     }
     let mut children = Vec::with_capacity(count);
+    let mut seen_addresses = std::collections::BTreeSet::new();
     let mut prev_key: Option<Hash> = None;
     for _ in 0..count {
         let key = *take_bytes::<32>(&mut input, reason)?;
@@ -4591,6 +5136,9 @@ fn decode_lsm_index_block(
         }
         prev_key = Some(key);
         let ptr = decode_block_pointer(&mut input, reason)?;
+        if !seen_addresses.insert(ptr.address) {
+            return Err(GridForestError::Corrupt(reason));
+        }
         children.push((key, ptr));
     }
     if !input.is_empty() {
@@ -4599,120 +5147,339 @@ fn decode_lsm_index_block(
     Ok(children)
 }
 
-fn write_lsm_index_tree<S: crate::storage::Storage>(
-    grid: &mut crate::grid::Grid<S>,
-    mut level_nodes: Vec<(Hash, crate::grid::BlockPointer)>,
-    config: GridForestConfig,
-) -> Result<(crate::grid::BlockPointer, u8), GridForestError> {
-    let mut tree_height: u8 = 0;
-    while level_nodes.len() > 1 {
-        tree_height += 1;
-        if tree_height > LSM_TREE_HEIGHT_MAX {
-            return Err(GridForestError::Corrupt(
-                GridForestCorruptReason::LsmIndexBlock,
-            ));
-        }
-        let mut parent_nodes =
-            Vec::with_capacity(level_nodes.len().div_ceil(config.lsm_index_fanout));
-        let mut batch_bufs: Vec<Vec<u8>> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-        let mut batch_keys: Vec<Hash> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-        for chunk in level_nodes.chunks(config.lsm_index_fanout) {
-            batch_bufs.push(encode_lsm_index_block(tree_height, chunk)?);
-            batch_keys.push(chunk[0].0);
-            if batch_bufs.len() == crate::grid::WRITE_BATCH_BLOCKS_MAX {
-                let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-                    .iter()
-                    .map(|b| (crate::grid::UserBlockKind::TableIndex, b.as_slice()))
-                    .collect();
-                let ptrs = grid.write_blocks(&refs)?;
-                for (key, ptr) in batch_keys.drain(..).zip(ptrs) {
-                    parent_nodes.push((key, ptr));
-                }
-                batch_bufs.clear();
-            }
-        }
-        if !batch_bufs.is_empty() {
-            let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-                .iter()
-                .map(|b| (crate::grid::UserBlockKind::TableIndex, b.as_slice()))
-                .collect();
-            let ptrs = grid.write_blocks(&refs)?;
-            for (key, ptr) in batch_keys.drain(..).zip(ptrs) {
-                parent_nodes.push((key, ptr));
-            }
-        }
-        level_nodes = parent_nodes;
-    }
-    let Some(&(_, root)) = level_nodes.first() else {
-        return Err(GridForestError::Corrupt(
-            GridForestCorruptReason::LsmDataBlock,
-        ));
-    };
-    Ok((root, tree_height))
+struct StreamingLsmIndexWriter {
+    fanout: usize,
+    levels: Vec<Vec<(Hash, crate::grid::BlockPointer)>>,
+    last_data_key: Option<Hash>,
 }
 
+impl StreamingLsmIndexWriter {
+    fn new(fanout: usize) -> Self {
+        assert!((2..=LSM_INDEX_FANOUT_MAX).contains(&fanout));
+        Self {
+            fanout,
+            levels: Vec::new(),
+            last_data_key: None,
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|level| level.len() * size_of::<(Hash, crate::grid::BlockPointer)>() + 128)
+            .sum()
+    }
+
+    fn push_data_block<S: crate::storage::Storage>(
+        &mut self,
+        grid: &mut crate::grid::Grid<S>,
+        first_key: Hash,
+        ptr: crate::grid::BlockPointer,
+    ) -> Result<(), GridForestError> {
+        if let Some(prev) = self.last_data_key {
+            assert!(first_key > prev);
+        }
+        self.last_data_key = Some(first_key);
+        if self.levels.is_empty() {
+            self.levels.push(Vec::new());
+        }
+        self.levels[0].push((first_key, ptr));
+        let mut h = 0usize;
+        while self.levels[h].len() == self.fanout {
+            let target_height = u8::try_from(h + 1).expect("index height fits in u8");
+            if target_height > LSM_TREE_HEIGHT_MAX {
+                return Err(GridForestError::Corrupt(
+                    GridForestCorruptReason::LsmIndexBlock,
+                ));
+            }
+            let parent_key = self.levels[h][0].0;
+            let encoded = encode_lsm_index_block(target_height, &self.levels[h])?;
+            let idx_ptr = grid.write_block(crate::grid::UserBlockKind::TableIndex, &encoded)?;
+            self.levels[h].clear();
+            if self.levels.len() == h + 1 {
+                self.levels.push(Vec::new());
+            }
+            self.levels[h + 1].push((parent_key, idx_ptr));
+            h += 1;
+        }
+        assert!(self.levels.len() <= usize::from(LSM_TREE_HEIGHT_MAX) + 1);
+        Ok(())
+    }
+
+    fn finish<S: crate::storage::Storage>(
+        mut self,
+        grid: &mut crate::grid::Grid<S>,
+    ) -> Result<(crate::grid::BlockPointer, u8), GridForestError> {
+        if self.levels.is_empty() {
+            return Err(GridForestError::Corrupt(
+                GridForestCorruptReason::LsmDataBlock,
+            ));
+        }
+        for h in 0..=usize::from(LSM_TREE_HEIGHT_MAX) {
+            assert!(h < self.levels.len());
+            let has_higher = self.levels[h + 1..].iter().any(|level| !level.is_empty());
+            if !has_higher && self.levels[h].len() == 1 {
+                let root = self.levels[h][0].1;
+                let tree_height = u8::try_from(h).expect("index height fits in u8");
+                assert!(tree_height <= LSM_TREE_HEIGHT_MAX);
+                return Ok((root, tree_height));
+            }
+            if !self.levels[h].is_empty() {
+                let target_height = u8::try_from(h + 1).expect("index height fits in u8");
+                if target_height > LSM_TREE_HEIGHT_MAX {
+                    return Err(GridForestError::Corrupt(
+                        GridForestCorruptReason::LsmIndexBlock,
+                    ));
+                }
+                let parent_key = self.levels[h][0].0;
+                let encoded = encode_lsm_index_block(target_height, &self.levels[h])?;
+                let idx_ptr = grid.write_block(crate::grid::UserBlockKind::TableIndex, &encoded)?;
+                self.levels[h].clear();
+                if self.levels.len() == h + 1 {
+                    self.levels.push(Vec::new());
+                }
+                self.levels[h + 1].push((parent_key, idx_ptr));
+                assert!(self.levels[h + 1].len() <= self.fanout);
+            }
+        }
+        Err(GridForestError::Corrupt(
+            GridForestCorruptReason::LsmIndexBlock,
+        ))
+    }
+}
+
+struct ActiveLsmFilterWriter {
+    keys: crate::utxo_forest::OrderedPrefixFilterKeys,
+    shard_entry_count: usize,
+    shard_max_key: Option<Hash>,
+    shards: Vec<(Hash, LsmFilterRef, crate::utxo_forest::BinaryFuse8)>,
+    written_blocks: Vec<crate::grid::BlockAddress>,
+    total_encoded_bytes: usize,
+    total_memory_bytes: usize,
+    total_entries: usize,
+    shard_keys_max: usize,
+    max_keys: usize,
+    max_memory_bytes: usize,
+}
+
+impl ActiveLsmFilterWriter {
+    fn memory_bytes(&self) -> usize {
+        self.shard_entry_count
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(self.total_memory_bytes)
+    }
+
+    fn release_written_blocks<S: crate::storage::Storage>(
+        &mut self,
+        grid: &mut crate::grid::Grid<S>,
+    ) {
+        for addr in self.written_blocks.drain(..) {
+            grid.release_block(addr);
+        }
+    }
+
+    fn flush_current_shard<S: crate::storage::Storage>(
+        &mut self,
+        grid: &mut crate::grid::Grid<S>,
+        check_memory: &mut impl FnMut(usize, usize),
+    ) -> Result<bool, GridForestError> {
+        assert!(self.shard_entry_count > 0);
+        let max_key = self.shard_max_key.take().expect("non-empty shard has max");
+        let keys = std::mem::replace(
+            &mut self.keys,
+            crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(0),
+        );
+        self.shard_entry_count = 0;
+        let unique_keys = keys.finish();
+        let build_scratch = estimate_filter_build_scratch_bytes(unique_keys.len());
+        check_memory(self.memory_bytes(), build_scratch);
+        let filter = match crate::utxo_forest::BinaryFuse8::build_unique(&unique_keys) {
+            Ok(built) => built,
+            Err(error) => {
+                assert_eq!(error, crate::utxo_forest::FilterError::BuildFailed);
+                self.release_written_blocks(grid);
+                return Ok(false);
+            }
+        };
+        drop(unique_keys);
+        let shard_encoded_bytes = LSM_FILTER_ENCODED_MIN + filter.fingerprints_len();
+        let shard_memory_bytes =
+            size_of::<(Hash, crate::utxo_forest::BinaryFuse8)>() + filter.fingerprints_len();
+        let next_encoded = self.total_encoded_bytes.saturating_add(shard_encoded_bytes);
+        let next_memory = self.total_memory_bytes.saturating_add(shard_memory_bytes);
+        if shard_encoded_bytes > LSM_FILTER_SHARD_ENCODED_MAX
+            || next_encoded > LSM_FILTER_ENCODED_MAX
+            || size_of::<LsmFilter>().saturating_add(next_memory) > self.max_memory_bytes
+            || self.shards.len() >= LSM_FILTER_SHARDS_MAX
+        {
+            self.release_written_blocks(grid);
+            return Ok(false);
+        }
+        let (filter_ref, blocks) = write_lsm_filter_with_blocks(grid, &filter)?;
+        assert_eq!(filter_ref.encoded_len.bytes(), shard_encoded_bytes);
+        self.written_blocks.extend(blocks);
+        self.total_encoded_bytes = next_encoded;
+        self.total_memory_bytes = next_memory;
+        self.shards.push((max_key, filter_ref, filter));
+        Ok(true)
+    }
+}
+
+enum StreamingLsmFilterWriter {
+    Disabled,
+    Active(Box<ActiveLsmFilterWriter>),
+}
+
+impl StreamingLsmFilterWriter {
+    fn new(
+        allow_filter: bool,
+        shard_keys_max: usize,
+        max_keys: usize,
+        max_memory_bytes: usize,
+    ) -> Self {
+        assert!((1..=LSM_FILTER_SHARD_KEYS_MAX).contains(&shard_keys_max));
+        assert!(max_keys <= LSM_FILTER_KEYS_MAX);
+        assert!(max_memory_bytes <= LSM_FILTERS_BYTES_MAX);
+        if !allow_filter || max_memory_bytes < LSM_FILTER_ENCODED_MIN {
+            return StreamingLsmFilterWriter::Disabled;
+        }
+        StreamingLsmFilterWriter::Active(Box::new(ActiveLsmFilterWriter {
+            keys: crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(0),
+            shard_entry_count: 0,
+            shard_max_key: None,
+            shards: Vec::new(),
+            written_blocks: Vec::new(),
+            total_encoded_bytes: 0,
+            total_memory_bytes: 0,
+            total_entries: 0,
+            shard_keys_max,
+            max_keys,
+            max_memory_bytes,
+        }))
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            StreamingLsmFilterWriter::Disabled => 0,
+            StreamingLsmFilterWriter::Active(active) => active.memory_bytes(),
+        }
+    }
+
+    fn push<S: crate::storage::Storage>(
+        &mut self,
+        grid: &mut crate::grid::Grid<S>,
+        key: Hash,
+        check_memory: &mut impl FnMut(usize, usize),
+    ) -> Result<(), GridForestError> {
+        let StreamingLsmFilterWriter::Active(active) = self else {
+            return Ok(());
+        };
+        if active.total_entries >= active.max_keys {
+            active.release_written_blocks(grid);
+            *self = StreamingLsmFilterWriter::Disabled;
+            return Ok(());
+        }
+        if active.shard_entry_count == active.shard_keys_max
+            && !active.flush_current_shard(grid, check_memory)?
+        {
+            *self = StreamingLsmFilterWriter::Disabled;
+            return Ok(());
+        }
+        active.keys.push_le_bytes(lsm_filter_prefix(&key));
+        active.shard_entry_count += 1;
+        active.total_entries += 1;
+        active.shard_max_key = Some(key);
+        Ok(())
+    }
+
+    fn finish<S: crate::storage::Storage>(
+        self,
+        grid: &mut crate::grid::Grid<S>,
+        check_memory: &mut impl FnMut(usize, usize),
+    ) -> Result<Option<(LsmFilterRef, LsmFilter)>, GridForestError> {
+        let StreamingLsmFilterWriter::Active(mut active) = self else {
+            return Ok(None);
+        };
+        if active.total_entries == 0 {
+            return Ok(None);
+        }
+        if active.shards.is_empty() {
+            assert!(active.shard_entry_count > 0);
+            active.shard_entry_count = 0;
+            let unique_keys = active.keys.finish();
+            let build_scratch = estimate_filter_build_scratch_bytes(unique_keys.len());
+            check_memory(active.total_memory_bytes, build_scratch);
+            let filter = match crate::utxo_forest::BinaryFuse8::build_unique(&unique_keys) {
+                Ok(built) => built,
+                Err(error) => {
+                    assert_eq!(error, crate::utxo_forest::FilterError::BuildFailed);
+                    return Ok(None);
+                }
+            };
+            drop(unique_keys);
+            if LsmFilter::single_memory_bytes(&filter) > active.max_memory_bytes {
+                return Ok(None);
+            }
+            let filter_ref = write_lsm_filter(grid, &filter)?;
+            return Ok(Some((filter_ref, LsmFilter::Single(filter))));
+        }
+        if active.shard_entry_count > 0 && !active.flush_current_shard(grid, check_memory)? {
+            return Ok(None);
+        }
+        assert!(active.shards.len() >= 2);
+        assert!(active.shards.len() <= LSM_FILTER_SHARDS_MAX);
+        let mut shard_refs = Vec::with_capacity(active.shards.len());
+        let mut shard_filters = Vec::with_capacity(active.shards.len());
+        for (max_key, filter_ref, filter) in active.shards {
+            shard_refs.push(LsmFilterShardRef {
+                max_key,
+                filter: filter_ref,
+            });
+            shard_filters.push((max_key, filter));
+        }
+        let encoded_len =
+            LsmFilterLen::new(active.total_encoded_bytes).expect("sharded filter length fits");
+        let root_payload =
+            encode_lsm_filter_root(encoded_len, &LsmFilterRootBody::Sharded(shard_refs));
+        let root = grid.write_block(crate::grid::UserBlockKind::Filter, &root_payload)?;
+        let filter = LsmFilter::Sharded(shard_filters.into_boxed_slice());
+        assert!(filter.memory_bytes() <= active.max_memory_bytes);
+        Ok(Some((LsmFilterRef { root, encoded_len }, filter)))
+    }
+}
+
+fn write_lsm_table_with_filter_budget<S: crate::storage::Storage>(
+    grid: &mut crate::grid::Grid<S>,
+    entries: &[(Hash, Option<u64>)],
+    config: GridForestConfig,
+    max_filter_bytes: usize,
+    check_memory: &mut impl FnMut(usize, usize),
+) -> Result<(LsmLevelMeta, Option<LsmFilter>), GridForestError> {
+    assert!(!entries.is_empty());
+    let allow_filter =
+        entries.len() <= LSM_FILTER_KEYS_MAX && max_filter_bytes >= LSM_FILTER_ENCODED_MIN;
+    let mut writer = StreamingLsmTableWriter::new(config, allow_filter, max_filter_bytes);
+    for &(key, value) in entries {
+        writer.push(grid, key, value, check_memory)?;
+    }
+    let finished = writer.finish(grid, check_memory)?;
+    Ok(finished.expect("non-empty entries produce table"))
+}
+
+#[cfg(test)]
 fn write_lsm_table<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     entries: &[(Hash, Option<u64>)],
     config: GridForestConfig,
-) -> Result<(LsmLevelMeta, Option<crate::utxo_forest::BinaryFuse8>), GridForestError> {
-    assert!(!entries.is_empty());
-    let Some(&(min_key, _)) = entries.first() else {
-        return Err(GridForestError::Corrupt(
-            GridForestCorruptReason::LsmDataBlock,
-        ));
-    };
-    let Some(&(max_key, _)) = entries.last() else {
-        return Err(GridForestError::Corrupt(
-            GridForestCorruptReason::LsmDataBlock,
-        ));
-    };
-    let mut level_nodes: Vec<(Hash, crate::grid::BlockPointer)> =
-        Vec::with_capacity(entries.len().div_ceil(config.lsm_entries_per_block));
-    let mut batch_bufs: Vec<Vec<u8>> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-    let mut batch_keys: Vec<Hash> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-    for chunk in entries.chunks(config.lsm_entries_per_block) {
-        batch_bufs.push(encode_lsm_data_block(chunk)?);
-        batch_keys.push(chunk[0].0);
-        if batch_bufs.len() == crate::grid::WRITE_BATCH_BLOCKS_MAX {
-            let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-                .iter()
-                .map(|b| (crate::grid::UserBlockKind::TableData, b.as_slice()))
-                .collect();
-            let ptrs = grid.write_blocks(&refs)?;
-            for (key, ptr) in batch_keys.drain(..).zip(ptrs) {
-                level_nodes.push((key, ptr));
-            }
-            batch_bufs.clear();
-        }
-    }
-    if !batch_bufs.is_empty() {
-        let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-            .iter()
-            .map(|b| (crate::grid::UserBlockKind::TableData, b.as_slice()))
-            .collect();
-        let ptrs = grid.write_blocks(&refs)?;
-        for (key, ptr) in batch_keys.drain(..).zip(ptrs) {
-            level_nodes.push((key, ptr));
-        }
-    }
-    let (root, tree_height) = write_lsm_index_tree(grid, level_nodes, config)?;
-    let filter = build_lsm_filter(entries);
-    let filter_ref = match &filter {
-        Some(built_filter) => Some(write_lsm_filter(grid, built_filter)?),
-        None => None,
-    };
-    Ok((
-        LsmLevelMeta {
-            root,
-            tree_height,
-            entry_count: usize_to_u64(entries.len()),
-            min_key,
-            max_key,
-            filter: filter_ref,
-        },
-        filter,
-    ))
+) -> Result<(LsmLevelMeta, Option<LsmFilter>), GridForestError> {
+    let mut noop_check = |_writer_bytes: usize, _extra_bytes: usize| {};
+    write_lsm_table_with_filter_budget(
+        grid,
+        entries,
+        config,
+        LSM_FILTERS_BYTES_MAX,
+        &mut noop_check,
+    )
 }
 
 fn read_lsm_index_cached<S: crate::storage::Storage>(
@@ -4764,7 +5531,7 @@ fn lookup_lsm_data_ptr<S: crate::storage::Storage>(
 fn lookup_lsm_table<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
-    filter: Option<&crate::utxo_forest::BinaryFuse8>,
+    filter: Option<&LsmFilter>,
     index_cache: &std::cell::RefCell<LsmIndexCache>,
     read_scratch: &mut crate::grid::RunScratch,
     sorted_keys: &[Hash],
@@ -4778,7 +5545,7 @@ fn lookup_lsm_table<S: crate::storage::Storage>(
             continue;
         }
         if let Some(filter) = filter
-            && !filter.contains(u64::from_le_bytes(lsm_filter_prefix(&key)))
+            && !filter.contains(&key)
         {
             continue;
         }
@@ -4882,94 +5649,40 @@ fn lookup_lsm_levels<S: crate::storage::Storage>(
     Ok(positions)
 }
 
-fn collect_lsm_table_data_ptrs<S: crate::storage::Storage>(
+fn read_lsm_index_for_compaction<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
     height: u8,
-    config: GridForestConfig,
+    max_fanout: usize,
     index_cache: &std::cell::RefCell<LsmIndexCache>,
-    data_ptrs: &mut Vec<crate::grid::BlockPointer>,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
-) -> Result<(), GridForestError> {
-    assert!(height <= LSM_TREE_HEIGHT_MAX);
-    to_release.push(ptr.address);
-    if height == 0 {
-        data_ptrs.push(ptr);
-        return Ok(());
+) -> Result<LsmIndexChildren, GridForestError> {
+    if let Some(cached) = index_cache.borrow().get(ptr, height) {
+        return Ok(cached);
     }
-    let children: LsmIndexChildren = if let Some(cached) = index_cache.borrow().get(ptr, height) {
-        cached
-    } else {
-        #[cfg(test)]
-        record_grid_read(|s| s.lsm_compaction_index_blocks += 1);
-        let payload = grid.read_block(ptr, crate::grid::UserBlockKind::TableIndex)?;
-        std::sync::Arc::from(decode_lsm_index_block(
-            &payload,
-            height,
-            config.lsm_index_fanout,
-        )?)
-    };
-    for &(_, child_ptr) in children.iter() {
-        collect_lsm_table_data_ptrs(
-            grid,
-            child_ptr,
-            height - 1,
-            config,
-            index_cache,
-            data_ptrs,
-            to_release,
-        )?;
-    }
-    Ok(())
+    #[cfg(test)]
+    record_grid_read(|s| s.lsm_compaction_index_blocks += 1);
+    let payload = grid.read_block(ptr, crate::grid::UserBlockKind::TableIndex)?;
+    Ok(std::sync::Arc::from(decode_lsm_index_block(
+        &payload, height, max_fanout,
+    )?))
 }
 
 fn read_lsm_table_entries_and_release<S: crate::storage::Storage>(
-    grid: &crate::grid::Grid<S>,
+    grid: &mut crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
     config: GridForestConfig,
     index_cache: &std::cell::RefCell<LsmIndexCache>,
     read_scratch: &mut crate::grid::RunScratch,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<Vec<(Hash, Option<u64>)>, GridForestError> {
-    let mut data_ptrs = Vec::new();
-    collect_lsm_table_data_ptrs(
-        grid,
-        meta.root,
-        meta.tree_height,
-        config,
-        index_cache,
-        &mut data_ptrs,
-        to_release,
-    )?;
-    if let Some(filter_ref) = meta.filter {
-        let mut filter_ptrs = Vec::new();
-        collect_lsm_filter_pointers(grid, filter_ref, &mut filter_ptrs)?;
-        for ptr in filter_ptrs {
-            to_release.push(ptr.address);
-        }
-    }
-    let cap = usize::try_from(meta.entry_count).unwrap_or(0).min(65_536);
+    let mut stream = LsmTableStream::open(grid, meta, config, index_cache)?;
+    let cap = usize::try_from(meta.entry_count)
+        .unwrap_or(0)
+        .min(LSM_COMPACTION_IN_MEMORY_ENTRIES_MAX);
     let mut entries = Vec::with_capacity(cap);
-    for window in data_ptrs.chunks(LSM_COMPACTION_READ_BLOCKS_MAX) {
-        #[cfg(test)]
-        record_grid_read(|s| s.lsm_compaction_data_blocks += usize_to_u64(window.len()));
-        let payloads = read_grid_blocks_parallel(
-            grid,
-            window,
-            crate::grid::UserBlockKind::TableData,
-            read_scratch,
-        )?;
-        for payload in payloads {
-            let decoded = decode_lsm_data_block(&payload, config.lsm_entries_per_block)?;
-            if let (Some(&(prev_key, _)), Some(&(next_key, _))) = (entries.last(), decoded.first())
-                && next_key <= prev_key
-            {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::LsmDataBlock,
-                ));
-            }
-            entries.extend(decoded);
-        }
+    while stream.peek(grid, index_cache, read_scratch)?.is_some() {
+        let entry = stream.pop().expect("peeked entry exists");
+        entries.push(entry);
+        assert!(usize_to_u64(entries.len()) <= meta.entry_count);
     }
     if usize_to_u64(entries.len()) != meta.entry_count {
         return Err(GridForestError::Corrupt(
@@ -5032,73 +5745,178 @@ fn merge_lsm_entries(
     merged
 }
 
+struct LsmIndexCursorFrame {
+    height: u8,
+    children: LsmIndexChildren,
+    next_idx: usize,
+}
+
+enum LsmTableSource {
+    SingleLeaf(Option<crate::grid::BlockPointer>),
+    IndexCursor(Vec<LsmIndexCursorFrame>),
+}
+
 struct LsmTableStream {
-    data_ptrs: Vec<crate::grid::BlockPointer>,
-    next_block_idx: usize,
+    source: LsmTableSource,
     buf: std::collections::VecDeque<(Hash, Option<u64>)>,
     expected_entries: u64,
     emitted_entries: u64,
     last_decoded_key: Option<Hash>,
     entries_per_block: usize,
+    index_fanout: usize,
 }
 
 impl LsmTableStream {
     fn open<S: crate::storage::Storage>(
-        grid: &crate::grid::Grid<S>,
+        grid: &mut crate::grid::Grid<S>,
         meta: &LsmLevelMeta,
         config: GridForestConfig,
         index_cache: &std::cell::RefCell<LsmIndexCache>,
-        to_release: &mut Vec<crate::grid::BlockAddress>,
     ) -> Result<Self, GridForestError> {
-        let mut data_ptrs = Vec::new();
-        collect_lsm_table_data_ptrs(
-            grid,
-            meta.root,
-            meta.tree_height,
-            config,
-            index_cache,
-            &mut data_ptrs,
-            to_release,
-        )?;
-        if let Some(filter_ref) = meta.filter {
-            let mut filter_ptrs = Vec::new();
-            collect_lsm_filter_pointers(grid, filter_ref, &mut filter_ptrs)?;
-            for ptr in filter_ptrs {
-                to_release.push(ptr.address);
-            }
-        }
         assert!(meta.entry_count >= 1);
-        assert!(!data_ptrs.is_empty());
+        assert!(meta.tree_height <= LSM_TREE_HEIGHT_MAX);
+        if let Some(filter_ref) = meta.filter {
+            release_lsm_filter(grid, filter_ref)?;
+        }
+        let source = if meta.tree_height == 0 {
+            LsmTableSource::SingleLeaf(Some(meta.root))
+        } else {
+            let children = read_lsm_index_for_compaction(
+                grid,
+                meta.root,
+                meta.tree_height,
+                config.lsm_index_fanout,
+                index_cache,
+            )?;
+            release_grid_block(
+                grid,
+                meta.root.address,
+                GridForestCorruptReason::LsmIndexBlock,
+            )?;
+            let mut cursor = Vec::with_capacity(usize::from(meta.tree_height));
+            cursor.push(LsmIndexCursorFrame {
+                height: meta.tree_height,
+                children,
+                next_idx: 0,
+            });
+            LsmTableSource::IndexCursor(cursor)
+        };
         Ok(Self {
-            data_ptrs,
-            next_block_idx: 0,
+            source,
             buf: std::collections::VecDeque::new(),
             expected_entries: meta.entry_count,
             emitted_entries: 0,
             last_decoded_key: None,
             entries_per_block: config.lsm_entries_per_block,
+            index_fanout: config.lsm_index_fanout,
         })
+    }
+
+    fn memory_bytes(&self) -> usize {
+        let buf_bytes = self.buf.len() * size_of::<(Hash, Option<u64>)>();
+        let cursor_bytes: usize = match &self.source {
+            LsmTableSource::SingleLeaf(_) => 0,
+            LsmTableSource::IndexCursor(cursor) => cursor
+                .iter()
+                .map(|frame| {
+                    frame.children.len() * size_of::<(Hash, crate::grid::BlockPointer)>() + 128
+                })
+                .sum(),
+        };
+        buf_bytes.saturating_add(cursor_bytes)
+    }
+
+    fn next_data_ptrs<S: crate::storage::Storage>(
+        &mut self,
+        grid: &mut crate::grid::Grid<S>,
+        index_cache: &std::cell::RefCell<LsmIndexCache>,
+        out: &mut Vec<crate::grid::BlockPointer>,
+        max_count: usize,
+    ) -> Result<(), GridForestError> {
+        assert!(max_count >= 1);
+        out.clear();
+        let cursor = match &mut self.source {
+            LsmTableSource::SingleLeaf(leaf_opt) => {
+                if let Some(leaf) = leaf_opt.take() {
+                    out.push(leaf);
+                }
+                return Ok(());
+            }
+            LsmTableSource::IndexCursor(cursor) => cursor,
+        };
+        let steps_max = max_count
+            .saturating_mul(2 * usize::from(LSM_TREE_HEIGHT_MAX) + 1)
+            .saturating_add(usize::from(LSM_TREE_HEIGHT_MAX));
+        let mut steps = 0usize;
+        while out.len() < max_count {
+            let Some(top) = cursor.last_mut() else {
+                break;
+            };
+            steps += 1;
+            assert!(steps <= steps_max);
+            if top.next_idx >= top.children.len() {
+                cursor.pop();
+                continue;
+            }
+            let child_ptr = top.children[top.next_idx].1;
+            let child_height = top.height - 1;
+            top.next_idx += 1;
+            if child_height == 0 {
+                out.push(child_ptr);
+            } else {
+                let children = read_lsm_index_for_compaction(
+                    grid,
+                    child_ptr,
+                    child_height,
+                    self.index_fanout,
+                    index_cache,
+                )?;
+                release_grid_block(
+                    grid,
+                    child_ptr.address,
+                    GridForestCorruptReason::LsmIndexBlock,
+                )?;
+                assert!(cursor.len() < usize::from(LSM_TREE_HEIGHT_MAX));
+                cursor.push(LsmIndexCursorFrame {
+                    height: child_height,
+                    children,
+                    next_idx: 0,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn refill<S: crate::storage::Storage>(
         &mut self,
-        grid: &crate::grid::Grid<S>,
+        grid: &mut crate::grid::Grid<S>,
+        index_cache: &std::cell::RefCell<LsmIndexCache>,
         read_scratch: &mut crate::grid::RunScratch,
-    ) -> Result<(), GridForestError> {
-        if !self.buf.is_empty() || self.next_block_idx >= self.data_ptrs.len() {
-            return Ok(());
+    ) -> Result<bool, GridForestError> {
+        if !self.buf.is_empty() {
+            return Ok(false);
         }
-        let end = (self.next_block_idx + LSM_COMPACTION_READ_BLOCKS_MAX).min(self.data_ptrs.len());
-        let window = &self.data_ptrs[self.next_block_idx..end];
-        self.next_block_idx = end;
+        let mut window = Vec::with_capacity(LSM_COMPACTION_READ_BLOCKS_MAX);
+        self.next_data_ptrs(
+            grid,
+            index_cache,
+            &mut window,
+            LSM_COMPACTION_READ_BLOCKS_MAX,
+        )?;
+        if window.is_empty() {
+            return Ok(false);
+        }
         #[cfg(test)]
         record_grid_read(|s| s.lsm_compaction_data_blocks += usize_to_u64(window.len()));
         let payloads = read_grid_blocks_parallel(
             grid,
-            window,
+            &window,
             crate::grid::UserBlockKind::TableData,
             read_scratch,
         )?;
+        for ptr in window {
+            release_grid_block(grid, ptr.address, GridForestCorruptReason::LsmDataBlock)?;
+        }
         for payload in payloads {
             let decoded = decode_lsm_data_block(&payload, self.entries_per_block)?;
             if let (Some(prev_key), Some(&(first_key, _))) =
@@ -5123,16 +5941,17 @@ impl LsmTableStream {
                 ));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn peek<S: crate::storage::Storage>(
         &mut self,
-        grid: &crate::grid::Grid<S>,
+        grid: &mut crate::grid::Grid<S>,
+        index_cache: &std::cell::RefCell<LsmIndexCache>,
         read_scratch: &mut crate::grid::RunScratch,
     ) -> Result<Option<(Hash, Option<u64>)>, GridForestError> {
         if self.buf.is_empty() {
-            self.refill(grid, read_scratch)?;
+            let _ = self.refill(grid, index_cache, read_scratch)?;
         }
         if let Some(&entry) = self.buf.front() {
             return Ok(Some(entry));
@@ -5157,28 +5976,64 @@ struct StreamingLsmTableWriter {
     current_chunk: Vec<(Hash, Option<u64>)>,
     batch_bufs: Vec<Vec<u8>>,
     batch_keys: Vec<Hash>,
-    level_nodes: Vec<(Hash, crate::grid::BlockPointer)>,
-    filter_keys: Option<crate::utxo_forest::OrderedPrefixFilterKeys>,
+    index_writer: StreamingLsmIndexWriter,
+    filter_writer: StreamingLsmFilterWriter,
     entry_count: u64,
     min_key: Option<Hash>,
     max_key: Option<Hash>,
 }
 
 impl StreamingLsmTableWriter {
-    fn new(config: GridForestConfig, allow_filter: bool) -> Self {
-        let filter_keys =
-            allow_filter.then(|| crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(0));
+    fn new(config: GridForestConfig, allow_filter: bool, max_filter_bytes: usize) -> Self {
+        Self::with_filter_limits(
+            config,
+            allow_filter,
+            LSM_FILTER_SHARD_KEYS_MAX,
+            LSM_FILTER_KEYS_MAX,
+            max_filter_bytes,
+        )
+    }
+
+    fn with_filter_limits(
+        config: GridForestConfig,
+        allow_filter: bool,
+        shard_keys_max: usize,
+        max_filter_keys: usize,
+        max_filter_bytes: usize,
+    ) -> Self {
         Self {
             config,
             current_chunk: Vec::with_capacity(config.lsm_entries_per_block),
             batch_bufs: Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX),
             batch_keys: Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX),
-            level_nodes: Vec::new(),
-            filter_keys,
+            index_writer: StreamingLsmIndexWriter::new(config.lsm_index_fanout),
+            filter_writer: StreamingLsmFilterWriter::new(
+                allow_filter,
+                shard_keys_max,
+                max_filter_keys,
+                max_filter_bytes,
+            ),
             entry_count: 0,
             min_key: None,
             max_key: None,
         }
+    }
+
+    fn non_filter_memory_bytes_of(
+        current_chunk: &[(Hash, Option<u64>)],
+        batch_bufs: &[Vec<u8>],
+        index_writer: &StreamingLsmIndexWriter,
+    ) -> usize {
+        let chunk_bytes = size_of_val(current_chunk);
+        let batch_bytes: usize = batch_bufs.iter().map(Vec::len).sum();
+        chunk_bytes
+            .saturating_add(batch_bytes)
+            .saturating_add(index_writer.memory_bytes())
+    }
+
+    fn memory_bytes(&self) -> usize {
+        Self::non_filter_memory_bytes_of(&self.current_chunk, &self.batch_bufs, &self.index_writer)
+            .saturating_add(self.filter_writer.memory_bytes())
     }
 
     fn flush_write_batch<S: crate::storage::Storage>(
@@ -5195,7 +6050,7 @@ impl StreamingLsmTableWriter {
             .collect();
         let ptrs = grid.write_blocks(&refs)?;
         for (key, ptr) in self.batch_keys.drain(..).zip(ptrs) {
-            self.level_nodes.push((key, ptr));
+            self.index_writer.push_data_block(grid, key, ptr)?;
         }
         self.batch_bufs.clear();
         Ok(())
@@ -5206,6 +6061,7 @@ impl StreamingLsmTableWriter {
         grid: &mut crate::grid::Grid<S>,
         key: Hash,
         value: Option<u64>,
+        check_memory: &mut impl FnMut(usize, usize),
     ) -> Result<(), GridForestError> {
         if let Some(prev_key) = self.max_key {
             assert!(key > prev_key);
@@ -5215,13 +6071,15 @@ impl StreamingLsmTableWriter {
         assert!(self.current_chunk.len() < self.config.lsm_entries_per_block);
         self.max_key = Some(key);
         self.entry_count += 1;
-        if let Some(filter_keys) = self.filter_keys.as_mut() {
-            if self.entry_count > u64::from(crate::utxo_forest::FILTER_KEYS_MAX) {
-                self.filter_keys = None;
-            } else {
-                filter_keys.push_le_bytes(lsm_filter_prefix(&key));
-            }
-        }
+        let current_chunk = &self.current_chunk;
+        let batch_bufs = &self.batch_bufs;
+        let index_writer = &self.index_writer;
+        self.filter_writer
+            .push(grid, key, &mut |filter_bytes, extra_bytes| {
+                let non_filter_bytes =
+                    Self::non_filter_memory_bytes_of(current_chunk, batch_bufs, index_writer);
+                check_memory(non_filter_bytes.saturating_add(filter_bytes), extra_bytes);
+            })?;
         self.current_chunk.push((key, value));
         if self.current_chunk.len() == self.config.lsm_entries_per_block {
             let encoded = encode_lsm_data_block(&self.current_chunk)?;
@@ -5238,8 +6096,8 @@ impl StreamingLsmTableWriter {
     fn finish<S: crate::storage::Storage>(
         mut self,
         grid: &mut crate::grid::Grid<S>,
-    ) -> Result<Option<(LsmLevelMeta, Option<crate::utxo_forest::BinaryFuse8>)>, GridForestError>
-    {
+        check_memory: &mut impl FnMut(usize, usize),
+    ) -> Result<Option<(LsmLevelMeta, Option<LsmFilter>)>, GridForestError> {
         if self.entry_count == 0 {
             return Ok(None);
         }
@@ -5252,19 +6110,10 @@ impl StreamingLsmTableWriter {
         self.flush_write_batch(grid)?;
         assert!(self.current_chunk.is_empty());
         assert!(self.batch_bufs.is_empty());
-        let (root, tree_height) = write_lsm_index_tree(grid, self.level_nodes, self.config)?;
-        let filter = self.filter_keys.and_then(|keys| {
-            match crate::utxo_forest::BinaryFuse8::build_unique(&keys.finish()) {
-                Ok(filter) => Some(filter),
-                Err(error) => {
-                    assert_eq!(error, crate::utxo_forest::FilterError::BuildFailed);
-                    None
-                }
-            }
-        });
-        let filter_ref = match &filter {
-            Some(built) => Some(write_lsm_filter(grid, built)?),
-            None => None,
+        let (root, tree_height) = self.index_writer.finish(grid)?;
+        let (filter_ref, filter) = match self.filter_writer.finish(grid, check_memory)? {
+            Some((filter_ref, filter)) => (Some(filter_ref), Some(filter)),
+            None => (None, None),
         };
         let min_key = self.min_key.expect("non-empty writer has min_key");
         let max_key = self.max_key.expect("non-empty writer has max_key");
@@ -5283,6 +6132,22 @@ impl StreamingLsmTableWriter {
     }
 }
 
+fn check_compaction_memory(
+    resident_memory_bytes: usize,
+    streams_bytes: usize,
+    writer_bytes: usize,
+    extra_bytes: usize,
+) {
+    let scratch_bytes = streams_bytes
+        .saturating_add(writer_bytes)
+        .saturating_add(extra_bytes);
+    assert!(scratch_bytes <= LSM_COMPACTION_SCRATCH_BYTES_MAX);
+    let total_bytes = resident_memory_bytes.saturating_add(scratch_bytes);
+    assert!(total_bytes <= GRID_FOREST_MEMORY_BYTES_MAX);
+    #[cfg(test)]
+    record_grid_memory(total_bytes, scratch_bytes);
+}
+
 #[expect(clippy::too_many_arguments)]
 fn flush_lsm_streaming<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
@@ -5293,7 +6158,7 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
     config: GridForestConfig,
     index_cache: &std::cell::RefCell<LsmIndexCache>,
     read_scratch: &mut crate::grid::RunScratch,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
+    resident_memory_bytes: usize,
 ) -> Result<(), GridForestError> {
     assert!(target_level < LSM_LEVELS_MAX);
     let has_deeper = levels[target_level + 1..].iter().any(Option::is_some);
@@ -5310,29 +6175,39 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
             } else {
                 max_possible_overwrites = max_possible_overwrites.saturating_add(meta.entry_count);
             }
-            streams.push(LsmTableStream::open(
-                grid,
-                &meta,
-                config,
-                index_cache,
-                to_release,
-            )?);
+            streams.push(LsmTableStream::open(grid, &meta, config, index_cache)?);
         }
     }
     let min_possible_entries = deepest_entries.saturating_sub(max_possible_overwrites);
-    let allow_filter = min_possible_entries <= u64::from(crate::utxo_forest::FILTER_KEYS_MAX);
-    let mut writer = StreamingLsmTableWriter::new(config, allow_filter);
+    let retained_filter_bytes = lsm_filters_memory_bytes(filters);
+    let max_filter_bytes = LSM_FILTERS_BYTES_MAX.saturating_sub(retained_filter_bytes);
+    let allow_filter = min_possible_entries <= usize_to_u64(LSM_FILTER_KEYS_MAX)
+        && max_filter_bytes >= LSM_FILTER_ENCODED_MIN;
+    let mut writer = StreamingLsmTableWriter::new(config, allow_filter, max_filter_bytes);
     let mut dirty_iter = dirty_leaves.iter().peekable();
     let mut iterations: u64 = 0;
 
     loop {
         let mut min_key: Option<Hash> = dirty_iter.peek().map(|&(&k, _)| k);
+        let mut refilled_any = false;
         for stream in &mut streams {
-            if let Some((k, _)) = stream.peek(grid, read_scratch)?
+            if stream.buf.is_empty() && stream.refill(grid, index_cache, read_scratch)? {
+                refilled_any = true;
+            }
+            if let Some((k, _)) = stream.peek(grid, index_cache, read_scratch)?
                 && min_key.is_none_or(|cur| k < cur)
             {
                 min_key = Some(k);
             }
+        }
+        if refilled_any {
+            let streams_bytes: usize = streams.iter().map(LsmTableStream::memory_bytes).sum();
+            check_compaction_memory(
+                resident_memory_bytes,
+                streams_bytes,
+                writer.memory_bytes(),
+                LSM_COMPACTION_IO_BYTES_MAX,
+            );
         }
         let Some(chosen_key) = min_key else {
             break;
@@ -5347,7 +6222,7 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
             let _ = dirty_iter.next();
         }
         for stream in &mut streams {
-            if let Some((k, v)) = stream.peek(grid, read_scratch)?
+            if let Some((k, v)) = stream.peek(grid, index_cache, read_scratch)?
                 && k == chosen_key
             {
                 if chosen_value.is_none() {
@@ -5358,15 +6233,29 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
         }
         let value = chosen_value.expect("min_key came from at least one source");
         if has_deeper || value.is_some() {
-            writer.push(grid, chosen_key, value)?;
+            writer.push(grid, chosen_key, value, &mut |writer_bytes, extra_bytes| {
+                let streams_bytes: usize = streams.iter().map(LsmTableStream::memory_bytes).sum();
+                check_compaction_memory(
+                    resident_memory_bytes,
+                    streams_bytes,
+                    writer_bytes,
+                    extra_bytes,
+                );
+            })?;
         }
     }
 
-    if let Some((new_meta, new_filter)) = writer.finish(grid)? {
+    drop(streams);
+    if let Some((new_meta, new_filter)) =
+        writer.finish(grid, &mut |writer_bytes, extra_bytes| {
+            check_compaction_memory(resident_memory_bytes, 0, writer_bytes, extra_bytes);
+        })?
+    {
         assert!(new_meta.entry_count <= input_entries_max);
         levels[target_level] = Some(new_meta);
         filters[target_level] = new_filter.map(std::sync::Arc::new);
     }
+    assert!(lsm_filters_memory_bytes(filters) <= LSM_FILTERS_BYTES_MAX);
     Ok(())
 }
 
@@ -5379,7 +6268,7 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     config: GridForestConfig,
     index_cache: &std::cell::RefCell<LsmIndexCache>,
     read_scratch: &mut crate::grid::RunScratch,
-    to_release: &mut Vec<crate::grid::BlockAddress>,
+    resident_memory_bytes: usize,
 ) -> Result<(LsmLevels, LsmFilters), GridForestError> {
     let mut levels = *committed_levels;
     let mut filters = committed_filters.clone();
@@ -5410,7 +6299,7 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
             config,
             index_cache,
             read_scratch,
-            to_release,
+            resident_memory_bytes,
         )?;
         return Ok((levels, filters));
     }
@@ -5424,14 +6313,8 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
         let has_deeper = levels[level_idx + 1..].iter().any(Option::is_some);
         if let Some(meta) = levels[level_idx].take() {
             filters[level_idx] = None;
-            let existing = read_lsm_table_entries_and_release(
-                grid,
-                &meta,
-                config,
-                index_cache,
-                read_scratch,
-                to_release,
-            )?;
+            let existing =
+                read_lsm_table_entries_and_release(grid, &meta, config, index_cache, read_scratch)?;
             incoming = merge_lsm_entries(incoming, existing);
         }
         if !has_deeper {
@@ -5442,13 +6325,33 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
         }
         let capacity = lsm_level_capacity(config.lsm_l0_entries_max, level_idx);
         if incoming.len() <= capacity || level_idx + 1 == LSM_LEVELS_MAX {
-            let (new_meta, new_filter) = write_lsm_table(grid, &incoming, config)?;
+            let retained_filter_bytes = lsm_filters_memory_bytes(&filters);
+            let max_filter_bytes = LSM_FILTERS_BYTES_MAX.saturating_sub(retained_filter_bytes);
+            let incoming_bytes = incoming
+                .len()
+                .saturating_mul(size_of::<(Hash, Option<u64>)>());
+            let mut check_mem = |writer_bytes: usize, extra_bytes: usize| {
+                check_compaction_memory(
+                    resident_memory_bytes,
+                    incoming_bytes,
+                    writer_bytes,
+                    extra_bytes,
+                );
+            };
+            let (new_meta, new_filter) = write_lsm_table_with_filter_budget(
+                grid,
+                &incoming,
+                config,
+                max_filter_bytes,
+                &mut check_mem,
+            )?;
             levels[level_idx] = Some(new_meta);
             filters[level_idx] = new_filter.map(std::sync::Arc::new);
             break;
         }
         level_idx += 1;
     }
+    assert!(lsm_filters_memory_bytes(&filters) <= LSM_FILTERS_BYTES_MAX);
     Ok((levels, filters))
 }
 
@@ -5947,10 +6850,6 @@ struct StagedCheckpoint {
     manifest: ForestManifest,
     lsm_filters: LsmFilters,
     manifest_ptr: crate::grid::BlockPointer,
-    to_release: Vec<crate::grid::BlockAddress>,
-    staged_ptr_updates: Vec<(ForestPtrCacheKey, ForestPtrChildren)>,
-    staged_chunk_updates: Vec<(u8, u64, std::sync::Arc<CompactHashChunk>)>,
-    truncated_rows: Vec<(u8, u64)>,
 }
 
 #[derive(Debug)]
@@ -6007,7 +6906,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             committed_manifest.num_leaves,
             committed_manifest.config.slots_per_chunk,
         );
-        Ok(GridForest {
+        let forest = GridForest {
             grid,
             committed_manifest_ptr,
             committed_manifest,
@@ -6026,7 +6925,111 @@ impl<S: crate::storage::Storage> GridForest<S> {
             retained_committed_end,
             pending_undos: std::collections::VecDeque::new(),
             dirty: false,
-        })
+        };
+        forest.assert_memory_within_limit(0);
+        Ok(forest)
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.resident_memory_bytes()
+    }
+
+    fn dirty_memory_bytes(&self) -> usize {
+        let slots_bytes = self
+            .dirty_slots
+            .len()
+            .saturating_mul(size_of::<((u8, u64), Option<Hash>)>() + 16);
+        let leaves_bytes = self
+            .dirty_leaves
+            .len()
+            .saturating_mul(size_of::<(Hash, Option<u64>)>() + 16);
+        let undos_bytes: usize = self.pending_undos.iter().fold(0usize, |acc, undo| {
+            let undo_bytes = size_of::<ForestUndo>()
+                .saturating_add(
+                    undo.post_roots
+                        .len()
+                        .saturating_mul(size_of::<Option<Hash>>()),
+                )
+                .saturating_add(
+                    undo.slot_changes
+                        .len()
+                        .saturating_mul(size_of::<SlotChange>()),
+                );
+            acc.saturating_add(undo_bytes)
+        });
+        slots_bytes
+            .saturating_add(leaves_bytes)
+            .saturating_add(undos_bytes)
+    }
+
+    fn resident_memory_bytes(&self) -> usize {
+        self.forest_chunk_cache
+            .borrow()
+            .total_bytes()
+            .saturating_add(self.forest_ptr_cache.borrow().total_bytes())
+            .saturating_add(self.lsm_index_cache.borrow().total_bytes())
+            .saturating_add(lsm_filters_memory_bytes(&self.committed_lsm_filters))
+            .saturating_add(self.dirty_memory_bytes())
+    }
+
+    fn trim_caches_for_budget(&self, reserve_bytes: usize) {
+        assert!(reserve_bytes <= GRID_FOREST_MEMORY_BYTES_MAX);
+        let resident_limit = GRID_FOREST_MEMORY_BYTES_MAX - reserve_bytes;
+        let non_chunk_bytes = self
+            .forest_ptr_cache
+            .borrow()
+            .total_bytes()
+            .saturating_add(self.lsm_index_cache.borrow().total_bytes())
+            .saturating_add(lsm_filters_memory_bytes(&self.committed_lsm_filters))
+            .saturating_add(self.dirty_memory_bytes());
+        let chunk_budget = resident_limit.saturating_sub(non_chunk_bytes);
+        {
+            let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
+            if chunk_cache.total_bytes() > chunk_budget {
+                chunk_cache.evict_to_bytes(chunk_budget);
+            }
+        }
+        if self.resident_memory_bytes() > resident_limit {
+            self.lsm_index_cache.borrow_mut().clear();
+        }
+        if self.resident_memory_bytes() > resident_limit {
+            self.forest_ptr_cache.borrow_mut().clear();
+        }
+    }
+
+    fn assert_memory_within_limit(&self, extra_scratch_bytes: usize) {
+        let total_bytes = self
+            .resident_memory_bytes()
+            .saturating_add(extra_scratch_bytes);
+        assert!(total_bytes <= GRID_FOREST_MEMORY_BYTES_MAX);
+        #[cfg(test)]
+        record_grid_memory(total_bytes, extra_scratch_bytes);
+    }
+
+    fn reset_caches_to_committed(&self) {
+        if self.grid.needs_recovery() {
+            self.lsm_index_cache.borrow_mut().clear();
+            self.forest_ptr_cache.borrow_mut().clear();
+        } else {
+            let stale_lsm_keys = self
+                .lsm_index_cache
+                .borrow()
+                .collect_matching(|addr| !self.grid.free_set().is_committed(addr));
+            let stale_ptr_keys = self
+                .forest_ptr_cache
+                .borrow()
+                .collect_matching(|addr| !self.grid.free_set().is_committed(addr));
+            self.lsm_index_cache
+                .borrow_mut()
+                .remove_keys(&stale_lsm_keys);
+            self.forest_ptr_cache
+                .borrow_mut()
+                .remove_keys(&stale_ptr_keys);
+        }
+        self.forest_chunk_cache.borrow_mut().reset_for_num_leaves(
+            self.committed_manifest.num_leaves,
+            self.committed_manifest.config.slots_per_chunk,
+        );
     }
 
     pub(crate) fn tip(&self) -> Option<(u32, bitcoin_hashes::sha256d::Hash)> {
@@ -6056,9 +7059,15 @@ impl<S: crate::storage::Storage> GridForest<S> {
     }
 
     pub(crate) fn dirty_entry_count(&self) -> usize {
+        let pending_undo_slots: usize = self
+            .pending_undos
+            .iter()
+            .map(|undo| undo.slot_changes.len())
+            .sum();
         self.dirty_slots
             .len()
             .saturating_add(self.dirty_leaves.len())
+            .saturating_add(pending_undo_slots)
     }
 
     pub(crate) fn grid_blocks_used(&self) -> u64 {
@@ -6820,32 +7829,42 @@ impl<S: crate::storage::Storage> GridForest<S> {
 
     fn stage_checkpoint(&mut self) -> Result<StagedCheckpoint, GridForestError> {
         let config = self.committed_manifest.config;
-        let mut to_release = Vec::new();
-        let mut staged_ptr_updates = Vec::new();
-        let mut staged_chunk_updates = Vec::new();
-        let mut truncated_rows = Vec::new();
-
         let old_row_count = usize::from(row_count_for_leaves(self.committed_manifest.num_leaves));
         let new_row_count = usize::from(row_count_for_leaves(self.working_num_leaves));
         let max_rows = old_row_count.max(new_row_count);
-        let mut dirty_by_row: Vec<std::collections::BTreeMap<u64, Option<Hash>>> =
-            vec![std::collections::BTreeMap::new(); max_rows];
-        for (&(row, col), &val) in &self.dirty_slots {
-            if let Some(map) = dirty_by_row.get_mut(usize::from(row)) {
-                map.insert(col, val);
-            }
-        }
-
         let spc_u64 = usize_to_u64(config.slots_per_chunk);
-        let new_upper_min_row = compute_upper_min_row(
-            self.working_num_leaves,
-            config.slots_per_chunk,
-            self.forest_chunk_cache.borrow().upper_bytes_max,
-        );
+
+        let new_upper_min_row = {
+            let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
+            for row_usize in 0..max_rows {
+                let Ok(row) = u8::try_from(row_usize) else {
+                    return Err(GridForestError::Corrupt(
+                        GridForestCorruptReason::InvariantViolation,
+                    ));
+                };
+                let old_len = self.committed_manifest.num_leaves >> row;
+                let new_len = self.working_num_leaves >> row;
+                let old_chunks = if old_len == 0 {
+                    0
+                } else {
+                    old_len.div_ceil(spc_u64)
+                };
+                let new_chunks = if new_len == 0 {
+                    0
+                } else {
+                    new_len.div_ceil(spc_u64)
+                };
+                if new_chunks < old_chunks {
+                    chunk_cache.truncate_row(row, new_chunks);
+                }
+            }
+            chunk_cache.rebalance_for_num_leaves(self.working_num_leaves, config.slots_per_chunk);
+            chunk_cache.upper_min_row
+        };
         let mut read_scratch = self.read_scratch.borrow_mut();
 
         let mut new_row_roots = Vec::with_capacity(new_row_count);
-        for (row_usize, row_dirty) in dirty_by_row.iter().enumerate() {
+        for row_usize in 0..max_rows {
             let Ok(row) = u8::try_from(row_usize) else {
                 return Err(GridForestError::Corrupt(
                     GridForestCorruptReason::InvariantViolation,
@@ -6854,25 +7873,10 @@ impl<S: crate::storage::Storage> GridForest<S> {
             let old_root = self.committed_manifest.row_roots.get(row_usize).copied();
             let old_len = self.committed_manifest.num_leaves >> row;
             let new_len = self.working_num_leaves >> row;
-            let old_chunks = if old_len == 0 {
-                0
-            } else {
-                old_len.div_ceil(spc_u64)
-            };
-            let new_chunks = if new_len == 0 {
-                0
-            } else {
-                new_len.div_ceil(spc_u64)
-            };
-            if new_chunks < old_chunks {
-                truncated_rows.push((row, new_chunks));
-            }
             let mut row_caches = ForestRowCacheCtx {
                 ptr_cache: &self.forest_ptr_cache,
                 chunk_cache: &self.forest_chunk_cache,
                 read_scratch: &mut read_scratch,
-                staged_ptr_updates: &mut staged_ptr_updates,
-                staged_chunk_updates: &mut staged_chunk_updates,
                 new_upper_min_row,
             };
             let updated = update_forest_row(
@@ -6884,9 +7888,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
                     new_len,
                     config,
                 },
-                row_dirty,
+                &self.dirty_slots,
                 &mut row_caches,
-                &mut to_release,
             )?;
             if let Some(root) = updated {
                 new_row_roots.push(root);
@@ -6904,9 +7907,10 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 working_tip: self.working_tip.map(|tip| tip.height),
                 pending_undos: &self.pending_undos,
             },
-            &mut to_release,
         )?;
 
+        self.trim_caches_for_budget(LSM_COMPACTION_SCRATCH_BYTES_MAX);
+        let resident_memory_bytes = self.resident_memory_bytes();
         let (new_lsm_levels, new_lsm_filters) = flush_lsm_updates(
             &mut self.grid,
             &self.committed_manifest.lsm_levels,
@@ -6915,7 +7919,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             config,
             &self.lsm_index_cache,
             &mut read_scratch,
-            &mut to_release,
+            resident_memory_bytes,
         )?;
 
         let new_manifest = ForestManifest {
@@ -6933,16 +7937,12 @@ impl<S: crate::storage::Storage> GridForest<S> {
             .grid
             .write_block(crate::grid::UserBlockKind::Manifest, &manifest_bytes)?;
         if let Some(old_manifest_ptr) = self.committed_manifest_ptr {
-            to_release.push(old_manifest_ptr.address);
+            self.grid.release_block(old_manifest_ptr.address);
         }
         Ok(StagedCheckpoint {
             manifest: new_manifest,
             lsm_filters: new_lsm_filters,
             manifest_ptr: new_manifest_ptr,
-            to_release,
-            staged_ptr_updates,
-            staged_chunk_updates,
-            truncated_rows,
         })
     }
 
@@ -6956,60 +7956,54 @@ impl<S: crate::storage::Storage> GridForest<S> {
             let sequence = self.grid.checkpoint(self.committed_manifest_ptr)?;
             return Ok(sequence);
         }
+        self.trim_caches_for_budget(LSM_COMPACTION_SCRATCH_BYTES_MAX);
+        self.assert_memory_within_limit(0);
         let StagedCheckpoint {
             manifest: new_manifest,
             lsm_filters: new_lsm_filters,
             manifest_ptr: new_manifest_ptr,
-            to_release,
-            staged_ptr_updates,
-            staged_chunk_updates,
-            truncated_rows,
         } = match self.stage_checkpoint() {
             Ok(staged) => staged,
             Err(error) => {
                 self.grid.rollback();
+                self.reset_caches_to_committed();
                 return Err(error);
             }
         };
-        let released_set: std::collections::BTreeSet<crate::grid::BlockAddress> =
-            to_release.iter().copied().collect();
-        for address in to_release {
-            self.grid.release_block(address);
-        }
-        let sequence = self.grid.checkpoint(Some(new_manifest_ptr))?;
+        let stale_lsm_keys = self
+            .lsm_index_cache
+            .borrow()
+            .collect_matching(|addr| self.grid.free_set().is_pending_release(addr));
+        let stale_ptr_keys = self
+            .forest_ptr_cache
+            .borrow()
+            .collect_matching(|addr| self.grid.free_set().is_pending_release(addr));
+        let sequence = match self.grid.checkpoint(Some(new_manifest_ptr)) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                if !self.grid.needs_recovery() {
+                    self.grid.rollback();
+                }
+                self.reset_caches_to_committed();
+                return Err(error.into());
+            }
+        };
         self.committed_manifest_ptr = Some(new_manifest_ptr);
         self.committed_manifest = new_manifest;
         self.committed_lsm_filters = new_lsm_filters;
         self.lsm_index_cache
             .borrow_mut()
-            .retain_excluding(&released_set);
-        {
-            let mut ptr_cache = self.forest_ptr_cache.borrow_mut();
-            ptr_cache.retain_excluding(&released_set);
-            for (key, children) in staged_ptr_updates {
-                assert!(!released_set.contains(&key.pointer.address));
-                ptr_cache.insert(key, children);
-            }
-        }
-        {
-            let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
-            for (row, new_chunks) in truncated_rows {
-                chunk_cache.truncate_row(row, new_chunks);
-            }
-            chunk_cache.rebalance_for_num_leaves(
-                self.committed_manifest.num_leaves,
-                self.committed_manifest.config.slots_per_chunk,
-            );
-            for (row, chunk_index, chunk) in staged_chunk_updates {
-                chunk_cache.insert(row, chunk_index, chunk);
-            }
-        }
+            .remove_keys(&stale_lsm_keys);
+        self.forest_ptr_cache
+            .borrow_mut()
+            .remove_keys(&stale_ptr_keys);
         self.dirty_slots.clear();
         self.dirty_leaves.clear();
         self.retained_committed_start = 0;
         self.retained_committed_end = self.committed_manifest.undo_ptrs.len();
         self.pending_undos.clear();
         self.dirty = false;
+        self.assert_memory_within_limit(0);
         Ok(sequence)
     }
 
@@ -10371,7 +11365,6 @@ mod tests {
             dirty_5.insert(leaf_hash(i), Some(i));
         }
         let empty_filters = super::LsmFilters::default();
-        let mut rel = Vec::new();
         let (levels_after_5, filters_after_5) = super::flush_lsm_updates(
             &mut grid,
             &[None; super::LSM_LEVELS_MAX],
@@ -10380,7 +11373,7 @@ mod tests {
             small_grid_config(),
             &empty_index_cache,
             &mut read_scratch,
-            &mut rel,
+            0,
         )
         .unwrap();
         assert!(levels_after_5[0].is_none());
@@ -10403,7 +11396,7 @@ mod tests {
             l0_one_cfg,
             &empty_index_cache,
             &mut read_scratch,
-            &mut rel,
+            0,
         )
         .unwrap();
         assert!(levels_bottom[super::LSM_LEVELS_MAX - 1].is_some());
@@ -12100,7 +13093,10 @@ mod tests {
         let mut small_ptrs = Vec::new();
         super::collect_lsm_filter_pointers(&grid, small_ref, &mut small_ptrs).unwrap();
         assert_eq!(small_ptrs, vec![small_ref.root]);
-        assert_eq!(super::read_lsm_filter(&grid, small_ref), Ok(small_filter));
+        assert_eq!(
+            super::read_lsm_filter(&grid, small_ref),
+            Ok(super::LsmFilter::Single(small_filter))
+        );
 
         let large_keys: Vec<u64> = (1u64..=70_000).collect();
         let large_filter = crate::utxo_forest::BinaryFuse8::build(&large_keys).unwrap();
@@ -12114,7 +13110,10 @@ mod tests {
             .div_ceil(super::LSM_FILTER_CHUNK_MAX);
         assert!(expected_chunks >= 2);
         assert_eq!(large_ptrs.len(), 1 + expected_chunks);
-        assert_eq!(super::read_lsm_filter(&grid, large_ref), Ok(large_filter));
+        assert_eq!(
+            super::read_lsm_filter(&grid, large_ref),
+            Ok(super::LsmFilter::Single(large_filter))
+        );
 
         let corrupt =
             super::GridForestError::Corrupt(super::GridForestCorruptReason::LsmFilterBlock);
@@ -12489,7 +13488,7 @@ mod tests {
         assert_eq!(decoded.slot_count(), super::FOREST_SLOTS_PER_CHUNK_MAX);
         assert_eq!(
             decoded.byte_size(),
-            size_of::<super::CompactHashChunk>() + 13 * size_of::<super::Hash>()
+            super::CompactHashChunk::estimated_bytes(13)
         );
         for (idx, expected) in slots.iter().enumerate() {
             assert_eq!(decoded.get(idx), *expected);
@@ -12503,7 +13502,7 @@ mod tests {
         assert_eq!(empty_chunk.to_slots(), all_empty);
         assert_eq!(
             empty_chunk.byte_size(),
-            size_of::<super::CompactHashChunk>()
+            super::CompactHashChunk::estimated_bytes(0)
         );
     }
 
@@ -12547,7 +13546,8 @@ mod tests {
         let mut released = std::collections::BTreeSet::new();
         released.insert(p1.address);
         released.insert(p4.address);
-        cache.retain_excluding(&released);
+        let stale = cache.collect_matching(|addr| released.contains(&addr));
+        cache.remove_keys(&stale);
         assert_eq!(cache.len(), 1);
         assert!(cache.get(p1, 1, 0, 0).is_none());
         assert!(cache.get(p4, 1, 0, 3).is_none());
@@ -12788,7 +13788,6 @@ mod tests {
 
         let index_cache = std::cell::RefCell::new(super::LsmIndexCache::default());
         let mut read_scratch = crate::grid::RunScratch::new();
-        let mut to_release = Vec::new();
 
         super::flush_lsm_streaming(
             &mut grid,
@@ -12799,7 +13798,7 @@ mod tests {
             config,
             &index_cache,
             &mut read_scratch,
-            &mut to_release,
+            0,
         )
         .unwrap();
 
@@ -12807,7 +13806,7 @@ mod tests {
         assert!(levels[1].is_none());
         assert!(levels[2].is_some());
         assert!(filters[2].is_some());
-        assert!(!to_release.is_empty());
+        assert!(grid.free_set().pending_release_count() > 0);
 
         let mut expected_model: std::collections::BTreeMap<super::Hash, Option<u64>> =
             l2_entries.into_iter().collect();
@@ -12892,7 +13891,7 @@ mod tests {
         gf.apply_block(0, &adds, &[]).unwrap();
         gf.checkpoint().unwrap();
 
-        let one_chunk_bytes = size_of::<super::CompactHashChunk>() + 8 * size_of::<super::Hash>();
+        let one_chunk_bytes = super::CompactHashChunk::estimated_bytes(8);
         *gf.forest_chunk_cache.borrow_mut() =
             super::ForestChunkCache::new(64, 8, one_chunk_bytes * 5, one_chunk_bytes * 3);
         let upper_min = gf.forest_chunk_cache.borrow().upper_min_row;
@@ -12935,10 +13934,9 @@ mod tests {
         let mut bad_levels = [None; super::LSM_LEVELS_MAX];
         let mut bad_filters = super::LsmFilters::default();
         bad_levels[1] = Some(bad_meta);
-        bad_filters[1] = filter.clone().map(std::sync::Arc::new);
+        bad_filters[1] = filter.map(std::sync::Arc::new);
         let index_cache = std::cell::RefCell::new(super::LsmIndexCache::default());
         let mut read_scratch = crate::grid::RunScratch::new();
-        let mut to_release = Vec::new();
         assert_eq!(
             super::flush_lsm_streaming(
                 &mut grid,
@@ -12949,20 +13947,21 @@ mod tests {
                 config,
                 &index_cache,
                 &mut read_scratch,
-                &mut to_release,
+                0,
             ),
             Err(super::GridForestError::Corrupt(
                 super::GridForestCorruptReason::LsmDataBlock
             ))
         );
+        grid.rollback();
 
+        let (meta, filter) = super::write_lsm_table(&mut grid, &entries, config).unwrap();
         let all_tombstones: std::collections::BTreeMap<super::Hash, Option<u64>> =
             entries.iter().map(|&(k, _)| (k, None)).collect();
         let mut levels = [None; super::LSM_LEVELS_MAX];
         let mut filters = super::LsmFilters::default();
         levels[1] = Some(meta);
         filters[1] = filter.map(std::sync::Arc::new);
-        let mut rel = Vec::new();
         super::flush_lsm_streaming(
             &mut grid,
             &mut levels,
@@ -12972,7 +13971,7 @@ mod tests {
             config,
             &index_cache,
             &mut read_scratch,
-            &mut rel,
+            0,
         )
         .unwrap();
         assert!(levels[1].is_none());
@@ -13339,65 +14338,7 @@ mod tests {
         entries: &[(super::Hash, Option<u64>)],
         config: super::GridForestConfig,
     ) -> super::LsmLevelMeta {
-        let min_key = entries.first().unwrap().0;
-        let max_key = entries.last().unwrap().0;
-        let mut level_nodes: Vec<(super::Hash, crate::grid::BlockPointer)> =
-            Vec::with_capacity(entries.len().div_ceil(config.lsm_entries_per_block));
-        let mut batch_bufs: Vec<Vec<u8>> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-        let mut batch_keys: Vec<super::Hash> =
-            Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
-        for chunk in entries.chunks(config.lsm_entries_per_block) {
-            batch_bufs.push(super::encode_lsm_data_block(chunk).unwrap());
-            batch_keys.push(chunk[0].0);
-            if batch_bufs.len() == crate::grid::WRITE_BATCH_BLOCKS_MAX {
-                let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-                    .iter()
-                    .map(|b| (crate::grid::UserBlockKind::TableData, b.as_slice()))
-                    .collect();
-                let ptrs = grid.write_blocks(&refs).unwrap();
-                for (k, ptr) in batch_keys.drain(..).zip(ptrs) {
-                    level_nodes.push((k, ptr));
-                }
-                batch_bufs.clear();
-            }
-        }
-        if !batch_bufs.is_empty() {
-            let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = batch_bufs
-                .iter()
-                .map(|b| (crate::grid::UserBlockKind::TableData, b.as_slice()))
-                .collect();
-            let ptrs = grid.write_blocks(&refs).unwrap();
-            for (k, ptr) in batch_keys.drain(..).zip(ptrs) {
-                level_nodes.push((k, ptr));
-            }
-        }
-        let mut tree_height: u8 = 0;
-        while level_nodes.len() > 1 {
-            tree_height += 1;
-            let mut parent_nodes =
-                Vec::with_capacity(level_nodes.len().div_ceil(config.lsm_index_fanout));
-            for chunk in level_nodes.chunks(config.lsm_index_fanout) {
-                let encoded = super::encode_lsm_index_block(tree_height, chunk).unwrap();
-                let ptr = grid
-                    .write_block(crate::grid::UserBlockKind::TableIndex, &encoded)
-                    .unwrap();
-                parent_nodes.push((chunk[0].0, ptr));
-            }
-            level_nodes = parent_nodes;
-        }
-        let root = level_nodes[0].1;
-        let filter = super::build_lsm_filter(entries);
-        let filter_ref = filter
-            .as_ref()
-            .map(|built| super::write_lsm_filter(grid, built).unwrap());
-        super::LsmLevelMeta {
-            root,
-            tree_height,
-            entry_count: super::usize_to_u64(entries.len()),
-            min_key,
-            max_key,
-            filter: filter_ref,
-        }
+        super::write_lsm_table(grid, entries, config).unwrap().0
     }
 
     #[test]
@@ -13741,6 +14682,7 @@ mod tests {
         }
 
         super::reset_grid_forest_read_stats();
+        super::reset_grid_forest_memory_stats();
         read_sectors.store(0, std::sync::atomic::Ordering::Relaxed);
         write_sectors.store(0, std::sync::atomic::Ordering::Relaxed);
 
@@ -14023,7 +14965,614 @@ mod tests {
         );
 
         assert_eq!(stats.total_blocks(), total_read_blocks);
+        let mem_stats = super::grid_forest_memory_stats();
+        println!(
+            "MEMORY PEAK: total_mib={:.2} (limit={:.2}) compaction_scratch_mib={:.2} (limit={:.2})",
+            mem_stats.peak_total_bytes as f64 / (1024.0 * 1024.0),
+            super::GRID_FOREST_MEMORY_BYTES_MAX as f64 / (1024.0 * 1024.0),
+            mem_stats.peak_compaction_scratch_bytes as f64 / (1024.0 * 1024.0),
+            super::LSM_COMPACTION_SCRATCH_BYTES_MAX as f64 / (1024.0 * 1024.0),
+        );
+        assert!(mem_stats.peak_total_bytes <= super::GRID_FOREST_MEMORY_BYTES_MAX);
+        assert!(mem_stats.peak_compaction_scratch_bytes <= super::LSM_COMPACTION_SCRATCH_BYTES_MAX);
         drop(gf);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn lsm_sharded_filter_roundtrip_corruption_and_abort_releases_blocks() {
+        let config = super::GridForestConfig {
+            slots_per_chunk: 8,
+            ptr_fanout: 4,
+            lsm_entries_per_block: 4,
+            lsm_index_fanout: 3,
+            lsm_l0_entries_max: 8,
+        };
+        let disk = crate::storage::test_support::SimDisk::new();
+        let storage = crate::storage::test_support::SharedSimStorage::new(disk);
+        let mut grid = crate::grid::Grid::open(storage, TEST_GRID_FILE, 2048).unwrap();
+
+        let mut entries: Vec<(super::Hash, Option<u64>)> = (1u64..=48)
+            .map(|i| {
+                let mut k = [0u8; 32];
+                k[0..8].copy_from_slice(&i.to_be_bytes());
+                k[31] = 1;
+                (k, Some(super::coord_to_stable_pos(0, i)))
+            })
+            .collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut writer = super::StreamingLsmTableWriter::with_filter_limits(
+            config,
+            true,
+            16,
+            64,
+            super::LSM_FILTERS_BYTES_MAX,
+        );
+        let mut noop = |_: usize, _: usize| {};
+        for &(k, v) in &entries {
+            writer.push(&mut grid, k, v, &mut noop).unwrap();
+        }
+        let (meta, filter_opt) = writer.finish(&mut grid, &mut noop).unwrap().unwrap();
+        let filter = filter_opt.expect("sharded filter built");
+        match &filter {
+            super::LsmFilter::Sharded(shards) => assert_eq!(shards.len(), 3),
+            super::LsmFilter::Single(_) => panic!("expected sharded filter"),
+        }
+        let filter_ref = meta.filter.expect("filter ref persisted");
+        let decoded_filter = super::read_lsm_filter(&grid, filter_ref).unwrap();
+        assert_eq!(decoded_filter, filter);
+        for &(k, _) in &entries {
+            assert!(decoded_filter.contains(&k));
+        }
+        let mut beyond_max = [0xffu8; 32];
+        assert!(!decoded_filter.contains(&beyond_max));
+        beyond_max[0] = 0xfe;
+        assert!(!decoded_filter.contains(&beyond_max));
+
+        let mut filter_ptrs = Vec::new();
+        super::collect_lsm_filter_pointers(&grid, filter_ref, &mut filter_ptrs).unwrap();
+        assert_eq!(filter_ptrs.len(), 4);
+
+        let corrupt =
+            super::GridForestError::Corrupt(super::GridForestCorruptReason::LsmFilterBlock);
+        let raw_root = grid
+            .read_block(filter_ref.root, crate::grid::UserBlockKind::Filter)
+            .unwrap();
+        let super::LsmFilterRootBody::Sharded(valid_shards) =
+            super::decode_lsm_filter_root(&raw_root, filter_ref.encoded_len).unwrap()
+        else {
+            panic!("expected sharded root");
+        };
+
+        let mut one_shard_bytes = Vec::new();
+        one_shard_bytes.extend_from_slice(&super::LSM_FILTER_SHARDED_ROOT_MAGIC);
+        one_shard_bytes.extend_from_slice(&valid_shards[0].filter.encoded_len.to_le_bytes());
+        one_shard_bytes.extend_from_slice(&1u32.to_le_bytes());
+        one_shard_bytes.extend_from_slice(&[0u8; 4]);
+        one_shard_bytes.extend_from_slice(&valid_shards[0].max_key);
+        super::encode_block_pointer(&mut one_shard_bytes, valid_shards[0].filter.root);
+        one_shard_bytes.extend_from_slice(&valid_shards[0].filter.encoded_len.to_le_bytes());
+        assert_eq!(
+            super::decode_lsm_filter_root(&one_shard_bytes, valid_shards[0].filter.encoded_len),
+            Err(corrupt)
+        );
+
+        let mut unsorted_shards = valid_shards.clone();
+        unsorted_shards.swap(0, 1);
+        let mut bad_order_bytes = Vec::new();
+        bad_order_bytes.extend_from_slice(&super::LSM_FILTER_SHARDED_ROOT_MAGIC);
+        bad_order_bytes.extend_from_slice(&filter_ref.encoded_len.to_le_bytes());
+        bad_order_bytes
+            .extend_from_slice(&u32::try_from(unsorted_shards.len()).unwrap().to_le_bytes());
+        bad_order_bytes.extend_from_slice(&[0u8; 4]);
+        for shard in &unsorted_shards {
+            bad_order_bytes.extend_from_slice(&shard.max_key);
+            super::encode_block_pointer(&mut bad_order_bytes, shard.filter.root);
+            bad_order_bytes.extend_from_slice(&shard.filter.encoded_len.to_le_bytes());
+        }
+        assert_eq!(
+            super::decode_lsm_filter_root(&bad_order_bytes, filter_ref.encoded_len),
+            Err(corrupt)
+        );
+
+        let dup_addr_shards = vec![
+            valid_shards[0],
+            super::LsmFilterShardRef {
+                max_key: valid_shards[1].max_key,
+                filter: valid_shards[0].filter,
+            },
+        ];
+        let dup_addr_len =
+            super::LsmFilterLen::new(valid_shards[0].filter.encoded_len.bytes() * 2).unwrap();
+        let dup_addr_bytes = super::encode_lsm_filter_root(
+            dup_addr_len,
+            &super::LsmFilterRootBody::Sharded(dup_addr_shards),
+        );
+        assert_eq!(
+            super::decode_lsm_filter_root(&dup_addr_bytes, dup_addr_len),
+            Err(corrupt)
+        );
+
+        let dup_idx = super::encode_lsm_index_block(
+            1,
+            &[
+                (valid_shards[0].max_key, valid_shards[0].filter.root),
+                (valid_shards[1].max_key, valid_shards[0].filter.root),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            super::decode_lsm_index_block(&dup_idx, 1, config.lsm_index_fanout),
+            Err(super::GridForestError::Corrupt(
+                super::GridForestCorruptReason::LsmIndexBlock
+            ))
+        );
+
+        let mut mismatch_levels: super::LsmLevels = [None; super::LSM_LEVELS_MAX];
+        let mut bad_max_meta = meta;
+        bad_max_meta.max_key = [0xffu8; 32];
+        mismatch_levels[0] = Some(bad_max_meta);
+        assert_eq!(
+            super::read_lsm_filters(&grid, &mismatch_levels),
+            Err(corrupt)
+        );
+
+        let nested_shards = vec![
+            super::LsmFilterShardRef {
+                max_key: valid_shards[0].max_key,
+                filter: filter_ref,
+            },
+            super::LsmFilterShardRef {
+                max_key: valid_shards[1].max_key,
+                filter: valid_shards[1].filter,
+            },
+        ];
+        let nested_len = super::LsmFilterLen::new(
+            filter_ref.encoded_len.bytes() + valid_shards[1].filter.encoded_len.bytes(),
+        )
+        .unwrap();
+        let nested_root = grid
+            .write_block(
+                crate::grid::UserBlockKind::Filter,
+                &super::encode_lsm_filter_root(
+                    nested_len,
+                    &super::LsmFilterRootBody::Sharded(nested_shards),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            super::read_lsm_filter(
+                &grid,
+                super::LsmFilterRef {
+                    root: nested_root,
+                    encoded_len: nested_len,
+                }
+            ),
+            Err(corrupt)
+        );
+
+        grid.rollback();
+        let free_before = grid.free_set().allocated_count();
+        let mut abort_writer = super::StreamingLsmTableWriter::with_filter_limits(
+            config,
+            true,
+            16,
+            32,
+            super::LSM_FILTERS_BYTES_MAX,
+        );
+        for &(k, v) in &entries {
+            abort_writer.push(&mut grid, k, v, &mut noop).unwrap();
+        }
+        let (abort_meta, abort_filter) =
+            abort_writer.finish(&mut grid, &mut noop).unwrap().unwrap();
+        assert!(abort_meta.filter.is_none());
+        assert!(abort_filter.is_none());
+        grid.checkpoint(Some(abort_meta.root)).unwrap();
+        let mut table_ptrs = Vec::new();
+        super::collect_lsm_subtree_pointers(
+            &grid,
+            abort_meta.root,
+            abort_meta.tree_height,
+            config,
+            &mut table_ptrs,
+        )
+        .unwrap();
+        assert_eq!(
+            grid.free_set().allocated_count(),
+            free_before + super::usize_to_u64(table_ptrs.len())
+        );
+
+        let index_cache = std::cell::RefCell::new(super::LsmIndexCache::default());
+        let mut read_scratch = crate::grid::RunScratch::new();
+        let drained = super::read_lsm_table_entries_and_release(
+            &mut grid,
+            &abort_meta,
+            config,
+            &index_cache,
+            &mut read_scratch,
+        )
+        .unwrap();
+        assert_eq!(drained, entries);
+        grid.checkpoint(None).unwrap();
+        assert_eq!(grid.free_set().allocated_count(), free_before);
+    }
+
+    #[test]
+    fn grid_forest_checkpoint_error_resets_caches_without_stale_entries() {
+        let config = small_grid_config();
+        let disk = crate::storage::test_support::SimDisk::new();
+        let mut gf = open_sim_grid_forest(disk, 32, config);
+        let initial_leaves: Vec<super::Hash> = (1u64..=16).map(leaf_hash).collect();
+        gf.apply_block(0, &initial_leaves, &[]).unwrap();
+        gf.checkpoint().unwrap();
+        let committed_stump = gf.stump().unwrap();
+        assert!(gf.get_coord(0, 0).unwrap().is_some());
+        assert!(gf.forest_chunk_cache_bytes() > 0);
+
+        let huge_adds: Vec<super::Hash> = (100u64..=400).map(leaf_hash).collect();
+        gf.apply_block(1, &huge_adds, &[]).unwrap();
+        let err = gf.checkpoint().unwrap_err();
+        assert!(matches!(
+            err,
+            super::GridForestError::Write(crate::grid::GridWriteError::NoSpace)
+        ));
+        assert_eq!(gf.forest_chunk_cache_bytes(), 0);
+        assert!(
+            gf.forest_ptr_cache
+                .borrow()
+                .entries
+                .keys()
+                .all(|key| gf.grid().free_set().is_committed(key.pointer.address))
+        );
+        assert!(
+            gf.lsm_index_cache
+                .borrow()
+                .entries
+                .keys()
+                .all(|key| gf.grid().free_set().is_committed(key.address))
+        );
+        gf.discard_uncommitted();
+        assert_eq!(gf.stump().unwrap(), committed_stump);
+        for (idx, &h) in initial_leaves.iter().enumerate() {
+            assert_eq!(
+                gf.get_coord(0, u64::try_from(idx).unwrap()).unwrap(),
+                Some(h)
+            );
+            assert!(gf.leaf_position(h).unwrap().is_some());
+        }
+        assert!(gf.memory_bytes() <= super::GRID_FOREST_MEMORY_BYTES_MAX);
+        verify_zero_block_leaks_and_scrub(&gf);
+    }
+
+    fn test_sorted_leaf_key(id: u64) -> super::Hash {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&id.to_be_bytes());
+        key[8..16].copy_from_slice(&id.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+        key[31] = 1;
+        key
+    }
+
+    fn test_internal_node_hash(row: u8, col: u64) -> super::Hash {
+        let mut key = [0u8; 32];
+        key[0] = row;
+        key[1..9].copy_from_slice(&col.to_le_bytes());
+        key[31] = 2;
+        key
+    }
+
+    fn seed_posix_grid_forest_levels(
+        temp_dir: &std::path::Path,
+        num_leaves: u64,
+        level_ranges: &[(usize, u64, u64)],
+    ) -> super::GridForest<crate::storage::PosixUtreexoStorage> {
+        let storage = crate::storage::PosixUtreexoStorage::open(temp_dir).unwrap();
+        let config = super::GridForestConfig::DEFAULT;
+        let mut grid = crate::grid::Grid::open(
+            storage,
+            crate::storage::FileId::UtreexoGrid,
+            crate::utreexo_bridge::UTREEXO_GRID_BLOCKS_MAX,
+        )
+        .unwrap();
+
+        let row_count = usize::from(super::row_count_for_leaves(num_leaves));
+        let mut row_roots = Vec::with_capacity(row_count);
+        let spc = config.slots_per_chunk;
+        let spc_u64 = super::usize_to_u64(spc);
+        let mut write_bufs: Vec<Vec<u8>> = Vec::with_capacity(crate::grid::WRITE_BATCH_BLOCKS_MAX);
+        for row_usize in 0..row_count {
+            let row = u8::try_from(row_usize).unwrap();
+            let row_len = num_leaves >> row;
+            let total_chunks = row_len.div_ceil(spc_u64);
+            let mut chunk_ptrs = Vec::with_capacity(usize::try_from(total_chunks).unwrap());
+            for chunk_idx in 0..total_chunks {
+                let start = chunk_idx * spc_u64;
+                let count = usize::try_from((row_len - start).min(spc_u64)).unwrap();
+                let mut slots = Vec::with_capacity(count);
+                if row == 0 {
+                    for offset in 0..count {
+                        slots.push(Some(test_sorted_leaf_key(
+                            start + super::usize_to_u64(offset),
+                        )));
+                    }
+                } else {
+                    for offset in 0..count {
+                        slots.push(Some(test_internal_node_hash(
+                            row,
+                            start + super::usize_to_u64(offset),
+                        )));
+                    }
+                }
+                write_bufs.push(super::encode_hash_chunk(row, chunk_idx, &slots).unwrap());
+                if write_bufs.len() == crate::grid::WRITE_BATCH_BLOCKS_MAX {
+                    let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = write_bufs
+                        .iter()
+                        .map(|b| (crate::grid::UserBlockKind::Forest, b.as_slice()))
+                        .collect();
+                    chunk_ptrs.extend(grid.write_blocks(&refs).unwrap());
+                    write_bufs.clear();
+                }
+            }
+            if !write_bufs.is_empty() {
+                let refs: Vec<(crate::grid::UserBlockKind, &[u8])> = write_bufs
+                    .iter()
+                    .map(|b| (crate::grid::UserBlockKind::Forest, b.as_slice()))
+                    .collect();
+                chunk_ptrs.extend(grid.write_blocks(&refs).unwrap());
+                write_bufs.clear();
+            }
+            row_roots.push(bench_write_pointer_tree(
+                &mut grid,
+                row,
+                chunk_ptrs,
+                config.ptr_fanout,
+            ));
+        }
+
+        let mut lsm_levels: super::LsmLevels = [None; super::LSM_LEVELS_MAX];
+        let mut live_leaves_count = 0u64;
+        let mut noop = |_: usize, _: usize| {};
+        for &(level_idx, start_id, count) in level_ranges {
+            assert!(count >= 1);
+            let mut writer = super::StreamingLsmTableWriter::new(config, false, 0);
+            for offset in 0..count {
+                let id = start_id + offset;
+                writer
+                    .push(
+                        &mut grid,
+                        test_sorted_leaf_key(id),
+                        Some(super::coord_to_stable_pos(0, id)),
+                        &mut noop,
+                    )
+                    .unwrap();
+            }
+            let (meta, _) = writer.finish(&mut grid, &mut noop).unwrap().unwrap();
+            lsm_levels[level_idx] = Some(meta);
+            live_leaves_count += count;
+        }
+        assert_eq!(live_leaves_count, num_leaves);
+
+        let manifest = super::ForestManifest {
+            config,
+            tip: Some(super::ForestTip {
+                height: 1,
+                block_hash: [0x11; 32],
+            }),
+            num_leaves,
+            live_leaves_count,
+            undo_ptrs: Vec::new(),
+            row_roots,
+            lsm_levels,
+            proof_state: None,
+        };
+        let manifest_bytes = super::encode_manifest(&manifest).unwrap();
+        let manifest_ptr = grid
+            .write_block(crate::grid::UserBlockKind::Manifest, &manifest_bytes)
+            .unwrap();
+        grid.checkpoint(Some(manifest_ptr)).unwrap();
+        super::GridForest::open(grid).unwrap()
+    }
+
+    fn assert_zero_posix_block_leaks(gf: &super::GridForest<crate::storage::PosixUtreexoStorage>) {
+        let ptrs = gf.committed_block_pointers().unwrap();
+        let mut unique_addrs = std::collections::BTreeSet::new();
+        for ptr in &ptrs {
+            assert!(unique_addrs.insert(ptr.address));
+            assert!(gf.grid().free_set().is_allocated(ptr.address));
+            assert!(gf.grid().free_set().is_committed(ptr.address));
+        }
+        let expected_allocated = (ptrs.len() + gf.grid().free_set().chunk_count()) as u64;
+        assert_eq!(gf.grid().free_set().allocated_count(), expected_allocated);
+        assert_eq!(gf.grid().free_set().pending_release_count(), 0);
+    }
+
+    #[test]
+    fn grid_forest_posix_large_compaction_memory_stays_under_limit() {
+        let unique = format!(
+            "elo-utreexo-mem-bound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir_l6 = std::env::temp_dir().join(format!("{unique}-l6"));
+        let dir_l7 = std::env::temp_dir().join(format!("{unique}-l7"));
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir_all(&dir_l6).unwrap();
+        std::fs::create_dir_all(&dir_l7).unwrap();
+        let _guard_l6 = TempDirGuard(dir_l6.clone());
+        let _guard_l7 = TempDirGuard(dir_l7.clone());
+
+        let l6_ranges = [
+            (0usize, 0u64, 1_024u64),
+            (1, 1_024, 4_096),
+            (2, 5_120, 16_384),
+            (3, 21_504, 65_536),
+            (4, 87_040, 262_144),
+            (5, 349_184, 700_000),
+            (6, 1_049_184, 100_000),
+        ];
+        let l6_initial_leaves: u64 = l6_ranges.iter().map(|&(_, _, c)| c).sum();
+        assert_eq!(l6_initial_leaves, 1_149_184);
+        let mut gf_l6 = seed_posix_grid_forest_levels(&dir_l6, l6_initial_leaves, &l6_ranges);
+        assert!(gf_l6.roots().is_ok());
+
+        super::reset_grid_forest_memory_stats();
+        let added_l6 = test_sorted_leaf_key(l6_initial_leaves);
+        gf_l6
+            .apply_block_with_hash(2, [0x22; 32], [0x11; 32], &[added_l6], &[])
+            .unwrap();
+        gf_l6.checkpoint().unwrap();
+        let l6_mem = super::grid_forest_memory_stats();
+
+        assert!(l6_mem.peak_compaction_scratch_bytes > 0);
+        assert!(l6_mem.peak_compaction_scratch_bytes <= super::LSM_COMPACTION_SCRATCH_BYTES_MAX);
+        assert!(l6_mem.peak_total_bytes <= super::GRID_FOREST_MEMORY_BYTES_MAX);
+        assert!(l6_mem.peak_total_bytes <= crate::utreexo_bridge::BRIDGE_MEMORY_BYTES_MAX);
+        for level in &gf_l6.committed_manifest.lsm_levels[..6] {
+            assert!(level.is_none());
+        }
+        let l6_meta = gf_l6.committed_manifest.lsm_levels[6].expect("compacted into L6");
+        assert_eq!(l6_meta.entry_count, l6_initial_leaves + 1);
+        assert!(l6_meta.filter.is_some());
+        match gf_l6.committed_lsm_filters[6].as_deref() {
+            Some(super::LsmFilter::Sharded(shards)) => {
+                assert_eq!(
+                    shards.len(),
+                    usize::try_from(l6_initial_leaves + 1)
+                        .unwrap()
+                        .div_ceil(super::LSM_FILTER_SHARD_KEYS_MAX)
+                );
+            }
+            other => panic!("expected sharded L6 filter, got {other:?}"),
+        }
+        assert_zero_posix_block_leaks(&gf_l6);
+        for sample_id in [0u64, 1_024, 262_144, 524_288, 1_049_184, l6_initial_leaves] {
+            assert_eq!(
+                gf_l6
+                    .leaf_position(test_sorted_leaf_key(sample_id))
+                    .unwrap(),
+                Some(sample_id)
+            );
+        }
+        drop(gf_l6);
+
+        let reopened_grid = crate::grid::Grid::open(
+            crate::storage::PosixUtreexoStorage::open(&dir_l6).unwrap(),
+            crate::storage::FileId::UtreexoGrid,
+            crate::utreexo_bridge::UTREEXO_GRID_BLOCKS_MAX,
+        )
+        .unwrap();
+        let reopened_l6 = super::GridForest::open(reopened_grid).unwrap();
+        assert!(matches!(
+            reopened_l6.committed_lsm_filters[6].as_deref(),
+            Some(super::LsmFilter::Sharded(_))
+        ));
+        assert_eq!(
+            reopened_l6.leaf_position(added_l6).unwrap(),
+            Some(l6_initial_leaves)
+        );
+        drop(reopened_l6);
+        let _ = std::fs::remove_dir_all(&dir_l6);
+
+        let l7_ranges = [
+            (0usize, 0u64, 1_024u64),
+            (1, 1_024, 4_096),
+            (2, 5_120, 16_384),
+            (3, 21_504, 65_536),
+            (4, 87_040, 262_144),
+            (5, 349_184, 1_048_576),
+            (6, 1_397_760, 2_800_000),
+            (7, 4_197_760, 100_000),
+        ];
+        let l7_initial_leaves: u64 = l7_ranges.iter().map(|&(_, _, c)| c).sum();
+        assert_eq!(l7_initial_leaves, 4_297_760);
+        let mut gf_l7 = seed_posix_grid_forest_levels(&dir_l7, l7_initial_leaves, &l7_ranges);
+        assert!(gf_l7.roots().is_ok());
+
+        super::reset_grid_forest_memory_stats();
+        let added_l7 = test_sorted_leaf_key(l7_initial_leaves);
+        gf_l7
+            .apply_block_with_hash(2, [0x22; 32], [0x11; 32], &[added_l7], &[])
+            .unwrap();
+        gf_l7.checkpoint().unwrap();
+        let l7_mem = super::grid_forest_memory_stats();
+
+        assert!(l7_mem.peak_compaction_scratch_bytes > 0);
+        assert!(l7_mem.peak_compaction_scratch_bytes <= super::LSM_COMPACTION_SCRATCH_BYTES_MAX);
+        assert!(l7_mem.peak_total_bytes <= super::GRID_FOREST_MEMORY_BYTES_MAX);
+        assert!(l7_mem.peak_total_bytes <= crate::utreexo_bridge::BRIDGE_MEMORY_BYTES_MAX);
+        for level in &gf_l7.committed_manifest.lsm_levels[..7] {
+            assert!(level.is_none());
+        }
+        let l7_meta = gf_l7.committed_manifest.lsm_levels[7].expect("compacted into L7");
+        assert_eq!(l7_meta.entry_count, l7_initial_leaves + 1);
+        assert!(l7_meta.filter.is_none());
+        assert!(gf_l7.committed_lsm_filters[7].is_none());
+        assert_zero_posix_block_leaks(&gf_l7);
+        for sample_id in [0u64, 349_184, 1_397_760, 4_197_760, l7_initial_leaves] {
+            assert_eq!(
+                gf_l7
+                    .leaf_position(test_sorted_leaf_key(sample_id))
+                    .unwrap(),
+                Some(sample_id)
+            );
+        }
+        drop(gf_l7);
+        let _ = std::fs::remove_dir_all(&dir_l7);
+    }
+
+    #[test]
+    fn grid_forest_trim_caches_for_budget_evicts_lower_tier_first_and_keeps_limit() {
+        let config = small_grid_config();
+        let disk = crate::storage::test_support::SimDisk::new();
+        let mut gf = open_sim_grid_forest(disk, 4096, config);
+        let adds: Vec<super::Hash> = (1u64..=64).map(leaf_hash).collect();
+        gf.apply_block(0, &adds, &[]).unwrap();
+        gf.checkpoint().unwrap();
+
+        let one_chunk_bytes = super::CompactHashChunk::estimated_bytes(8);
+        *gf.forest_chunk_cache.borrow_mut() =
+            super::ForestChunkCache::new(64, 8, one_chunk_bytes * 6, one_chunk_bytes * 3);
+        let upper_min = gf.forest_chunk_cache.borrow().upper_min_row;
+        assert!(upper_min >= 1);
+        for col in (0u64..24).step_by(8) {
+            assert!(gf.get_coord(0, col).unwrap().is_some());
+        }
+        assert!(gf.get_coord(upper_min, 0).unwrap().is_some());
+        let initial_chunk_bytes = gf.forest_chunk_cache_bytes();
+        assert!(initial_chunk_bytes >= one_chunk_bytes * 3);
+
+        let target_chunk_bytes = one_chunk_bytes;
+        gf.forest_chunk_cache
+            .borrow_mut()
+            .evict_to_bytes(target_chunk_bytes);
+        assert!(gf.forest_chunk_cache_bytes() <= target_chunk_bytes);
+        assert!(gf.forest_chunk_cache.borrow().contains(upper_min, 0));
+
+        for col in (0u64..16).step_by(8) {
+            assert!(gf.get_coord(0, col).unwrap().is_some());
+        }
+        assert!(gf.forest_chunk_cache_bytes() > 0);
+        let filter_bytes = super::lsm_filters_memory_bytes(&gf.committed_lsm_filters);
+        let reserve = super::GRID_FOREST_MEMORY_BYTES_MAX - filter_bytes - one_chunk_bytes;
+        gf.trim_caches_for_budget(reserve);
+        assert!(
+            gf.resident_memory_bytes().saturating_add(reserve)
+                <= super::GRID_FOREST_MEMORY_BYTES_MAX
+        );
+        assert!(gf.forest_chunk_cache_bytes() <= one_chunk_bytes);
+
+        let more: Vec<super::Hash> = (65u64..=80).map(leaf_hash).collect();
+        gf.apply_block(1, &more, &[]).unwrap();
+        gf.checkpoint().unwrap();
+        assert!(gf.memory_bytes() <= super::GRID_FOREST_MEMORY_BYTES_MAX);
+        verify_zero_block_leaks_and_scrub(&gf);
     }
 }

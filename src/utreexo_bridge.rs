@@ -1131,7 +1131,6 @@ impl ProofCache {
         self.entries.len()
     }
 
-    #[cfg(test)]
     fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -1432,7 +1431,6 @@ impl UtreexoProofReader {
             .len()
     }
 
-    #[cfg(test)]
     pub(crate) fn cached_bytes(&self) -> usize {
         self.cache
             .lock()
@@ -1882,6 +1880,8 @@ const BRIDGE_CHECKPOINT_BLOCKS_MAX: usize = 512;
 
 const BRIDGE_CHECKPOINT_DIRTY_ENTRIES_MAX: usize = 262_144;
 
+pub(crate) const BRIDGE_MEMORY_BYTES_MAX: usize = 640 * 1024 * 1024;
+
 const BRIDGE_QUERY_CHANNEL_CAPACITY: usize = 64;
 
 const BRIDGE_RATE_WINDOW_MAX: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1973,6 +1973,9 @@ const _: () = assert!(UTREEXO_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
 const _: () = assert!(BRIDGE_READ_BATCH_BLOCKS_MAX >= 1);
 const _: () = assert!(BRIDGE_CHECKPOINT_BLOCKS_MAX >= BRIDGE_READ_BATCH_BLOCKS_MAX);
 const _: () = assert!(BRIDGE_CHECKPOINT_DIRTY_ENTRIES_MAX >= 1);
+const _: () = assert!(
+    crate::utreexo::GRID_FOREST_MEMORY_BYTES_MAX + PROOF_CACHE_BYTES_MAX <= BRIDGE_MEMORY_BYTES_MAX
+);
 const _: () = assert!(!BRIDGE_PROGRESS_INTERVAL.is_zero());
 const _: () =
     assert!(SIGNET_CHECKPOINT_NUM_LEAVES.count_ones() as usize == SIGNET_CHECKPOINT_ROOTS.len());
@@ -3158,6 +3161,16 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         Ok(())
     }
 
+    fn assert_memory_within_limit(&self) {
+        let proof_cache_bytes = self
+            .proof_reader
+            .as_ref()
+            .map_or(0, UtreexoProofReader::cached_bytes);
+        assert!(
+            self.forest.memory_bytes().saturating_add(proof_cache_bytes) <= BRIDGE_MEMORY_BYTES_MAX
+        );
+    }
+
     pub(crate) fn checkpoint(&mut self) -> Result<u64, UtreexoBridgeError> {
         let max_segment = self.proof_state.cursor.as_ref().map(|c| c.active_segment);
         let sync_meta = self
@@ -3169,6 +3182,7 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         self.forest
             .set_working_proof_state(self.proof_state.clone());
         let sequence = self.forest.checkpoint()?;
+        self.assert_memory_within_limit();
         self.touched_segments.clear();
         self.meta_dirty = false;
         let mut view = self
@@ -3312,6 +3326,7 @@ impl<S: crate::storage::Storage> UtreexoBridgeStore<S> {
         }
         self.forest.set_working_proof_state(new_proof_state.clone());
         self.forest.checkpoint()?;
+        self.assert_memory_within_limit();
         self.proof_state = new_proof_state;
         self.touched_segments.clear();
         self.meta_dirty = false;
@@ -3649,6 +3664,12 @@ fn execute_bridge_plan(
                         if resources.header_hashes.len() > keep_len {
                             resources.header_hashes.truncate(keep_len);
                         }
+                        if resources.store.forest().dirty_entry_count()
+                            >= resources.checkpoint_dirty_entries_max
+                        {
+                            resources.store.commit_rollback()?;
+                            resources.blocks_since_checkpoint = 0;
+                        }
                     }
                     Err(crate::utreexo::GridForestError::NoBlockToRollback) => {
                         events.push(UtreexoBridgeEvent::Rebuild {
@@ -3665,7 +3686,7 @@ fn execute_bridge_plan(
                 }
             }
             assert!(rewind_complete);
-            if !rebuilt && rewound_any {
+            if !rebuilt && rewound_any && resources.store.forest().is_dirty() {
                 resources.store.commit_rollback()?;
                 resources.blocks_since_checkpoint = 0;
             }

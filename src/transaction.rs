@@ -2434,7 +2434,7 @@ impl<'a> RawTransactionSpan<'a> {
         let output_count = crate::serialize::read_compact_size(&mut input)
             .expect("validated raw transaction span has output count");
         let mut matched = None;
-        scan_outputs(&mut input, output_count, |script_pubkey| {
+        scan_outputs(&mut input, output_count, |_, script_pubkey| {
             if let Some(value) = f(script_pubkey) {
                 matched = Some(value);
             }
@@ -2719,14 +2719,14 @@ fn scan_inputs(
 fn scan_outputs<'a>(
     input: &mut &'a [u8],
     count: usize,
-    mut on_output: impl FnMut(&'a [u8]),
+    mut on_output: impl FnMut(i64, &'a [u8]),
 ) -> Result<(), crate::serialize::Error> {
     for _ in 0..count {
         let start = input.len();
-        skip_fixed(input, size_of::<i64>())?;
+        let value = i64::decode(input)?;
         let script_pubkey = crate::serialize::read_bytes(input)?;
         assert!(start - input.len() >= TxOut::SIZE_MIN);
-        on_output(script_pubkey);
+        on_output(value, script_pubkey);
     }
     Ok(())
 }
@@ -2739,10 +2739,10 @@ fn skip_witness_stack(input: &mut &[u8]) -> Result<bool, crate::serialize::Error
     Ok(count > 0)
 }
 
-pub(crate) fn scan_raw_with_inputs_and_outputs<'a>(
+pub(crate) fn scan_raw_with_inputs_and_output_values<'a>(
     input: &mut &'a [u8],
     on_input: impl FnMut(OutPoint),
-    on_output: impl FnMut(&'a [u8]),
+    on_output: impl FnMut(i64, &'a [u8]),
 ) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
     let start = *input;
     skip_fixed(input, size_of::<u32>())?;
@@ -2788,6 +2788,16 @@ pub(crate) fn scan_raw_with_inputs_and_outputs<'a>(
     let raw = &start[..start.len() - input.len()];
     assert!(raw.len() >= Transaction::SIZE_MIN);
     Ok(RawTransactionSpan { raw, transfers })
+}
+
+pub(crate) fn scan_raw_with_inputs_and_outputs<'a>(
+    input: &mut &'a [u8],
+    on_input: impl FnMut(OutPoint),
+    mut on_output: impl FnMut(&'a [u8]),
+) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
+    scan_raw_with_inputs_and_output_values(input, on_input, |_, script_pubkey| {
+        on_output(script_pubkey);
+    })
 }
 
 pub(crate) fn scan_raw<'a>(
@@ -4588,6 +4598,25 @@ mod tests {
                 .map(|o| o.script_pubkey.as_slice())
                 .collect();
             assert_eq!(scanned_outputs, expected_outputs);
+
+            let mut values_cursor = raw.as_slice();
+            let mut scanned_value_inputs = Vec::new();
+            let mut scanned_value_outputs = Vec::new();
+            let values_span = super::scan_raw_with_inputs_and_output_values(
+                &mut values_cursor,
+                |outpoint| scanned_value_inputs.push(outpoint),
+                |value, script| scanned_value_outputs.push((value, script)),
+            )
+            .unwrap();
+            assert!(values_cursor.is_empty());
+            assert_eq!(values_span, span);
+            assert_eq!(scanned_value_inputs, expected_inputs);
+            let expected_value_outputs: Vec<(i64, &[u8])> = tx
+                .outputs()
+                .iter()
+                .map(|o| (o.value, o.script_pubkey.as_slice()))
+                .collect();
+            assert_eq!(scanned_value_outputs, expected_value_outputs);
         }
     }
 }
