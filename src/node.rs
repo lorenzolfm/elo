@@ -2889,17 +2889,31 @@ async fn plan_block_for_serve(
     Ok(plan)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockBudgetMode {
+    ReserveRawLen,
+    MeasureAfterRead,
+}
+
 async fn resolve_block_raw_len(
     config: &BlockServeWorkerConfig,
     mut plan: crate::chain::BlockReadPlan,
 ) -> Result<(crate::chain::BlockReadPlan, std::num::NonZeroUsize), BlockServeFault> {
+    if let Some(len) = plan.inline_raw_len() {
+        assert!(len.get() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        return Ok((plan, len));
+    }
     let Some(read_permit) = acquire_peer_read_slot(&config.read_slots, &config.peer_tx).await
     else {
         return Err(BlockServeFault::Stop(BlockServeStop::Closed));
     };
+    if config.peer_tx.is_closed() {
+        return Err(BlockServeFault::Stop(BlockServeStop::Closed));
+    }
     tokio::task::spawn_blocking(move || {
         let _slot = read_permit;
         let len = plan.raw_len().map_err(|_| BlockServeFault::Unavailable)?;
+        assert!(len.get() <= crate::transaction::BLOCK_WEIGHT_MAX);
         Ok((plan, len))
     })
     .await
@@ -2940,7 +2954,7 @@ async fn execute_block_read(
 async fn read_and_budget_block(
     config: &BlockServeWorkerConfig,
     block_hash: bitcoin_hashes::sha256d::Hash,
-    reserve_raw_len: bool,
+    budget_mode: BlockBudgetMode,
     blocking_read: impl Fn(
         crate::chain::BlockReadPlan,
     ) -> Result<crate::net_processing::PeerOutbound, BlockServeFault>
@@ -2955,21 +2969,25 @@ async fn read_and_budget_block(
     BlockServeFault,
 > {
     let initial_plan = plan_block_for_serve(config, block_hash).await?;
-    let (mut next_plan, mut wanted_bytes) = if reserve_raw_len {
-        let (resolved_plan, raw_len) = resolve_block_raw_len(config, initial_plan).await?;
-        (Some(resolved_plan), Some(raw_len))
-    } else {
-        (Some(initial_plan), None)
+    let (mut next_plan, mut wanted_bytes) = match budget_mode {
+        BlockBudgetMode::ReserveRawLen => {
+            let (resolved_plan, raw_len) = resolve_block_raw_len(config, initial_plan).await?;
+            (Some(resolved_plan), Some(raw_len))
+        }
+        BlockBudgetMode::MeasureAfterRead => (Some(initial_plan), None),
     };
     for _ in 0..=BLOCK_BUDGET_RETRIES_MAX {
         let held_permit = match wanted_bytes {
-            Some(bytes) => Some(
-                config
-                    .send_budget
-                    .acquire_unless_closed(config.peer_id, bytes.get(), &config.peer_tx)
-                    .await
-                    .ok_or(BlockServeFault::Stop(BlockServeStop::Closed))?,
-            ),
+            Some(bytes) => {
+                assert!(bytes.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
+                Some(
+                    config
+                        .send_budget
+                        .acquire_unless_closed(config.peer_id, bytes.get(), &config.peer_tx)
+                        .await
+                        .ok_or(BlockServeFault::Stop(BlockServeStop::Closed))?,
+                )
+            }
             None => None,
         };
         let plan = match next_plan.take() {
@@ -2980,6 +2998,7 @@ async fn read_and_budget_block(
         let bytes = outbound
             .budgeted_bytes()
             .expect("served block payloads are budgeted");
+        assert!(bytes.get() <= crate::net::OUTBOUND_BULK_BYTES_PER_PEER_MAX);
         let permit = match held_permit {
             Some(mut permit) if bytes.get() <= permit.bytes() => {
                 permit.shrink(bytes.get());
@@ -3039,21 +3058,17 @@ async fn run_block_serve_worker(
                 assert!(block_requests.len() <= GETDATA_DOWNLOAD_BLOCKS_PER_MESSAGE_MAX);
                 for request in block_requests {
                     let kind = request.kind;
-                    let reserve_raw_len = matches!(
-                        kind,
+                    let budget_mode = match kind {
                         crate::protocol::BlockInvKind::Witness
-                            | crate::protocol::BlockInvKind::Legacy
-                    );
-                    let read = read_and_budget_block(
-                        &config,
-                        request.hash,
-                        reserve_raw_len,
-                        move |plan| {
+                        | crate::protocol::BlockInvKind::Legacy => BlockBudgetMode::ReserveRawLen,
+                        crate::protocol::BlockInvKind::Compact => BlockBudgetMode::MeasureAfterRead,
+                    };
+                    let read =
+                        read_and_budget_block(&config, request.hash, budget_mode, move |plan| {
                             read_block_outbound_for_peer(plan, kind)
                                 .ok_or(BlockServeFault::Unavailable)
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     match read {
                         Ok((outbound, permit)) => {
                             if config
@@ -3090,11 +3105,13 @@ async fn run_block_serve_worker(
                 }
             }
             BlockServeJob::GetBlockTxn { request } => {
-                let read =
-                    read_and_budget_block(&config, request.block_hash(), false, move |plan| {
-                        read_block_txn_for_peer(plan, &request)
-                    })
-                    .await;
+                let read = read_and_budget_block(
+                    &config,
+                    request.block_hash(),
+                    BlockBudgetMode::MeasureAfterRead,
+                    move |plan| read_block_txn_for_peer(plan, &request),
+                )
+                .await;
                 match read {
                     Ok((outbound, permit)) => {
                         if config
@@ -3905,9 +3922,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 asn,
             )
         };
+        let peer_permissions = peer.permissions();
         rpc_info.set_synced_headers(self.tip().height());
         self.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
-        self.outbound_send_budget.register_peer(peer_id, role);
+        self.outbound_send_budget.register_peer(
+            peer_id,
+            crate::net::OutboundPeerPolicy::of(role, peer_permissions),
+        );
         self.connected.insert(
             peer_id,
             ConnectedSession {
@@ -6906,7 +6927,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let is_utreexo_peer = version
                     .services()
                     .has(crate::protocol::ServiceFlags::UTREEXO);
-                self.outbound_send_budget.register_peer(peer_id, role);
+                self.outbound_send_budget.register_peer(
+                    peer_id,
+                    crate::net::OutboundPeerPolicy::of(role, peer_permissions),
+                );
                 let previous_conn = self.connected.insert(
                     peer_id,
                     ConnectedSession {
@@ -13443,6 +13467,7 @@ mod tests {
                 asn,
             )
         };
+        let peer_permissions = peer.permissions();
         if matches!(sync, super::PeerSync::Synced(_)) {
             rpc_info.set_synced_headers(node.tip().height());
         }
@@ -13450,7 +13475,10 @@ mod tests {
         if let Some(idx) = manual_index {
             node.manual_targets[idx].activity = super::ManualTargetActivity::Active(peer_id);
         }
-        node.outbound_send_budget.register_peer(peer_id, role);
+        node.outbound_send_budget.register_peer(
+            peer_id,
+            crate::net::OutboundPeerPolicy::of(role, peer_permissions),
+        );
         node.connected.insert(
             peer_id,
             super::ConnectedSession {
