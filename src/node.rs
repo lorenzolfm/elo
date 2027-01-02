@@ -28296,15 +28296,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let worker = node
-                .connected
-                .get_mut(&peer_id)
-                .unwrap()
-                .meta
-                .header_worker
-                .take()
-                .unwrap();
-            drain_header_worker(worker).await;
+            drain_header_worker(&mut node, peer_id).await;
             assert!(rx.try_recv().is_err());
             assert!(node.inbox_rx.try_recv().is_err());
             assert_eq!(node.connected[&peer_id].meta.last_announced_block, None);
@@ -28340,6 +28332,30 @@ mod tests {
                 Some(announced)
             );
             drop(node_blockers);
+
+            let next = mine_regtest_block(3, blocks[1].header, 952).header;
+            chain_handle
+                .extend_headers(crate::fixtures::headers_batch(&[next]), crate::net::clock())
+                .await
+                .unwrap()
+                .unwrap();
+            for is_utreexo_peer in [false, true] {
+                let session = node.connected.get_mut(&peer_id).unwrap();
+                session.meta.is_utreexo_peer = is_utreexo_peer;
+                let request = crate::protocol::GetHeaders::new(vec![block_hash]);
+                node.enqueue_header_request(peer_id, request, false);
+            }
+            drain_header_worker(&mut node, peer_id).await;
+            for expected in [&[next][..], &[]] {
+                let crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::Headers(headers),
+                    Some(_),
+                ) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected budgeted headers");
+                };
+                assert_eq!(headers.as_slice(), expected);
+            }
 
             let budget = crate::net::OutboundSendBudget::new();
             let blockers = budget.fill_bulk(100);
@@ -30138,7 +30154,12 @@ mod tests {
         });
     }
 
-    async fn drain_header_worker(mut worker: super::HeaderServeWorker) {
+    async fn drain_header_worker<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>(
+        node: &mut super::Node<'_, G, R>,
+        peer: crate::peer_manager::PeerId,
+    ) {
+        let session = node.connected.get_mut(&peer).unwrap();
+        let mut worker = session.meta.header_worker.take().unwrap();
         let (closed, _) = tokio::sync::mpsc::channel(1);
         worker.tx = closed;
         tokio::time::timeout(std::time::Duration::from_secs(5), &mut worker.handle)
@@ -30340,16 +30361,8 @@ mod tests {
                     .snapshot()
                     .is_initial_download(crate::net::clock())
             );
-            let worker = node
-                .connected
-                .get_mut(&peer)
-                .unwrap()
-                .meta
-                .header_worker
-                .take()
-                .unwrap();
             drop(held);
-            drain_header_worker(worker).await;
+            drain_header_worker(&mut node, peer).await;
             assert!(rx.try_recv().is_err());
             node.drain_background().await;
         });
