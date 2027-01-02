@@ -966,6 +966,11 @@ impl AlignedReadBuffer<'_> {
     fn reborrow(&mut self) -> AlignedReadBuffer<'_> {
         AlignedReadBuffer(self.0)
     }
+
+    #[cfg(test)]
+    pub(crate) fn sector_count(&self) -> usize {
+        self.0.len()
+    }
 }
 
 pub(crate) struct AlignedSectorBuf {

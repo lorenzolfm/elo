@@ -1636,6 +1636,20 @@ pub(crate) struct ImportStorageError {
     pub(crate) error: crate::storage::StorageError,
 }
 
+enum IngestSavedMode<'a> {
+    Import {
+        use_current_time: bool,
+        apply_unbroadcast_set: bool,
+        accepted_txids: &'a mut Vec<crate::mempool::Hash>,
+    },
+    Reload,
+}
+
+enum IngestSavedError<E> {
+    Progress(E),
+    Storage(crate::storage::StorageError),
+}
+
 impl crate::mempool::Mempool {
     pub(crate) fn accept(
         &mut self,
@@ -1705,6 +1719,106 @@ impl crate::mempool::Mempool {
         Ok(txid)
     }
 
+    fn ingest_saved_entries<E>(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        now: u64,
+        mut mode: IngestSavedMode<'_>,
+        mut on_entry: impl FnMut() -> Result<(), E>,
+    ) -> Result<crate::mempool_persist::ReloadReport, IngestSavedError<E>> {
+        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        if let IngestSavedMode::Import { accepted_txids, .. } = &mode {
+            assert!(accepted_txids.is_empty());
+        }
+        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
+        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
+        let mut report = crate::mempool_persist::ReloadReport::default();
+        for saved in entries {
+            on_entry().map_err(IngestSavedError::Progress)?;
+            let entry_time = match mode {
+                IngestSavedMode::Import {
+                    use_current_time: true,
+                    ..
+                } => now,
+                IngestSavedMode::Import {
+                    use_current_time: false,
+                    ..
+                }
+                | IngestSavedMode::Reload => {
+                    if saved.time < cutoff {
+                        report.expired += 1;
+                        continue;
+                    }
+                    saved.time
+                }
+            };
+            assert!(entry_time >= cutoff);
+            let added = self.check_and_add(chain, saved.transaction, entry_time, now);
+            if matches!(mode, IngestSavedMode::Reload) {
+                self.reset_sequence();
+            }
+            match added {
+                Ok(txid) => {
+                    match &mut mode {
+                        IngestSavedMode::Import {
+                            apply_unbroadcast_set,
+                            accepted_txids,
+                            ..
+                        } => {
+                            if *apply_unbroadcast_set && saved.unbroadcast {
+                                self.mark_unbroadcast(txid);
+                            }
+                            accepted_txids.push(txid);
+                        }
+                        IngestSavedMode::Reload => {
+                            if saved.unbroadcast {
+                                self.mark_unbroadcast(txid);
+                            }
+                        }
+                    }
+                    report.loaded += 1;
+                }
+                Err(Error::Reject(_)) => {
+                    report.rejected += 1;
+                }
+                Err(Error::Fault(Fault::Mempool(_))) => {
+                    self.count_accept_error();
+                    report.errors += 1;
+                }
+                Err(Error::Fault(Fault::Storage(error))) => {
+                    if let IngestSavedMode::Import { accepted_txids, .. } = &mode {
+                        assert_eq!(
+                            u64::try_from(accepted_txids.len())
+                                .expect("accepted count fits in u64"),
+                            report.loaded
+                        );
+                    }
+                    return Err(IngestSavedError::Storage(error));
+                }
+            }
+        }
+        assert_eq!(
+            report.loaded + report.expired + report.rejected + report.errors,
+            total
+        );
+        if let IngestSavedMode::Import {
+            use_current_time,
+            accepted_txids,
+            ..
+        } = &mode
+        {
+            if *use_current_time {
+                assert_eq!(report.expired, 0);
+            }
+            assert_eq!(
+                u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+                report.loaded
+            );
+        }
+        Ok(report)
+    }
+
     pub(crate) fn import(
         &mut self,
         chain: &mut crate::chain::ChainInner,
@@ -1712,61 +1826,39 @@ impl crate::mempool::Mempool {
         now: u64,
         options: ImportOptions,
     ) -> Result<ImportResult, ImportStorageError> {
-        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
-        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
-        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
-        let mut report = crate::mempool_persist::ReloadReport::default();
+        let entry_count = entries.len();
+        assert!(entry_count <= crate::mempool_persist::ENTRIES_MAX);
         let mut accepted_txids = Vec::new();
-        for saved in entries {
-            let entry_time = if options.use_current_time {
-                now
-            } else {
-                if saved.time < cutoff {
-                    report.expired += 1;
-                    continue;
-                }
-                saved.time
-            };
-            assert!(entry_time >= cutoff);
-            match self.check_and_add(chain, saved.transaction, entry_time, now) {
-                Ok(txid) => {
-                    if options.apply_unbroadcast_set && saved.unbroadcast {
-                        self.mark_unbroadcast(txid);
-                    }
-                    accepted_txids.push(txid);
-                    report.loaded += 1;
-                }
-                Err(Error::Reject(_)) => {
-                    report.rejected += 1;
-                }
-                Err(Error::Fault(Fault::Mempool(_))) => {
-                    self.count_accept_error();
-                    report.errors += 1;
-                }
-                Err(Error::Fault(Fault::Storage(error))) => {
-                    assert_eq!(
-                        u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
-                        report.loaded
-                    );
-                    return Err(ImportStorageError {
-                        accepted_txids,
-                        error,
-                    });
-                }
+        match self.ingest_saved_entries(
+            chain,
+            entries,
+            now,
+            IngestSavedMode::Import {
+                use_current_time: options.use_current_time,
+                apply_unbroadcast_set: options.apply_unbroadcast_set,
+                accepted_txids: &mut accepted_txids,
+            },
+            || Ok::<(), std::convert::Infallible>(()),
+        ) {
+            Ok(report) => {
+                assert_eq!(
+                    u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
+                    report.loaded
+                );
+                Ok(ImportResult {
+                    report,
+                    accepted_txids,
+                })
+            }
+            Err(IngestSavedError::Progress(never)) => match never {},
+            Err(IngestSavedError::Storage(error)) => {
+                assert!(accepted_txids.len() < entry_count);
+                Err(ImportStorageError {
+                    accepted_txids,
+                    error,
+                })
             }
         }
-        assert_eq!(
-            report.loaded + report.expired + report.rejected + report.errors,
-            total
-        );
-        assert_eq!(
-            u64::try_from(accepted_txids.len()).expect("accepted count fits in u64"),
-            report.loaded
-        );
-        Ok(ImportResult {
-            report,
-            accepted_txids,
-        })
     }
 
     pub(crate) fn reload<E>(
@@ -1774,44 +1866,22 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         entries: Vec<crate::mempool_persist::SavedEntry>,
         now: u64,
-        mut on_entry: impl FnMut() -> Result<(), E>,
+        on_entry: impl FnMut() -> Result<(), E>,
     ) -> Result<crate::mempool_persist::ReloadReport, crate::chain::OpenProgressError<E>> {
-        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
-        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
-        let mut report = crate::mempool_persist::ReloadReport::default();
-        for saved in entries {
-            on_entry().map_err(crate::chain::OpenProgressError::Progress)?;
-            if saved.time < cutoff {
-                report.expired += 1;
-                continue;
-            }
-            let added = self.check_and_add(chain, saved.transaction, saved.time, now);
-            self.reset_sequence();
-            match added {
-                Ok(txid) => {
-                    if saved.unbroadcast {
-                        self.mark_unbroadcast(txid);
-                    }
-                    report.loaded += 1;
+        assert!(entries.len() <= crate::mempool_persist::ENTRIES_MAX);
+        let report =
+            match self.ingest_saved_entries(chain, entries, now, IngestSavedMode::Reload, on_entry)
+            {
+                Ok(report) => report,
+                Err(IngestSavedError::Progress(error)) => {
+                    return Err(crate::chain::OpenProgressError::Progress(error));
                 }
-                Err(Error::Reject(_)) => {
-                    report.rejected += 1;
-                }
-                Err(Error::Fault(Fault::Mempool(_))) => {
-                    self.count_accept_error();
-                    report.errors += 1;
-                }
-                Err(Error::Fault(Fault::Storage(error))) => {
+                Err(IngestSavedError::Storage(error)) => {
                     return Err(crate::storage::OpenError::Io(error).into());
                 }
-            }
-        }
+            };
         self.reset_sequence();
         assert!(!self.has_pending_sequence_events());
-        assert_eq!(
-            report.loaded + report.expired + report.rejected + report.errors,
-            total
-        );
         Ok(report)
     }
 

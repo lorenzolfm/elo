@@ -202,6 +202,7 @@ enum RpcMethod {
     Uptime,
     GenerateBlock,
     GenerateToAddress,
+    GenerateToDescriptor,
     GetBlockTemplate,
     GetMiningInfo,
     GetNetworkHashPs,
@@ -436,7 +437,7 @@ const GENERATE_BLOCK_ARGS: [HelpArg; 3] = [
         aliases: &[],
         arg_type: "string",
         requirement: Requirement::Required,
-        description: "The regtest address, or raw(hex) for a scriptPubKey, that receives the coinbase",
+        description: "The regtest address or output descriptor that receives the coinbase",
     },
     HelpArg {
         name: "transactions",
@@ -468,6 +469,30 @@ const GENERATE_TO_ADDRESS_ARGS: [HelpArg; 3] = [
         arg_type: "string",
         requirement: Requirement::Required,
         description: "The regtest address that receives each coinbase",
+    },
+    HelpArg {
+        name: "maxtries",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Optional { default: "1000000" },
+        description: "How many nonces can fail in total before generation stops, up to 10000000",
+    },
+];
+
+const GENERATE_TO_DESCRIPTOR_ARGS: [HelpArg; 3] = [
+    HelpArg {
+        name: "num_blocks",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Required,
+        description: "How many blocks to generate, from 0 through 1000",
+    },
+    HelpArg {
+        name: "descriptor",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The output descriptor that receives each coinbase",
     },
     HelpArg {
         name: "maxtries",
@@ -606,6 +631,7 @@ impl RpcMethod {
         RpcMethod::Uptime,
         RpcMethod::GenerateBlock,
         RpcMethod::GenerateToAddress,
+        RpcMethod::GenerateToDescriptor,
         RpcMethod::GetBlockTemplate,
         RpcMethod::GetMiningInfo,
         RpcMethod::GetNetworkHashPs,
@@ -1051,6 +1077,18 @@ For verbose = true:
                 synopsis: "generatetoaddress nblocks \"address\" ( maxtries )",
                 description: "Mine blocks and connect them, with each coinbase paid to an address. Regtest only.",
                 args: &GENERATE_TO_ADDRESS_ARGS,
+                result: "\
+[                                (json array) The hashes of the generated blocks
+  \"hex\",                         (string) The block hash
+  ...
+]",
+            },
+            RpcMethod::GenerateToDescriptor => HelpEntry {
+                category: HelpCategory::Generating,
+                name: "generatetodescriptor",
+                synopsis: "generatetodescriptor num_blocks \"descriptor\" ( maxtries )",
+                description: "Mine blocks and connect them, with each coinbase paid to an output descriptor. Regtest only.",
+                args: &GENERATE_TO_DESCRIPTOR_ARGS,
                 result: "\
 [                                (json array) The hashes of the generated blocks
   \"hex\",                         (string) The block hash
@@ -3266,6 +3304,7 @@ impl Server {
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
             RpcMethod::GenerateBlock => self.generate_block(params).await?,
             RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
+            RpcMethod::GenerateToDescriptor => self.generate_to_descriptor(params).await?,
             RpcMethod::GetBlockTemplate => {
                 return self.get_block_template_in_batch(params, target).await;
             }
@@ -3525,36 +3564,18 @@ impl Server {
     async fn invalidate_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value] = take_params(params, &BLOCK_HASH_ONLY_ARGS)?;
         let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
-        let rewound_height = self
+        let result = self
             .chain
             .invalidate_block(hash)
             .await
-            .map_err(chain_unavailable)?
-            .map_err(|error| match error {
-                crate::chain::InvalidateBlockError::NotFound => {
-                    RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
-                }
-                crate::chain::InvalidateBlockError::Genesis => {
-                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate genesis block")
-                }
-                crate::chain::InvalidateBlockError::BelowMinimumChainWork => {
-                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate below minimum chain work")
-                }
-                crate::chain::InvalidateBlockError::SnapshotBacked => RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Cannot invalidate below assumeutxo snapshot base height",
-                ),
-                crate::chain::InvalidateBlockError::Pruned => {
-                    RpcError::new(RPC_MISC_ERROR, "Cannot invalidate into pruned blocks")
-                }
-                crate::chain::InvalidateBlockError::CapacityReached => RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Invalidated block tracking capacity reached",
-                ),
-                crate::chain::InvalidateBlockError::Storage(_) => {
-                    RpcError::new(RPC_INTERNAL_ERROR, "Failed to invalidate block")
-                }
-            })?;
+            .map_err(chain_unavailable)?;
+        let rewound_height = match &result {
+            Ok(height) => *height,
+            Err(crate::chain::InvalidateBlockError::PersistInvalidBlocks {
+                fork_height, ..
+            }) => Some(*fork_height),
+            Err(_) => None,
+        };
         if let Some(fork_height) = rewound_height
             && let Some(controller) = &self.peer_controller
         {
@@ -3563,6 +3584,32 @@ impl Server {
                 .await
                 .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "Peer service unavailable"))?;
         }
+        result.map_err(|error| match error {
+            crate::chain::InvalidateBlockError::NotFound => {
+                RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+            }
+            crate::chain::InvalidateBlockError::Genesis => {
+                RpcError::new(RPC_MISC_ERROR, "Cannot invalidate genesis block")
+            }
+            crate::chain::InvalidateBlockError::BelowMinimumChainWork => {
+                RpcError::new(RPC_MISC_ERROR, "Cannot invalidate below minimum chain work")
+            }
+            crate::chain::InvalidateBlockError::SnapshotBacked => RpcError::new(
+                RPC_MISC_ERROR,
+                "Cannot invalidate below assumeutxo snapshot base height",
+            ),
+            crate::chain::InvalidateBlockError::Pruned => {
+                RpcError::new(RPC_MISC_ERROR, "Cannot invalidate into pruned blocks")
+            }
+            crate::chain::InvalidateBlockError::CapacityReached => RpcError::new(
+                RPC_MISC_ERROR,
+                "Invalidated block tracking capacity reached",
+            ),
+            crate::chain::InvalidateBlockError::Storage(_)
+            | crate::chain::InvalidateBlockError::PersistInvalidBlocks { .. } => {
+                RpcError::new(RPC_INTERNAL_ERROR, "Failed to invalidate block")
+            }
+        })?;
         Ok(crate::json::Value::Null)
     }
 
@@ -3573,8 +3620,13 @@ impl Server {
             .reconsider_block(hash)
             .await
             .map_err(chain_unavailable)?
-            .map_err(|crate::chain::ReconsiderBlockError::NotFound| {
-                RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+            .map_err(|error| match error {
+                crate::chain::ReconsiderBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+                }
+                crate::chain::ReconsiderBlockError::Storage(_) => {
+                    RpcError::new(RPC_INTERNAL_ERROR, "Failed to reconsider block")
+                }
             })?;
         Ok(crate::json::Value::Null)
     }
@@ -3779,34 +3831,58 @@ impl Server {
         self.require_regtest()?;
         let [blocks_value, address_value, tries_value] =
             take_params(params, &GENERATE_TO_ADDRESS_ARGS)?;
-        let blocks_count = blocks_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: nblocks"))
-            .and_then(|value| {
-                bounded_integer_param(&value, "nblocks", usize_to_u64(GENERATE_BLOCKS_MAX))
-            })?;
-        let address = address_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: address"))?;
-        let tries = match tries_value.filter(|value| !value.is_null()) {
-            None => GENERATE_TRIES_DEFAULT,
-            Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
-        };
-        let script_pubkey = crate::address::regtest_script_pubkey(parse_str_param(&address)?)
+        let (blocks_count, address_text, tries_max) = parse_generate_params(
+            blocks_value,
+            address_value,
+            tries_value,
+            "nblocks",
+            "address",
+        )?;
+        let script_pubkey = crate::address::regtest_script_pubkey(&address_text)
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
+        let request = GenerateBlocksRequest::new(blocks_count, tries_max, script_pubkey);
 
+        self.generate_to_script(request).await
+    }
+
+    async fn generate_to_descriptor(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        self.require_regtest()?;
+        let [blocks_value, descriptor_value, tries_value] =
+            take_params(params, &GENERATE_TO_DESCRIPTOR_ARGS)?;
+        let (blocks_count, descriptor_text, tries_max) = parse_generate_params(
+            blocks_value,
+            descriptor_value,
+            tries_value,
+            "num_blocks",
+            "descriptor",
+        )?;
+        let script_pubkey =
+            run_blocking(move || descriptor_script_pubkey(&descriptor_text)).await??;
+        let request = GenerateBlocksRequest::new(blocks_count, tries_max, script_pubkey);
+
+        self.generate_to_script(request).await
+    }
+
+    async fn generate_to_script(
+        &self,
+        request: GenerateBlocksRequest,
+    ) -> Result<crate::json::Value, RpcError> {
+        assert_eq!(self.chain.network(), crate::chainparams::Network::Regtest);
+        assert!(request.blocks_count <= GENERATE_BLOCKS_MAX);
+        assert!(request.tries_max <= GENERATE_TRIES_MAX);
+        assert!(!request.script_pubkey.is_empty());
+        assert!(request.script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
         let _generating = self.generating.lock().await;
         let clock = crate::net::clock();
         let base = self.mining_base_at(clock).await?;
-        let blocks_count =
-            usize::try_from(blocks_count).expect("nblocks is at most GENERATE_BLOCKS_MAX");
-        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
         let mined = run_blocking(move || {
             let mut base = base;
-            let mut tries = tries;
-            let mut raw_blocks = Vec::with_capacity(blocks_count);
-            let mut hashes = Vec::with_capacity(blocks_count);
-            for _ in 0..blocks_count {
+            let mut tries = request.tries_max;
+            let mut raw_blocks = Vec::with_capacity(request.blocks_count);
+            let mut hashes = Vec::with_capacity(request.blocks_count);
+            for _ in 0..request.blocks_count {
                 let template =
-                    crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
+                    crate::mining::Template::new(base, request.script_pubkey.clone(), Vec::new());
                 let Some(block) = template.mine(crate::transaction::Amount::ZERO, &mut tries)
                 else {
                     break;
@@ -3818,6 +3894,7 @@ impl Server {
                 raw_blocks.push(crate::mining::encode_block(&block));
             }
             assert_eq!(raw_blocks.len(), hashes.len());
+            assert!(raw_blocks.len() <= request.blocks_count);
             crate::submission::RawBranch::new(raw_blocks).map(|branch| (branch, hashes))
         })
         .await?;
@@ -3843,12 +3920,10 @@ impl Server {
                 RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
             })?,
         };
-        let script_pubkey = output_script_pubkey(parse_str_param(&output)?).ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_ADDRESS_OR_KEY,
-                "Error: Invalid address or descriptor",
-            )
-        })?;
+        let output_text = into_str_param(output)?;
+        let script_pubkey = run_blocking(move || output_script_pubkey(&output_text)).await??;
+        assert!(!script_pubkey.is_empty());
+        assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
         let transactions = self.listed_transactions(transactions).await?;
         let has_transactions = !transactions.is_empty();
 
@@ -5059,6 +5134,16 @@ fn parse_str_param(value: &crate::json::Value) -> Result<&str, RpcError> {
     value
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected"))
+}
+
+fn into_str_param(mut value: crate::json::Value) -> Result<String, RpcError> {
+    match &mut value {
+        crate::json::Value::String(text) => Ok(std::mem::take(text)),
+        _ => Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not a string as expected",
+        )),
+    }
 }
 
 fn require_str_param<'a>(
@@ -6943,14 +7028,106 @@ pub(crate) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn output_script_pubkey(output: &str) -> Option<Vec<u8>> {
-    match output
-        .strip_prefix("raw(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        Some(hex) => hex_bytes(hex),
-        None => crate::address::regtest_script_pubkey(output),
+struct GenerateBlocksRequest {
+    blocks_count: usize,
+    tries_max: u64,
+    script_pubkey: Vec<u8>,
+}
+
+impl GenerateBlocksRequest {
+    fn new(blocks_count: usize, tries_max: u64, script_pubkey: Vec<u8>) -> Self {
+        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+        assert!(tries_max <= GENERATE_TRIES_MAX);
+        assert!(!script_pubkey.is_empty());
+        assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+        Self {
+            blocks_count,
+            tries_max,
+            script_pubkey,
+        }
     }
+}
+
+fn parse_generate_params(
+    blocks_value: Option<crate::json::Value>,
+    target_value: Option<crate::json::Value>,
+    tries_value: Option<crate::json::Value>,
+    blocks_name: &str,
+    target_name: &str,
+) -> Result<(usize, String, u64), RpcError> {
+    assert!(!blocks_name.is_empty());
+    assert!(!target_name.is_empty());
+    let blocks_count = blocks_value
+        .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {blocks_name}")))
+        .and_then(|value| {
+            bounded_integer_param(&value, blocks_name, usize_to_u64(GENERATE_BLOCKS_MAX))
+        })?;
+    let blocks_count =
+        usize::try_from(blocks_count).expect("blocks_count is at most GENERATE_BLOCKS_MAX");
+    let target = target_value
+        .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {target_name}")))
+        .and_then(into_str_param)?;
+    let tries_max = match tries_value.filter(|value| !value.is_null()) {
+        None => GENERATE_TRIES_DEFAULT,
+        Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
+    };
+    assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+    assert!(tries_max <= GENERATE_TRIES_MAX);
+    Ok((blocks_count, target, tries_max))
+}
+
+fn resolve_descriptor_script(
+    descriptor: &str,
+) -> Result<Vec<u8>, crate::descriptor::SingleScriptError> {
+    let parsed = crate::descriptor::Descriptor::parse(
+        descriptor,
+        crate::chainparams::Network::Regtest,
+        false,
+    )
+    .map_err(crate::descriptor::SingleScriptError::Descriptor)?;
+    let script_pubkey = parsed.single_script_pubkey()?;
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
+}
+
+fn ranged_descriptor_rpc_error() -> RpcError {
+    RpcError::new(
+        RPC_INVALID_PARAMETER,
+        "Ranged descriptor not accepted. Maybe pass through deriveaddresses first?",
+    )
+}
+
+fn descriptor_script_pubkey(descriptor: &str) -> Result<Vec<u8>, RpcError> {
+    let script_pubkey = resolve_descriptor_script(descriptor).map_err(|error| match error {
+        crate::descriptor::SingleScriptError::Ranged => ranged_descriptor_rpc_error(),
+        crate::descriptor::SingleScriptError::Descriptor(error) => {
+            RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, error.to_string())
+        }
+    })?;
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
+}
+
+fn output_script_pubkey(output: &str) -> Result<Vec<u8>, RpcError> {
+    let script_pubkey = match resolve_descriptor_script(output) {
+        Ok(script_pubkey) => script_pubkey,
+        Err(crate::descriptor::SingleScriptError::Ranged) => {
+            return Err(ranged_descriptor_rpc_error());
+        }
+        Err(crate::descriptor::SingleScriptError::Descriptor(_)) => {
+            crate::address::regtest_script_pubkey(output).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    "Error: Invalid address or descriptor",
+                )
+            })?
+        }
+    };
+    assert!(!script_pubkey.is_empty());
+    assert!(script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok(script_pubkey)
 }
 
 enum ListedTransaction {
@@ -14892,6 +15069,7 @@ mod tests {
                     "generatetoaddress",
                     r#"[1,"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"]"#,
                 ),
+                ("generatetodescriptor", r#"[1,"raw(51)"]"#),
                 ("generateblock", r#"["raw(51)",[]]"#),
             ] {
                 assert_eq!(
@@ -14971,6 +15149,108 @@ mod tests {
                 String::from(r#"[1,"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"]"#),
                 super::RPC_INVALID_ADDRESS_OR_KEY,
                 "Error: Invalid address",
+            ),
+            (
+                "generatetodescriptor",
+                String::from("[]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: num_blocks",
+            ),
+            (
+                "generatetodescriptor",
+                String::from("[1]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: descriptor",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"["1","raw(51)"]"#),
+                super::RPC_TYPE_ERROR,
+                "not an integer",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[-1,"raw(51)"]"#),
+                super::RPC_INVALID_PARAMETER,
+                "num_blocks must be from 0 through 1000",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1001,"raw(51)"]"#),
+                super::RPC_INVALID_PARAMETER,
+                "num_blocks must be from 0 through 1000",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,123]"#),
+                super::RPC_TYPE_ERROR,
+                "not a string",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw(51)",-1]"#),
+                super::RPC_INVALID_PARAMETER,
+                "maxtries must be from 0 through 10000000",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw(51)",10000001]"#),
+                super::RPC_INVALID_PARAMETER,
+                "maxtries must be from 0 through 10000000",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw()"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid hex in raw()",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"addr(bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4)"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid prefix for Bech32 address",
+            ),
+            (
+                "generatetodescriptor",
+                format!(r#"[1,"{address}"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid descriptor function syntax",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(r#"[1,"raw(51)#aaaaaaaa"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "checksum",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(
+                    r#"[1,"wpkh(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/0/*)"]"#,
+                ),
+                super::RPC_INVALID_PARAMETER,
+                "Ranged descriptor not accepted",
+            ),
+            (
+                "generatetodescriptor",
+                String::from(
+                    r#"[1,"combo(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/*)"]"#,
+                ),
+                super::RPC_INVALID_PARAMETER,
+                "Ranged descriptor not accepted",
+            ),
+            (
+                "generateblock",
+                String::from(
+                    r#"["wpkh(xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8/0/*)",[]]"#,
+                ),
+                super::RPC_INVALID_PARAMETER,
+                "Ranged descriptor not accepted",
+            ),
+            (
+                "generateblock",
+                String::from(r#"["raw(51)#aaaaaaaa",[]]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Error: Invalid address or descriptor",
             ),
             (
                 "generateblock",
@@ -15075,7 +15355,210 @@ mod tests {
             field(&reply, "result"),
             &crate::json::Value::Array(Vec::new())
         );
+        let zero_blocks =
+            r#"{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":[0,"raw(51)"]}"#;
+        let reply = ok_json(post(&server, Some(&auth), zero_blocks));
+        assert_eq!(
+            field(&reply, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        let zero_tries =
+            r#"{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":[3,"raw(51)",0]}"#;
+        let reply = ok_json(post(&server, Some(&auth), zero_tries));
+        assert_eq!(
+            field(&reply, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        let null_tries_named = r#"{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":{"num_blocks":0,"descriptor":"raw(51)","maxtries":null}}"#;
+        let reply = ok_json(post(&server, Some(&auth), null_tries_named));
+        assert_eq!(
+            field(&reply, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
         assert_eq!(chain.handle.snapshot().tip().height(), 0);
+    }
+
+    #[test]
+    fn descriptor_script_pubkey_handles_standard_combo_checksums_and_fallback() {
+        let compressed = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let uncompressed = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let wpkh_script = crate::address::regtest_script_pubkey(address).unwrap();
+
+        let wpkh_desc = format!("wpkh({compressed})");
+        let wpkh_checksummed = crate::descriptor::with_checksum(wpkh_desc.clone());
+        assert_eq!(
+            super::descriptor_script_pubkey(&wpkh_desc).unwrap(),
+            wpkh_script
+        );
+        assert_eq!(
+            super::descriptor_script_pubkey(&wpkh_checksummed).unwrap(),
+            wpkh_script
+        );
+        assert_eq!(
+            super::descriptor_script_pubkey(&format!("addr({address})")).unwrap(),
+            wpkh_script
+        );
+        assert_eq!(
+            super::descriptor_script_pubkey("raw(51)").unwrap(),
+            vec![0x51]
+        );
+        assert_eq!(
+            super::descriptor_script_pubkey(&crate::descriptor::with_checksum(String::from(
+                "raw(51)"
+            )))
+            .unwrap(),
+            vec![0x51]
+        );
+
+        let combo_compressed = format!("combo({compressed})");
+        assert_eq!(
+            super::descriptor_script_pubkey(&combo_compressed).unwrap(),
+            wpkh_script
+        );
+
+        let pkh_uncompressed =
+            super::descriptor_script_pubkey(&format!("pkh({uncompressed})")).unwrap();
+        let combo_uncompressed = format!("combo({uncompressed})");
+        assert_eq!(
+            super::descriptor_script_pubkey(&combo_uncompressed).unwrap(),
+            pkh_uncompressed
+        );
+
+        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+        let ranged = format!("wpkh({xpub}/0/*)");
+        let ranged_err = super::descriptor_script_pubkey(&ranged).unwrap_err();
+        assert_eq!(ranged_err.code, super::RPC_INVALID_PARAMETER);
+        let output_ranged_err = super::output_script_pubkey(&ranged).unwrap_err();
+        assert_eq!(output_ranged_err.code, super::RPC_INVALID_PARAMETER);
+
+        let bad_checksum = format!("{wpkh_desc}#aaaaaaaa");
+        assert_eq!(
+            super::descriptor_script_pubkey(&bad_checksum)
+                .unwrap_err()
+                .code,
+            super::RPC_INVALID_ADDRESS_OR_KEY
+        );
+        assert_eq!(
+            super::output_script_pubkey(&bad_checksum).unwrap_err().code,
+            super::RPC_INVALID_ADDRESS_OR_KEY
+        );
+
+        assert_eq!(super::output_script_pubkey(address).unwrap(), wpkh_script);
+        assert_eq!(
+            super::output_script_pubkey(&wpkh_checksummed).unwrap(),
+            wpkh_script
+        );
+        assert_eq!(
+            super::output_script_pubkey("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+                .unwrap_err()
+                .code,
+            super::RPC_INVALID_ADDRESS_OR_KEY
+        );
+    }
+
+    #[test]
+    fn generatetodescriptor_and_generateblock_mine_to_descriptor_script_pubkey() {
+        let compressed = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let uncompressed = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let wpkh_script = crate::address::regtest_script_pubkey(address).unwrap();
+        let pkh_uncompressed =
+            super::descriptor_script_pubkey(&format!("pkh({uncompressed})")).unwrap();
+
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let (submitter, mut submissions) = crate::submission::channel();
+        let server = start_server(&chain, temp_cookie("mining-descriptor"))
+            .unwrap()
+            .with_submitter(submitter);
+        let auth = basic_auth(&server);
+
+        let wpkh_checksummed = crate::descriptor::with_checksum(format!("wpkh({compressed})"));
+        for (output, expected_script) in [
+            (wpkh_checksummed.as_str(), wpkh_script.as_slice()),
+            (&format!("combo({compressed})"), wpkh_script.as_slice()),
+            (
+                &format!("combo({uncompressed})"),
+                pkh_uncompressed.as_slice(),
+            ),
+            (address, wpkh_script.as_slice()),
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"generateblock","params":["{output}",[],false]}}"#
+            );
+            let reply = ok_json(post(&server, Some(&auth), &body));
+            let result = field(&reply, "result");
+            let hex = field(result, "hex").as_str().unwrap();
+            let raw = super::hex_bytes(hex).unwrap();
+            let block = crate::block::Block::decode_exact(&raw).unwrap();
+            assert_eq!(
+                block.transactions.unwrap().first.outputs()[0].script_pubkey,
+                expected_script
+            );
+        }
+
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"generatetodescriptor","params":[2,"combo({compressed})"]}}"#
+        );
+        let (response, submitted_hashes) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let expected_script = wpkh_script.clone();
+                let accept = tokio::spawn(async move {
+                    let submission = std::future::poll_fn(|cx| submissions.poll_next(cx))
+                        .await
+                        .unwrap();
+                    let (payload, reply) = submission.into_parts();
+                    let crate::submission::SubmissionPayload::Branch(branch) = payload else {
+                        panic!("expected branch submission");
+                    };
+                    assert_eq!(branch.blocks().len(), 2);
+                    let mut branch_hashes = Vec::with_capacity(branch.blocks().len());
+                    for raw in branch.blocks() {
+                        let block = crate::block::Block::decode_exact(raw).unwrap();
+                        assert_eq!(
+                            block.transactions.unwrap().first.outputs()[0].script_pubkey,
+                            expected_script
+                        );
+                        branch_hashes
+                            .push(crate::chain::hash_display(block.header.hash()).to_string());
+                    }
+                    reply.send(Ok(()));
+                    branch_hashes
+                });
+                let response = match server
+                    .answer(crate::http::Request {
+                        method: "POST",
+                        target: "/",
+                        authorization: Some(&auth),
+                        body: body.as_bytes(),
+                    })
+                    .await
+                {
+                    crate::http::Answer::Reply(response) => response,
+                    crate::http::Answer::Wait(_) => panic!("unexpected wait"),
+                };
+                let branch_hashes = accept.await.unwrap();
+                (response, branch_hashes)
+            });
+        let reply = ok_json(response);
+        let crate::json::Value::Array(hashes) = field(&reply, "result") else {
+            panic!("expected hash array");
+        };
+        assert_eq!(hashes.len(), 2);
+        let returned_hashes: Vec<&str> = hashes
+            .iter()
+            .map(|hash_value| {
+                let hash = hash_value.as_str().unwrap();
+                assert_eq!(hash.len(), 64);
+                assert!(super::hex_bytes(hash).is_some());
+                hash
+            })
+            .collect();
+        assert_eq!(returned_hashes, submitted_hashes);
     }
 
     #[test]
@@ -15106,7 +15589,12 @@ mod tests {
                 expected_payload_too_large
             );
         }
-        for method in ["getblockhash", "generatetoaddress", "unknown"] {
+        for method in [
+            "getblockhash",
+            "generatetoaddress",
+            "generatetodescriptor",
+            "unknown",
+        ] {
             assert_eq!(
                 post(&server, Some(&auth), &request(method, over)),
                 expected_payload_too_large
@@ -17718,6 +18206,246 @@ mod tests {
 
         drop(server);
         peer_responder.join().unwrap();
+    }
+
+    #[test]
+    fn invalidateblock_and_reconsiderblock_rpcs_handle_persisted_invalid_and_storage_errors() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let block_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x41; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let block_1_hash = block_1.hash();
+        let clock = u64::from(block_1.time);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared.clone()), regtest).unwrap();
+        store.write_invalid_blocks(&[block_1_hash]).unwrap();
+        drop(store);
+
+        let raw_chain =
+            crate::chain::Chain::open_with_storage(regtest, Box::new(shared.clone()), clock)
+                .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("persisted-invalid-rpcs"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let block_1_hex = crate::chain::hash_display(block_1_hash).to_string();
+
+        let inv_persisted = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&inv_persisted, "result"), &crate::json::Value::Null);
+
+        shared
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::StorageFull);
+        let recon_err = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"reconsiderblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&recon_err, "error"), "code").as_i64(),
+            Some(super::RPC_INTERNAL_ERROR)
+        );
+
+        let inv_still_invalid = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&inv_still_invalid, "result"),
+            &crate::json::Value::Null
+        );
+
+        let recon_ok = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"reconsiderblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(field(&recon_ok, "result"), &crate::json::Value::Null);
+
+        let inv_after_reconsider = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"invalidateblock","params":["{block_1_hex}"]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(field(&inv_after_reconsider, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+    }
+
+    #[test]
+    fn invalidateblock_rpc_rewinds_peers_when_invalid_blocks_persist_fails_after_rewind() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_block = |height: usize, prev: crate::block::BlockHeader| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x00);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: coinbase.txid().to_byte_array(),
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let block_1 = make_block(1, genesis);
+        let block_2 = make_block(2, block_1.header);
+        let block_2_hash = block_2.header.hash();
+        let block_2_hex = crate::chain::hash_display(block_2_hash).to_string();
+        let clock = u64::from(block_2.header.time);
+
+        let mut rewound_on_error = false;
+        for fail_op in 0..64usize {
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let mut raw_chain =
+                crate::chain::Chain::open_with_storage(regtest, Box::new(shared.clone()), clock)
+                    .unwrap();
+            raw_chain
+                .extend(
+                    crate::fixtures::headers_batch(&[block_1.header, block_2.header]),
+                    clock,
+                )
+                .unwrap();
+            let decode_checked =
+                |chain: &crate::chain::Chain, height: usize, block: &crate::block::Block| {
+                    let mut raw = Vec::new();
+                    crate::serialize::Encode::encode(block, &mut raw);
+                    let position = chain
+                        .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                        .unwrap();
+                    crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+                };
+            let checked_1 = decode_checked(&raw_chain, 1, &block_1);
+            raw_chain.connect_blocks(&checked_1, &[]).unwrap();
+            raw_chain.flush().unwrap();
+            let checked_2 = decode_checked(&raw_chain, 2, &block_2);
+            raw_chain.connect_blocks(&checked_2, &[]).unwrap();
+
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(raw_chain);
+            let (peer_controller, mut peer_commands) = crate::peer_control::channel();
+            let rewound_heights = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let rewound_heights_clone = std::sync::Arc::clone(&rewound_heights);
+            let peer_responder = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    while let Some(command) =
+                        std::future::poll_fn(|cx| peer_commands.poll_next(cx)).await
+                    {
+                        if let crate::peer_control::Command::RewindPeers { fork_height, reply } =
+                            command
+                        {
+                            rewound_heights_clone.lock().unwrap().push(fork_height);
+                            reply.send(());
+                        }
+                    }
+                });
+            });
+
+            let server = super::Server::start_with_handle(
+                chain.handle.clone(),
+                temp_cookie(&format!("persist-fail-rewind-peers-{fail_op}")),
+                std::time::Instant::now(),
+                Vec::new,
+                || false,
+            )
+            .unwrap()
+            .with_peer_controller(peer_controller);
+            let auth = format!(
+                "Basic {}",
+                encode_base64(cookie_credentials(&server).as_bytes())
+            );
+
+            shared
+                .disk()
+                .set_fail_once_at(fail_op, std::io::ErrorKind::StorageFull);
+            let reply = ok_json(post(
+                &server,
+                Some(&auth),
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"invalidateblock","params":["{block_2_hex}"]}}"#
+                ),
+            ));
+            let snap = chain.handle.snapshot();
+            let observed_rewinds = rewound_heights.lock().unwrap().clone();
+            drop(server);
+            peer_responder.join().unwrap();
+
+            if snap.tip().height() == 1
+                && has_field(&reply, "error")
+                && field(field(&reply, "error"), "code").as_i64() == Some(super::RPC_INTERNAL_ERROR)
+            {
+                assert_eq!(observed_rewinds, vec![1]);
+                rewound_on_error = true;
+                break;
+            }
+        }
+        assert!(rewound_on_error);
     }
 
     #[test]

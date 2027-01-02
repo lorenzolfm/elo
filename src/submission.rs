@@ -215,8 +215,14 @@ impl RawBranch {
         (!blocks.is_empty()).then_some(RawBranch(blocks))
     }
 
+    pub(crate) fn blocks(&self) -> &[Vec<u8>] {
+        assert!(!self.0.is_empty());
+        assert!(self.0.len() <= BRANCH_BLOCKS_MAX);
+        &self.0
+    }
+
     fn first(&self) -> &[u8] {
-        self.0.first().expect("a branch has a block")
+        self.blocks().first().expect("a branch has a block")
     }
 }
 
@@ -582,9 +588,10 @@ pub(crate) fn submit_branch(
     if chain.height_of(first.hash()).is_some() {
         return Err(Reject::Duplicate.into());
     }
-    let mut headers = Vec::with_capacity(branch.0.len());
-    let mut checked: Vec<SharedBlock> = Vec::with_capacity(branch.0.len());
-    for raw in &branch.0 {
+    let raw_blocks = branch.blocks();
+    let mut headers = Vec::with_capacity(raw_blocks.len());
+    let mut checked: Vec<SharedBlock> = Vec::with_capacity(raw_blocks.len());
+    for raw in raw_blocks {
         headers.push(decode_header(raw));
         let block = check_on_branch(chain, connected_height, &headers, raw, clock)?;
         checked.push(std::rc::Rc::new(block));

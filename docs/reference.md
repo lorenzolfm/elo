@@ -1069,6 +1069,7 @@ progress continue. Send the request again later.
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
+| `Generating` | `generatetodescriptor num_blocks "descriptor" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an output descriptor. Regtest only. |
 | `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". Requests with longpollid are not available in a batch. |
 | `Mining` | `getmininginfo` | Returns a json object containing mining-related information. |
 | `Mining` | `getnetworkhashps ( nblocks height )` | Returns the estimated network hashes per second based on the last n blocks. |
@@ -1348,15 +1349,17 @@ bitcoin-cli -regtest -datadir=/tmp/elo-regtest -rpcport=18445 \
   generatetoaddress 101 bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080
 ```
 
-`generatetoaddress` and `generateblock` work on regtest only. Other networks return error `-1`
-and make no block. Both take a regtest address: P2WPKH, P2WSH, P2TR (`bcrt1...`), P2PKH (`m` or
-`n`) or P2SH (`2`). `generateblock` also takes `raw(<hex>)` with a script, but no other descriptor
-and no descriptor checksum.
+`generatetoaddress`, `generatetodescriptor` and `generateblock` work on regtest only. Other
+networks return error `-1` and make no block. `generatetoaddress` takes a regtest address: P2WPKH,
+P2WSH, P2TR (`bcrt1...`), P2PKH (`m` or `n`) or P2SH (`2`). `generatetodescriptor` takes any
+non-ranged output descriptor, with or without a checksum; ranged descriptors return error `-8`.
+`generateblock` accepts a non-ranged output descriptor or falls back to a regtest address, also
+returning error `-8` for ranged descriptors.
 
-`generatetoaddress` makes up to 1,000 blocks in one call and tries up to `maxtries` nonces in
-total (1,000,000 by default, at most 10,000,000). It mines the blocks in memory and commits them
-as one branch; when the tries run out, it commits and returns the hashes of the blocks it made,
-and when submission is rejected, it commits no block and returns an error.
+`generatetoaddress` and `generatetodescriptor` make up to 1,000 blocks in one call and try up to
+`maxtries` nonces in total (1,000,000 by default, at most 10,000,000). They mine the blocks in
+memory and commit them as one branch; when the tries run out, they commit and return the hashes of
+the blocks made, and when submission is rejected, they commit no block and return an error.
 
 `generateblock` takes raw transactions in hex or the ids of mempool transactions, in block order.
 An id that is not in the mempool returns error `-5`. The coinbase takes the subsidy and the

@@ -16274,6 +16274,623 @@ mod tests {
     }
 
     #[test]
+    fn historical_serving_gate_enforces_upload_target_and_ibd_across_workers() {
+        use crate::serialize::Encode;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let now_secs = crate::net::clock();
+            let dir = SimTempDir::new("historical-serving-gate");
+
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                &dir.0,
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let (chain_owner, chain_handle) =
+                crate::chain_owner::ChainOwner::spawn_from_chain(raw_chain);
+
+            let make_block = |height: usize,
+                              prev: crate::block::BlockHeader,
+                              time: u32|
+             -> crate::block::Block {
+                let mut script_sig =
+                    crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                        .as_slice()
+                        .to_vec();
+                script_sig.extend_from_slice(&u32::try_from(height).unwrap().to_le_bytes());
+                let coinbase = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                            vout: u32::MAX,
+                        },
+                        script_sig,
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 5_000_000_000,
+                        script_pubkey: vec![0x51],
+                    }],
+                    0,
+                )
+                .unwrap();
+                let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                    time,
+                    bits: genesis.bits,
+                    nonce: 0,
+                });
+                crate::block::Block {
+                    header,
+                    transactions: Some(crate::block::Transactions {
+                        first: coinbase,
+                        rest: Vec::new(),
+                    }),
+                }
+            };
+
+            let mut blocks = Vec::with_capacity(4);
+            let mut prev = genesis;
+            for height in 1..=3usize {
+                let block = make_block(height, prev, prev.time + 1);
+                assert!(
+                    now_secs.saturating_sub(u64::from(block.header.time))
+                        > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS
+                );
+                let mut raw = Vec::new();
+                block.encode(&mut raw);
+                assert!(
+                    chain_handle
+                        .submit_block(raw, now_secs)
+                        .await
+                        .unwrap()
+                        .is_ok()
+                );
+                prev = block.header;
+                blocks.push(block);
+            }
+            let recent_block = make_block(4, prev, u32::try_from(now_secs).unwrap());
+            let mut recent_raw = Vec::new();
+            recent_block.encode(&mut recent_raw);
+            assert!(
+                chain_handle
+                    .submit_block(recent_raw, now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            blocks.push(recent_block);
+
+            {
+                let mut runner =
+                    crate::index::IndexRunner::with_block_filter_handle(chain_handle.clone())
+                        .await
+                        .unwrap();
+                let index_fut = runner.run(|_| Ok::<(), std::io::Error>(()));
+                let wait_fut = async {
+                    loop {
+                        if chain_handle.filter_height().await.unwrap() == Some(4) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let mut index_fut = std::pin::pin!(index_fut);
+                let mut wait_fut = std::pin::pin!(wait_fut);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        if wait_fut.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(());
+                        }
+                        match index_fut.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Err(error)) => panic!("index error: {error:?}"),
+                            std::task::Poll::Ready(Ok(never)) => match never {},
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
+                )
+                .await
+                .expect("filter index must reach height 4");
+            }
+
+            let (mut bridge_runner, bridge_handle) =
+                crate::utreexo_bridge::UtreexoBridgeRunner::open(
+                    chain_handle.clone(),
+                    dir.0.clone(),
+                    1,
+                )
+                .await
+                .unwrap();
+            let bridge_task = tokio::spawn(async move {
+                let _ = bridge_runner.run(|_| Ok(())).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let snap = bridge_handle.snapshot();
+                    if snap.status == crate::utreexo_bridge::UtreexoBridgeStatus::Running
+                        && snap.height == 4
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("utreexo bridge must reach height 4");
+
+            let historical_hash = blocks[0].header.hash();
+            let recent_hash = blocks[3].header.hash();
+            let manual_addr: std::net::SocketAddr = "127.0.0.212:18444".parse().unwrap();
+
+            let addrman = crate::addrman::AddrMan::new([0x41; 32], network, SimNoopGroup);
+            let pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 8,
+                    block_relay_slots: 2,
+                    anchors: Vec::new(),
+                    manual_peers: vec![crate::net::NetSocketAddr::from(manual_addr)],
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(16)
+            .unwrap();
+            let peer_manager = crate::peer_manager::PeerManager::new(pm_config, addrman);
+            let listener = crate::net::listen_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&chain_handle)
+                .with_utreexo_bridge(bridge_handle.clone());
+            let rpc_peers = crate::node::RpcPeers::default();
+            let rpc_stale_tip = crate::node::RpcStaleTip::new(false);
+            let mode = crate::node::PeerMode::Standalone;
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(144).unwrap();
+            let services = crate::protocol::ServiceFlags::NETWORK_WITNESS
+                .with(crate::protocol::ServiceFlags::COMPACT_FILTERS)
+                .with(crate::protocol::ServiceFlags::BSPENT);
+
+            let mut node = crate::node::Node::new_with_handle(
+                chain_handle.clone(),
+                peer_manager,
+                super::SimRng::new(0x5150),
+                &mode,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap()
+            .with_local_services(services)
+            .with_p2p_listener(listener)
+            .with_serve_bspent(true)
+            .with_utreexo_bridge(bridge_handle.clone())
+            .with_max_upload_target(crate::peer_control::UploadTarget::Limited(limit));
+
+            let make_getcfilters = |start_height: u32, stop_hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::protocol::GetCFilters::new(
+                    crate::protocol::BlockFilterType::Basic,
+                    start_height,
+                    stop_hash,
+                )
+                .encode(&mut payload);
+                sim_transport_message(crate::protocol::GETCFILTERS, &payload)
+            };
+            let make_getcfheaders =
+                |start_height: u32, stop_hash: bitcoin_hashes::sha256d::Hash| {
+                    let mut payload = Vec::new();
+                    crate::protocol::GetCFHeaders::new(
+                        crate::protocol::BlockFilterType::Basic,
+                        start_height,
+                        stop_hash,
+                    )
+                    .encode(&mut payload);
+                    sim_transport_message(crate::protocol::GETCFHEADERS, &payload)
+                };
+            let make_getcfcheckpt = |stop_hash: bitcoin_hashes::sha256d::Hash| {
+                let mut payload = Vec::new();
+                crate::protocol::GetCFCheckPt::new(
+                    crate::protocol::BlockFilterType::Basic,
+                    stop_hash,
+                )
+                .encode(&mut payload);
+                sim_transport_message(crate::protocol::GETCFCHECKPT, &payload)
+            };
+            let make_getuproof = |block_hash: bitcoin_hashes::sha256d::Hash| {
+                let payload = crate::protocol::GetUtreexoProof::all(block_hash).to_bytes();
+                sim_transport_message(crate::protocol::GETUPROOF, &payload)
+            };
+            let make_getbspent = |block_hash: bitcoin_hashes::sha256d::Hash| {
+                let payload = crate::protocol::GetBlockSpent::new(block_hash).to_bytes();
+                sim_transport_message(crate::protocol::GETBSPENT, &payload)
+            };
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+
+            let warmup_peer = super::PeerId::new(1);
+            let mut warmup_rx = node
+                .test_attach_serving_peer(
+                    warmup_peer,
+                    "127.0.0.210:18444".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::NONE,
+                    services,
+                )
+                .await;
+            let chunk_bytes = usize::try_from(crate::storage::MIB_BYTES).unwrap();
+            for _ in 0..limit.mib() {
+                node.test_handle_conn_event(
+                    crate::net::ConnToOwner::Sent {
+                        peer_id: warmup_peer,
+                        msg_type: crate::protocol::CFILTER,
+                        wire_length: chunk_bytes,
+                        traffic: crate::net::ConnTraffic::default(),
+                    },
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            }
+            let exhausted_stats = node.test_upload_target_stats();
+            assert!(exhausted_stats.target_reached);
+            assert!(!exhausted_stats.serve_historical_blocks);
+
+            let recent_requests = [
+                make_getcfilters(4, recent_hash),
+                make_getcfheaders(4, recent_hash),
+                make_getcfcheckpt(recent_hash),
+                make_getuproof(recent_hash),
+                make_getbspent(recent_hash),
+            ];
+            for request in recent_requests {
+                node.test_handle_peer_message(warmup_peer, request, &mut on_log)
+                    .await
+                    .unwrap();
+                let reply =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), warmup_rx.recv())
+                        .await
+                        .expect("recent tip serving timed out")
+                        .expect("peer outbox closed unexpectedly");
+                assert!(matches!(
+                    reply,
+                    crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::CFilter(_)
+                            | crate::net_processing::PeerOutbound::CFHeaders(_)
+                            | crate::net_processing::PeerOutbound::CFCheckPt(_)
+                            | crate::net_processing::PeerOutbound::UProof(_)
+                            | crate::net_processing::PeerOutbound::BlockSpent(_),
+                        _
+                    )
+                ));
+                assert!(node.test_is_peer_connected(warmup_peer));
+            }
+
+            let exempt_cases = [
+                (
+                    super::PeerId::new(30),
+                    manual_addr,
+                    crate::peer_manager::PeerRole::Manual,
+                    crate::net_permissions::NetPermissions::NONE,
+                ),
+                (
+                    super::PeerId::new(31),
+                    "127.0.0.213:18444".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::DOWNLOAD,
+                ),
+            ];
+            for (peer_id, addr, role, permissions) in exempt_cases {
+                let mut exempt_rx = node
+                    .test_attach_serving_peer(peer_id, addr, role, permissions, services)
+                    .await;
+                let exempt_requests = [
+                    make_getcfilters(1, historical_hash),
+                    make_getcfheaders(1, historical_hash),
+                    make_getcfcheckpt(historical_hash),
+                    make_getuproof(historical_hash),
+                    make_getbspent(historical_hash),
+                ];
+                for request in exempt_requests {
+                    node.test_handle_peer_message(peer_id, request, &mut on_log)
+                        .await
+                        .unwrap();
+                    let reply =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), exempt_rx.recv())
+                            .await
+                            .expect("exempt historical serving timed out")
+                            .expect("exempt outbox closed");
+                    assert!(matches!(
+                        reply,
+                        crate::net::OwnerToConn::Send(
+                            crate::net_processing::PeerOutbound::CFilter(_)
+                                | crate::net_processing::PeerOutbound::CFHeaders(_)
+                                | crate::net_processing::PeerOutbound::CFCheckPt(_)
+                                | crate::net_processing::PeerOutbound::UProof(_)
+                                | crate::net_processing::PeerOutbound::BlockSpent(_),
+                            _
+                        )
+                    ));
+                    assert!(node.test_is_peer_connected(peer_id));
+                }
+            }
+
+            let hostile_requests = [
+                make_getcfilters(1, historical_hash),
+                make_getcfilters(1, recent_hash),
+                make_getcfheaders(1, historical_hash),
+                make_getcfheaders(1, recent_hash),
+                make_getcfcheckpt(historical_hash),
+                make_getuproof(historical_hash),
+                make_getbspent(historical_hash),
+            ];
+            for (index, request) in hostile_requests.into_iter().enumerate() {
+                let peer_id = super::PeerId::new(10 + u64::try_from(index).unwrap());
+                let addr: std::net::SocketAddr =
+                    format!("127.0.0.{}:18444", 120 + index).parse().unwrap();
+                let mut peer_rx = node
+                    .test_attach_serving_peer(
+                        peer_id,
+                        addr,
+                        crate::peer_manager::PeerRole::Inbound,
+                        crate::net_permissions::NetPermissions::NONE,
+                        services,
+                    )
+                    .await;
+                node.test_handle_peer_message(peer_id, request, &mut on_log)
+                    .await
+                    .unwrap();
+                let disconnect = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let event = node
+                            .test_recv_inbox_event()
+                            .await
+                            .expect("inbox closed unexpectedly");
+                        if matches!(event, crate::net::ConnToOwner::DialFailed { .. }) {
+                            continue;
+                        }
+                        break event;
+                    }
+                })
+                .await
+                .expect("upload target disconnect timed out");
+                assert!(
+                    matches!(
+                        disconnect,
+                        crate::net::ConnToOwner::DisconnectPolicy {
+                            peer_id: got_peer,
+                            reason: crate::peer_manager::DisconnectReason::UploadTarget,
+                        } if got_peer == peer_id
+                    ),
+                    "unexpected inbox event at index {index} for {peer_id:?}: {disconnect:?}"
+                );
+                assert!(
+                    peer_rx.try_recv().is_err(),
+                    "hostile historical request must emit no response frame after quota exhaustion"
+                );
+                node.test_handle_conn_event(disconnect, &mut on_log)
+                    .await
+                    .unwrap();
+                assert!(!node.test_is_peer_connected(peer_id));
+            }
+
+            bridge_task.abort();
+            node.test_abort_all_tasks();
+            drop(node);
+            chain_owner.shutdown_without_flush().await.unwrap();
+
+            let ibd_network = crate::chainparams::Network::Signet;
+            let ibd_dir = SimTempDir::new("historical-serving-gate-ibd");
+            let ibd_chain = crate::chain::Chain::open(
+                ibd_network,
+                &ibd_dir.0,
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let (ibd_owner, ibd_handle) =
+                crate::chain_owner::ChainOwner::spawn_from_chain(ibd_chain);
+            assert!(ibd_handle.snapshot().is_initial_download(now_secs));
+
+            {
+                let mut runner =
+                    crate::index::IndexRunner::with_block_filter_handle(ibd_handle.clone())
+                        .await
+                        .unwrap();
+                let index_fut = runner.run(|_| Ok::<(), std::io::Error>(()));
+                let wait_fut = async {
+                    loop {
+                        if ibd_handle.filter_height().await.unwrap() == Some(0) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let mut index_fut = std::pin::pin!(index_fut);
+                let mut wait_fut = std::pin::pin!(wait_fut);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        if wait_fut.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(());
+                        }
+                        match index_fut.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Err(error)) => panic!("index error: {error:?}"),
+                            std::task::Poll::Ready(Ok(never)) => match never {},
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
+                )
+                .await
+                .expect("signet genesis filter index must initialize");
+            }
+
+            let ibd_addrman = crate::addrman::AddrMan::new([0x42; 32], ibd_network, SimNoopGroup);
+            let ibd_pm_config = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 8,
+                    block_relay_slots: 2,
+                    anchors: Vec::new(),
+                    manual_peers: Vec::new(),
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap()
+            .with_inbound_slots(8)
+            .unwrap();
+            let ibd_peer_manager =
+                crate::peer_manager::PeerManager::new(ibd_pm_config, ibd_addrman);
+            let ibd_listener = crate::net::listen_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+            let ibd_metrics = crate::metrics::Metrics::from_handle(&ibd_handle);
+            let ibd_rpc_peers = crate::node::RpcPeers::default();
+            let ibd_rpc_stale_tip = crate::node::RpcStaleTip::new(false);
+            let mut ibd_node = crate::node::Node::new_with_handle(
+                ibd_handle.clone(),
+                ibd_peer_manager,
+                super::SimRng::new(0x5151),
+                &crate::node::PeerMode::Automatic {
+                    manual_peers: Vec::new(),
+                },
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &ibd_metrics,
+                &ibd_rpc_peers,
+                &ibd_rpc_stale_tip,
+                None,
+            )
+            .unwrap()
+            .with_local_services(services)
+            .with_p2p_listener(ibd_listener)
+            .with_serve_bspent(true);
+
+            let ibd_genesis_hash = ibd_network.genesis().hash();
+            let encode_signet = |msg_type: crate::protocol::MessageType, payload: &[u8]| {
+                let frame = crate::transport::encode(ibd_network, msg_type, payload);
+                let (header, rest) = frame.split_first_chunk().unwrap();
+                let header = crate::transport::decode_header(ibd_network, header).unwrap();
+                crate::transport::check_payload(header, rest.to_vec()).unwrap()
+            };
+            let make_ibd_requests = || {
+                let mut cfilters = Vec::new();
+                crate::protocol::GetCFilters::new(
+                    crate::protocol::BlockFilterType::Basic,
+                    0,
+                    ibd_genesis_hash,
+                )
+                .encode(&mut cfilters);
+                let mut cfheaders = Vec::new();
+                crate::protocol::GetCFHeaders::new(
+                    crate::protocol::BlockFilterType::Basic,
+                    0,
+                    ibd_genesis_hash,
+                )
+                .encode(&mut cfheaders);
+                let mut cfcheckpt = Vec::new();
+                crate::protocol::GetCFCheckPt::new(
+                    crate::protocol::BlockFilterType::Basic,
+                    ibd_genesis_hash,
+                )
+                .encode(&mut cfcheckpt);
+                let uproof = crate::protocol::GetUtreexoProof::all(ibd_genesis_hash).to_bytes();
+                let bspent = crate::protocol::GetBlockSpent::new(ibd_genesis_hash).to_bytes();
+                [
+                    encode_signet(crate::protocol::GETCFILTERS, &cfilters),
+                    encode_signet(crate::protocol::GETCFHEADERS, &cfheaders),
+                    encode_signet(crate::protocol::GETCFCHECKPT, &cfcheckpt),
+                    encode_signet(crate::protocol::GETUPROOF, &uproof),
+                    encode_signet(crate::protocol::GETBSPENT, &bspent),
+                ]
+            };
+
+            let ibd_unpriv = super::PeerId::new(1);
+            let mut ibd_unpriv_rx = ibd_node
+                .test_attach_serving_peer(
+                    ibd_unpriv,
+                    "127.0.0.220:38333".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::NONE,
+                    services,
+                )
+                .await;
+            for request in make_ibd_requests() {
+                ibd_node
+                    .test_handle_peer_message(ibd_unpriv, request, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                ibd_unpriv_rx.try_recv().is_err(),
+                "unprivileged peer must receive no response during IBD"
+            );
+            assert!(ibd_node.test_is_peer_connected(ibd_unpriv));
+
+            let ibd_malformed = super::PeerId::new(3);
+            let _ibd_malformed_rx = ibd_node
+                .test_attach_serving_peer(
+                    ibd_malformed,
+                    "127.0.0.222:38333".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::NONE,
+                    services,
+                )
+                .await;
+            ibd_node
+                .test_handle_peer_message(
+                    ibd_malformed,
+                    encode_signet(crate::protocol::GETCFILTERS, &[0u8; 5]),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !ibd_node.test_is_peer_connected(ibd_malformed),
+                "malformed BIP157 request must still disconnect peer during IBD"
+            );
+
+            let ibd_download = super::PeerId::new(2);
+            let mut ibd_download_rx = ibd_node
+                .test_attach_serving_peer(
+                    ibd_download,
+                    "127.0.0.221:38333".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::DOWNLOAD,
+                    services,
+                )
+                .await;
+            for request in make_ibd_requests() {
+                ibd_node
+                    .test_handle_peer_message(ibd_download, request, &mut on_log)
+                    .await
+                    .unwrap();
+                let reply =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), ibd_download_rx.recv())
+                        .await
+                        .expect("download-permitted peer timed out during IBD")
+                        .expect("download-permitted outbox closed");
+                assert!(matches!(reply, crate::net::OwnerToConn::Send(_, _)));
+                assert!(ibd_node.test_is_peer_connected(ibd_download));
+            }
+
+            ibd_node.test_abort_all_tasks();
+            drop(ibd_node);
+            ibd_owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
     fn stalled_inbound_max_frames_do_not_block_honest_outbound_or_exceed_bounds() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
