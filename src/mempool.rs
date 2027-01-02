@@ -263,14 +263,19 @@ impl UnconfirmedTransaction {
     }
 
     pub(crate) fn encoded(&self, encoding: crate::protocol::TxEncoding) -> Vec<u8> {
-        let transaction = self.checked().to_transaction();
-        let mut bytes = Vec::new();
+        let checked = self.checked();
+        let capacity = match encoding {
+            crate::protocol::TxEncoding::Stripped => checked.size_without_witness(),
+            crate::protocol::TxEncoding::Witness => checked.size_with_witness(),
+        };
+        let mut bytes = Vec::with_capacity(capacity);
         match encoding {
-            crate::protocol::TxEncoding::Stripped => transaction.encode_without_witness(&mut bytes),
+            crate::protocol::TxEncoding::Stripped => checked.encode_without_witness(&mut bytes),
             crate::protocol::TxEncoding::Witness => {
-                crate::serialize::Encode::encode(&transaction, &mut bytes);
+                crate::serialize::Encode::encode(checked, &mut bytes);
             }
         }
+        assert_eq!(bytes.len(), capacity);
         bytes
     }
 
@@ -4170,5 +4175,143 @@ mod tests {
             panic!("expected 100 clusters to fit");
         };
         assert_eq!(replacements.total.count, 100);
+    }
+
+    #[test]
+    fn encoded_matches_transaction_without_reallocation_or_txid_hashing() {
+        let decode_witness = |items: &[&[u8]]| -> crate::transaction::Witness {
+            let mut raw = Vec::new();
+            crate::serialize::write_compact_size(&mut raw, items.len());
+            for item in items {
+                crate::serialize::write_string(&mut raw, item);
+            }
+            <crate::transaction::Witness as crate::serialize::Decode>::decode(&mut raw.as_slice())
+                .unwrap()
+        };
+
+        let spendable_output = |value: i64, tag: u8| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![
+                0x00, 0x14, tag, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            ],
+        };
+        let unspendable_output = |payload: &[u8]| {
+            let mut script_pubkey = vec![
+                crate::script::OP_RETURN,
+                u8::try_from(payload.len()).unwrap(),
+            ];
+            script_pubkey.extend_from_slice(payload);
+            crate::transaction::TxOut {
+                value: 0,
+                script_pubkey,
+            }
+        };
+
+        let legacy = crate::transaction::Transaction::new(
+            1,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(11), 0),
+                    script_sig: vec![0x47, 0x30, 0x44, 0x02, 0x20],
+                    sequence: 0xffff_fffe,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(12), 2),
+                    script_sig: vec![0x51],
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![
+                spendable_output(50_000, 1),
+                unspendable_output(b"elo-legacy"),
+            ],
+            840_000,
+        )
+        .unwrap();
+
+        let segwit = crate::transaction::Transaction::new(
+            2,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(21), 1),
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffd,
+                    witness: decode_witness(&[&[0x30; 72], &[0x02; 33]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(22), 0),
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffd,
+                    witness: decode_witness(&[&[0xaa; 64]]),
+                },
+            ],
+            vec![
+                spendable_output(120_000, 2),
+                unspendable_output(b"elo-segwit"),
+                spendable_output(30_000, 3),
+            ],
+            0,
+        )
+        .unwrap();
+
+        let mixed = crate::transaction::Transaction::new(
+            2,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(31), 0),
+                    script_sig: vec![0x01, 0x51],
+                    sequence: 0xffff_fffe,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(32), 3),
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffd,
+                    witness: decode_witness(&[&[], &[0xbb; 32], &[0xcc; 65]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: outpoint(txid(33), 1),
+                    script_sig: vec![0x52],
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![
+                unspendable_output(b"elo-mixed"),
+                spendable_output(75_000, 4),
+            ],
+            1_700_000_000,
+        )
+        .unwrap();
+
+        for tx in [legacy, segwit, mixed] {
+            let mut expected_stripped = Vec::new();
+            tx.encode_without_witness(&mut expected_stripped);
+            let mut expected_witness = Vec::new();
+            crate::serialize::Encode::encode(&tx, &mut expected_witness);
+            let has_witness = tx.has_witness();
+            assert_eq!(expected_witness != expected_stripped, has_witness);
+
+            let unconfirmed = super::UnconfirmedTransaction::new(tx).unwrap();
+            let checked = unconfirmed.checked();
+            assert_eq!(checked.has_witness(), has_witness);
+            assert_eq!(checked.size_without_witness(), expected_stripped.len());
+            assert_eq!(checked.size_with_witness(), expected_witness.len());
+
+            let hashes_before = crate::transaction::txid_hashes();
+            let stripped = unconfirmed.encoded(crate::protocol::TxEncoding::Stripped);
+            let witness = unconfirmed.encoded(crate::protocol::TxEncoding::Witness);
+            let hashes_after = crate::transaction::txid_hashes();
+
+            assert_eq!(hashes_after, hashes_before);
+            assert_eq!(super::Hash::hash(&stripped), unconfirmed.txid());
+            assert_eq!(super::Hash::hash(&witness), unconfirmed.wtxid());
+            assert_eq!(stripped, expected_stripped);
+            assert_eq!(stripped.capacity(), stripped.len());
+            assert_eq!(witness, expected_witness);
+            assert_eq!(witness.capacity(), witness.len());
+        }
     }
 }
