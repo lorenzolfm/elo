@@ -15191,6 +15191,8 @@ mod tests {
                         .clone(),
                 );
             }
+            let mut bad_records = records.clone();
+            bad_records[102] = crate::swiftsync::EliasFano::empty();
             let network_hints =
                 crate::swiftsync::Hintsfile::new_for_network(network.magic(), records).unwrap();
             let mut hints_bytes = Vec::new();
@@ -15198,6 +15200,12 @@ mod tests {
             let shared_dir = SimTempDir::new("swiftsync-hints");
             let hints_path = shared_dir.0.join("hints-103.bin");
             std::fs::write(&hints_path, &hints_bytes).unwrap();
+            let bad_network_hints =
+                crate::swiftsync::Hintsfile::new_for_network(network.magic(), bad_records).unwrap();
+            let mut bad_hints_bytes = Vec::new();
+            bad_network_hints.encode(&mut bad_hints_bytes);
+            let bad_hints_path = shared_dir.0.join("bad-hints-103.bin");
+            std::fs::write(&bad_hints_path, &bad_hints_bytes).unwrap();
 
             let mut honest_spent = std::collections::BTreeMap::new();
             for block in &blocks[..101] {
@@ -15222,14 +15230,6 @@ mod tests {
                 blocks[102].header.hash(),
                 vec![
                     crate::swiftsync::SpentCoin::from_raw(4_999_990_000, vec![0x51], 101, false)
-                        .unwrap(),
-                ],
-            );
-            let mut mismatch_spent = honest_spent.clone();
-            mismatch_spent.insert(
-                blocks[102].header.hash(),
-                vec![
-                    crate::swiftsync::SpentCoin::from_raw(4_999_990_001, vec![0x51], 102, false)
                         .unwrap(),
                 ],
             );
@@ -15421,7 +15421,7 @@ mod tests {
                 )
                 .unwrap()
                 .with_swiftsync(crate::node::SwiftSyncRunConfig::new(
-                    hints_path.clone(),
+                    bad_hints_path,
                     103,
                     network.magic(),
                 ));
@@ -15472,7 +15472,7 @@ mod tests {
                                     }
                                 }
                                 crate::net_processing::PeerOutbound::GetBlockSpent(req) => {
-                                    let coins = mismatch_spent[&req.block_hash()].clone();
+                                    let coins = honest_spent[&req.block_hash()].clone();
                                     let payload =
                                         crate::protocol::BlockSpent::new(req.block_hash(), coins)
                                             .try_to_bytes()

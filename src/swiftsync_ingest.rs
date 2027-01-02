@@ -1866,19 +1866,39 @@ impl TxOutputSpan {
 }
 
 type TxOutputSpans = std::collections::HashMap<bitcoin_hashes::sha256d::Hash, TxOutputSpan>;
-type OutputCommitment = [u8; OUTPUT_COMMITMENT_BYTES];
 
-fn output_commitment(is_coinbase: bool, value: i64, script_pubkey: &[u8]) -> OutputCommitment {
-    let script_len = u64::try_from(script_pubkey.len()).expect("usize fits in u64");
-    let mut engine = bitcoin_hashes::sha256::Hash::engine();
-    engine.input(&[u8::from(is_coinbase)]);
-    engine.input(&value.to_le_bytes());
-    engine.input(&script_len.to_le_bytes());
-    engine.input(script_pubkey);
-    let digest = bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array();
-    let mut commitment = [0u8; OUTPUT_COMMITMENT_BYTES];
-    commitment.copy_from_slice(&digest[..OUTPUT_COMMITMENT_BYTES]);
-    commitment
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputCommitment([u8; OUTPUT_COMMITMENT_BYTES]);
+
+impl OutputCommitment {
+    fn new(
+        is_coinbase: bool,
+        value: crate::transaction::Amount,
+        script_pubkey: &[u8],
+    ) -> OutputCommitment {
+        assert!(script_pubkey.len() <= crate::transaction::BLOCK_BASE_SIZE_MAX);
+        let script_len = u64::try_from(script_pubkey.len()).expect("usize fits in u64");
+        let mut engine = bitcoin_hashes::sha256::Hash::engine();
+        engine.input(&[u8::from(is_coinbase)]);
+        engine.input(&value.satoshis().to_le_bytes());
+        engine.input(&script_len.to_le_bytes());
+        engine.input(script_pubkey);
+        let digest = bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array();
+        let mut bytes = [0u8; OUTPUT_COMMITMENT_BYTES];
+        bytes.copy_from_slice(&digest[..OUTPUT_COMMITMENT_BYTES]);
+        OutputCommitment(bytes)
+    }
+}
+
+struct ScannedBlockOutputs {
+    txs: TxOutputSpans,
+    outputs: Vec<OutputCommitment>,
+}
+
+impl ScannedBlockOutputs {
+    fn into_cached(self, first_out_num: u64) -> CachedBlockTxOffsets {
+        CachedBlockTxOffsets::new(first_out_num, self.txs, self.outputs)
+    }
 }
 
 struct CachedBlockTxOffsets {
@@ -1887,12 +1907,50 @@ struct CachedBlockTxOffsets {
     outputs: Vec<OutputCommitment>,
 }
 
+impl CachedBlockTxOffsets {
+    fn new(
+        first_out_num: u64,
+        txs: TxOutputSpans,
+        outputs: Vec<OutputCommitment>,
+    ) -> CachedBlockTxOffsets {
+        assert!(!txs.is_empty());
+        assert!(outputs.len() >= txs.len());
+        assert!(outputs.len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        debug_assert!(txs.values().all(|span| {
+            span.offset
+                .checked_add(span.count.get())
+                .is_some_and(|end| {
+                    usize::try_from(end).expect("u32 fits in usize") <= outputs.len()
+                })
+        }));
+        CachedBlockTxOffsets {
+            first_out_num,
+            txs,
+            outputs,
+        }
+    }
+
+    fn lookup(&self, raw: crate::transaction::OutPoint) -> Option<(u32, OutputCommitment)> {
+        let span = self
+            .txs
+            .get(&raw.txid)
+            .filter(|span| raw.vout < span.count.get())?;
+        let output_offset = span
+            .offset
+            .checked_add(raw.vout)
+            .expect("validated output offset plus vout fits in u32");
+        let output_index = usize::try_from(output_offset).expect("u32 fits in usize");
+        assert!(output_index < self.outputs.len());
+        Some((output_offset, self.outputs[output_index]))
+    }
+}
+
 struct CachedBlockEntry {
     last_used: u64,
     offsets: CachedBlockTxOffsets,
 }
 
-fn scan_block_tx_offsets(raw: &[u8]) -> Option<(TxOutputSpans, Vec<OutputCommitment>)> {
+fn scan_block_tx_offsets(raw: &[u8]) -> Option<ScannedBlockOutputs> {
     use crate::transaction::{SizeMin, Transaction, TxIn, TxOut};
 
     const TX_SIZE_MIN: usize = Transaction::SIZE_MIN + TxIn::SIZE_MIN + TxOut::SIZE_MIN;
@@ -1911,27 +1969,41 @@ fn scan_block_tx_offsets(raw: &[u8]) -> Option<(TxOutputSpans, Vec<OutputCommitm
     for tx_index in 0..tx_count {
         let is_coinbase = tx_index == 0;
         let mut out_count = 0usize;
+        let mut invalid_output = false;
         let span = crate::transaction::scan_raw_with_inputs_and_output_values(
             &mut input,
             |_| {},
             |value, script_pubkey| {
                 out_count += 1;
-                if outputs.len() < crate::transaction::TX_OUTPUTS_COUNT_MAX {
-                    outputs.push(output_commitment(is_coinbase, value, script_pubkey));
+                if !invalid_output && outputs.len() < crate::transaction::TX_OUTPUTS_COUNT_MAX {
+                    if script_pubkey.len() <= crate::transaction::BLOCK_BASE_SIZE_MAX
+                        && let Ok(amount) = crate::transaction::Amount::from_satoshis(value)
+                    {
+                        outputs.push(OutputCommitment::new(is_coinbase, amount, script_pubkey));
+                    } else {
+                        invalid_output = true;
+                    }
                 }
             },
         )
         .ok()?;
+        if invalid_output {
+            return None;
+        }
         let span_outputs = TxOutputSpan::take(&mut next_offset, out_count)?;
-        txs.entry(span.txid()).or_insert(span_outputs);
+        if txs.insert(span.txid(), span_outputs).is_some() {
+            return None;
+        }
     }
     if !input.is_empty() {
         return None;
     }
+    let next_offset_usize = usize::try_from(next_offset).expect("u32 fits in usize");
+    assert_eq!(txs.len(), tx_count);
     assert!(!txs.is_empty());
-    assert!(next_offset as usize >= tx_count);
-    assert_eq!(outputs.len(), next_offset as usize);
-    Some((txs, outputs))
+    assert!(next_offset_usize >= tx_count);
+    assert_eq!(outputs.len(), next_offset_usize);
+    Some(ScannedBlockOutputs { txs, outputs })
 }
 
 struct BlockOutNumCache {
@@ -2020,11 +2092,19 @@ impl BlockOutNumCache {
         }
         let prev_lru = self.lru.insert(sequence, height);
         assert!(prev_lru.is_none());
-        self.total_txs += entry_txs;
-        self.total_outputs += entry_outputs;
-        while (self.total_txs > self.max_txs || self.total_outputs > self.max_outputs)
-            && self.entries.len() > 1
-        {
+        self.total_txs = self
+            .total_txs
+            .checked_add(entry_txs)
+            .expect("cached tx count fits in usize");
+        self.total_outputs = self
+            .total_outputs
+            .checked_add(entry_outputs)
+            .expect("cached output count fits in usize");
+        let evictions_max = self.entries.len().saturating_sub(1);
+        for _ in 0..evictions_max {
+            if self.total_txs <= self.max_txs && self.total_outputs <= self.max_outputs {
+                break;
+            }
             let (last_used, oldest) = self
                 .lru
                 .pop_first()
@@ -2038,10 +2118,10 @@ impl BlockOutNumCache {
             self.total_outputs -= evicted.offsets.outputs.len();
         }
         assert_eq!(self.lru.len(), self.entries.len());
-        assert!(
-            (self.total_txs <= self.max_txs && self.total_outputs <= self.max_outputs)
-                || self.entries.len() == 1
-        );
+        if self.entries.len() > 1 {
+            assert!(self.total_txs <= self.max_txs);
+            assert!(self.total_outputs <= self.max_outputs);
+        }
     }
 
     fn insert_checked_block(
@@ -2059,27 +2139,25 @@ impl BlockOutNumCache {
             let span = TxOutputSpan::take(&mut next_offset, tx_outputs.len().get())
                 .expect("checked transactions have outputs within the block limit");
             for output in tx_outputs.iter() {
-                outputs.push(output_commitment(
+                outputs.push(OutputCommitment::new(
                     is_coinbase,
-                    output.value().satoshis(),
+                    output.value(),
                     output.script_pubkey(),
                 ));
             }
-            txs.entry(txid).or_insert(span);
+            let previous = txs.insert(txid, span);
+            assert!(previous.is_none());
         };
         insert(block.coinbase().txid(), true, block.coinbase().outputs());
         for tx in block.rest() {
             insert(tx.txid(), false, tx.outputs());
         }
+        assert_eq!(txs.len(), tx_count);
         assert_eq!(next_offset, block.outputs_count());
         assert_eq!(outputs.len(), outputs_count);
         self.insert_entry(
             height,
-            CachedBlockTxOffsets {
-                first_out_num,
-                txs,
-                outputs,
-            },
+            CachedBlockTxOffsets::new(first_out_num, txs, outputs),
         );
     }
 
@@ -2106,18 +2184,11 @@ impl BlockOutNumCache {
                     }
                 }
             })?;
-        let (txs, outputs) =
+        let scanned =
             scan_block_tx_offsets(&raw).ok_or(SwiftSyncIngestErrorKind::CorruptStoredBlock {
                 height: height_usize.get(),
             })?;
-        self.insert_entry(
-            coin_height,
-            CachedBlockTxOffsets {
-                first_out_num,
-                txs,
-                outputs,
-            },
-        );
+        self.insert_entry(coin_height, scanned.into_cached(first_out_num));
         Ok(())
     }
 
@@ -2144,11 +2215,7 @@ impl BlockOutNumCache {
         };
         assert_eq!(entry.first_out_num, first_out_num);
         let raw = outpoint.outpoint();
-        let Some(outputs) = entry
-            .txs
-            .get(&raw.txid)
-            .filter(|outputs| raw.vout < outputs.count.get())
-        else {
+        let Some((output_offset, expected_commitment)) = entry.lookup(raw) else {
             return Err(SwiftSyncIngestErrorKind::SpentCoinNotInBlock {
                 height: spending_height,
                 coin_height,
@@ -2156,18 +2223,9 @@ impl BlockOutNumCache {
             }
             .into());
         };
-        let output_index = usize::try_from(
-            outputs
-                .offset
-                .checked_add(raw.vout)
-                .expect("validated output offset plus vout fits in u32"),
-        )
-        .expect("u32 fits in usize");
-        assert!(output_index < entry.outputs.len());
-        let expected_commitment = entry.outputs[output_index];
-        let actual_commitment = output_commitment(
+        let actual_commitment = OutputCommitment::new(
             spent_coin.is_coinbase(),
-            spent_coin.output().value().satoshis(),
+            spent_coin.output().value(),
             spent_coin.output().script_pubkey().as_slice(),
         );
         if actual_commitment != expected_commitment {
@@ -2179,8 +2237,7 @@ impl BlockOutNumCache {
             .into());
         }
         let raw_out_num = first_out_num
-            .checked_add(u64::from(outputs.offset))
-            .and_then(|v| v.checked_add(u64::from(raw.vout)))
+            .checked_add(u64::from(output_offset))
             .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?;
         Ok(crate::utxo_forest::OutNum::new(raw_out_num)
             .ok_or(SwiftSyncIngestErrorKind::OutNumOverflow)?)
@@ -4755,14 +4812,18 @@ mod tests {
                 },
             );
             let outputs = vec![
-                output_commitment(true, 1_000, &[0x51]),
-                output_commitment(true, 2_000, &[0x51]),
+                OutputCommitment::new(
+                    true,
+                    crate::transaction::Amount::from_satoshis(1_000).unwrap(),
+                    &[0x51],
+                ),
+                OutputCommitment::new(
+                    true,
+                    crate::transaction::Amount::from_satoshis(2_000).unwrap(),
+                    &[0x51],
+                ),
             ];
-            CachedBlockTxOffsets {
-                first_out_num,
-                txs,
-                outputs,
-            }
+            CachedBlockTxOffsets::new(first_out_num, txs, outputs)
         };
 
         let mut cache = BlockOutNumCache::new(2);
@@ -4819,9 +4880,11 @@ mod tests {
             oversized
                 .txs
                 .insert(txid, TxOutputSpan::take(&mut next_offset, 1).unwrap());
-            oversized
-                .outputs
-                .push(output_commitment(false, 500, &[0x51]));
+            oversized.outputs.push(OutputCommitment::new(
+                false,
+                crate::transaction::Amount::from_satoshis(500).unwrap(),
+                &[0x51],
+            ));
         }
         cache.insert_entry(h1, oversized);
         assert_eq!(cache.total_txs, 3);
@@ -4993,9 +5056,9 @@ mod tests {
         let count = (limit - header.len()) / TX_SIZE_MIN;
         let full = encode(count);
         assert!(full.len() <= limit);
-        let (scanned_txs, scanned_outputs) = scan_block_tx_offsets(&full).unwrap();
-        assert_eq!(scanned_txs.len(), count);
-        assert_eq!(scanned_outputs.len(), count);
+        let scanned = scan_block_tx_offsets(&full).unwrap();
+        assert_eq!(scanned.txs.len(), count);
+        assert_eq!(scanned.outputs.len(), count);
         let oversized = encode(count + 1);
         assert!(oversized.len() > limit);
         assert!(scan_block_tx_offsets(&oversized).is_none());
@@ -5069,23 +5132,55 @@ mod tests {
                 count: std::num::NonZeroU32::new(out_count).unwrap(),
             });
             for output in tx.outputs() {
-                expected_outputs.push(output_commitment(
+                expected_outputs.push(OutputCommitment::new(
                     tx_index == 0,
-                    output.value,
+                    crate::transaction::Amount::from_satoshis(output.value).unwrap(),
                     &output.script_pubkey,
                 ));
             }
             expected_offset += out_count;
         }
 
-        let (scanned, scanned_outputs) = scan_block_tx_offsets(&raw).unwrap();
-        assert_eq!(scanned, expected);
-        assert_eq!(scanned_outputs, expected_outputs);
-        assert_eq!(scanned.len(), 3);
-        assert_eq!(scanned[&legacy_tx.txid()].offset, 2);
-        assert_eq!(scanned[&legacy_tx.txid()].count.get(), 3);
-        assert_eq!(scanned[&witness_tx.txid()].offset, 5);
-        assert_eq!(scanned[&witness_tx.txid()].count.get(), 2);
+        let scanned = scan_block_tx_offsets(&raw).unwrap();
+        assert_eq!(scanned.txs, expected);
+        assert_eq!(scanned.outputs, expected_outputs);
+        assert_eq!(scanned.txs.len(), 3);
+        assert_eq!(scanned.txs[&legacy_tx.txid()].offset, 2);
+        assert_eq!(scanned.txs[&legacy_tx.txid()].count.get(), 3);
+        assert_eq!(scanned.txs[&witness_tx.txid()].offset, 5);
+        assert_eq!(scanned.txs[&witness_tx.txid()].count.get(), 2);
+
+        let negative_value_tx = spend_tx(
+            vec![(
+                bitcoin_hashes::sha256d::Hash::from_byte_array([0xcc; 32]),
+                0,
+            )],
+            vec![crate::transaction::TxOut {
+                value: -1,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let negative_value_block = make_regtest_block(
+            1,
+            genesis,
+            8,
+            vec![op_true(5_000_000_000)],
+            vec![negative_value_tx],
+        );
+        let mut negative_value_raw = Vec::new();
+        negative_value_block.encode(&mut negative_value_raw);
+        assert!(scan_block_tx_offsets(&negative_value_raw).is_none());
+
+        let duplicate_tx_block = make_regtest_block(
+            1,
+            genesis,
+            9,
+            vec![op_true(5_000_000_000)],
+            vec![legacy_tx.clone(), legacy_tx.clone()],
+        );
+        let mut duplicate_tx_raw = Vec::new();
+        duplicate_tx_block.encode(&mut duplicate_tx_raw);
+        assert!(scan_block_tx_offsets(&duplicate_tx_raw).is_none());
 
         let truncated = &raw[..raw.len() - 1];
         assert!(scan_block_tx_offsets(truncated).is_none());
