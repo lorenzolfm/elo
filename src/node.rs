@@ -34068,6 +34068,11 @@ mod tests {
     }
 
     #[test]
+    fn deferred_invalid_block_preserves_prefix_downloads_at_exact_minimum_work() {
+        check_deferred_invalid_block(work_u128(8));
+    }
+
+    #[test]
     fn deferred_invalid_block_restarts_header_sync_below_minimum_work() {
         check_deferred_invalid_block(work_u128(10));
     }
