@@ -258,13 +258,13 @@ impl PeerConfig {
                 prior.value.host == entry.value.host
                     && prior.value.port.or(default) == entry.value.port.or(default)
             }) {
-                return Err(Spanned {
-                    line: entry.line,
-                    value: ConfigErrorKind::Setting(SettingError::DuplicatePeer {
+                return Err(Spanned::at(
+                    ConfigErrorKind::Setting(SettingError::DuplicatePeer {
                         setting: self.kind.key(),
                         value: entry.value.to_string(),
                     }),
-                });
+                    entry.span(),
+                ));
             }
         }
         Ok(())
@@ -302,16 +302,45 @@ impl PeerConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Spanned<T> {
-    pub value: T,
+pub struct SourceSpan {
+    source: u8,
     pub line: NonZeroUsize,
 }
 
-impl<T> Spanned<T> {
-    fn new(value: T, line: usize) -> Self {
+impl SourceSpan {
+    fn new(source: u8, line: usize) -> Self {
         assert!(line <= MAX_CONFIG_BYTES);
         let line = NonZeroUsize::new(line).expect("configuration lines start at one");
-        Self { value, line }
+        Self { source, line }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spanned<T> {
+    pub value: T,
+    pub line: NonZeroUsize,
+    source: u8,
+}
+
+impl<T> Spanned<T> {
+    #[cfg(test)]
+    fn new(value: T, line: usize) -> Self {
+        Self::at(value, SourceSpan::new(0, line))
+    }
+
+    fn at(value: T, span: SourceSpan) -> Self {
+        Self {
+            value,
+            line: span.line,
+            source: span.source,
+        }
+    }
+
+    pub fn span(&self) -> SourceSpan {
+        SourceSpan {
+            source: self.source,
+            line: self.line,
+        }
     }
 }
 
@@ -322,6 +351,42 @@ const _: () = assert!(EXTERNALIP_MAX == 16);
 pub const INCLUDECONF_MAX: usize = 16;
 
 const _: () = assert!(INCLUDECONF_MAX == 16);
+
+const INCLUDED_FILES_MAX: usize = 5 * INCLUDECONF_MAX;
+
+const _: () = assert!(INCLUDED_FILES_MAX == 80);
+const _: () = assert!(INCLUDED_FILES_MAX < u8::MAX as usize);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncludeConfPaths(Vec<String>);
+
+impl IncludeConfPaths {
+    pub fn new(paths: Vec<String>) -> Result<Self, ConfigErrorKind> {
+        if paths.is_empty() {
+            return Err(ConfigErrorKind::InvalidType {
+                key: "includeconf",
+                expected: "string or non-empty array of strings",
+            });
+        }
+        if paths.len() > INCLUDECONF_MAX {
+            return Err(ConfigErrorKind::Setting(SettingError::TooManyIncludeConf));
+        }
+        if paths.iter().any(String::is_empty) {
+            return Err(ConfigErrorKind::Setting(SettingError::EmptyPath(
+                "includeconf",
+            )));
+        }
+        assert!(!paths.is_empty());
+        assert!(paths.len() <= INCLUDECONF_MAX);
+        Ok(Self(paths))
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        assert!(!self.0.is_empty());
+        assert!(self.0.len() <= INCLUDECONF_MAX);
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExternalIpAddr {
@@ -432,7 +497,7 @@ impl P2pBindAddr {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Section {
-    pub includeconf: Option<Spanned<Vec<String>>>,
+    pub includeconf: Option<Spanned<IncludeConfPaths>>,
     pub datadir: Option<Spanned<String>>,
     pub blockfilterindex: Option<Spanned<bool>>,
     pub txindex: Option<Spanned<bool>>,
@@ -519,21 +584,21 @@ impl Section {
         let challenge = self
             .signet
             .as_ref()
-            .map(|entry| (entry.line, "signetchallenge"));
+            .map(|entry| (entry.line, entry.source, "signetchallenge"));
         let seed_nodes = self
             .signet_seed_nodes
             .as_ref()
-            .map(|entry| (entry.line, "signetseednode"));
+            .map(|entry| (entry.line, entry.source, "signetseednode"));
         match challenge.into_iter().chain(seed_nodes).min() {
             None => Ok(()),
-            Some((line, key)) => Err(Spanned {
-                line,
-                value: ConfigErrorKind::Setting(SettingError::SignetOnly(key)),
-            }),
+            Some((line, source, key)) => Err(Spanned::at(
+                ConfigErrorKind::Setting(SettingError::SignetOnly(key)),
+                SourceSpan { source, line },
+            )),
         }
     }
 
-    fn merge_defaults(&mut self, defaults: Self) {
+    fn merge_defaults(&mut self, defaults: Self, fallback_global: Option<&Self>) {
         let Self {
             includeconf,
             datadir,
@@ -598,7 +663,9 @@ impl Section {
             signet,
             signet_seed_nodes,
         } = defaults;
-        assert!(includeconf.is_none());
+        if self.includeconf.is_none() {
+            self.includeconf = includeconf;
+        }
         if self.datadir.is_none() {
             self.datadir = datadir;
         }
@@ -611,10 +678,11 @@ impl Section {
         if self.electrumindex.is_none() {
             self.electrumindex = electrumindex;
         }
+        let self_disables_utreexobridge = self.utreexobridge.is_some_and(|entry| !entry.value);
         if self.utreexobridge.is_none() {
             self.utreexobridge = utreexobridge;
         }
-        if self.utreexoproofsfrom.is_none() {
+        if !self_disables_utreexobridge && self.utreexoproofsfrom.is_none() {
             self.utreexoproofsfrom = utreexoproofsfrom;
         }
         if self.serve_bspent.is_none() {
@@ -632,38 +700,107 @@ impl Section {
         if self.metrics.is_none() {
             self.metrics = metrics;
         }
+        let self_disables_rpc = matches!(
+            self.rpc.as_ref().map(|entry| entry.value),
+            Some(RpcSetting::Disabled)
+        );
         if self.rpc.is_none() {
             self.rpc = rpc;
         }
-        if self.rpc_cookie.is_none() {
-            self.rpc_cookie = rpc_cookie;
+        if !self_disables_rpc {
+            let auth_cleared = matches!(
+                self.rpc_auth.as_ref().map(|entry| &entry.value),
+                Some(RpcAuthSetting::Disabled)
+            );
+            let cookie_cleared = matches!(
+                self.rpc_cookie.as_ref().map(|entry| &entry.value),
+                Some(RpcCookieSetting::Disabled)
+            );
+            let has_rpc_auth = matches!(
+                self.rpc_auth
+                    .as_ref()
+                    .or(rpc_auth.as_ref())
+                    .or_else(|| fallback_global.and_then(|global| global.rpc_auth.as_ref()))
+                    .map(|entry| &entry.value),
+                Some(RpcAuthSetting::Users(_))
+            );
+            if self.rpc_cookie.is_none() {
+                self.rpc_cookie = rpc_cookie;
+            }
+            if self.rpc_auth.is_none() {
+                self.rpc_auth = rpc_auth;
+            }
+            if self.rpc_allowip.is_none() {
+                self.rpc_allowip = rpc_allowip;
+            }
+            if self.rpc_whitelist.is_none()
+                && let Some(mut inherited) = rpc_whitelist
+            {
+                let before_len = inherited.value.len();
+                assert!(before_len <= crate::rpc::RPC_WHITELIST_MAX);
+                if auth_cleared {
+                    assert!(!has_rpc_auth);
+                    inherited
+                        .value
+                        .retain(|entry| entry.user() == crate::rpc::COOKIE_USER);
+                    assert!(inherited.value.len() <= before_len);
+                    assert!(
+                        inherited
+                            .value
+                            .iter()
+                            .all(|entry| entry.user() == crate::rpc::COOKIE_USER)
+                    );
+                } else if cookie_cleared && has_rpc_auth {
+                    inherited
+                        .value
+                        .retain(|entry| entry.user() != crate::rpc::COOKIE_USER);
+                    assert!(inherited.value.len() <= before_len);
+                    assert!(
+                        inherited
+                            .value
+                            .iter()
+                            .all(|entry| entry.user() != crate::rpc::COOKIE_USER)
+                    );
+                }
+                self.rpc_whitelist = Some(inherited);
+            }
+            if self.rpc_whitelist_default.is_none() {
+                self.rpc_whitelist_default = rpc_whitelist_default;
+            }
+            if self.rest.is_none() {
+                self.rest = rest;
+            }
         }
-        if self.rpc_auth.is_none() {
-            self.rpc_auth = rpc_auth;
-        }
-        if self.rpc_allowip.is_none() {
-            self.rpc_allowip = rpc_allowip;
-        }
-        if self.rpc_whitelist.is_none() {
-            self.rpc_whitelist = rpc_whitelist;
-        }
-        if self.rpc_whitelist_default.is_none() {
-            self.rpc_whitelist_default = rpc_whitelist_default;
-        }
-        if self.rest.is_none() {
-            self.rest = rest;
-        }
+        let self_disables_electrum_tls = matches!(
+            self.electrum_tls.map(|entry| entry.value),
+            Some(ElectrumSetting::Disabled)
+        );
+        let self_disables_electrum_wss = matches!(
+            self.electrum_wss.map(|entry| entry.value),
+            Some(ElectrumSetting::Disabled)
+        );
+        let self_disables_any_electrum = matches!(
+            self.electrum.map(|entry| entry.value),
+            Some(ElectrumSetting::Disabled)
+        ) || self_disables_electrum_tls
+            || matches!(
+                self.electrum_ws.map(|entry| entry.value),
+                Some(ElectrumSetting::Disabled)
+            )
+            || self_disables_electrum_wss;
         if self.electrum.is_none() {
             self.electrum = electrum;
         }
         if self.electrum_tls.is_none() {
             self.electrum_tls = electrum_tls;
         }
-        if self.electrum_tls_cert.is_none() {
-            self.electrum_tls_cert = electrum_tls_cert;
-        }
-        if self.electrum_tls_key.is_none() {
-            self.electrum_tls_key = electrum_tls_key;
+        if !self_disables_electrum_tls {
+            if self.electrum_tls_cert.is_none() {
+                self.electrum_tls_cert = electrum_tls_cert;
+            }
+            if self.electrum_tls_key.is_none() {
+                self.electrum_tls_key = electrum_tls_key;
+            }
         }
         if self.electrum_ws.is_none() {
             self.electrum_ws = electrum_ws;
@@ -671,23 +808,50 @@ impl Section {
         if self.electrum_wss.is_none() {
             self.electrum_wss = electrum_wss;
         }
-        if self.electrum_wss_cert.is_none() {
-            self.electrum_wss_cert = electrum_wss_cert;
+        if !self_disables_electrum_wss {
+            if self.electrum_wss_cert.is_none() {
+                self.electrum_wss_cert = electrum_wss_cert;
+            }
+            if self.electrum_wss_key.is_none() {
+                self.electrum_wss_key = electrum_wss_key;
+            }
         }
-        if self.electrum_wss_key.is_none() {
-            self.electrum_wss_key = electrum_wss_key;
-        }
-        if self.electrum_public_host.is_none() {
-            self.electrum_public_host = electrum_public_host;
-        }
-        if self.electrum_max_connections_per_ip.is_none() {
-            self.electrum_max_connections_per_ip = electrum_max_connections_per_ip;
-        }
-        if self.electrum_max_subscriptions_per_ip.is_none() {
-            self.electrum_max_subscriptions_per_ip = electrum_max_subscriptions_per_ip;
-        }
-        if self.electrum_limit_exclude.is_none() {
-            self.electrum_limit_exclude = electrum_limit_exclude;
+        let has_electrum_address = |setting: Option<Spanned<ElectrumSetting>>| {
+            matches!(
+                setting.map(|entry| entry.value),
+                Some(ElectrumSetting::Address(_))
+            )
+        };
+        let effective_electrum = self
+            .electrum
+            .or_else(|| fallback_global.and_then(|global| global.electrum));
+        let effective_electrum_tls = self
+            .electrum_tls
+            .or_else(|| fallback_global.and_then(|global| global.electrum_tls));
+        let effective_electrum_ws = self
+            .electrum_ws
+            .or_else(|| fallback_global.and_then(|global| global.electrum_ws));
+        let effective_electrum_wss = self
+            .electrum_wss
+            .or_else(|| fallback_global.and_then(|global| global.electrum_wss));
+        let self_disables_all_electrum = self_disables_any_electrum
+            && !has_electrum_address(effective_electrum)
+            && !has_electrum_address(effective_electrum_tls)
+            && !has_electrum_address(effective_electrum_ws)
+            && !has_electrum_address(effective_electrum_wss);
+        if !self_disables_all_electrum {
+            if self.electrum_public_host.is_none() {
+                self.electrum_public_host = electrum_public_host;
+            }
+            if self.electrum_max_connections_per_ip.is_none() {
+                self.electrum_max_connections_per_ip = electrum_max_connections_per_ip;
+            }
+            if self.electrum_max_subscriptions_per_ip.is_none() {
+                self.electrum_max_subscriptions_per_ip = electrum_max_subscriptions_per_ip;
+            }
+            if self.electrum_limit_exclude.is_none() {
+                self.electrum_limit_exclude = electrum_limit_exclude;
+            }
         }
         if self.zmqpubrawblock.is_none() {
             self.zmqpubrawblock = zmqpubrawblock;
@@ -725,35 +889,47 @@ impl Section {
         if self.blocksonly.is_none() {
             self.blocksonly = blocksonly;
         }
-        if self.listen.is_none() {
+        let self_disables_listen = self.listen.is_some_and(|entry| !entry.value);
+        let self_has_whitebind = self
+            .whitebind
+            .as_ref()
+            .is_some_and(|entry| !entry.value.is_empty());
+        let self_enables_via_bind =
+            self.listen.is_none() && (self.bind.is_some() || self_has_whitebind);
+        if self.listen.is_none() && !(self_enables_via_bind && listen.is_some_and(|e| !e.value)) {
             self.listen = listen;
         }
-        if self.listenonion.is_none() {
-            self.listenonion = listenonion;
+        if !self_disables_listen {
+            if self.listenonion.is_none() {
+                self.listenonion = listenonion;
+            }
+            if self.torcontrol.is_none() {
+                self.torcontrol = torcontrol;
+            }
+            if self.torpassword.is_none() {
+                self.torpassword = torpassword;
+            }
+            if self.bind.is_none() {
+                self.bind = bind;
+            }
+            if self.whitebind.is_none() {
+                self.whitebind = whitebind;
+            }
+            if self.port.is_none() {
+                self.port = port;
+            }
+            if self.maxconnections.is_none() {
+                self.maxconnections = maxconnections;
+            }
         }
-        if self.torcontrol.is_none() {
-            self.torcontrol = torcontrol;
-        }
-        if self.torpassword.is_none() {
-            self.torpassword = torpassword;
+        if self_enables_via_bind {
+            assert!(self.listen.is_none_or(|entry| entry.value));
         }
         if self.externalip.is_none() {
             self.externalip = externalip;
         }
-        if self.bind.is_none() {
-            self.bind = bind;
-        }
         if self.whitelist.is_none() {
             self.whitelist = whitelist;
-        }
-        if self.whitebind.is_none() {
-            self.whitebind = whitebind;
-        }
-        if self.port.is_none() {
-            self.port = port;
-        }
-        if self.maxconnections.is_none() {
-            self.maxconnections = maxconnections;
         }
         if self.maxuploadtarget.is_none() {
             self.maxuploadtarget = maxuploadtarget;
@@ -776,10 +952,16 @@ impl Section {
         if self.peers.is_none() {
             self.peers = peers;
         }
+        let defaults_signet = signet;
         if self.signet.is_none() {
-            self.signet = signet;
+            self.signet = defaults_signet.clone();
         }
-        if self.signet_seed_nodes.is_none() {
+        if self.signet_seed_nodes.is_none()
+            && crate::chainparams::SignetConfig::same_challenge(
+                self.signet.as_ref().map(|entry| &entry.value),
+                defaults_signet.as_ref().map(|entry| &entry.value),
+            )
+        {
             self.signet_seed_nodes = signet_seed_nodes;
         }
     }
@@ -788,6 +970,7 @@ impl Section {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub path: std::path::PathBuf,
+    included_paths: Vec<std::path::PathBuf>,
     pub global: Section,
     pub main: Section,
     pub testnet4: Section,
@@ -1483,42 +1666,55 @@ pub fn load_optional(path: &std::path::Path) -> Result<Option<Config>, LoadError
 fn resolve_include_path(primary_path: &std::path::Path, include: &str) -> std::path::PathBuf {
     assert!(!include.is_empty());
     let include_path = std::path::Path::new(include);
-    if include_path.is_absolute() {
+    let resolved = if include_path.is_absolute() {
         include_path.to_path_buf()
     } else {
         match primary_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(include_path),
             _ => include_path.to_path_buf(),
         }
-    }
+    };
+    assert!(!resolved.as_os_str().is_empty());
+    resolved
 }
 
 fn load_included_file(
     path: &std::path::Path,
-    mode: ParseMode,
-    target_network: Option<crate::chainparams::Network>,
+    mode: IncludeMode,
+    source: u8,
 ) -> Result<Config, LoadError> {
-    assert_ne!(mode, ParseMode::Primary);
-    assert_eq!(mode == ParseMode::IncludedSection, target_network.is_some());
+    assert!(source > 0);
+    assert!(usize::from(source) <= INCLUDED_FILES_MAX);
     let file = open_config(path).map_err(|error| LoadError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
     let text = read_bounded(file, path)?;
-    let included = Config::parse_with_mode(&text, path, mode).map_err(LoadError::Parse)?;
-    if let Some(network) = target_network {
-        if let Some(peers) = &included.global.peers {
-            peers
-                .value
-                .check_duplicates(Some(network))
-                .map_err(|err| LoadError::Parse(included.error(err.line, err.value)))?;
-        }
-        included
-            .global
-            .check_signet_keys(network)
-            .map_err(|err| LoadError::Parse(included.error(err.line, err.value)))?;
+    let included = Config::parse_with_mode(&text, path, ParseMode::Included(mode), source)
+        .map_err(LoadError::Parse)?;
+    assert!(included.global.includeconf.is_none());
+    assert!(included.main.includeconf.is_none());
+    assert!(included.testnet4.includeconf.is_none());
+    assert!(included.signet.includeconf.is_none());
+    assert!(included.regtest.includeconf.is_none());
+    if let IncludeMode::Section(_) = mode {
+        assert_eq!(included.main, Section::default());
+        assert_eq!(included.testnet4, Section::default());
+        assert_eq!(included.signet, Section::default());
+        assert_eq!(included.regtest, Section::default());
     }
     Ok(included)
+}
+
+fn merge_section_layers(mut layers: Vec<Section>, fallback_global: Option<&Section>) -> Section {
+    assert!(!layers.is_empty());
+    assert!(layers.len() <= 1 + 2 * INCLUDECONF_MAX);
+    let mut merged = layers.pop().expect("layers is non-empty");
+    while let Some(mut upper) = layers.pop() {
+        upper.merge_defaults(merged, fallback_global);
+        merged = upper;
+    }
+    merged
 }
 
 fn load_with_includes(text: &str, path: &std::path::Path) -> Result<Config, LoadError> {
@@ -1526,48 +1722,72 @@ fn load_with_includes(text: &str, path: &std::path::Path) -> Result<Config, Load
 
     let mut config = Config::parse(text, path).map_err(LoadError::Parse)?;
 
-    let mut global_merged = Config::default();
-    if let Some(includes) = config.global.includeconf.as_ref() {
-        assert!(!includes.value.is_empty());
-        assert!(includes.value.len() <= INCLUDECONF_MAX);
-        for include in &includes.value {
+    let mut global_includes = Vec::new();
+    let global_include_paths = config
+        .global
+        .includeconf
+        .as_ref()
+        .map(|entry| entry.value.clone());
+    if let Some(paths) = global_include_paths {
+        assert!(paths.as_slice().len() <= INCLUDECONF_MAX);
+        for include in paths.as_slice() {
             let resolved = resolve_include_path(path, include);
-            let included = load_included_file(&resolved, ParseMode::IncludedGlobal, None)?;
-            global_merged.merge_defaults(included);
+            let source = u8::try_from(config.included_paths.len() + 1)
+                .expect("included file count fits in u8");
+            let included = load_included_file(&resolved, IncludeMode::Global, source)?;
+            config.included_paths.push(resolved.clone());
+            assert_eq!(config.path_for(source), resolved.as_path());
+            global_includes.push(included);
         }
     }
 
-    for (network, section) in [
-        (Network::Mainnet, &mut config.main),
-        (Network::Testnet4, &mut config.testnet4),
-        (Network::Signet, &mut config.signet),
-        (Network::Regtest, &mut config.regtest),
+    let mut global_layers = Vec::with_capacity(1 + global_includes.len());
+    global_layers.push(std::mem::take(&mut config.global));
+    for included in &mut global_includes {
+        global_layers.push(std::mem::take(&mut included.global));
+    }
+    config.global = merge_section_layers(global_layers, None);
+
+    for network in [
+        Network::Mainnet,
+        Network::Testnet4,
+        Network::Signet,
+        Network::Regtest,
     ] {
-        let include_paths = section
+        let primary_section = std::mem::take(config.network_section_mut(network));
+        let section_include_paths = primary_section
             .includeconf
             .as_ref()
             .map(|entry| entry.value.clone());
-        if let Some(paths) = include_paths {
-            assert!(!paths.is_empty());
-            assert!(paths.len() <= INCLUDECONF_MAX);
-            for include in &paths {
+        let mut layers = vec![primary_section];
+        if let Some(paths) = section_include_paths {
+            assert!(paths.as_slice().len() <= INCLUDECONF_MAX);
+            for include in paths.as_slice() {
                 let resolved = resolve_include_path(path, include);
+                let source = u8::try_from(config.included_paths.len() + 1)
+                    .expect("included file count fits in u8");
                 let included =
-                    load_included_file(&resolved, ParseMode::IncludedSection, Some(network))?;
-                section.merge_defaults(included.global);
+                    load_included_file(&resolved, IncludeMode::Section(network), source)?;
+                config.included_paths.push(resolved.clone());
+                assert_eq!(config.path_for(source), resolved.as_path());
+                layers.push(included.global);
             }
         }
+        for included in &mut global_includes {
+            layers.push(std::mem::take(included.network_section_mut(network)));
+        }
+        let merged = merge_section_layers(layers, Some(&config.global));
+        *config.network_section_mut(network) = merged;
     }
 
-    config.merge_defaults(global_merged);
+    assert!(config.included_paths.len() <= INCLUDED_FILES_MAX);
     config.validate_sections().map_err(LoadError::Parse)?;
     Ok(config)
 }
 
-fn open_config(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn check_config_file_type(file_type: std::fs::FileType) -> std::io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
 
-    let file_type = path.metadata()?.file_type();
     if file_type.is_fifo() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1580,7 +1800,14 @@ fn open_config(path: &std::path::Path) -> std::io::Result<std::fs::File> {
             "configuration cannot be a directory",
         ));
     }
-    std::fs::File::open(path)
+    Ok(())
+}
+
+fn open_config(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    check_config_file_type(path.metadata()?.file_type())?;
+    let file = std::fs::File::open(path)?;
+    check_config_file_type(file.metadata()?.file_type())?;
+    Ok(file)
 }
 
 fn check_size(size: usize, path: &std::path::Path) -> Result<(), ConfigError> {
@@ -1615,10 +1842,15 @@ fn read_bounded(file: std::fs::File, path: &std::path::Path) -> Result<String, L
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncludeMode {
+    Global,
+    Section(crate::chainparams::Network),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParseMode {
     Primary,
-    IncludedGlobal,
-    IncludedSection,
+    Included(IncludeMode),
 }
 
 enum TomlValue {
@@ -1641,14 +1873,17 @@ enum TomlValue {
 
 impl Config {
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Self, ConfigError> {
-        Self::parse_with_mode(text, path, ParseMode::Primary)
+        Self::parse_with_mode(text, path, ParseMode::Primary, 0)
     }
 
     fn parse_with_mode(
         text: &str,
         path: &std::path::Path,
         mode: ParseMode,
+        source: u8,
     ) -> Result<Self, ConfigError> {
+        assert!(usize::from(source) <= INCLUDED_FILES_MAX);
+        assert_eq!(mode == ParseMode::Primary, source == 0);
         check_size(text.len(), path)?;
         let mut config = Config {
             path: path.to_path_buf(),
@@ -1678,7 +1913,7 @@ impl Config {
                     return Err(error(path, line_number, ConfigErrorKind::Syntax));
                 }
                 let name = trim_toml_ws(inside);
-                if mode == ParseMode::IncludedSection {
+                if matches!(mode, ParseMode::Included(IncludeMode::Section(_))) {
                     return Err(error(
                         path,
                         line_number,
@@ -1929,7 +2164,7 @@ impl Config {
                                     value: item,
                                 }),
                             )?;
-                            items.push(Spanned::new(endpoint, line));
+                            items.push(Spanned::at(endpoint, SourceSpan::new(source, line)));
                         }
                         Ok(())
                     })
@@ -1940,20 +2175,65 @@ impl Config {
                 parse_toml_value(value_text)
                     .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?
             };
-            apply_key(section, key, value, line_number)
+            apply_key(section, key, value, SourceSpan::new(source, line_number))
                 .map_err(|kind| error(path, line_number, kind))?;
         }
 
-        config.validate_sections()?;
+        if let ParseMode::Included(IncludeMode::Section(network)) = mode {
+            if let Some(peers) = &config.global.peers {
+                peers
+                    .value
+                    .check_duplicates(Some(network))
+                    .map_err(|err| error(path, err.line.get(), err.value))?;
+            }
+            config
+                .global
+                .check_signet_keys(network)
+                .map_err(|err| error(path, err.line.get(), err.value))?;
+        } else {
+            config.validate_sections_at(path)?;
+        }
         Ok(config)
     }
 
-    fn merge_defaults(&mut self, defaults: Self) {
-        self.global.merge_defaults(defaults.global);
-        self.main.merge_defaults(defaults.main);
-        self.testnet4.merge_defaults(defaults.testnet4);
-        self.signet.merge_defaults(defaults.signet);
-        self.regtest.merge_defaults(defaults.regtest);
+    pub fn loaded_paths(&self) -> impl Iterator<Item = &std::path::Path> {
+        assert!(self.included_paths.len() <= INCLUDED_FILES_MAX);
+        std::iter::once(self.path.as_path())
+            .chain(self.included_paths.iter().map(std::path::PathBuf::as_path))
+    }
+
+    fn path_for(&self, source: u8) -> &std::path::Path {
+        if source == 0 {
+            &self.path
+        } else {
+            let index = usize::from(source - 1);
+            assert!(index < self.included_paths.len());
+            &self.included_paths[index]
+        }
+    }
+
+    fn validate_sections_at(&self, path: &std::path::Path) -> Result<(), ConfigError> {
+        use crate::chainparams::Network;
+        for (network, section) in [
+            (None, &self.global),
+            (Some(Network::Mainnet), &self.main),
+            (Some(Network::Testnet4), &self.testnet4),
+            (Some(Network::Signet), &self.signet),
+            (Some(Network::Regtest), &self.regtest),
+        ] {
+            if let Some(peers) = &section.peers {
+                peers
+                    .value
+                    .check_duplicates(network)
+                    .map_err(|err| error(path, err.line.get(), err.value))?;
+            }
+            if let Some(network) = network {
+                section
+                    .check_signet_keys(network)
+                    .map_err(|err| error(path, err.line.get(), err.value))?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_sections(&self) -> Result<(), ConfigError> {
@@ -1969,19 +2249,19 @@ impl Config {
                 peers
                     .value
                     .check_duplicates(network)
-                    .map_err(|err| self.error(err.line, err.value))?;
+                    .map_err(|err| self.error(err.span(), err.value))?;
             }
             if let Some(network) = network {
                 section
                     .check_signet_keys(network)
-                    .map_err(|err| self.error(err.line, err.value))?;
+                    .map_err(|err| self.error(err.span(), err.value))?;
             }
         }
         Ok(())
     }
 
-    pub fn error(&self, line: NonZeroUsize, kind: ConfigErrorKind) -> ConfigError {
-        error(&self.path, line.get(), kind)
+    pub fn error(&self, span: SourceSpan, kind: ConfigErrorKind) -> ConfigError {
+        error(self.path_for(span.source), span.line.get(), kind)
     }
 
     fn network_section(&self, network: crate::chainparams::Network) -> &Section {
@@ -1991,6 +2271,16 @@ impl Config {
             Network::Testnet4 => &self.testnet4,
             Network::Signet | Network::CustomSignet(_) => &self.signet,
             Network::Regtest => &self.regtest,
+        }
+    }
+
+    fn network_section_mut(&mut self, network: crate::chainparams::Network) -> &mut Section {
+        use crate::chainparams::Network;
+        match network {
+            Network::Mainnet => &mut self.main,
+            Network::Testnet4 => &mut self.testnet4,
+            Network::Signet | Network::CustomSignet(_) => &mut self.signet,
+            Network::Regtest => &mut self.regtest,
         }
     }
 
@@ -2070,343 +2360,9 @@ impl Config {
     }
 
     pub fn for_network(&self, network: crate::chainparams::Network) -> Section {
-        let specific = self.network_section(network);
-        let signet = specific
-            .signet
-            .clone()
-            .or_else(|| self.global.signet.clone());
-        let signet_seed_nodes = specific.signet_seed_nodes.clone().or_else(|| {
-            self.global
-                .seed_nodes_for(signet.as_ref().map(|entry| &entry.value))
-        });
-        let rpc_whitelist = self.rpc_whitelist_for(network, None, None);
-        let section_disables_rpc = matches!(
-            specific.rpc.as_ref().map(|entry| entry.value),
-            Some(RpcSetting::Disabled)
-        );
-        let rpc_cookie = if section_disables_rpc {
-            specific.rpc_cookie.clone()
-        } else {
-            specific
-                .rpc_cookie
-                .clone()
-                .or_else(|| self.global.rpc_cookie.clone())
-        };
-        let rpc_auth = if section_disables_rpc {
-            specific.rpc_auth.clone()
-        } else {
-            specific
-                .rpc_auth
-                .clone()
-                .or_else(|| self.global.rpc_auth.clone())
-        };
-        let rpc_allowip = if section_disables_rpc {
-            specific.rpc_allowip.clone()
-        } else {
-            specific
-                .rpc_allowip
-                .clone()
-                .or_else(|| self.global.rpc_allowip.clone())
-        };
-        let rpc_whitelist_default = if section_disables_rpc {
-            specific.rpc_whitelist_default
-        } else {
-            specific
-                .rpc_whitelist_default
-                .or(self.global.rpc_whitelist_default)
-        };
-        let rest = if section_disables_rpc {
-            specific.rest
-        } else {
-            specific.rest.or(self.global.rest)
-        };
-        if section_disables_rpc {
-            assert_eq!(rpc_cookie, specific.rpc_cookie);
-            assert_eq!(rpc_auth, specific.rpc_auth);
-            assert_eq!(rpc_allowip, specific.rpc_allowip);
-            assert_eq!(rpc_whitelist, specific.rpc_whitelist);
-            assert_eq!(rpc_whitelist_default, specific.rpc_whitelist_default);
-            assert_eq!(rest, specific.rest);
-        }
-        let section_disables_listen = specific.listen.is_some_and(|entry| !entry.value);
-        let section_has_whitebind = specific
-            .whitebind
-            .as_ref()
-            .is_some_and(|entry| !entry.value.is_empty());
-        let section_enables_via_bind =
-            specific.listen.is_none() && (specific.bind.is_some() || section_has_whitebind);
-        let listen =
-            if section_enables_via_bind && self.global.listen.is_some_and(|entry| !entry.value) {
-                None
-            } else {
-                specific.listen.or(self.global.listen)
-            };
-        let listenonion = if section_disables_listen {
-            specific.listenonion
-        } else {
-            specific.listenonion.or(self.global.listenonion)
-        };
-        let torcontrol = if section_disables_listen {
-            specific.torcontrol.clone()
-        } else {
-            specific
-                .torcontrol
-                .clone()
-                .or_else(|| self.global.torcontrol.clone())
-        };
-        let torpassword = if section_disables_listen {
-            specific.torpassword.clone()
-        } else {
-            specific
-                .torpassword
-                .clone()
-                .or_else(|| self.global.torpassword.clone())
-        };
-        let bind = if section_disables_listen {
-            specific.bind
-        } else {
-            specific.bind.or(self.global.bind)
-        };
-        let whitebind = if section_disables_listen {
-            specific.whitebind.clone()
-        } else {
-            specific
-                .whitebind
-                .clone()
-                .or_else(|| self.global.whitebind.clone())
-        };
-        let port = if section_disables_listen {
-            specific.port
-        } else {
-            specific.port.or(self.global.port)
-        };
-        let maxconnections = if section_disables_listen {
-            specific.maxconnections
-        } else {
-            specific.maxconnections.or(self.global.maxconnections)
-        };
-        if section_disables_listen {
-            assert_eq!(listenonion, specific.listenonion);
-            assert_eq!(torcontrol, specific.torcontrol);
-            assert_eq!(torpassword, specific.torpassword);
-            assert_eq!(bind, specific.bind);
-            assert_eq!(whitebind, specific.whitebind);
-            assert_eq!(port, specific.port);
-            assert_eq!(maxconnections, specific.maxconnections);
-        }
-        if section_enables_via_bind {
-            assert!(listen.is_none_or(|entry| entry.value));
-        }
-        let section_disables_utreexobridge =
-            specific.utreexobridge.is_some_and(|entry| !entry.value);
-        let utreexoproofsfrom = if section_disables_utreexobridge {
-            specific.utreexoproofsfrom
-        } else {
-            specific.utreexoproofsfrom.or(self.global.utreexoproofsfrom)
-        };
-        if section_disables_utreexobridge {
-            assert_eq!(utreexoproofsfrom, specific.utreexoproofsfrom);
-        }
-        let section_disables_electrum_tls = matches!(
-            specific.electrum_tls.map(|entry| entry.value),
-            Some(ElectrumSetting::Disabled)
-        );
-        let electrum_tls_cert = if section_disables_electrum_tls {
-            specific.electrum_tls_cert.clone()
-        } else {
-            specific
-                .electrum_tls_cert
-                .clone()
-                .or_else(|| self.global.electrum_tls_cert.clone())
-        };
-        let electrum_tls_key = if section_disables_electrum_tls {
-            specific.electrum_tls_key.clone()
-        } else {
-            specific
-                .electrum_tls_key
-                .clone()
-                .or_else(|| self.global.electrum_tls_key.clone())
-        };
-        if section_disables_electrum_tls {
-            assert_eq!(electrum_tls_cert, specific.electrum_tls_cert);
-            assert_eq!(electrum_tls_key, specific.electrum_tls_key);
-        }
-        let section_disables_electrum_wss = matches!(
-            specific.electrum_wss.map(|entry| entry.value),
-            Some(ElectrumSetting::Disabled)
-        );
-        let electrum_wss_cert = if section_disables_electrum_wss {
-            specific.electrum_wss_cert.clone()
-        } else {
-            specific
-                .electrum_wss_cert
-                .clone()
-                .or_else(|| self.global.electrum_wss_cert.clone())
-        };
-        let electrum_wss_key = if section_disables_electrum_wss {
-            specific.electrum_wss_key.clone()
-        } else {
-            specific
-                .electrum_wss_key
-                .clone()
-                .or_else(|| self.global.electrum_wss_key.clone())
-        };
-        if section_disables_electrum_wss {
-            assert_eq!(electrum_wss_cert, specific.electrum_wss_cert);
-            assert_eq!(electrum_wss_key, specific.electrum_wss_key);
-        }
-        let resolved_electrum = specific.electrum.or(self.global.electrum);
-        let resolved_electrum_tls = specific.electrum_tls.or(self.global.electrum_tls);
-        let resolved_electrum_ws = specific.electrum_ws.or(self.global.electrum_ws);
-        let resolved_electrum_wss = specific.electrum_wss.or(self.global.electrum_wss);
-        let section_disables_all_electrum = (matches!(
-            specific.electrum.map(|entry| entry.value),
-            Some(ElectrumSetting::Disabled)
-        ) || section_disables_electrum_tls
-            || matches!(
-                specific.electrum_ws.map(|entry| entry.value),
-                Some(ElectrumSetting::Disabled)
-            )
-            || section_disables_electrum_wss)
-            && !matches!(
-                resolved_electrum.map(|entry| entry.value),
-                Some(ElectrumSetting::Address(_))
-            )
-            && !matches!(
-                resolved_electrum_tls.map(|entry| entry.value),
-                Some(ElectrumSetting::Address(_))
-            )
-            && !matches!(
-                resolved_electrum_ws.map(|entry| entry.value),
-                Some(ElectrumSetting::Address(_))
-            )
-            && !matches!(
-                resolved_electrum_wss.map(|entry| entry.value),
-                Some(ElectrumSetting::Address(_))
-            );
-        let electrum_public_host = if section_disables_all_electrum {
-            specific.electrum_public_host.clone()
-        } else {
-            specific
-                .electrum_public_host
-                .clone()
-                .or_else(|| self.global.electrum_public_host.clone())
-        };
-        let electrum_max_connections_per_ip = if section_disables_all_electrum {
-            specific.electrum_max_connections_per_ip
-        } else {
-            specific
-                .electrum_max_connections_per_ip
-                .or(self.global.electrum_max_connections_per_ip)
-        };
-        let electrum_max_subscriptions_per_ip = if section_disables_all_electrum {
-            specific.electrum_max_subscriptions_per_ip
-        } else {
-            specific
-                .electrum_max_subscriptions_per_ip
-                .or(self.global.electrum_max_subscriptions_per_ip)
-        };
-        let electrum_limit_exclude = if section_disables_all_electrum {
-            specific.electrum_limit_exclude.clone()
-        } else {
-            specific
-                .electrum_limit_exclude
-                .clone()
-                .or_else(|| self.global.electrum_limit_exclude.clone())
-        };
-        Section {
-            includeconf: specific
-                .includeconf
-                .clone()
-                .or_else(|| self.global.includeconf.clone()),
-            datadir: specific
-                .datadir
-                .clone()
-                .or_else(|| self.global.datadir.clone()),
-            blockfilterindex: specific.blockfilterindex.or(self.global.blockfilterindex),
-            txindex: specific.txindex.or(self.global.txindex),
-            electrumindex: specific.electrumindex.or(self.global.electrumindex),
-            utreexobridge: specific.utreexobridge.or(self.global.utreexobridge),
-            utreexoproofsfrom,
-            serve_bspent: specific.serve_bspent.or(self.global.serve_bspent),
-            nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
-            prune: specific.prune.or(self.global.prune),
-            mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
-            metrics: specific.metrics.or(self.global.metrics),
-            rpc: specific.rpc.or(self.global.rpc),
-            rpc_cookie,
-            rpc_auth,
-            rpc_allowip,
-            rpc_whitelist,
-            rpc_whitelist_default,
-            rest,
-            electrum: resolved_electrum,
-            electrum_tls: resolved_electrum_tls,
-            electrum_tls_cert,
-            electrum_tls_key,
-            electrum_ws: resolved_electrum_ws,
-            electrum_wss: resolved_electrum_wss,
-            electrum_wss_cert,
-            electrum_wss_key,
-            electrum_public_host,
-            electrum_max_connections_per_ip,
-            electrum_max_subscriptions_per_ip,
-            electrum_limit_exclude,
-            zmqpubrawblock: specific
-                .zmqpubrawblock
-                .clone()
-                .or_else(|| self.global.zmqpubrawblock.clone()),
-            zmqpubhashblock: specific
-                .zmqpubhashblock
-                .clone()
-                .or_else(|| self.global.zmqpubhashblock.clone()),
-            zmqpubrawtx: specific
-                .zmqpubrawtx
-                .clone()
-                .or_else(|| self.global.zmqpubrawtx.clone()),
-            zmqpubhashtx: specific
-                .zmqpubhashtx
-                .clone()
-                .or_else(|| self.global.zmqpubhashtx.clone()),
-            zmqpubsequence: specific
-                .zmqpubsequence
-                .clone()
-                .or_else(|| self.global.zmqpubsequence.clone()),
-            zmqpubrawblockhwm: specific.zmqpubrawblockhwm.or(self.global.zmqpubrawblockhwm),
-            zmqpubhashblockhwm: specific
-                .zmqpubhashblockhwm
-                .or(self.global.zmqpubhashblockhwm),
-            zmqpubrawtxhwm: specific.zmqpubrawtxhwm.or(self.global.zmqpubrawtxhwm),
-            zmqpubhashtxhwm: specific.zmqpubhashtxhwm.or(self.global.zmqpubhashtxhwm),
-            zmqpubsequencehwm: specific.zmqpubsequencehwm.or(self.global.zmqpubsequencehwm),
-            v1: specific.v1.or(self.global.v1),
-            blocksonly: specific.blocksonly.or(self.global.blocksonly),
-            listen,
-            listenonion,
-            torcontrol,
-            torpassword,
-            externalip: specific
-                .externalip
-                .clone()
-                .or_else(|| self.global.externalip.clone()),
-            bind,
-            whitelist: specific
-                .whitelist
-                .clone()
-                .or_else(|| self.global.whitelist.clone()),
-            whitebind,
-            port,
-            maxconnections,
-            maxuploadtarget: specific.maxuploadtarget.or(self.global.maxuploadtarget),
-            script_threads: specific.script_threads.or(self.global.script_threads),
-            asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
-            proxy: specific.proxy.or(self.global.proxy),
-            onion: specific.onion.or(self.global.onion),
-            onlynet: specific.onlynet.or(self.global.onlynet),
-            peers: specific.peers.clone().or_else(|| self.global.peers.clone()),
-            signet,
-            signet_seed_nodes,
-        }
+        let mut resolved = self.network_section(network).clone();
+        resolved.merge_defaults(self.global.clone(), None);
+        resolved
     }
 }
 
@@ -2647,7 +2603,7 @@ fn expect_string_or_integer(
 fn set_onlynet(
     section: &mut Section,
     value: TomlValue,
-    line: usize,
+    span: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
     let TomlValue::OnlyNet(networks) = value else {
         return Err(ConfigErrorKind::InvalidType {
@@ -2664,7 +2620,7 @@ fn set_onlynet(
         networks
     };
     assert!(networks.ipv4 || networks.ipv6 || networks.onion);
-    section.onlynet = Some(Spanned::new(networks, line));
+    section.onlynet = Some(Spanned::at(networks, span));
     Ok(())
 }
 
@@ -2672,7 +2628,7 @@ fn set_peers(
     section: &mut Section,
     kind: PeerKind,
     value: TomlValue,
-    line: usize,
+    span: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
     let key = kind.key();
     let TomlValue::Peers(entries) = value else {
@@ -2689,7 +2645,7 @@ fn set_peers(
         });
     }
     assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
-    section.peers = Some(Spanned::new(PeerConfig { kind, entries }, line));
+    section.peers = Some(Spanned::at(PeerConfig { kind, entries }, span));
     Ok(())
 }
 
@@ -2864,16 +2820,15 @@ fn set_negatable<T: NegatableSetting>(
     keys: NegatableKeys,
     key: &str,
     value: T,
-    line: usize,
+    span: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
-    assert!(line > 0);
-    assert!(line <= MAX_CONFIG_BYTES);
+    assert!(span.line.get() <= MAX_CONFIG_BYTES);
     assert_eq!(keys.negative.strip_prefix("no-"), Some(keys.positive));
     let polarity = value.key_polarity();
     assert_eq!(key, keys.for_polarity(polarity));
     match slot.as_ref() {
         None => {
-            *slot = Some(Spanned::new(value, line));
+            *slot = Some(Spanned::at(value, span));
             Ok(())
         }
         Some(existing) => match (existing.value.key_polarity(), polarity) {
@@ -2977,14 +2932,13 @@ fn expect_externalip(value: TomlValue) -> Result<Vec<ExternalIpAddr>, ConfigErro
     }
 }
 
-fn expect_includeconf(value: TomlValue) -> Result<Vec<String>, ConfigErrorKind> {
+fn expect_includeconf(value: TomlValue) -> Result<IncludeConfPaths, ConfigErrorKind> {
     match value {
-        TomlValue::String(_) => expect_path("includeconf", value).map(|path| vec![path]),
-        TomlValue::IncludeConf(paths) if !paths.is_empty() => {
-            assert!(paths.len() <= INCLUDECONF_MAX);
-            assert!(paths.iter().all(|path| !path.is_empty()));
-            Ok(paths)
+        TomlValue::String(_) => {
+            let path = expect_path("includeconf", value)?;
+            IncludeConfPaths::new(vec![path])
         }
+        TomlValue::IncludeConf(paths) => IncludeConfPaths::new(paths),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "includeconf",
             expected: "string or non-empty array of strings",
@@ -3177,7 +3131,7 @@ fn apply_zmq_key(
     topic: ZmqTopic,
     polarity: KeyPolarity,
     value: TomlValue,
-    line: usize,
+    span: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
     let keys = topic.keys();
     assert!(keys.positive.starts_with("zmqpub"));
@@ -3190,19 +3144,19 @@ fn apply_zmq_key(
         }
     };
     assert_eq!(setting.key_polarity(), polarity);
-    set_negatable(topic.slot(section), keys, key, setting, line)
+    set_negatable(topic.slot(section), keys, key, setting, span)
 }
 
 fn set_once<T>(
     slot: &mut Option<Spanned<T>>,
     key: &'static str,
     value: T,
-    line: usize,
+    span: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
     if slot.is_some() {
         return Err(ConfigErrorKind::DuplicateKey(key));
     }
-    *slot = Some(Spanned::new(value, line));
+    *slot = Some(Spanned::at(value, span));
     Ok(())
 }
 
@@ -3236,7 +3190,7 @@ fn apply_key(
     section: &mut Section,
     key: &str,
     value: TomlValue,
-    line: usize,
+    line: SourceSpan,
 ) -> Result<(), ConfigErrorKind> {
     match key {
         "datadir" => {
@@ -3973,9 +3927,10 @@ pub(crate) mod fuzz {
         }
         if let Some(includeconf) = includeconf {
             assert!(includeconf.line.get() <= line_count);
-            assert!(!includeconf.value.is_empty());
-            assert!(includeconf.value.len() <= super::INCLUDECONF_MAX);
-            for path in &includeconf.value {
+            let paths = includeconf.value.as_slice();
+            assert!(!paths.is_empty());
+            assert!(paths.len() <= super::INCLUDECONF_MAX);
+            for path in paths {
                 assert_path(path);
             }
         }
@@ -4553,10 +4508,11 @@ pub(crate) mod fuzz {
             blocksonly,
         } = section;
         if let Some(includeconf) = includeconf {
-            assert!(!includeconf.value.is_empty());
-            assert!(includeconf.value.len() <= super::INCLUDECONF_MAX);
+            let paths = includeconf.value.as_slice();
+            assert!(!paths.is_empty());
+            assert!(paths.len() <= super::INCLUDECONF_MAX);
             out.push_str("includeconf = [");
-            for (index, path) in includeconf.value.iter().enumerate() {
+            for (index, path) in paths.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
@@ -4971,12 +4927,14 @@ pub(crate) mod fuzz {
         use crate::chainparams::Network;
         let super::Config {
             path: _,
+            included_paths,
             global,
             main,
             testnet4,
             signet,
             regtest,
         } = config;
+        assert!(included_paths.is_empty());
         let mut out = String::new();
         push_section_toml(&mut out, None, global);
         push_section_toml(&mut out, Some(Network::Mainnet), main);
@@ -5022,6 +4980,13 @@ pub(crate) mod fuzz {
                     assert_section_invariants(specific, line_count);
                     let resolved = config.for_network(network);
                     assert_section_invariants(&resolved, line_count);
+                    assert_eq!(
+                        resolved.includeconf,
+                        specific
+                            .includeconf
+                            .clone()
+                            .or_else(|| config.global.includeconf.clone())
+                    );
                     assert_eq!(
                         resolved.datadir,
                         specific
@@ -5455,6 +5420,36 @@ pub(crate) mod fuzz {
                     .expect("parse error within size limit must carry a line number");
                 assert!(line >= 1);
                 assert!(line <= text.lines().count());
+            }
+        }
+        for mode in [
+            super::ParseMode::Included(super::IncludeMode::Global),
+            super::ParseMode::Included(super::IncludeMode::Section(
+                crate::chainparams::Network::Mainnet,
+            )),
+        ] {
+            match super::Config::parse_with_mode(text, path, mode, 1) {
+                Ok(included) => {
+                    assert!(included.global.includeconf.is_none());
+                    assert!(included.main.includeconf.is_none());
+                    assert!(included.testnet4.includeconf.is_none());
+                    assert!(included.signet.includeconf.is_none());
+                    assert!(included.regtest.includeconf.is_none());
+                    if matches!(
+                        mode,
+                        super::ParseMode::Included(super::IncludeMode::Section(_))
+                    ) {
+                        assert_eq!(included.main, super::Section::default());
+                        assert_eq!(included.testnet4, super::Section::default());
+                        assert_eq!(included.signet, super::Section::default());
+                        assert_eq!(included.regtest, super::Section::default());
+                    }
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    assert!(!message.is_empty());
+                    assert!(!message.chars().any(char::is_control));
+                }
             }
         }
     }
@@ -8746,12 +8741,19 @@ electrum-wss = '0.0.0.0:60604'
         .unwrap();
         assert_eq!(
             parsed.global.includeconf,
-            Some(Spanned::new(vec![String::from("secrets.toml")], 1))
+            Some(Spanned::new(
+                super::IncludeConfPaths::new(vec![String::from("secrets.toml")]).unwrap(),
+                1
+            ))
         );
         assert_eq!(
             parsed.main.includeconf,
             Some(Spanned::new(
-                vec![String::from("main-a.toml"), String::from("main-b.toml")],
+                super::IncludeConfPaths::new(vec![
+                    String::from("main-a.toml"),
+                    String::from("main-b.toml"),
+                ])
+                .unwrap(),
                 3
             ))
         );
@@ -8770,7 +8772,14 @@ electrum-wss = '0.0.0.0:60604'
             .join(", ");
         let at_limit = parse(&format!("includeconf = [{max_entries}]\n")).unwrap();
         assert_eq!(
-            at_limit.global.includeconf.as_ref().unwrap().value.len(),
+            at_limit
+                .global
+                .includeconf
+                .as_ref()
+                .unwrap()
+                .value
+                .as_slice()
+                .len(),
             super::INCLUDECONF_MAX
         );
 
@@ -9110,6 +9119,190 @@ electrum-wss = '0.0.0.0:60604'
                 super::INCLUDECONF_MAX
             )
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn includeconf_enforces_cross_field_suppression_and_tracks_source_spans() {
+        assert_eq!(
+            super::IncludeConfPaths::new(Vec::new()),
+            Err(ConfigErrorKind::InvalidType {
+                key: "includeconf",
+                expected: "string or non-empty array of strings",
+            })
+        );
+        assert_eq!(
+            super::IncludeConfPaths::new(vec![String::new()]),
+            Err(ConfigErrorKind::Setting(SettingError::EmptyPath(
+                "includeconf"
+            )))
+        );
+        assert_eq!(
+            super::IncludeConfPaths::new(
+                (0..=super::INCLUDECONF_MAX)
+                    .map(|i| format!("f{i}.toml"))
+                    .collect()
+            ),
+            Err(ConfigErrorKind::Setting(SettingError::TooManyIncludeConf))
+        );
+
+        let dir = temp_path("includeconf-suppression");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("base.toml");
+        let main_inc = dir.join("main-inc.toml");
+        let t4_inc = dir.join("t4-inc.toml");
+        let signet_inc = dir.join("signet-inc.toml");
+        let primary = dir.join("elo.toml");
+
+        std::fs::write(
+            &base,
+            "\
+rpc = 8332
+rpc-auth = [\"alice:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]
+rpc-whitelist = [\"alice:getblockcount\", \"__cookie__:getblockchaininfo\"]
+rpc-allowip = [\"127.0.0.1/32\"]
+rest = true
+listen = true
+port = 18333
+bind = \"127.0.0.1:18333\"
+utreexobridge = true
+utreexoproofsfrom = 100
+electrum = 50001
+electrum-tls = 50002
+electrum-tls-cert = \"/etc/elo/cert.pem\"
+electrum-tls-key = \"/etc/elo/key.pem\"
+electrum-public-host = \"example.org\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_inc,
+            "\
+txindex = true
+rpc = 8332
+rpc-auth = [\"bob:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]
+rpc-whitelist = [\"bob:getblockcount\", \"__cookie__:getblockchaininfo\"]
+rest = true
+electrum-tls = 50002
+electrum-tls-cert = \"/etc/elo/main-cert.pem\"
+electrum-tls-key = \"/etc/elo/main-key.pem\"
+electrum-public-host = \"main.example.org\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &t4_inc,
+            "\
+listen = false
+rpc = 18332
+rpc-auth = [\"carol:0011223344556677$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]
+rpc-whitelist = [\"carol:getblockcount\", \"__cookie__:getblockchaininfo\"]
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &signet_inc,
+            "\
+signetchallenge = \"52\"
+signetseednode = [\"1.2.3.4:38333\"]
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &primary,
+            "\
+includeconf = \"base.toml\"
+no-rpc-auth = true
+listen = false
+utreexobridge = false
+no-electrum-tls = true
+
+[main]
+includeconf = \"main-inc.toml\"
+no-rpc = true
+no-electrum-tls = true
+
+[testnet4]
+includeconf = \"t4-inc.toml\"
+bind = \"127.0.0.1:18333\"
+no-rpc-cookie = true
+
+[signet]
+includeconf = \"signet-inc.toml\"
+signetchallenge = \"51\"
+",
+        )
+        .unwrap();
+
+        let loaded = super::load_required(&primary).unwrap();
+        let loaded_paths: Vec<&std::path::Path> = loaded.loaded_paths().collect();
+        assert_eq!(
+            loaded_paths,
+            vec![
+                primary.as_path(),
+                base.as_path(),
+                main_inc.as_path(),
+                t4_inc.as_path(),
+                signet_inc.as_path(),
+            ]
+        );
+
+        assert_eq!(loaded.global.port, None);
+        assert_eq!(loaded.global.bind, None);
+        assert_eq!(loaded.global.utreexoproofsfrom, None);
+        assert_eq!(loaded.global.electrum_tls_cert, None);
+        assert_eq!(loaded.global.electrum_tls_key, None);
+        assert!(loaded.global.electrum_public_host.is_some());
+        let global_whitelist = loaded.global.rpc_whitelist.as_ref().unwrap();
+        assert_eq!(global_whitelist.value.len(), 1);
+        assert_eq!(global_whitelist.value[0].user(), crate::rpc::COOKIE_USER);
+        assert_eq!(
+            loaded.error(global_whitelist.span(), ConfigErrorKind::Syntax),
+            ConfigError {
+                path: base.clone(),
+                line: Some(3),
+                kind: ConfigErrorKind::Syntax,
+            }
+        );
+
+        let main = loaded.for_network(Network::Mainnet);
+        assert_eq!(main.rpc.map(|s| s.value), Some(super::RpcSetting::Disabled));
+        assert_eq!(main.rpc_auth, None);
+        assert_eq!(main.rpc_whitelist, None);
+        assert_eq!(main.rest, None);
+        assert_eq!(main.electrum_tls_cert, None);
+        assert_eq!(main.electrum_tls_key, None);
+        assert_eq!(
+            main.electrum_public_host.as_ref().map(|s| &s.value),
+            Some(&super::ElectrumPublicHostSetting::Host(
+                super::ElectrumPublicHost::new("main.example.org").unwrap()
+            ))
+        );
+        let main_txindex = main.txindex.unwrap();
+        assert_eq!(
+            loaded.error(
+                main_txindex.span(),
+                ConfigErrorKind::Setting(SettingError::RequiresDatadir("txindex"))
+            ),
+            ConfigError {
+                path: main_inc.clone(),
+                line: Some(1),
+                kind: ConfigErrorKind::Setting(SettingError::RequiresDatadir("txindex")),
+            }
+        );
+
+        let t4 = loaded.for_network(Network::Testnet4);
+        assert_eq!(t4.listen, None);
+        assert!(t4.bind.is_some());
+        let t4_whitelist = t4.rpc_whitelist.as_ref().unwrap();
+        assert_eq!(t4_whitelist.value.len(), 1);
+        assert_eq!(t4_whitelist.value[0].user(), "carol");
+
+        let signet = loaded.for_network(Network::Signet);
+        assert!(signet.signet.is_some());
+        assert_eq!(signet.signet_seed_nodes, None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
