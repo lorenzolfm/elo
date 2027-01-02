@@ -17094,7 +17094,8 @@ mod tests {
             for _ in 0..200 {
                 let mut progressed = false;
 
-                while let Ok(cmd) = rx_hostile.try_recv() {
+                for _ in 0..rx_hostile.len() {
+                    let cmd = rx_hostile.try_recv().unwrap();
                     progressed = true;
                     if let crate::net::OwnerToConn::Send(outbound, _) = cmd
                         && node.test_is_peer_connected(p_hostile)
@@ -17133,7 +17134,8 @@ mod tests {
                     }
                 }
 
-                while let Ok(cmd) = rx_mutated.try_recv() {
+                for _ in 0..rx_mutated.len() {
+                    let cmd = rx_mutated.try_recv().unwrap();
                     progressed = true;
                     if let crate::net::OwnerToConn::Send(outbound, _) = cmd
                         && node.test_is_peer_connected(p_mutated)
@@ -17178,7 +17180,8 @@ mod tests {
                     }
                 }
 
-                while let Ok(cmd) = rx_honest.try_recv() {
+                for _ in 0..rx_honest.len() {
+                    let cmd = rx_honest.try_recv().unwrap();
                     progressed = true;
                     if let crate::net::OwnerToConn::Send(outbound, _) = cmd
                         && node.test_is_peer_connected(p_honest)

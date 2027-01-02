@@ -8331,12 +8331,35 @@ impl ChainInner {
     pub(crate) fn record_invalid_block_and_rollback(
         &mut self,
     ) -> Result<(), crate::storage::StorageError> {
+        let connected_height = self.connected_height();
+        let height = std::num::NonZeroUsize::MIN.saturating_add(connected_height);
+        let position = self.block_position(height).expect("the next header exists");
+        assert!(!self.is_block_invalid(position.hash()));
+        let fork_height = self.record_invalid_unconnected_block_and_rollback(position)?;
+        assert_eq!(fork_height, Some(connected_height));
+        Ok(())
+    }
+
+    pub(crate) fn record_invalid_unconnected_block_and_rollback(
+        &mut self,
+        position: BlockPosition,
+    ) -> Result<Option<usize>, crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         assert!(self.can_change());
-        let connected_height = self.connected_height();
-        assert!(connected_height < self.below_tip.len());
-        let invalid_hash = self.header_at(connected_height + 1).hash();
-        assert!(!self.is_block_invalid(invalid_hash));
+        assert_eq!(position.network(), self.network());
+        let invalid_hash = position.hash();
+        let active_height = self.header_height(invalid_hash);
+        if self.invalidated_blocks.contains(&invalid_hash) {
+            assert!(active_height.is_none());
+            return Ok(None);
+        }
+        if let Some(height) = active_height {
+            assert_eq!(height, position.height().get());
+            if height <= self.connected_height() {
+                return Ok(None);
+            }
+        }
+        let fork_height = active_height.map(|height| height - 1);
         let mut next_order = self.invalidated_order.clone();
         let evicted = if next_order.len() == INVALIDATED_BLOCKS_MAX {
             next_order.pop_front()
@@ -8347,13 +8370,10 @@ impl ChainInner {
         if let StoreState::Persistent(store) = &self.store {
             let mut store = lock_header_store(store);
             store.write_invalid_blocks(next_order.make_contiguous())?;
-            self.commit_header_truncation(&mut store, connected_height)?;
+            if let Some(height) = fork_height {
+                self.commit_header_truncation(&mut store, height)?;
+            }
         }
-        self.truncate_headers_to(connected_height);
-        self.invalidation_epoch = self
-            .invalidation_epoch
-            .checked_add(1)
-            .expect("invalidation epoch fits in u64");
         self.invalidated_order = next_order;
         if let Some(hash) = evicted {
             assert!(self.invalidated_blocks.remove(&hash));
@@ -8367,75 +8387,14 @@ impl ChainInner {
         }
         assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
         assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
-        assert_eq!(self.connected_height(), self.below_tip.len());
-        self.publish_snapshot();
-        Ok(())
-    }
-
-    pub(crate) fn record_invalid_unconnected_block_and_rollback(
-        &mut self,
-        position: BlockPosition,
-    ) -> Result<Option<usize>, crate::storage::StorageError> {
-        assert!(!matches!(self.store, StoreState::CommitInFlight));
-        assert!(self.can_change());
-        let invalid_hash = position.hash();
-        let height = position.height().get();
-        let connected_height = self.connected_height();
-        assert!(height > connected_height || self.header_at(height).hash() != invalid_hash);
-        let on_active_chain = height > connected_height
-            && height <= self.below_tip.len()
-            && self.header_at(height).hash() == invalid_hash;
-        let adding_invalid_hash = !self.invalidated_blocks.contains(&invalid_hash);
-        if !on_active_chain && !adding_invalid_hash {
-            return Ok(None);
-        }
-        let (mut next_order, evicted) = if adding_invalid_hash {
-            let mut next_order = self.invalidated_order.clone();
-            let evicted = if next_order.len() == INVALIDATED_BLOCKS_MAX {
-                next_order.pop_front()
-            } else {
-                None
-            };
-            next_order.push_back(invalid_hash);
-            (Some(next_order), evicted)
-        } else {
-            (None, None)
-        };
-        let fork_height = on_active_chain.then(|| height - 1);
-        if let StoreState::Persistent(store) = &self.store {
-            let mut store = lock_header_store(store);
-            if let Some(order) = next_order.as_mut() {
-                store.write_invalid_blocks(order.make_contiguous())?;
-            }
-            if let Some(fork_height) = fork_height {
-                self.commit_header_truncation(&mut store, fork_height)?;
-            }
-        }
-        if let Some(fork_height) = fork_height {
-            self.truncate_headers_to(fork_height);
+        if let Some(height) = fork_height {
+            self.truncate_headers_to(height);
             self.invalidation_epoch = self
                 .invalidation_epoch
                 .checked_add(1)
                 .expect("invalidation epoch fits in u64");
-        }
-        if let Some(next_order) = next_order {
-            self.invalidated_order = next_order;
-            if let Some(hash) = evicted {
-                assert!(self.invalidated_blocks.remove(&hash));
-            }
-            assert!(self.invalidated_blocks.insert(invalid_hash));
-            if self
-                .precious_block
-                .is_some_and(|precious| self.is_block_invalid(precious))
-            {
-                self.precious_block = None;
-            }
-        }
-        assert_eq!(self.invalidated_blocks.len(), self.invalidated_order.len());
-        assert!(self.invalidated_blocks.len() <= INVALIDATED_BLOCKS_MAX);
-        if let Some(fork_height) = fork_height {
-            assert_eq!(self.below_tip.len(), fork_height);
-            assert!(self.below_tip.len() >= self.connected_height());
+            assert_eq!(self.below_tip.len(), height);
+            assert!(height >= self.connected_height());
             self.publish_snapshot();
         }
         Ok(fork_height)
@@ -25965,8 +25924,7 @@ mod tests {
     }
 
     #[test]
-    fn record_invalid_unconnected_block_and_rollback_persists_truncates_preserves_prefix_and_is_idempotent()
-     {
+    fn invalid_unconnected_block_preserves_prefix_and_persists_once() {
         let network = crate::chainparams::Network::Regtest;
         let blocks = coinbase_blocks(network, 6);
         let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
@@ -25988,6 +25946,17 @@ mod tests {
             .unwrap();
         let checked1 = decode_checked(&chain, 1, &blocks[0]);
         chain.connect_blocks(&checked1, &[]).unwrap();
+
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .record_invalid_unconnected_block_and_rollback(checked1.position())
+                .unwrap(),
+            None
+        );
+        assert!(chain.inner.borrow().invalidated_blocks.is_empty());
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), 0);
 
         let pos4 = chain
             .block_position(std::num::NonZeroUsize::new(4).unwrap())
@@ -26060,6 +26029,7 @@ mod tests {
             chain.extend(crate::fixtures::headers_batch(&headers[3..]), clock),
             Err(super::ExtendError::Invalidated)
         );
+        assert_eq!(chain.inner.borrow().invalidation_epoch(), 1);
         chain.flush().unwrap();
         drop(chain);
 
