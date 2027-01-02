@@ -13980,6 +13980,26 @@ impl HeaderStore {
         Ok(record)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_staged_snapshot_undo_cursor_for_test(
+        &mut self,
+        cursor: Option<SnapshotUndoCursor>,
+    ) {
+        assert!(self.assumeutxo.is_snapshot_backed());
+        match cursor {
+            Some(cursor) => {
+                let staged = self
+                    .staged_snapshot_undo
+                    .as_mut()
+                    .expect("snapshot-backed store has staged snapshot undo");
+                staged.cursor = cursor;
+            }
+            None => {
+                self.staged_snapshot_undo = None;
+            }
+        }
+    }
+
     pub(crate) fn commit_assumeutxo_background(
         &mut self,
         pending: Option<PendingAssumeUtxo>,
