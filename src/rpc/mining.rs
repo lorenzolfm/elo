@@ -1,7 +1,7 @@
+use super::RPC_CLIENT_IN_INITIAL_DOWNLOAD;
 use crate::json::hex_lower;
 
 const RPC_CLIENT_NOT_CONNECTED: i64 = -9;
-const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
 
 const NETWORK_HASH_PS_NBLOCKS_DEFAULT: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(120).unwrap();

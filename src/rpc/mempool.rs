@@ -1,11 +1,6 @@
-const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
-
 const RPC_VERIFY_REJECTED: i64 = -26;
 
 const RPC_VERIFY_ALREADY_IN_UTXO_SET: i64 = -27;
-
-const IMPORT_MEMPOOL_IN_IBD_MESSAGE: &str =
-    "Can only import the mempool after the block download and sync is done.";
 
 const FEE_RATE_SAT_PER_KVB_MAX_DEFAULT: i64 = crate::transaction::COIN / 10;
 
@@ -396,7 +391,7 @@ pub(super) const IMPORT_MEMPOOL_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "importmempool",
     synopsis: "importmempool \"filepath\" ( options )",
-    description: "Imports a mempool file from inside --datadir into the live mempool. Requires --datadir.",
+    description: "Imports a mempool file from inside --datadir into the live mempool. Requires --datadir and a node that has completed initial block download.",
     args: &IMPORT_MEMPOOL_ARGS,
     result: "{}                                (json object) An empty object on success",
 };
@@ -1253,16 +1248,12 @@ fn parse_raw_mempool_mode(
     }
 }
 
-fn import_mempool_ibd_error() -> super::RpcError {
-    super::RpcError::new(
-        RPC_CLIENT_IN_INITIAL_DOWNLOAD,
-        IMPORT_MEMPOOL_IN_IBD_MESSAGE,
-    )
-}
-
 fn map_import_mempool_error(error: crate::mempool_desk::ImportError) -> super::RpcError {
     match error {
-        crate::mempool_desk::ImportError::InitialBlockDownload => import_mempool_ibd_error(),
+        crate::mempool_desk::ImportError::InitialBlockDownload => super::RpcError::new(
+            super::RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            "Can only import the mempool after the block download and sync is done.",
+        ),
         crate::mempool_desk::ImportError::Storage(error) => super::RpcError::new(
             super::RPC_INTERNAL_ERROR,
             format!("Failed to import mempool: {error}"),
@@ -1620,7 +1611,9 @@ impl super::Server {
             .snapshot()
             .is_initial_download(crate::net::clock())
         {
-            return Err(import_mempool_ibd_error());
+            return Err(map_import_mempool_error(
+                crate::mempool_desk::ImportError::InitialBlockDownload,
+            ));
         }
         let path_request = super::utxo::parse_datadir_path_request(
             self.snapshot_dir.as_deref(),
@@ -1664,7 +1657,7 @@ impl super::Server {
         let entry_count = u64::try_from(entries.len()).expect("entry count fits in u64");
         let report = self
             .chain
-            .import_mempool(entries, crate::net::clock(), options)
+            .import_mempool(entries, options)
             .await
             .map_err(super::chain_unavailable)?
             .map_err(map_import_mempool_error)?;
@@ -4024,8 +4017,8 @@ pub(super) mod tests {
         let mut announcements = rpc.chain.handle.watch_announcements();
 
         let expected = error(
-            super::RPC_CLIENT_IN_INITIAL_DOWNLOAD,
-            super::IMPORT_MEMPOOL_IN_IBD_MESSAGE,
+            -10,
+            "Can only import the mempool after the block download and sync is done.",
         );
         assert_eq!(
             rpc.error("importmempool", r#"["valid/mempool.dat"]"#),
@@ -4037,23 +4030,23 @@ pub(super) mod tests {
             rpc.result("getrawmempool", "[false, true]"),
             r#"{"txids":[],"mempool_sequence":1}"#
         );
-        assert!(announcements.try_recv().is_err());
-
-        let mapped_ibd =
-            super::map_import_mempool_error(crate::mempool_desk::ImportError::InitialBlockDownload);
-        assert_eq!(mapped_ibd.code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
-        assert_eq!(mapped_ibd.message, super::IMPORT_MEMPOOL_IN_IBD_MESSAGE);
-
-        let mapped_storage = super::map_import_mempool_error(
-            crate::mempool_desk::ImportError::Storage(crate::storage::StorageError::NeedsRecovery),
-        );
-        assert_eq!(mapped_storage.code, super::super::RPC_INTERNAL_ERROR);
-        assert!(
-            mapped_storage
-                .message
-                .starts_with("Failed to import mempool: ")
-        );
+        assert!(matches!(
+            announcements.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
 
         std::fs::remove_dir_all(&datadir).unwrap();
+    }
+
+    #[test]
+    fn importmempool_preserves_storage_errors() {
+        let error = crate::storage::StorageError::NeedsRecovery;
+        let mapped_storage =
+            super::map_import_mempool_error(crate::mempool_desk::ImportError::Storage(error));
+        assert_eq!(mapped_storage.code, super::super::RPC_INTERNAL_ERROR);
+        assert_eq!(
+            mapped_storage.message,
+            format!("Failed to import mempool: {error}")
+        );
     }
 }
