@@ -16694,12 +16694,18 @@ mod tests {
             )
             .await
             .unwrap();
-
-            tokio::time::pause();
+            assert!(matches!(
+                burst_rx.try_recv(),
+                Ok(crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::NotFound(_),
+                    _
+                ))
+            ));
 
             let mut getheaders_payload = Vec::new();
             crate::protocol::GetHeaders::new(vec![network.genesis().hash()])
                 .encode(&mut getheaders_payload);
+            let burst_start = tokio::time::Instant::now();
             for _ in 0..8 {
                 node.test_handle_peer_message(
                     burst_peer,
@@ -16798,40 +16804,45 @@ mod tests {
             );
 
             connect_gate.release();
-            let _ = connect_rx.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                assert!(matches!(
+                    connect_rx.await.unwrap(),
+                    crate::chain_owner::NodeConnectBlocksOutcome::Connected {
+                        connected_height: 3,
+                        ..
+                    }
+                ));
 
-            let mut headers_replies = 0usize;
-            let mut filter_replies = 0usize;
-            while headers_replies < 4 || filter_replies < 7 {
-                let msg = burst_rx.recv().await.expect("burst peer outbox closed");
-                if let crate::net::OwnerToConn::Send(outbound, _) = msg {
+                let mut headers_replies = 0usize;
+                let mut filter_replies = 0usize;
+                for _ in 0..11 {
+                    let crate::net::OwnerToConn::Send(outbound, _) =
+                        burst_rx.recv().await.expect("burst peer outbox closed")
+                    else {
+                        panic!("expected a serving reply")
+                    };
                     match outbound {
-                        crate::net_processing::PeerOutbound::Headers(_) => headers_replies += 1,
+                        crate::net_processing::PeerOutbound::Headers(reply) => {
+                            assert_eq!(reply.as_slice(), headers);
+                            headers_replies += 1;
+                        }
                         crate::net_processing::PeerOutbound::CFilter(_)
                         | crate::net_processing::PeerOutbound::CFHeaders(_)
                         | crate::net_processing::PeerOutbound::CFCheckPt(_) => filter_replies += 1,
-                        _ => {}
+                        _ => panic!("unexpected serving reply"),
                     }
                 }
-            }
-            assert_eq!(headers_replies, 4);
-            assert_eq!(filter_replies, 7);
+                assert_eq!(headers_replies, 4);
+                assert_eq!(filter_replies, 7);
+            })
+            .await
+            .expect("serving replies timed out");
 
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            while let Ok(msg) = burst_rx.try_recv() {
-                if let crate::net::OwnerToConn::Send(
-                    crate::net_processing::PeerOutbound::Headers(_),
-                    _,
-                ) = msg
-                {
-                    headers_replies += 1;
-                }
-            }
-            assert_eq!(headers_replies, 4);
+            assert!(burst_rx.try_recv().is_err());
 
-            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+            getheaders_payload.clear();
+            crate::protocol::GetHeaders::new(vec![blocks[0].header.hash()])
+                .encode(&mut getheaders_payload);
             node.test_handle_peer_message(
                 burst_peer,
                 sim_transport_message(crate::protocol::GETHEADERS, &getheaders_payload),
@@ -16839,15 +16850,22 @@ mod tests {
             )
             .await
             .unwrap();
-            let refilled_reply = burst_rx.recv().await.expect("burst peer outbox closed");
+
+            let refilled_reply =
+                tokio::time::timeout(std::time::Duration::from_secs(5), burst_rx.recv())
+                    .await
+                    .expect("sequential request lost at the rate limit")
+                    .expect("burst peer outbox closed");
             assert!(matches!(
                 refilled_reply,
-                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Headers(_), _,)
+                crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::Headers(reply), _)
+                    if reply.as_slice() == &headers[1..]
             ));
+            assert!(burst_start.elapsed() >= std::time::Duration::from_millis(500));
 
             drop(node);
             drop(handle);
-            let _ = owner.shutdown().await;
+            owner.shutdown().await.unwrap();
         });
     }
 }

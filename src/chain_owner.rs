@@ -281,9 +281,7 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
     },
     HeadersForLocatorCapped {
-        locator: Vec<bitcoin_hashes::sha256d::Hash>,
-        hash_stop: bitcoin_hashes::sha256d::Hash,
-        count_max: usize,
+        request: crate::protocol::GetHeaders,
         committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
     },
@@ -1453,15 +1451,11 @@ impl ChainHandle {
 
     pub(crate) async fn headers_for_locator_capped(
         &self,
-        locator: Vec<bitcoin_hashes::sha256d::Hash>,
-        hash_stop: bitcoin_hashes::sha256d::Hash,
-        count_max: usize,
+        request: crate::protocol::GetHeaders,
         committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
     ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
         self.call(|reply| ChainCommand::HeadersForLocatorCapped {
-            locator,
-            hash_stop,
-            count_max,
+            request,
             committed_tip,
             reply,
         })
@@ -3671,18 +3665,19 @@ impl Owner {
                 let _ = reply.send(inner.headers_for_locator(&locator, hash_stop, count_max));
             }
             ChainCommand::HeadersForLocatorCapped {
-                locator,
-                hash_stop,
-                count_max,
+                request,
                 committed_tip,
                 reply,
             } => {
-                let _ = reply.send(inner.headers_for_locator_capped(
-                    &locator,
-                    hash_stop,
-                    count_max,
-                    committed_tip,
-                ));
+                if !reply.is_closed() {
+                    let headers = inner.headers_for_locator_capped(
+                        request.locator(),
+                        request.hash_stop(),
+                        crate::protocol::HEADERS_COUNT_MAX,
+                        committed_tip,
+                    );
+                    let _ = reply.send(headers);
+                }
             }
             ChainCommand::ConnectedTipHeader { reply } => {
                 let _ = reply.send(inner.connected_tip_header());
@@ -3785,14 +3780,18 @@ impl Owner {
                 stop_hash,
                 reply,
             } => {
-                let _ = reply.send(inner.filter_read_plans_range(start_height, stop_hash));
+                if !reply.is_closed() {
+                    let _ = reply.send(inner.filter_read_plans_range(start_height, stop_hash));
+                }
             }
             ChainCommand::FilterHeadersReadPlan {
                 start_height,
                 stop_hash,
                 reply,
             } => {
-                let _ = reply.send(inner.filter_headers_read_plan(start_height, stop_hash));
+                if !reply.is_closed() {
+                    let _ = reply.send(inner.filter_headers_read_plan(start_height, stop_hash));
+                }
             }
             ChainCommand::ConnectedFilterHeadersReadPlan {
                 first,
@@ -3802,7 +3801,9 @@ impl Owner {
                 let _ = reply.send(inner.connected_filter_headers_read_plan(first, count_max));
             }
             ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply } => {
-                let _ = reply.send(inner.filter_checkpoints_read_plan(stop_hash));
+                if !reply.is_closed() {
+                    let _ = reply.send(inner.filter_checkpoints_read_plan(stop_hash));
+                }
             }
             ChainCommand::UtxoScan { stop, reply } => {
                 let _ = reply.send(inner.utxo_scan(&stop));

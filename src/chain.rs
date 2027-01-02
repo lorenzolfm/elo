@@ -10007,19 +10007,44 @@ impl ChainInner {
         hash_stop: bitcoin_hashes::sha256d::Hash,
         count_max: usize,
     ) -> Vec<crate::block::BlockHeader> {
+        self.headers_for_locator_capped(locator, hash_stop, count_max, None)
+    }
+
+    pub(crate) fn headers_for_locator_capped(
+        &self,
+        locator: &[bitcoin_hashes::sha256d::Hash],
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
+    ) -> Vec<crate::block::BlockHeader> {
         let limit = count_max.min(crate::p2p_bounds::HEADERS_COUNT_MAX);
         if limit == 0 {
             return Vec::new();
         }
         let stop_enabled = hash_stop != bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
         let tip_height = self.tip().height();
+        let last_height = match committed_tip {
+            Some((height, hash)) => {
+                let height = usize::try_from(height).expect("height fits in usize");
+                if height == 0
+                    || height > self.connected_height()
+                    || self.header_height(hash) != Some(height)
+                {
+                    return Vec::new();
+                }
+                height
+            }
+            None => tip_height,
+        };
+        assert!(last_height <= tip_height);
         if locator.is_empty() {
             if !stop_enabled {
                 return Vec::new();
             }
             return self
                 .header_height(hash_stop)
-                .filter(|&height| height <= tip_height)
+                .filter(|&height| height <= last_height)
+                .filter(|&height| height > 0 || committed_tip.is_none())
                 .map(|height| vec![*self.header_at(height)])
                 .unwrap_or_default();
         }
@@ -10032,13 +10057,14 @@ impl ChainInner {
             .unwrap_or(0);
         assert!(start <= tip_height);
         let first = start.saturating_add(1);
-        if first > tip_height {
+        if first > last_height {
             return Vec::new();
         }
-        let end = tip_height
+        let end = last_height
             .saturating_add(1)
             .min(first.saturating_add(limit));
         assert!(first < end);
+        assert!(end - 1 <= last_height);
         let mut headers = Vec::with_capacity(end - first);
         for height in first..end {
             let header = *self.header_at(height);
@@ -10049,49 +10075,6 @@ impl ChainInner {
         }
         assert!(headers.len() <= limit);
         assert!(headers.len() <= crate::p2p_bounds::HEADERS_COUNT_MAX);
-        headers
-    }
-
-    pub(crate) fn headers_for_locator_capped(
-        &self,
-        locator: &[bitcoin_hashes::sha256d::Hash],
-        hash_stop: bitcoin_hashes::sha256d::Hash,
-        count_max: usize,
-        committed_tip: Option<(u32, bitcoin_hashes::sha256d::Hash)>,
-    ) -> Vec<crate::block::BlockHeader> {
-        let mut headers = self.headers_for_locator(locator, hash_stop, count_max);
-        let Some((committed_height, committed_hash)) = committed_tip else {
-            return headers;
-        };
-        if headers.is_empty() {
-            return headers;
-        }
-        if committed_height == 0 {
-            headers.clear();
-            return headers;
-        }
-        let active_height = |hash| {
-            self.height_of(hash)
-                .filter(|&height| height > 0 && height <= self.connected_height())
-                .and_then(|height| u32::try_from(height).ok())
-        };
-        if active_height(committed_hash) != Some(committed_height) {
-            headers.clear();
-            return headers;
-        }
-        match active_height(headers[0].hash()) {
-            Some(first_h) if committed_height >= first_h && first_h > 0 => {
-                let max_len = usize::try_from(u64::from(committed_height - first_h) + 1)
-                    .unwrap_or(usize::MAX);
-                if headers.len() >= max_len {
-                    headers.truncate(max_len);
-                    if headers.last().map(crate::block::BlockHeader::hash) != Some(committed_hash) {
-                        headers.clear();
-                    }
-                }
-            }
-            _ => headers.clear(),
-        }
         headers
     }
 
@@ -23782,6 +23765,49 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headers_for_locator_caps_only_at_a_connected_matching_commitment() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut chain = super::Chain::new(network);
+        let blocks = coinbase_blocks(network, 4);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        extend_all(&mut chain, &headers);
+        for (index, block) in blocks[..3].iter().enumerate() {
+            let checked = decode_checked(&chain, index + 1, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        let inner = chain.inner.borrow();
+        let genesis = network.genesis().hash();
+        let zero = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        let tip = Some((2, headers[1].hash()));
+        let lookup = |locator: &[_], stop, count, cap| {
+            inner.headers_for_locator_capped(locator, stop, count, cap)
+        };
+        assert_eq!(lookup(&[genesis], zero, 4, None), headers);
+        assert_eq!(lookup(&[genesis], zero, 4, tip), headers[..2]);
+        assert_eq!(lookup(&[headers[0].hash()], zero, 4, tip), headers[1..2]);
+        assert_eq!(
+            lookup(&[genesis], zero, 4, Some((3, headers[2].hash()))),
+            headers[..3]
+        );
+        assert_eq!(lookup(&[], genesis, 4, None), vec![network.genesis()]);
+        assert_eq!(lookup(&[genesis], zero, 1, tip), headers[..1]);
+        assert_eq!(lookup(&[genesis], headers[0].hash(), 4, tip), headers[..1]);
+        assert_eq!(lookup(&[], headers[1].hash(), 4, tip), headers[1..2]);
+        assert!(lookup(&[], headers[2].hash(), 4, tip).is_empty());
+        assert!(lookup(&[], genesis, 4, tip).is_empty());
+        assert!(lookup(&[headers[1].hash()], zero, 4, tip).is_empty());
+        assert!(lookup(&[headers[2].hash(), genesis], zero, 4, tip).is_empty());
+        for invalid in [
+            (0, genesis),
+            (2, headers[2].hash()),
+            (4, headers[3].hash()),
+            (3, zero),
+        ] {
+            assert!(lookup(&[genesis], zero, 1, Some(invalid)).is_empty());
+        }
     }
 
     #[test]
