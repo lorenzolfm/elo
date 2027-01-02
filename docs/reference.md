@@ -1530,13 +1530,21 @@ these Electrum method families:
 | Family | Methods |
 | --- | --- |
 | `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
-| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_confirmed_blockhash`, `blockchain.transaction.get_height`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.subscribe`, `blockchain.transaction.unsubscribe`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.utxo.get_info`, `blockchain.estimatefee`, `blockchain.relayfee` |
+| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_first_use`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_status`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.scriptpubkey.get_history`, `blockchain.scriptpubkey.get_balance`, `blockchain.scriptpubkey.listunspent`, `blockchain.scriptpubkey.get_mempool`, `blockchain.scriptpubkey.subscribe`, `blockchain.scriptpubkey.unsubscribe`, `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe`, `blockchain.outpoint.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_confirmed_blockhash`, `blockchain.transaction.get_height`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.subscribe`, `blockchain.transaction.unsubscribe`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.transaction.testmempoolaccept`, `blockchain.utxo.get_info`, `blockchain.estimatefee`, `blockchain.relayfee` |
 | `mempool.*` | `mempool.get_fee_histogram`, `mempool.get_info`, `mempool.recent` |
 
 For Electrum 1.7, `server.features` omits `hash_function`. The `blockchain.scriptpubkey.*`
 methods take a hex script. The history and mempool results contain a `history` array, and
 `listunspent` returns a `utxos` array. Script notifications identify the script by its script hash.
 The `blockchain.scripthash.*` methods remain available with their original response shapes.
+
+`blockchain.scripthash.get_history` accepts optional `from_height` (inclusive, default `0`) and
+`to_height` (exclusive, or `-1` for the chain tip and mempool, default `-1`). Passing a non-negative
+`to_height` omits mempool transactions and requires `to_height >= from_height`.
+`blockchain.scripthash.get_first_use` returns `null` for an unused script hash or an object with
+`block_hash`, `height`, `block_height`, and `tx_hash` for its earliest use (using an all-zero
+`block_hash` and height `0` when first seen in the mempool). `blockchain.scripthash.get_status`
+returns the script hash status digest (or `null`) without creating a subscription.
 
 Outpoint queries take a transaction ID, an output index and an optional hex script hint.
 An unknown output returns `{}` and can still be subscribed to. A known output has a
