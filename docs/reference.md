@@ -1465,8 +1465,26 @@ elo does not have the remaining REST path of Bitcoin Core: `deploymentinfo`.
 
 ## Electrum
 
-With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.7` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). On shutdown and on an idle timeout, elo sends a WebSocket `Close` frame with code `1001`, unless a frame to that client is only partly sent. A port alone or `localhost:<port>` binds
+With `--electrum [<ip>:]<port>`, `--electrum-tls [<ip>:]<port>`, `--electrum-ws [<ip>:]<port>`, and/or `--electrum-wss [<ip>:]<port>`, elo serves the Electrum protocol versions `1.4` through `1.7` over plain TCP, native TLS (TLS 1.2 and TLS 1.3), cleartext WebSocket (`ws`, RFC 6455), and/or encrypted WebSocket (`wss`, RFC 6455 over TLS 1.2 and TLS 1.3). TCP and TLS use newline-delimited JSON-RPC 2.0, while WebSocket (`ws` and `wss`) frames each JSON-RPC request, response, and subscription notification as a single RFC 6455 text message without a trailing newline (supporting fragmented client text frames, `Ping`/`Pong`, and `Close` handshakes, and rejecting unmasked, binary, reserved-bit, or oversized frames). A port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. Before it dials, elo logs `electrum`, `electrum_tls`, `electrum_ws`, and/or `electrum_wss` lines for the bound `address`es (with `electrum_exposed` on non-loopback cleartext `--electrum` or `--electrum-ws` binds).
+
+Electrum accepts WebSocket upgrades on paths beginning with `/`. When it rejects an HTTP
+handshake, it sends a short `text/plain; charset=utf-8` explanation with its byte length.
+For `HEAD`, it omits both the body and `Content-Length`.
+
+- `400 Bad Request` indicates a malformed request, missing `Host`, or invalid or incomplete upgrade.
+- `405 Method Not Allowed` includes `Allow: GET` for HTTP/1.1 methods other than `GET`.
+- `426 Upgrade Required` indicates a plain HTTP/1.1 `GET` or an unsupported WebSocket version.
+  The response includes `Upgrade: websocket`, `Connection: Upgrade, close`, and `Sec-WebSocket-Version: 13`.
+- `431 Request Header Fields Too Large` means the request head exceeded `8192` bytes
+  before the final `\r\n\r\n`.
+
+Server-initiated WebSocket `Close` frames carry a UTF-8 reason of at most 123 bytes.
+Code `1001` distinguishes shutdown from idle timeouts (30 seconds without subscriptions
+or 600 seconds with subscriptions). If a frame is partly sent, elo skips this close frame.
+Protocol errors use `1002`, binary frames use `1003`, invalid UTF-8 uses `1007`, and
+oversized messages use `1009` with the `1048576` byte limit in the reason. For a valid
+client `Close`, elo sends the client's code (or `1000` if absent) with an empty reason.
 
 All Electrum listeners require `--electrumindex`, which in turn requires `--txindex`
 and `--datadir` (and cannot be combined with `--prune`). `--electrum-tls` requires both
