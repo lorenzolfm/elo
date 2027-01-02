@@ -13511,6 +13511,219 @@ mod tests {
     }
 
     #[test]
+    fn repeated_inv_of_stripped_reject_and_evicted_orphans_are_ignored() {
+        let make_tx = |seed: u32, vout: u32, script_len: usize, with_witness: bool| {
+            let mut txid_bytes = [0_u8; 32];
+            txid_bytes[..4].copy_from_slice(&seed.to_le_bytes());
+            let parent = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+            let witness = if with_witness {
+                crate::mempool_accept::support::witness(&[vec![1]])
+            } else {
+                crate::mempool_accept::support::witness(&[])
+            };
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint { txid: parent, vout },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness,
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51; script_len],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let now = std::time::Instant::now();
+        let peer = crate::p2p_bounds::PeerId::new(1);
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        relay.add_peer(
+            peer,
+            crate::tx_relay::PeerProtocol::Wtxid,
+            crate::tx_relay::PeerDirection::Outbound,
+            now,
+        );
+
+        let stripped = make_tx(10, 0, 10, false);
+        assert_eq!(stripped.txid(), stripped.wtxid());
+        let orphan_a = make_tx(11, 0, 62_450, true);
+        let orphan_b = make_tx(12, 0, 62_450, true);
+        assert!(orphan_a.weight() >= 250_000);
+        assert!(orphan_b.weight() >= 250_000);
+        assert!(
+            orphan_a.weight() + orphan_b.weight()
+                > crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER
+        );
+        assert!(orphan_a.weight() <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER);
+        assert!(orphan_b.weight() <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER);
+
+        let mut clock = now;
+        let step_relay = |relay: &mut crate::tx_relay::TxRelay,
+                          tx_by_hash: &std::collections::HashMap<
+            crate::protocol::TxHash,
+            crate::transaction::Transaction,
+        >,
+                          result_by_wtxid: &std::collections::HashMap<
+            bitcoin_hashes::sha256d::Hash,
+            Result<(), crate::mempool_accept::Error>,
+        >,
+                          clock: std::time::Instant|
+         -> (usize, usize) {
+            let mut getdata_count = 0_usize;
+            let mut accept_count = 0_usize;
+            for _ in 0..64 {
+                let conditions = crate::tx_relay::Conditions {
+                    now: clock,
+                    is_initial_download: false,
+                    min_sat_per_kvb: 0,
+                };
+                match relay.next_job(&conditions) {
+                    Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) => {
+                        let done = crate::tx_relay::JobDone::FoundUnknown {
+                            peer,
+                            hashes: hashes.clone(),
+                            unknown: hashes.clone(),
+                        };
+                        let outbounds = relay.finish_job(done, clock).unwrap();
+                        let has_getdata = outbounds.iter().any(|(_, outbound)| {
+                            matches!(outbound, crate::tx_relay::Outbound::GetData(_))
+                        });
+                        if has_getdata {
+                            let mut missing = Vec::new();
+                            for hash in &hashes {
+                                if let Some(tx) = tx_by_hash.get(hash) {
+                                    getdata_count += 1;
+                                    relay.receive_transaction(peer, tx.clone(), None);
+                                } else {
+                                    let entry = match *hash {
+                                        crate::protocol::TxHash::Wtxid(wtxid) => {
+                                            crate::protocol::TxEntry::Wtxid(wtxid)
+                                        }
+                                        crate::protocol::TxHash::Txid(txid) => {
+                                            crate::protocol::TxEntry::Txid(
+                                                txid,
+                                                crate::protocol::TxEncoding::Witness,
+                                            )
+                                        }
+                                    };
+                                    missing.push(entry);
+                                }
+                            }
+                            if !missing.is_empty() {
+                                relay.receive_not_found(peer, &missing, clock);
+                            }
+                        }
+                    }
+                    Some(crate::tx_relay::Job::Accept(received)) => {
+                        accept_count += 1;
+                        let outcome = result_by_wtxid
+                            .get(&received.wtxid())
+                            .copied()
+                            .unwrap_or(Ok(()));
+                        let done = crate::tx_relay::JobDone::Accepted(received, outcome);
+                        relay.finish_job(done, clock).unwrap();
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            (getdata_count, accept_count)
+        };
+
+        let mut tx_by_hash = std::collections::HashMap::new();
+        tx_by_hash.insert(
+            crate::protocol::TxHash::Wtxid(stripped.wtxid()),
+            stripped.clone(),
+        );
+        tx_by_hash.insert(
+            crate::protocol::TxHash::Wtxid(orphan_a.wtxid()),
+            orphan_a.clone(),
+        );
+        tx_by_hash.insert(
+            crate::protocol::TxHash::Wtxid(orphan_b.wtxid()),
+            orphan_b.clone(),
+        );
+
+        let mut result_by_wtxid = std::collections::HashMap::new();
+        result_by_wtxid.insert(
+            stripped.wtxid(),
+            Err(crate::mempool_accept::Error::Reject(
+                crate::mempool_accept::Reject::Rule(
+                    crate::mempool_accept::Rule::NonStandardWitness,
+                ),
+            )),
+        );
+        result_by_wtxid.insert(
+            orphan_a.wtxid(),
+            Err(crate::mempool_accept::Error::Reject(
+                crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MissingInputs),
+            )),
+        );
+        result_by_wtxid.insert(
+            orphan_b.wtxid(),
+            Err(crate::mempool_accept::Error::Reject(
+                crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MissingInputs),
+            )),
+        );
+
+        let stripped_inv = [crate::protocol::TxEntry::Wtxid(stripped.wtxid())];
+        relay.receive_inv(peer, &stripped_inv, clock);
+        assert_eq!(
+            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
+            (1, 1)
+        );
+
+        clock += crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        for _ in 0..5 {
+            clock += std::time::Duration::from_millis(10);
+            relay.receive_inv(peer, &stripped_inv, clock);
+            assert_eq!(
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
+                (0, 0)
+            );
+        }
+
+        let orphan_a_inv = [crate::protocol::TxEntry::Wtxid(orphan_a.wtxid())];
+        let orphan_b_inv = [crate::protocol::TxEntry::Wtxid(orphan_b.wtxid())];
+        clock += std::time::Duration::from_millis(10);
+        relay.receive_inv(peer, &orphan_a_inv, clock);
+        assert_eq!(
+            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
+            (1, 1)
+        );
+
+        clock += std::time::Duration::from_millis(10);
+        relay.receive_inv(peer, &orphan_b_inv, clock);
+        let (getdata_b, accept_b) = step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock);
+        assert_eq!(accept_b, 1);
+        assert_eq!(getdata_b, 1);
+        assert_eq!(relay.orphan_count(), 1);
+        assert!(
+            relay.peer_orphan_weight(peer) <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER
+        );
+
+        for _ in 0..5 {
+            clock += std::time::Duration::from_millis(10);
+            relay.receive_inv(peer, &orphan_a_inv, clock);
+            assert_eq!(
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
+                (0, 0)
+            );
+
+            clock += std::time::Duration::from_millis(10);
+            relay.receive_inv(peer, &orphan_b_inv, clock);
+            assert_eq!(
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
     fn fast_invalid_inbound_peers_cannot_starve_serving_or_honest_tx_relay() {
         let make_tx = |seed: u32, vout: u32| {
             let mut txid_bytes = [0_u8; 32];
