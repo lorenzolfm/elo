@@ -1468,7 +1468,7 @@ impl TxRelay {
             assert!(count >= 1);
             assert!(count <= crate::p2p_bounds::TX_SERVE_BATCH_MAX);
             let batch: Vec<crate::protocol::TxEntry> = peer.serve_queue.drain(..count).collect();
-            let (hidden, entries) = batch
+            let (hidden, entries): (Vec<_>, Vec<_>) = batch
                 .into_iter()
                 .partition(|entry| peer.is_queued(entry.hash()));
             assert_eq!(entries.len() + hidden.len(), count);
@@ -2859,7 +2859,7 @@ mod tests {
                 parent: queued_parent,
                 child: queued_child,
                 attempts_remaining,
-            }) = relay.next_job(&conditions(now), |_| true)
+            }) = relay.next_job(&conditions(now))
             else {
                 panic!("expected 1p1c AcceptPackage job");
             };
@@ -2927,13 +2927,15 @@ mod tests {
 
         let child = transaction(parent.txid(), 0);
         relay.keep_orphan(super::Received::new(A, child.clone(), None), now);
-        assert_eq!(request(&mut relay, now), Some((A, vec![parent_txid])));
-        deliver(&mut relay, A, &parent, rule(Rule::MempoolFull), now);
+        assert_eq!(request(&mut relay, now), None);
+        let paced = now + crate::p2p_bounds::OVERLOADED_PEER_TX_DELAY;
+        assert_eq!(request(&mut relay, paced), Some((A, vec![parent_txid])));
+        deliver(&mut relay, A, &parent, rule(Rule::MempoolFull), paced);
         let Some(Job::AcceptPackage {
             parent: queued_parent,
             child: queued_child,
             ..
-        }) = relay.next_job(&conditions(now), |_| true)
+        }) = relay.next_job(&conditions(paced))
         else {
             panic!("expected 1p1c after fetching the cached parent");
         };
