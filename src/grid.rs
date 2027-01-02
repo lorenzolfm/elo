@@ -2350,7 +2350,6 @@ pub(crate) trait GridWriter {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> GridBlockReader for Grid<S> {
     fn read_block_into<'a>(
         &self,
@@ -2391,7 +2390,6 @@ impl<S: crate::storage::Storage> GridBlockReader for Grid<S> {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> GridReader for Grid<S> {
     fn read_block_run(
         &self,
@@ -2401,6 +2399,7 @@ impl<S: crate::storage::Storage> GridReader for Grid<S> {
         read_block_run_with_storage(&self.storage, self.file, self.block_count_max, run, scratch)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(
         &self,
         pointer: BlockPointer,
