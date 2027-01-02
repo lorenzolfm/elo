@@ -13571,13 +13571,13 @@ mod tests {
             bitcoin_hashes::sha256d::Hash,
             Result<(), crate::mempool_accept::Error>,
         >,
-                          clock: &mut std::time::Instant|
+                          clock: std::time::Instant|
          -> (usize, usize) {
             let mut getdata_count = 0_usize;
             let mut accept_count = 0_usize;
             for _ in 0..64 {
                 let conditions = crate::tx_relay::Conditions {
-                    now: *clock,
+                    now: clock,
                     is_initial_download: false,
                     min_sat_per_kvb: 0,
                 };
@@ -13588,7 +13588,7 @@ mod tests {
                             hashes: hashes.clone(),
                             unknown: hashes.clone(),
                         };
-                        let outbounds = relay.finish_job(done, *clock).unwrap();
+                        let outbounds = relay.finish_job(done, clock).unwrap();
                         let has_getdata = outbounds.iter().any(|(_, outbound)| {
                             matches!(outbound, crate::tx_relay::Outbound::GetData(_))
                         });
@@ -13614,7 +13614,7 @@ mod tests {
                                 }
                             }
                             if !missing.is_empty() {
-                                relay.receive_not_found(peer, &missing, *clock);
+                                relay.receive_not_found(peer, &missing, clock);
                             }
                         }
                     }
@@ -13625,7 +13625,7 @@ mod tests {
                             .copied()
                             .unwrap_or(Ok(()));
                         let done = crate::tx_relay::JobDone::Accepted(received, outcome);
-                        relay.finish_job(done, *clock).unwrap();
+                        relay.finish_job(done, clock).unwrap();
                     }
                     Some(_) => {}
                     None => break,
@@ -13673,7 +13673,7 @@ mod tests {
         let stripped_inv = [crate::protocol::TxEntry::Wtxid(stripped.wtxid())];
         relay.receive_inv(peer, &stripped_inv, clock);
         assert_eq!(
-            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock),
+            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
             (1, 1)
         );
 
@@ -13682,7 +13682,7 @@ mod tests {
             clock += std::time::Duration::from_millis(10);
             relay.receive_inv(peer, &stripped_inv, clock);
             assert_eq!(
-                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock),
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
                 (0, 0)
             );
         }
@@ -13692,16 +13692,16 @@ mod tests {
         clock += std::time::Duration::from_millis(10);
         relay.receive_inv(peer, &orphan_a_inv, clock);
         assert_eq!(
-            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock),
+            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
             (1, 1)
         );
 
         clock += std::time::Duration::from_millis(10);
         relay.receive_inv(peer, &orphan_b_inv, clock);
-        let (getdata_b, accept_b) =
-            step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock);
+        let (getdata_b, accept_b) = step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock);
         assert_eq!(accept_b, 1);
-        assert!(getdata_b >= 1);
+        assert_eq!(getdata_b, 1);
+        assert_eq!(relay.orphan_count(), 1);
         assert!(
             relay.peer_orphan_weight(peer) <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER
         );
@@ -13710,14 +13710,14 @@ mod tests {
             clock += std::time::Duration::from_millis(10);
             relay.receive_inv(peer, &orphan_a_inv, clock);
             assert_eq!(
-                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock),
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
                 (0, 0)
             );
 
             clock += std::time::Duration::from_millis(10);
             relay.receive_inv(peer, &orphan_b_inv, clock);
             assert_eq!(
-                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, &mut clock),
+                step_relay(&mut relay, &tx_by_hash, &result_by_wtxid, clock),
                 (0, 0)
             );
         }
