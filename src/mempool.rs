@@ -1922,8 +1922,11 @@ impl Mempool {
         }
     }
 
-    pub(crate) fn count_accept(&mut self) {
-        self.accepts = self.accepts.saturating_add(1);
+    pub(crate) fn count_accepts(&mut self, count: usize) {
+        assert!(count > 0);
+        assert!(count <= crate::mempool_accept::PACKAGE_COUNT_MAX);
+        let count = u64::try_from(count).expect("package size fits in u64");
+        self.accepts = self.accepts.saturating_add(count);
         self.publish();
     }
 
@@ -2004,6 +2007,12 @@ impl ChangeSet<'_> {
             .inputs()
             .map(|input| input.previous_output().outpoint().txid)
             .collect();
+        assert!(extra_parents.len() < crate::mempool_accept::PACKAGE_COUNT_MAX);
+        for parent in extra_parents {
+            let txid = parent.transaction.txid();
+            assert_ne!(transaction.txid(), txid);
+            assert!(txids.contains(&txid));
+        }
         txids
             .into_iter()
             .filter_map(|txid| self.entry_with_parents(txid, extra_parents))

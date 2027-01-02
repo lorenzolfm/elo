@@ -1133,14 +1133,16 @@ fn check_replacement_fee(
 
 fn stage(
     changes: &mut crate::mempool::ChangeSet<'_>,
-    entries: impl IntoIterator<Item = ScriptCheckedEntry>,
+    entries: impl ExactSizeIterator<Item = ScriptCheckedEntry>,
     replacements: Option<crate::mempool::Replacements>,
 ) -> Result<(), Error> {
+    assert!(entries.len() > 0);
+    assert!(entries.len() <= PACKAGE_COUNT_MAX);
     let replacing = replacements.is_some();
     if let Some(replacements) = replacements {
+        assert!(entries.len() <= 2);
         changes.remove_replacements(replacements)?;
     }
-    let mut staged = 0usize;
     for ScriptCheckedEntry(entry) in entries {
         let txid = entry.transaction.txid();
         changes.add(entry).map_err(|error| match error {
@@ -1148,9 +1150,7 @@ fn stage(
             error => Error::from(error),
         })?;
         assert!(changes.has_txid(txid));
-        staged += 1;
     }
-    assert!(staged > 0 && staged <= PACKAGE_COUNT_MAX);
     if changes.is_oversized() {
         return Err(Rule::ClusterTooLarge.into());
     }
@@ -1462,7 +1462,7 @@ fn check_prepared_and_stage(
         check_dust_spends(changes, checked, &[])?;
     }
     let entry = prepared.verify_scripts(chain)?;
-    stage(changes, [entry], replacements)?;
+    stage(changes, std::iter::once(entry), replacements)?;
     Ok(tested)
 }
 
@@ -1503,16 +1503,16 @@ impl From<Error> for SingleAttemptError {
     }
 }
 
-struct SubPackageAccepted {
-    parents: Vec<Tested>,
+struct SubPackageAccepted<'a> {
+    parents: Vec<(&'a DeferredTx, Tested)>,
     child: Tested,
     package: Tested,
     replaced: Vec<crate::mempool::Hash>,
 }
 
-enum SubPackageFailure {
+enum SubPackageFailure<'a> {
     Parent {
-        parent_index: usize,
+        parent: &'a DeferredTx,
         reject: PackageTxReject,
     },
     Child(PackageTxReject),
@@ -1528,27 +1528,20 @@ struct DeferredTx {
     reject: Reject,
 }
 
-fn tx_spends_parent(
+fn deferred_parents<'a>(
+    deferred: &'a [DeferredTx],
     child: &crate::transaction::Transaction,
-    parent_txid: crate::mempool::Hash,
-) -> bool {
+) -> Vec<&'a DeferredTx> {
+    assert!(deferred.len() < PACKAGE_COUNT_MAX);
     assert!(!child.inputs().is_empty());
-    let spends = child
-        .inputs()
-        .iter()
-        .any(|input| input.previous_output.txid == parent_txid);
-    assert_ne!(child.txid(), parent_txid);
-    spends
-}
-
-fn deferred_parents(
-    deferred: &[DeferredTx],
-    child: &crate::transaction::Transaction,
-) -> Vec<usize> {
     deferred
         .iter()
-        .enumerate()
-        .filter_map(|(pos, candidate)| tx_spends_parent(child, candidate.txid).then_some(pos))
+        .filter(|parent| {
+            child
+                .inputs()
+                .iter()
+                .any(|input| input.previous_output.txid == parent.txid)
+        })
         .collect()
 }
 
@@ -1657,7 +1650,7 @@ impl crate::mempool::Mempool {
                 if chain.is_current(now) {
                     self.track_fee(txid);
                 }
-                self.count_accept();
+                self.count_accepts(1);
             }
             Err(Error::Reject(reject)) => self.count_reject(reject),
             Err(Error::Fault(_)) => self.count_accept_error(),
@@ -1853,61 +1846,53 @@ impl crate::mempool::Mempool {
         if chain.is_current(now) {
             self.track_fee(txid);
         }
-        self.count_accept();
+        self.count_accepts(1);
         Ok((tested, replaced))
     }
 
-    fn accept_subpackage(
+    fn accept_subpackage<'a>(
         &mut self,
         chain: &mut crate::chain::ChainInner,
-        parents: Vec<crate::transaction::Transaction>,
+        parents: Vec<&'a DeferredTx>,
         child: crate::transaction::Transaction,
         sat_per_kvb_max: Option<std::num::NonZeroU64>,
         now: u64,
-    ) -> Result<SubPackageAccepted, SubPackageFailure> {
+    ) -> Result<SubPackageAccepted<'a>, SubPackageFailure<'a>> {
         assert!(!parents.is_empty());
         assert!(parents.len() < PACKAGE_COUNT_MAX);
-        let child_txid = child.txid();
-        let parent_txids: Vec<crate::mempool::Hash> = parents
-            .iter()
-            .map(crate::transaction::Transaction::txid)
-            .collect();
-        for &parent_txid in &parent_txids {
-            assert_ne!(parent_txid, child_txid);
-            assert!(tx_spends_parent(&child, parent_txid));
-        }
-
         let mut changes = self
             .change_set()
             .map_err(|e| SubPackageFailure::Fault(e.into()))?;
         let mut prepared_parents = Vec::with_capacity(parents.len());
-        for (parent_index, parent) in parents.into_iter().enumerate() {
-            let parent_prepared = prepare_subpackage_tx(&changes, chain, parent, now, &[])
-                .map_err(|error| match error {
-                    Error::Reject(reject) => SubPackageFailure::Parent {
-                        parent_index,
-                        reject: PackageTxReject::Policy(reject),
-                    },
-                    Error::Fault(fault) => SubPackageFailure::Fault(fault),
-                })?;
+        for parent in parents {
+            let parent_prepared =
+                prepare_subpackage_tx(&changes, chain, parent.transaction.clone(), now, &[])
+                    .map_err(|error| match error {
+                        Error::Reject(reject) => SubPackageFailure::Parent {
+                            parent,
+                            reject: PackageTxReject::Policy(reject),
+                        },
+                        Error::Fault(fault) => SubPackageFailure::Fault(fault),
+                    })?;
             FeeTooHigh::check_modified(parent_prepared.tested, sat_per_kvb_max).map_err(
                 |error| SubPackageFailure::Parent {
-                    parent_index,
+                    parent,
                     reject: PackageTxReject::FeeTooHigh(error),
                 },
             )?;
-            prepared_parents.push(parent_prepared);
+            assert_eq!(parent_prepared.entry.transaction.txid(), parent.txid);
+            prepared_parents.push((parent, parent_prepared));
         }
         let parent_entries: Vec<&crate::mempool::Entry> = prepared_parents
             .iter()
-            .map(|prepared| &prepared.entry)
+            .map(|(_, prepared)| &prepared.entry)
             .collect();
         let child_prepared = prepare_subpackage_tx(&changes, chain, child, now, &parent_entries)
             .map_err(|error| match error {
                 Error::Reject(reject) => SubPackageFailure::Child(PackageTxReject::Policy(reject)),
                 Error::Fault(fault) => SubPackageFailure::Fault(fault),
             })?;
-        drop(parent_entries);
+        let child_txid = child_prepared.entry.transaction.txid();
         if let Some(outpoint) = child_prepared.dust {
             return Err(SubPackageFailure::Child(PackageTxReject::Policy(
                 Reject::Detailed(RejectDetail::MissingEphemeralSpend { outpoint }),
@@ -1924,6 +1909,7 @@ impl crate::mempool::Mempool {
         let mut package_vsize: usize = 0;
         for prepared in prepared_parents
             .iter()
+            .map(|(_, prepared)| prepared)
             .chain(std::iter::once(&child_prepared))
         {
             package_fee =
@@ -1966,12 +1952,10 @@ impl crate::mempool::Mempool {
         };
         let has_conflicts = prepared_parents
             .iter()
-            .any(|parent| !parent.conflicts.is_empty())
+            .any(|(_, parent)| !parent.conflicts.is_empty())
             || !child_prepared.conflicts.is_empty();
-        let replacements = if !has_conflicts {
-            None
-        } else {
-            let [parent_prepared] = prepared_parents.as_slice() else {
+        let replacements = if has_conflicts {
+            let [(_, parent_prepared)] = prepared_parents.as_slice() else {
                 return Err(SubPackageFailure::Package(Reject::Detailed(
                     RejectDetail::PackageRbfTooManyParents {
                         parent_count: prepared_parents.len(),
@@ -2002,15 +1986,17 @@ impl crate::mempool::Mempool {
                 )));
             }
             Some(replacements)
+        } else {
+            None
         };
         let parent_count = prepared_parents.len();
         let mut parent_tested = Vec::with_capacity(parent_count);
         let mut checked_entries = Vec::with_capacity(parent_count + 1);
-        for (parent_index, parent_prepared) in prepared_parents.into_iter().enumerate() {
-            parent_tested.push(parent_prepared.tested);
+        for (parent, parent_prepared) in prepared_parents {
+            parent_tested.push((parent, parent_prepared.tested));
             let entry = parent_prepared.verify_scripts(chain).map_err(|reject| {
                 SubPackageFailure::Parent {
-                    parent_index,
+                    parent,
                     reject: PackageTxReject::Policy(reject),
                 }
             })?;
@@ -2021,24 +2007,23 @@ impl crate::mempool::Mempool {
             .verify_scripts(chain)
             .map_err(|reject| SubPackageFailure::Child(PackageTxReject::Policy(reject)))?;
         checked_entries.push(child_entry);
-        stage(&mut changes, checked_entries, replacements).map_err(package_failure)?;
+        stage(&mut changes, checked_entries.into_iter(), replacements).map_err(package_failure)?;
         let replaced = changes.removed_txids();
         changes
             .commit_without_limit()
             .map_err(|e| SubPackageFailure::Fault(e.into()))?;
-        for &parent_txid in &parent_txids {
-            assert!(self.get(parent_txid).is_some());
-        }
-        assert!(self.get(child_txid).is_some());
-        if chain.is_current(now) {
-            for &parent_txid in &parent_txids {
-                self.track_fee(parent_txid);
+        let current = chain.is_current(now);
+        for txid in parent_tested
+            .iter()
+            .map(|(parent, _)| parent.txid)
+            .chain(std::iter::once(child_txid))
+        {
+            assert!(self.get(txid).is_some());
+            if current {
+                self.track_fee(txid);
             }
-            self.track_fee(child_txid);
         }
-        for _ in 0..=parent_count {
-            self.count_accept();
-        }
+        self.count_accepts(parent_count + 1);
         Ok(SubPackageAccepted {
             parents: parent_tested,
             child: child_tested,
@@ -2149,17 +2134,12 @@ impl crate::mempool::Mempool {
                             reject,
                         });
                     } else if reject == Reject::Rule(Rule::MissingInputs)
-                        && let parent_positions = deferred_parents(&deferred, &transaction)
-                        && !parent_positions.is_empty()
+                        && let parents = deferred_parents(&deferred, &transaction)
+                        && !parents.is_empty()
                     {
-                        let parent_transactions: Vec<crate::transaction::Transaction> =
-                            parent_positions
-                                .iter()
-                                .map(|&pos| deferred[pos].transaction.clone())
-                                .collect();
                         match self.accept_subpackage(
                             chain,
-                            parent_transactions,
+                            parents,
                             transaction,
                             sat_per_kvb_max,
                             now,
@@ -2170,21 +2150,11 @@ impl crate::mempool::Mempool {
                                 package,
                                 replaced,
                             }) => {
-                                let mut subpackage_parents =
-                                    Vec::with_capacity(parent_positions.len());
-                                for &pos in parent_positions.iter().rev() {
-                                    subpackage_parents.push(deferred.remove(pos));
-                                }
-                                subpackage_parents.reverse();
-                                assert_eq!(subpackage_parents.len(), parents_tested.len());
-                                let mut includes = Vec::with_capacity(subpackage_parents.len() + 1);
-                                for parent in &subpackage_parents {
-                                    includes.push(parent.wtxid);
-                                }
+                                let mut includes = Vec::with_capacity(parents_tested.len() + 1);
+                                includes
+                                    .extend(parents_tested.iter().map(|(parent, _)| parent.wtxid));
                                 includes.push(wtxid);
-                                for (parent, parent_tested) in
-                                    subpackage_parents.into_iter().zip(parents_tested)
-                                {
+                                for (parent, parent_tested) in parents_tested {
                                     accepted_txids.push(parent.txid);
                                     assert!(tx_results[parent.index].is_none());
                                     tx_results[parent.index] = Some(PackageTxResult {
@@ -2216,10 +2186,9 @@ impl crate::mempool::Mempool {
                                 return Err(self.abort_package(fault, accepted_txids.len(), now));
                             }
                             Err(SubPackageFailure::Parent {
-                                parent_index,
+                                parent,
                                 reject: parent_reject,
                             }) => {
-                                let parent = deferred.remove(parent_positions[parent_index]);
                                 match parent_reject {
                                     PackageTxReject::Policy(policy) => self.count_reject(policy),
                                     PackageTxReject::FeeTooHigh(fee_too_high) => {
@@ -2274,6 +2243,7 @@ impl crate::mempool::Mempool {
                                 });
                             }
                         }
+                        deferred.retain(|parent| tx_results[parent.index].is_none());
                     } else {
                         self.count_reject(reject);
                         tx_results[index] = Some(PackageTxResult {
@@ -6611,6 +6581,123 @@ mod tests {
                     && effective_vsize == expected_vsize
                     && effective_includes == &expected_includes
             ));
+        }
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_counts_each_deferred_parent_once_at_the_modified_fee_floor() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let mut pool = pool(100_000_000);
+        let first = spend(&[confirmed(1)], &[VALUE]);
+        let independent = spend(&[confirmed(2)], &[VALUE - 5_000]);
+        let last = spend(&[confirmed(3)], &[VALUE / 2, VALUE / 2 - 1]);
+        let [left, right] = outputs_of(&last);
+        let inputs = [right, output_of(&independent), output_of(&first), left];
+        let value_in = VALUE * 3 - 5_001;
+        let child_vsize = virtual_size(&spend(&inputs, &[value_in]));
+        let package_vsize = virtual_size(&first) + virtual_size(&last) + child_vsize;
+        let minimum = i64::try_from(crate::policy::min_relay_fee(package_vsize)).unwrap();
+        let child = spend(&inputs, &[value_in - minimum + 1]);
+        let transactions = vec![
+            first.clone(),
+            independent.clone(),
+            last.clone(),
+            child.clone(),
+        ];
+
+        pool.prioritise_transaction(first.txid(), -2).unwrap();
+        pool.prioritise_transaction(last.txid(), 1).unwrap();
+        let rejected = pool
+            .accept_package(&mut chain, transactions.clone(), 0, 0)
+            .unwrap();
+        assert_eq!(rejected.accepted_txids(), &[independent.txid()]);
+        assert_eq!(
+            rejected.tx_results()[3].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::Policy(
+                super::Reject::Detailed(super::RejectDetail::BelowMinRelayFee {
+                    fee_sats: minimum - 1,
+                    fee_sats_min: crate::policy::min_relay_fee(package_vsize),
+                })
+            ))
+        );
+        assert!(pool.get(first.txid()).is_none());
+        assert!(pool.get(last.txid()).is_none());
+
+        pool.prioritise_transaction(first.txid(), 1).unwrap();
+        let accepted = pool.accept_package(&mut chain, transactions, 0, 0).unwrap();
+        assert_eq!(accepted.package_msg(), "success");
+        assert_eq!(
+            accepted.accepted_txids(),
+            &[first.txid(), last.txid(), child.txid()]
+        );
+        let includes = [first.wtxid(), last.wtxid(), child.wtxid()];
+        for (index, transaction, base, modified) in [
+            (0, &first, 0, -1),
+            (2, &last, 1, 2),
+            (3, &child, minimum - 1, minimum - 1),
+        ] {
+            assert_eq!(
+                accepted.tx_results()[index].outcome,
+                super::PackageTxOutcome::Accepted {
+                    tested: super::Tested {
+                        fee: satoshis(base),
+                        modified_fee_sats: modified,
+                        virtual_size: virtual_size(transaction),
+                    },
+                    effective_fee_sats: minimum,
+                    effective_vsize: package_vsize,
+                    effective_includes: includes.to_vec(),
+                }
+            );
+        }
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn accept_package_preserves_unspent_deferred_parents_for_a_later_child() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let mut pool = pool(100_000_000);
+        let first = spend(&[confirmed(1)], &[VALUE / 2, VALUE / 2]);
+        let middle = spend(&[confirmed(2)], &[VALUE]);
+        let last = spend(&[confirmed(3)], &[VALUE / 2, VALUE / 2]);
+        let [first_left, first_right] = outputs_of(&first);
+        let [last_left, last_right] = outputs_of(&last);
+        let early = spend(&[last_left, first_left], &[VALUE - 1_000]);
+        let child = spend(
+            &[
+                first_right,
+                last_right,
+                output_of(&middle),
+                output_of(&early),
+            ],
+            &[VALUE * 3 - 2_000],
+        );
+        let early_group = [first.wtxid(), last.wtxid(), early.wtxid()];
+        let final_group = [middle.wtxid(), child.wtxid()];
+        let expected = [
+            first.txid(),
+            last.txid(),
+            early.txid(),
+            middle.txid(),
+            child.txid(),
+        ];
+        let result = pool
+            .accept_package(&mut chain, vec![first, middle, last, early, child], 0, 0)
+            .unwrap();
+        assert_eq!(result.accepted_txids(), expected);
+        for (index, tx) in result.tx_results().iter().enumerate() {
+            let super::PackageTxOutcome::Accepted {
+                effective_includes, ..
+            } = &tx.outcome
+            else {
+                panic!("expected acceptance at index {index}");
+            };
+            match index {
+                0 | 2 | 3 => assert_eq!(effective_includes, &early_group),
+                1 | 4 => assert_eq!(effective_includes, &final_group),
+                _ => unreachable!(),
+            }
         }
         pool.assert_consistent();
     }
