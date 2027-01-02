@@ -2446,6 +2446,16 @@ impl CompactHashChunk {
         slot_count: u16,
         hashes: Vec<Hash>,
     ) -> Self {
+        let slot_count_usize = usize::from(slot_count);
+        assert!((1..=FOREST_SLOTS_PER_CHUNK_MAX).contains(&slot_count_usize));
+        let full_words = slot_count_usize >> 6;
+        let rem_bits = slot_count_usize & 63;
+        if rem_bits != 0 {
+            assert_eq!(words[full_words] & !((1u64 << rem_bits) - 1), 0);
+        }
+        for &word in &words[full_words + usize::from(rem_bits != 0)..] {
+            assert_eq!(word, 0);
+        }
         let mut prefix_counts = [0u16; HASH_CHUNK_BITMAP_WORDS];
         let mut running = 0u16;
         for (idx, &word) in words.iter().enumerate() {
@@ -2531,6 +2541,8 @@ fn decode_compact_hash_chunk(
     expected_chunk_index: u64,
     expected_slot_count: usize,
 ) -> Result<CompactHashChunk, GridForestError> {
+    assert!(expected_row <= FOREST_ROWS_MAX);
+    assert!((1..=FOREST_SLOTS_PER_CHUNK_MAX).contains(&expected_slot_count));
     let reason = GridForestCorruptReason::HashChunk;
     let mut input = bytes;
     if *take_bytes::<4>(&mut input, reason)? != FOREST_CHUNK_MAGIC {
@@ -2715,7 +2727,13 @@ fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) ->
     usize::try_from(count).unwrap_or(slots_per_chunk)
 }
 
-type ForestPtrCacheKey = (u64, [u8; 32], u8, u8, u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ForestPtrCacheKey {
+    pointer: crate::grid::BlockPointer,
+    height: u8,
+    row: u8,
+    node_index: u64,
+}
 type ForestPtrChildren = std::sync::Arc<[crate::grid::BlockPointer]>;
 
 #[derive(Debug)]
@@ -2744,12 +2762,17 @@ impl ForestPtrCache {
     }
 
     fn key(
-        ptr: crate::grid::BlockPointer,
+        pointer: crate::grid::BlockPointer,
         height: u8,
         row: u8,
         node_index: u64,
     ) -> ForestPtrCacheKey {
-        (ptr.address.get(), ptr.checksum, height, row, node_index)
+        ForestPtrCacheKey {
+            pointer,
+            height,
+            row,
+            node_index,
+        }
     }
 
     fn get(
@@ -2775,11 +2798,13 @@ impl ForestPtrCache {
         assert_eq!(self.entries.len(), self.lru.len());
         if let Some((stamp, existing)) = self.entries.get_mut(&key) {
             let old_stamp = *stamp;
-            self.lru.remove(&old_stamp);
+            let removed = self.lru.remove(&old_stamp);
+            assert_eq!(removed, Some(key));
             self.next_stamp = self.next_stamp.checked_add(1).expect("stamp fits in u64");
             *stamp = self.next_stamp;
             *existing = children;
             self.lru.insert(self.next_stamp, key);
+            assert_eq!(self.entries.len(), self.lru.len());
             return;
         }
         if self.entries.len() == self.capacity {
@@ -2805,8 +2830,9 @@ impl ForestPtrCache {
             .entries
             .iter()
             .filter_map(|(&key, &(stamp, _))| {
-                let addr = crate::grid::BlockAddress::new(key.0)?;
-                released.contains(&addr).then_some((key, stamp))
+                released
+                    .contains(&key.pointer.address)
+                    .then_some((key, stamp))
             })
             .collect();
         for (key, stamp) in stale {
@@ -2832,6 +2858,7 @@ struct ChunkCacheTier {
 }
 
 impl ChunkCacheTier {
+    #[cfg(test)]
     fn contains(&self, key: (u8, u64)) -> bool {
         self.entries.contains_key(&key)
     }
@@ -2906,6 +2933,8 @@ impl ChunkCacheTier {
 }
 
 fn compute_upper_min_row(num_leaves: u64, slots_per_chunk: usize, upper_bytes_max: usize) -> u8 {
+    assert!(num_leaves <= LEAVES_MAX);
+    assert!((1..=FOREST_SLOTS_PER_CHUNK_MAX).contains(&slots_per_chunk));
     let row_count = row_count_for_leaves(num_leaves);
     if row_count == 0 {
         return 0;
@@ -2925,6 +2954,7 @@ fn compute_upper_min_row(num_leaves: u64, slots_per_chunk: usize, upper_bytes_ma
             break;
         }
     }
+    assert!(upper_min <= row_count);
     upper_min
 }
 
@@ -2946,6 +2976,7 @@ impl ForestChunkCache {
         upper_bytes_max: usize,
     ) -> Self {
         assert!(bytes_max >= 1);
+        assert!(bytes_max <= usize::MAX / 2);
         assert!(upper_bytes_max <= bytes_max);
         let upper_min_row = compute_upper_min_row(num_leaves, slots_per_chunk, upper_bytes_max);
         Self {
@@ -2971,6 +3002,7 @@ impl ForestChunkCache {
         self.upper.total_bytes + self.lower.total_bytes
     }
 
+    #[cfg(test)]
     fn contains(&self, row: u8, chunk_index: u64) -> bool {
         let key = (row, chunk_index);
         self.upper.contains(key) || self.lower.contains(key)
@@ -3028,8 +3060,8 @@ impl ForestChunkCache {
         if new_upper_min > old_upper_min {
             let demote: Vec<(u8, u64)> = self
                 .upper
-                .entries
-                .keys()
+                .lru
+                .values()
                 .copied()
                 .filter(|&(row, _)| row < new_upper_min)
                 .collect();
@@ -3041,8 +3073,8 @@ impl ForestChunkCache {
         } else if new_upper_min < old_upper_min {
             let promote: Vec<(u8, u64)> = self
                 .lower
-                .entries
-                .keys()
+                .lru
+                .values()
                 .copied()
                 .filter(|&(row, _)| row >= new_upper_min)
                 .collect();
@@ -3088,10 +3120,12 @@ fn read_grid_blocks_parallel<S: crate::storage::Storage>(
         .collect();
     let workers = grid_read_worker_count(reads.len());
     let results = crate::grid::read_blocks_coalesced(grid, &reads, scratch, workers);
+    assert_eq!(results.len(), pointers.len());
     let mut payloads = Vec::with_capacity(results.len());
     for res in results {
         payloads.push(res?);
     }
+    assert_eq!(payloads.len(), pointers.len());
     Ok(payloads)
 }
 
@@ -3541,7 +3575,8 @@ fn update_forest_row<S: crate::storage::Storage>(
     for (&col, &val) in dirty_slots {
         assert!(col < new_len);
         let chunk_index = col / spc_u64;
-        let slot_idx = usize::try_from(col % spc_u64).unwrap_or(0);
+        let slot_idx =
+            usize::try_from(col % spc_u64).expect("slot index within chunk fits in usize");
         dirty_by_chunk
             .entry(chunk_index)
             .or_default()
@@ -3694,9 +3729,8 @@ fn update_forest_row<S: crate::storage::Storage>(
 
             if let Some(updates) = dirty_by_chunk.get(&chunk_index) {
                 for &(slot_idx, value) in updates {
-                    if let Some(slot) = slots.get_mut(slot_idx) {
-                        *slot = value;
-                    }
+                    assert!(slot_idx < slots.len());
+                    slots[slot_idx] = value;
                 }
             }
             let encoded = encode_hash_chunk(row, chunk_index, &slots)?;
@@ -4090,7 +4124,12 @@ struct LsmFilterRef {
 type LsmLevels = [Option<LsmLevelMeta>; LSM_LEVELS_MAX];
 type LsmFilters = [Option<std::sync::Arc<crate::utxo_forest::BinaryFuse8>>; LSM_LEVELS_MAX];
 
-type LsmIndexCacheKey = (u64, [u8; 32], u8);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LsmIndexCacheKey {
+    address: crate::grid::BlockAddress,
+    checksum: [u8; 32],
+    height: u8,
+}
 type LsmIndexChildren = std::sync::Arc<[(Hash, crate::grid::BlockPointer)]>;
 
 #[derive(Debug, Default)]
@@ -4101,7 +4140,11 @@ struct LsmIndexCache {
 
 impl LsmIndexCache {
     fn key(ptr: crate::grid::BlockPointer, height: u8) -> LsmIndexCacheKey {
-        (ptr.address.get(), ptr.checksum, height)
+        LsmIndexCacheKey {
+            address: ptr.address,
+            checksum: ptr.checksum,
+            height,
+        }
     }
 
     fn get(&self, ptr: crate::grid::BlockPointer, height: u8) -> Option<LsmIndexChildren> {
@@ -4143,8 +4186,7 @@ impl LsmIndexCache {
             return;
         }
         self.order.retain(|key| {
-            let keep =
-                crate::grid::BlockAddress::new(key.0).is_none_or(|addr| !released.contains(&addr));
+            let keep = !released.contains(&key.address);
             if !keep {
                 let removed = self.entries.remove(key);
                 assert!(removed.is_some());
@@ -4849,6 +4891,7 @@ fn collect_lsm_table_data_ptrs<S: crate::storage::Storage>(
     data_ptrs: &mut Vec<crate::grid::BlockPointer>,
     to_release: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<(), GridForestError> {
+    assert!(height <= LSM_TREE_HEIGHT_MAX);
     to_release.push(ptr.address);
     if height == 0 {
         data_ptrs.push(ptr);
@@ -5024,6 +5067,8 @@ impl LsmTableStream {
                 to_release.push(ptr.address);
             }
         }
+        assert!(meta.entry_count >= 1);
+        assert!(!data_ptrs.is_empty());
         Ok(Self {
             data_ptrs,
             next_block_idx: 0,
@@ -5068,6 +5113,15 @@ impl LsmTableStream {
                 self.last_decoded_key = Some(last_key);
             }
             self.buf.extend(decoded);
+            if self
+                .emitted_entries
+                .saturating_add(usize_to_u64(self.buf.len()))
+                > self.expected_entries
+            {
+                return Err(GridForestError::Corrupt(
+                    GridForestCorruptReason::LsmDataBlock,
+                ));
+            }
         }
         Ok(())
     }
@@ -5153,9 +5207,12 @@ impl StreamingLsmTableWriter {
         key: Hash,
         value: Option<u64>,
     ) -> Result<(), GridForestError> {
-        if self.min_key.is_none() {
+        if let Some(prev_key) = self.max_key {
+            assert!(key > prev_key);
+        } else {
             self.min_key = Some(key);
         }
+        assert!(self.current_chunk.len() < self.config.lsm_entries_per_block);
         self.max_key = Some(key);
         self.entry_count += 1;
         if let Some(filter_keys) = self.filter_keys.as_mut() {
@@ -5193,6 +5250,8 @@ impl StreamingLsmTableWriter {
             self.current_chunk.clear();
         }
         self.flush_write_batch(grid)?;
+        assert!(self.current_chunk.is_empty());
+        assert!(self.batch_bufs.is_empty());
         let (root, tree_height) = write_lsm_index_tree(grid, self.level_nodes, self.config)?;
         let filter = self.filter_keys.and_then(|keys| {
             match crate::utxo_forest::BinaryFuse8::build_unique(&keys.finish()) {
@@ -5209,6 +5268,7 @@ impl StreamingLsmTableWriter {
         };
         let min_key = self.min_key.expect("non-empty writer has min_key");
         let max_key = self.max_key.expect("non-empty writer has max_key");
+        assert!(min_key <= max_key);
         Ok(Some((
             LsmLevelMeta {
                 root,
@@ -5238,11 +5298,13 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
     assert!(target_level < LSM_LEVELS_MAX);
     let has_deeper = levels[target_level + 1..].iter().any(Option::is_some);
     let mut streams: Vec<LsmTableStream> = Vec::with_capacity(target_level + 1);
+    let mut input_entries_max = usize_to_u64(dirty_leaves.len());
     let mut max_possible_overwrites = usize_to_u64(dirty_leaves.len());
     let mut deepest_entries = 0u64;
     for level_idx in 0..=target_level {
         if let Some(meta) = levels[level_idx].take() {
             filters[level_idx] = None;
+            input_entries_max = input_entries_max.saturating_add(meta.entry_count);
             if level_idx == target_level {
                 deepest_entries = meta.entry_count;
             } else {
@@ -5261,6 +5323,7 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
     let allow_filter = min_possible_entries <= u64::from(crate::utxo_forest::FILTER_KEYS_MAX);
     let mut writer = StreamingLsmTableWriter::new(config, allow_filter);
     let mut dirty_iter = dirty_leaves.iter().peekable();
+    let mut iterations: u64 = 0;
 
     loop {
         let mut min_key: Option<Hash> = dirty_iter.peek().map(|&(&k, _)| k);
@@ -5274,6 +5337,8 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
         let Some(chosen_key) = min_key else {
             break;
         };
+        iterations += 1;
+        assert!(iterations <= input_entries_max);
         let mut chosen_value: Option<Option<u64>> = None;
         if let Some(&(&k, &v)) = dirty_iter.peek()
             && k == chosen_key
@@ -5298,6 +5363,7 @@ fn flush_lsm_streaming<S: crate::storage::Storage>(
     }
 
     if let Some((new_meta, new_filter)) = writer.finish(grid)? {
+        assert!(new_meta.entry_count <= input_entries_max);
         levels[target_level] = Some(new_meta);
         filters[target_level] = new_filter.map(std::sync::Arc::new);
     }
@@ -5674,6 +5740,13 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddDuplicateCheck {
+    #[cfg(test)]
+    DirtyAndLsm,
+    DirtyOnly,
+}
+
 struct StagedApply<'a, S: crate::storage::Storage> {
     forest: &'a GridForest<S>,
     num_leaves: u64,
@@ -5690,27 +5763,29 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     fn new(
         forest: &'a GridForest<S>,
         adds: &[Hash],
-        verify_adds_against_lsm: bool,
+        duplicate_check: AddDuplicateCheck,
     ) -> Result<StagedApply<'a, S>, GridForestError> {
-        let adds_live = if verify_adds_against_lsm {
+        let adds_live = match duplicate_check {
             #[cfg(test)]
-            set_lsm_lookup_kind(LsmLookupKind::Add);
-            let add_positions = forest.lookup_stable_positions(adds)?;
-            #[cfg(test)]
-            set_lsm_lookup_kind(LsmLookupKind::Delete);
-            assert_eq!(add_positions.len(), adds.len());
-            adds.iter()
-                .copied()
-                .zip(add_positions.iter().map(Option::is_some))
-                .collect()
-        } else {
-            adds.iter()
+            AddDuplicateCheck::DirtyAndLsm => {
+                set_lsm_lookup_kind(LsmLookupKind::Add);
+                let lookup_result = forest.lookup_stable_positions(adds);
+                set_lsm_lookup_kind(LsmLookupKind::Delete);
+                let add_positions = lookup_result?;
+                assert_eq!(add_positions.len(), adds.len());
+                adds.iter()
+                    .copied()
+                    .zip(add_positions.iter().map(Option::is_some))
+                    .collect()
+            }
+            AddDuplicateCheck::DirtyOnly => adds
+                .iter()
                 .copied()
                 .map(|hash| {
                     let live = forest.dirty_leaves.get(&hash).copied().flatten().is_some();
                     (hash, live)
                 })
-                .collect()
+                .collect(),
         };
         let row_count = usize::from(row_count_for_leaves(forest.working_num_leaves));
         let mut row_lengths = Vec::with_capacity(row_count);
@@ -6075,16 +6150,6 @@ impl<S: crate::storage::Storage> GridForest<S> {
         if let Some(&value) = self.dirty_slots.get(&(row, col)) {
             return Ok(value);
         }
-        let config = self.committed_manifest.config;
-        let spc_u64 = usize_to_u64(config.slots_per_chunk);
-        let chunk_index = col / spc_u64;
-        let slot_in_chunk = usize::try_from(col % spc_u64).unwrap_or(0);
-        if let Some(chunk) = self.forest_chunk_cache.borrow_mut().get(row, chunk_index) {
-            if slot_in_chunk >= chunk.slot_count() {
-                return Err(GridForestError::Corrupt(GridForestCorruptReason::HashChunk));
-            }
-            return Ok(chunk.get(slot_in_chunk));
-        }
         let Some(&row_root) = self.committed_manifest.row_roots.get(usize::from(row)) else {
             return Err(GridForestError::Corrupt(
                 GridForestCorruptReason::InvariantViolation,
@@ -6096,6 +6161,18 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 GridForestCorruptReason::InvariantViolation,
             ));
         }
+        let config = self.committed_manifest.config;
+        let spc_u64 = usize_to_u64(config.slots_per_chunk);
+        let chunk_index = col / spc_u64;
+        let slot_in_chunk =
+            usize::try_from(col % spc_u64).expect("slot index within chunk fits in usize");
+        let expected_slots =
+            chunk_slot_count(chunk_index, committed_row_len, config.slots_per_chunk);
+        assert!(slot_in_chunk < expected_slots);
+        if let Some(chunk) = self.forest_chunk_cache.borrow_mut().get(row, chunk_index) {
+            assert_eq!(chunk.slot_count(), expected_slots);
+            return Ok(chunk.get(slot_in_chunk));
+        }
         let chunk = std::sync::Arc::new(read_forest_chunk(
             &self.grid,
             row_root,
@@ -6105,9 +6182,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             config,
             &self.forest_ptr_cache,
         )?);
-        if slot_in_chunk >= chunk.slot_count() {
-            return Err(GridForestError::Corrupt(GridForestCorruptReason::HashChunk));
-        }
+        assert_eq!(chunk.slot_count(), expected_slots);
         let value = chunk.get(slot_in_chunk);
         self.forest_chunk_cache
             .borrow_mut()
@@ -6127,12 +6202,19 @@ impl<S: crate::storage::Storage> GridForest<S> {
 
         let config = self.committed_manifest.config;
         let spc_u64 = usize_to_u64(config.slots_per_chunk);
-        let mut missing: Vec<(u8, u64, crate::grid::BlockPointer, usize)> = Vec::new();
+        let mut missing_upper: Vec<(u8, u64, crate::grid::BlockPointer, usize)> = Vec::new();
+        let mut missing_lower: Vec<(u8, u64, crate::grid::BlockPointer, usize)> = Vec::new();
+        let mut already_cached_lower_bytes: usize = 0;
 
         {
-            let chunk_cache = self.forest_chunk_cache.borrow();
+            let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
+            let upper_min_row = chunk_cache.upper_min_row;
             for (row, chunk_index) in chunk_keys {
-                if chunk_cache.contains(row, chunk_index) {
+                if let Some(chunk) = chunk_cache.get(row, chunk_index) {
+                    if row < upper_min_row {
+                        already_cached_lower_bytes =
+                            already_cached_lower_bytes.saturating_add(chunk.byte_size());
+                    }
                     continue;
                 }
                 let Some(&row_root) = self.committed_manifest.row_roots.get(usize::from(row))
@@ -6164,17 +6246,22 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 )?;
                 let expected_slots =
                     chunk_slot_count(chunk_index, committed_row_len, config.slots_per_chunk);
-                missing.push((row, chunk_index, ptr, expected_slots));
+                if row >= upper_min_row {
+                    missing_upper.push((row, chunk_index, ptr, expected_slots));
+                } else {
+                    missing_lower.push((row, chunk_index, ptr, expected_slots));
+                }
             }
         }
 
-        if missing.is_empty() {
+        if missing_upper.is_empty() && missing_lower.is_empty() {
             return Ok(());
         }
-        missing.sort_unstable_by_key(|&(_, _, ptr, _)| ptr.address);
+        missing_upper.sort_unstable_by_key(|&(_, _, ptr, _)| ptr.address);
+        missing_lower.sort_unstable_by_key(|&(_, _, ptr, _)| ptr.address);
 
         let mut scratch = self.read_scratch.borrow_mut();
-        for window in missing.chunks(GRID_FOREST_READ_WINDOW_BLOCKS_MAX) {
+        for window in missing_upper.chunks(GRID_FOREST_READ_WINDOW_BLOCKS_MAX) {
             let ptrs: Vec<crate::grid::BlockPointer> =
                 window.iter().map(|&(_, _, ptr, _)| ptr).collect();
             #[cfg(test)]
@@ -6188,6 +6275,45 @@ impl<S: crate::storage::Storage> GridForest<S> {
             let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
             for (&(row, chunk_index, _, expected_slots), payload) in window.iter().zip(&payloads) {
                 let chunk = decode_compact_hash_chunk(payload, row, chunk_index, expected_slots)?;
+                chunk_cache.insert(row, chunk_index, std::sync::Arc::new(chunk));
+            }
+        }
+
+        if missing_lower.is_empty() {
+            return Ok(());
+        }
+        let lower_budget = {
+            let chunk_cache = self.forest_chunk_cache.borrow();
+            chunk_cache
+                .bytes_max
+                .saturating_sub(chunk_cache.upper.total_bytes)
+        };
+        if already_cached_lower_bytes >= lower_budget {
+            return Ok(());
+        }
+        let mut lower_prefetched_bytes = already_cached_lower_bytes;
+        for window in missing_lower.chunks(GRID_FOREST_READ_WINDOW_BLOCKS_MAX) {
+            if lower_prefetched_bytes >= lower_budget {
+                break;
+            }
+            let ptrs: Vec<crate::grid::BlockPointer> =
+                window.iter().map(|&(_, _, ptr, _)| ptr).collect();
+            #[cfg(test)]
+            record_grid_read(|s| s.forest_chunk_blocks += usize_to_u64(ptrs.len()));
+            let payloads = read_grid_blocks_parallel(
+                &self.grid,
+                &ptrs,
+                crate::grid::UserBlockKind::Forest,
+                &mut scratch,
+            )?;
+            let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
+            for (&(row, chunk_index, _, expected_slots), payload) in window.iter().zip(&payloads) {
+                let chunk = decode_compact_hash_chunk(payload, row, chunk_index, expected_slots)?;
+                let chunk_bytes = chunk.byte_size();
+                if lower_prefetched_bytes.saturating_add(chunk_bytes) > lower_budget {
+                    return Ok(());
+                }
+                lower_prefetched_bytes = lower_prefetched_bytes.saturating_add(chunk_bytes);
                 chunk_cache.insert(row, chunk_index, std::sync::Arc::new(chunk));
             }
         }
@@ -6357,9 +6483,9 @@ impl<S: crate::storage::Storage> GridForest<S> {
         prev_block_hash: [u8; 32],
         adds: &[Hash],
         deletes: &[u64],
-        verify_adds_against_lsm: bool,
+        duplicate_check: AddDuplicateCheck,
     ) -> Result<ForestUndo, GridForestError> {
-        let mut staged = StagedApply::new(self, adds, verify_adds_against_lsm)?;
+        let mut staged = StagedApply::new(self, adds, duplicate_check)?;
         modify_forest(&mut staged, adds, deletes)?;
 
         let post_roots = staged.stump_roots()?;
@@ -6422,7 +6548,14 @@ impl<S: crate::storage::Storage> GridForest<S> {
         adds: &[Hash],
         deletes: &[u64],
     ) -> Result<ForestUndo, GridForestError> {
-        self.apply_at_height(height, block_hash, prev_block_hash, adds, deletes, true)
+        self.apply_at_height(
+            height,
+            block_hash,
+            prev_block_hash,
+            adds,
+            deletes,
+            AddDuplicateCheck::DirtyAndLsm,
+        )
     }
 
     #[cfg(test)]
@@ -6447,7 +6580,14 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 got: height,
             });
         }
-        self.apply_at_height(height, [0u8; 32], prev_block_hash, adds, deletes, true)
+        self.apply_at_height(
+            height,
+            [0u8; 32],
+            prev_block_hash,
+            adds,
+            deletes,
+            AddDuplicateCheck::DirtyAndLsm,
+        )
     }
 
     pub(crate) fn add_block(
@@ -6555,7 +6695,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             *block.header.prev.as_byte_array(),
             &update.adds,
             &sorted_delete_positions,
-            false,
+            AddDuplicateCheck::DirtyOnly,
         )?;
         assert_eq!(applied_undo.post_num_leaves(), self.working_num_leaves);
         assert_eq!(self.tip_height(), Some(height.get()));
@@ -6847,18 +6987,19 @@ impl<S: crate::storage::Storage> GridForest<S> {
             let mut ptr_cache = self.forest_ptr_cache.borrow_mut();
             ptr_cache.retain_excluding(&released_set);
             for (key, children) in staged_ptr_updates {
+                assert!(!released_set.contains(&key.pointer.address));
                 ptr_cache.insert(key, children);
             }
         }
         {
             let mut chunk_cache = self.forest_chunk_cache.borrow_mut();
+            for (row, new_chunks) in truncated_rows {
+                chunk_cache.truncate_row(row, new_chunks);
+            }
             chunk_cache.rebalance_for_num_leaves(
                 self.committed_manifest.num_leaves,
                 self.committed_manifest.config.slots_per_chunk,
             );
-            for (row, new_chunks) in truncated_rows {
-                chunk_cache.truncate_row(row, new_chunks);
-            }
             for (row, chunk_index, chunk) in staged_chunk_updates {
                 chunk_cache.insert(row, chunk_index, chunk);
             }
@@ -10584,7 +10725,8 @@ mod tests {
         );
         gf.apply_block(0, &[leaf_hash(1), leaf_hash(2)], &[])
             .unwrap();
-        let mut staged = super::StagedApply::new(&gf, &[], true).unwrap();
+        let mut staged =
+            super::StagedApply::new(&gf, &[], super::AddDuplicateCheck::DirtyAndLsm).unwrap();
         staged.promote_subtree(0, 1).unwrap();
         assert_eq!(
             super::ForestReadBackend::get_coord(&mut staged, 0, 1),
@@ -12702,6 +12844,139 @@ mod tests {
         for (key, got) in probe_keys.iter().zip(actual) {
             assert_eq!(got, expected_map.get(key).copied().flatten());
         }
+    }
+
+    #[test]
+    fn forest_chunk_cache_rebalance_preserves_lru_order_deterministically() {
+        let make_chunk = |tag: u64, slots: usize| {
+            let v: Vec<Option<super::Hash>> = (0..slots)
+                .map(|i| Some(leaf_hash(tag * 1000 + u64::try_from(i).unwrap())))
+                .collect();
+            std::sync::Arc::new(super::CompactHashChunk::from_slots(&v))
+        };
+        let one_chunk_bytes = make_chunk(1, 8).byte_size();
+        let bytes_max = one_chunk_bytes * 4;
+        let upper_bytes_max = one_chunk_bytes * 4;
+        let mut cache = super::ForestChunkCache::new(8, 8, bytes_max, upper_bytes_max);
+        assert_eq!(cache.upper_min_row, 0);
+
+        cache.insert(0, 0, make_chunk(1, 8));
+        cache.insert(0, 1, make_chunk(2, 8));
+        cache.insert(0, 2, make_chunk(3, 8));
+        cache.insert(0, 3, make_chunk(4, 8));
+        assert!(cache.get(0, 0).is_some());
+
+        cache.upper_bytes_max = one_chunk_bytes * 2;
+        cache.bytes_max = one_chunk_bytes * 2;
+        cache.rebalance_for_num_leaves(256, 8);
+        assert!(cache.upper_min_row >= 1);
+        assert!(cache.contains(0, 0));
+        assert!(cache.contains(0, 3));
+        assert!(!cache.contains(0, 1));
+        assert!(!cache.contains(0, 2));
+        assert!(cache.total_bytes() <= cache.bytes_max);
+    }
+
+    #[test]
+    fn grid_forest_prefetch_refreshes_lru_and_caps_lower_tier_to_budget() {
+        let config = super::GridForestConfig {
+            slots_per_chunk: 8,
+            ptr_fanout: 2,
+            lsm_entries_per_block: 16,
+            lsm_index_fanout: 2,
+            lsm_l0_entries_max: 64,
+        };
+        let disk = crate::storage::test_support::SimDisk::new();
+        let mut gf = open_sim_grid_forest(disk, 4096, config);
+        let adds: Vec<super::Hash> = (1u64..=64).map(leaf_hash).collect();
+        gf.apply_block(0, &adds, &[]).unwrap();
+        gf.checkpoint().unwrap();
+
+        let one_chunk_bytes = size_of::<super::CompactHashChunk>() + 8 * size_of::<super::Hash>();
+        *gf.forest_chunk_cache.borrow_mut() =
+            super::ForestChunkCache::new(64, 8, one_chunk_bytes * 5, one_chunk_bytes * 3);
+        let upper_min = gf.forest_chunk_cache.borrow().upper_min_row;
+        assert!(upper_min >= 1);
+
+        assert!(gf.get_coord(0, 0).unwrap().is_some());
+        assert!(gf.get_coord(0, 8).unwrap().is_some());
+        assert!(gf.forest_chunk_cache.borrow().contains(0, 0));
+        assert!(gf.forest_chunk_cache.borrow().contains(0, 1));
+
+        gf.prefetch_forest_chunks(vec![(0, 0), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7)])
+            .unwrap();
+        assert!(gf.forest_chunk_cache.borrow().contains(0, 0));
+        assert!(!gf.forest_chunk_cache.borrow().contains(0, 1));
+        assert_eq!(gf.forest_chunk_cache_bytes(), one_chunk_bytes * 5);
+    }
+
+    #[test]
+    fn lsm_streaming_compaction_rejects_excess_entries_and_handles_all_tombstones() {
+        let config = super::GridForestConfig {
+            slots_per_chunk: 8,
+            ptr_fanout: 2,
+            lsm_entries_per_block: 4,
+            lsm_index_fanout: 2,
+            lsm_l0_entries_max: 16,
+        };
+        let disk = crate::storage::test_support::SimDisk::new();
+        let storage = crate::storage::test_support::SharedSimStorage::new(disk);
+        let mut grid =
+            crate::grid::Grid::open(storage, crate::storage::FileId::UtreexoGrid, 4096).unwrap();
+
+        let mut entries: Vec<(super::Hash, Option<u64>)> = (0u64..12)
+            .map(|i| (leaf_hash(i + 1), Some(super::coord_to_stable_pos(0, i))))
+            .collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        let (meta, filter) = super::write_lsm_table(&mut grid, &entries, config).unwrap();
+
+        let mut bad_meta = meta;
+        bad_meta.entry_count = 3;
+        let mut bad_levels = [None; super::LSM_LEVELS_MAX];
+        let mut bad_filters = super::LsmFilters::default();
+        bad_levels[1] = Some(bad_meta);
+        bad_filters[1] = filter.clone().map(std::sync::Arc::new);
+        let index_cache = std::cell::RefCell::new(super::LsmIndexCache::default());
+        let mut read_scratch = crate::grid::RunScratch::new();
+        let mut to_release = Vec::new();
+        assert_eq!(
+            super::flush_lsm_streaming(
+                &mut grid,
+                &mut bad_levels,
+                &mut bad_filters,
+                &std::collections::BTreeMap::new(),
+                1,
+                config,
+                &index_cache,
+                &mut read_scratch,
+                &mut to_release,
+            ),
+            Err(super::GridForestError::Corrupt(
+                super::GridForestCorruptReason::LsmDataBlock
+            ))
+        );
+
+        let all_tombstones: std::collections::BTreeMap<super::Hash, Option<u64>> =
+            entries.iter().map(|&(k, _)| (k, None)).collect();
+        let mut levels = [None; super::LSM_LEVELS_MAX];
+        let mut filters = super::LsmFilters::default();
+        levels[1] = Some(meta);
+        filters[1] = filter.map(std::sync::Arc::new);
+        let mut rel = Vec::new();
+        super::flush_lsm_streaming(
+            &mut grid,
+            &mut levels,
+            &mut filters,
+            &all_tombstones,
+            1,
+            config,
+            &index_cache,
+            &mut read_scratch,
+            &mut rel,
+        )
+        .unwrap();
+        assert!(levels[1].is_none());
+        assert!(filters[1].is_none());
     }
 
     #[derive(Debug)]
