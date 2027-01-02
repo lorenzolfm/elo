@@ -3894,6 +3894,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             "unexpected disconnect inserting test peer: {actions:?}"
         );
         let peer = self.peer_manager.peer(peer_id).unwrap();
+        let peer_permissions = peer.permissions();
         let asn = peer.group().asn();
         let version = crate::protocol::Version {
             version: crate::protocol::PROTOCOL_VERSION,
@@ -3922,7 +3923,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 asn,
             )
         };
-        let peer_permissions = peer.permissions();
         rpc_info.set_synced_headers(self.tip().height());
         self.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
         self.outbound_send_budget.register_peer(
@@ -13453,6 +13453,7 @@ mod tests {
             "unexpected disconnect inserting synthetic peer: {actions:?}"
         );
         let peer = node.peer_manager.peer(peer_id).unwrap();
+        let peer_permissions = peer.permissions();
         let asn = peer.group().asn();
         let mut rpc_info = if role == crate::peer_manager::PeerRole::Inbound {
             crate::rpc::PeerInfo::inbound(peer_id.get(), addr, &version, now_secs, None, asn)
@@ -13467,7 +13468,6 @@ mod tests {
                 asn,
             )
         };
-        let peer_permissions = peer.permissions();
         if matches!(sync, super::PeerSync::Synced(_)) {
             rpc_info.set_synced_headers(node.tip().height());
         }
