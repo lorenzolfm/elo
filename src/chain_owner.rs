@@ -76,6 +76,12 @@ pub enum OpenEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveBlockMeta {
+    pub(crate) height: std::num::NonZeroU32,
+    pub(crate) header_time: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainCallError {
     Closed,
 }
@@ -539,7 +545,7 @@ enum ChainCommand {
     },
     ActiveBlockHeightAndTime {
         hash: bitcoin_hashes::sha256d::Hash,
-        reply: tokio::sync::oneshot::Sender<Option<(u32, u32)>>,
+        reply: tokio::sync::oneshot::Sender<Option<ActiveBlockMeta>>,
     },
     PublishSnapshot {
         reply: tokio::sync::oneshot::Sender<()>,
@@ -2541,7 +2547,7 @@ impl ChainHandle {
     pub(crate) async fn active_block_height_and_time(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Option<(u32, u32)>, ChainCallError> {
+    ) -> Result<Option<ActiveBlockMeta>, ChainCallError> {
         self.call(|reply| ChainCommand::ActiveBlockHeightAndTime { hash, reply })
             .await
     }
@@ -4034,10 +4040,14 @@ impl Owner {
             ChainCommand::ActiveBlockHeightAndTime { hash, reply } => {
                 let result = inner
                     .height_of(hash)
-                    .filter(|&height| height > 0 && height <= inner.connected_height())
+                    .filter(|&height| height <= inner.connected_height())
                     .and_then(|height| {
                         let height_u32 = u32::try_from(height).ok()?;
-                        Some((height_u32, inner.header_at(height).time))
+                        let height_nz = std::num::NonZeroU32::new(height_u32)?;
+                        Some(ActiveBlockMeta {
+                            height: height_nz,
+                            header_time: inner.header_at(height).time,
+                        })
                     });
                 let _ = reply.send(result);
             }

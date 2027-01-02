@@ -4583,12 +4583,14 @@ impl ChainInner {
         assert!(count >= 1);
         assert!(crate::p2p_bounds::check_cfheaders_count(count).is_ok());
         let mut plans = Vec::with_capacity(count);
-        let mut min_header_time = u32::MAX;
+        let mut min_header_time = active.chain.header_at(start).time;
         for height in start..=stop_height {
             min_header_time = min_header_time.min(active.chain.header_at(height).time);
             plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
+        assert!(min_header_time <= active.chain.header_at(start).time);
+        assert!(min_header_time <= active.chain.header_at(stop_height).time);
         Ok(Some(FilterHeadersReadPlan {
             epoch: active.epoch,
             header_time: min_header_time,
@@ -4659,6 +4661,10 @@ impl ChainInner {
             plans.push(active.filter_meta_read_plan(height));
         }
         assert_eq!(plans.len(), count);
+        assert!(header_time <= self.header_at(stop_height).time);
+        if count >= 1 {
+            assert!(header_time <= self.header_at(crate::p2p_bounds::CFCHECKPT_INTERVAL).time);
+        }
         Some(FilterCheckpointsReadPlan {
             epoch: active.epoch,
             header_time,

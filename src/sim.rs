@@ -16629,7 +16629,9 @@ mod tests {
 
             let hostile_requests = [
                 make_getcfilters(1, historical_hash),
+                make_getcfilters(1, recent_hash),
                 make_getcfheaders(1, historical_hash),
+                make_getcfheaders(1, recent_hash),
                 make_getcfcheckpt(historical_hash),
                 make_getuproof(historical_hash),
                 make_getbspent(historical_hash),
@@ -16834,6 +16836,29 @@ mod tests {
                 "unprivileged peer must receive no response during IBD"
             );
             assert!(ibd_node.test_is_peer_connected(ibd_unpriv));
+
+            let ibd_malformed = super::PeerId::new(3);
+            let _ibd_malformed_rx = ibd_node
+                .test_attach_serving_peer(
+                    ibd_malformed,
+                    "127.0.0.222:38333".parse().unwrap(),
+                    crate::peer_manager::PeerRole::Inbound,
+                    crate::net_permissions::NetPermissions::NONE,
+                    services,
+                )
+                .await;
+            ibd_node
+                .test_handle_peer_message(
+                    ibd_malformed,
+                    encode_signet(crate::protocol::GETCFILTERS, &[0u8; 5]),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !ibd_node.test_is_peer_connected(ibd_malformed),
+                "malformed BIP157 request must still disconnect peer during IBD"
+            );
 
             let ibd_download = super::PeerId::new(2);
             let mut ibd_download_rx = ibd_node

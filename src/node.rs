@@ -1207,7 +1207,6 @@ impl FilterReadTask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerSendOutcome {
     Sent,
-    Skipped,
     Closed,
 }
 
@@ -1472,11 +1471,10 @@ struct BspentServeWorkerConfig {
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     send_budget: crate::net::OutboundSendBudget,
-    upload_target: UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
+    historical_gate: HistoricalServeGate,
 }
 
+#[must_use]
 enum BspentServeOutcome {
     Outbound(crate::net_processing::PeerOutbound),
     DisconnectUploadTarget,
@@ -1529,22 +1527,22 @@ async fn read_and_budget_bspent(
             }
             Err(_) => return BspentServeOutcome::Closed,
         };
-        if check_historical_serve_policy(
-            &config.chain,
-            &config.upload_target,
-            config.upload_target_exempt,
-            config.clock,
-            plan.info().header.time,
-        ) == HistoricalServeDecision::DisconnectUploadTarget
+        let header_time = plan.info().header.time;
+        if config.historical_gate.check(&config.chain, header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
         {
             return BspentServeOutcome::DisconnectUploadTarget;
         }
-        let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
-            .acquire_owned()
-            .await
+        let Some(read_permit) = acquire_peer_read_slot(&config.read_slots, &config.peer_tx).await
         else {
             return BspentServeOutcome::Closed;
         };
+        if config.historical_gate.check(&config.chain, header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
+        {
+            drop(read_permit);
+            return BspentServeOutcome::DisconnectUploadTarget;
+        }
         let send_budget = config.send_budget.clone();
         let peer_id = config.peer_id;
         let permit_for_task = held_permit.take();
@@ -1630,6 +1628,7 @@ async fn run_bspent_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<BspentServeJob>,
     config: BspentServeWorkerConfig,
 ) {
+    assert_eq!(rx.max_capacity(), BSPENT_IN_FLIGHT_PER_PEER_MAX);
     while let Some(job) = rx.recv().await {
         if config.peer_tx.is_closed() {
             return;
@@ -1913,6 +1912,13 @@ enum ServedProofReply {
     },
 }
 
+#[must_use]
+enum ProofServeOutcome {
+    Reply(ServedProofReply),
+    DisconnectUploadTarget,
+    Closed,
+}
+
 struct ProofServeWorkerConfig {
     peer_id: crate::peer_manager::PeerId,
     transport: crate::metrics::PeerTransport,
@@ -1924,33 +1930,45 @@ struct ProofServeWorkerConfig {
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     send_budget: crate::net::OutboundSendBudget,
     counters: std::sync::Arc<crate::metrics::UtreexoServeCounters>,
-    upload_target: UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
+    historical_gate: HistoricalServeGate,
 }
 
 async fn read_and_budget_proof(
     config: &ProofServeWorkerConfig,
     wire: crate::transport::WireVersion,
     request: &crate::protocol::GetUtreexoProof,
-    height: u32,
-) -> Option<ServedProofReply> {
+    active: crate::chain_owner::ActiveBlockMeta,
+) -> ProofServeOutcome {
     let block_hash = request.block_hash();
     let max_payload_len = wire.max_payload_len(crate::protocol::UPROOF);
     let mut held_permit: Option<crate::net::OutboundQueuedPermit> = None;
 
     for attempt in 0..=UPROOF_BUDGET_RETRIES_MAX {
-        let Ok(read_permit) = std::sync::Arc::clone(&config.read_slots)
-            .acquire_owned()
-            .await
+        if config
+            .historical_gate
+            .check(&config.chain, active.header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
+        {
+            return ProofServeOutcome::DisconnectUploadTarget;
+        }
+        let Some(read_permit) = acquire_peer_read_slot(&config.read_slots, &config.peer_tx).await
         else {
-            return None;
+            return ProofServeOutcome::Closed;
         };
+        if config
+            .historical_gate
+            .check(&config.chain, active.header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
+        {
+            drop(read_permit);
+            return ProofServeOutcome::DisconnectUploadTarget;
+        }
         let reader = config.reader.clone();
         let send_budget = config.send_budget.clone();
         let peer_id = config.peer_id;
         let request_clone = request.clone();
         let permit_for_task = held_permit.take();
+        let height = active.height.get();
         let step = tokio::task::spawn_blocking(move || {
             let _slot = read_permit;
             let lookup = SingleHeightProofLookup {
@@ -2007,23 +2025,28 @@ async fn read_and_budget_proof(
         .expect("proof read task panicked");
 
         match step {
-            ProofReadStep::Ready(queued) => return Some(ServedProofReply::Proof(queued)),
+            ProofReadStep::Ready(queued) => {
+                return ProofServeOutcome::Reply(ServedProofReply::Proof(queued));
+            }
             ProofReadStep::NotFound { not_found, reason } => {
-                return Some(ServedProofReply::NotFound { not_found, reason });
+                return ProofServeOutcome::Reply(ServedProofReply::NotFound { not_found, reason });
             }
             ProofReadStep::NeedBudget { bytes } => {
                 assert!(bytes >= crate::utreexo_bridge::PROOF_RAW_SIZE_MIN as usize);
                 assert!(bytes <= max_payload_len);
                 if attempt == UPROOF_BUDGET_RETRIES_MAX {
-                    return Some(ServedProofReply::NotFound {
+                    return ProofServeOutcome::Reply(ServedProofReply::NotFound {
                         not_found: crate::protocol::NotFound::utreexo_proof(block_hash),
                         reason: crate::utreexo_bridge::UProofNotFoundReason::Busy,
                     });
                 }
-                let permit = config
+                let Some(permit) = config
                     .send_budget
                     .acquire_uproof_unless_closed(config.peer_id, bytes, &config.peer_tx)
-                    .await?;
+                    .await
+                else {
+                    return ProofServeOutcome::Closed;
+                };
                 held_permit = Some(permit);
             }
         }
@@ -2035,6 +2058,7 @@ async fn run_proof_serve_worker(
     mut rx: tokio::sync::mpsc::Receiver<ProofServeJob>,
     config: ProofServeWorkerConfig,
 ) {
+    assert_eq!(rx.max_capacity(), UPROOF_IN_FLIGHT_PER_PEER_MAX);
     let wire = match config.transport {
         crate::metrics::PeerTransport::V1 => crate::transport::WireVersion::V1,
         crate::metrics::PeerTransport::V2 => crate::transport::WireVersion::V2,
@@ -2061,27 +2085,19 @@ async fn run_proof_serve_worker(
                 Err(crate::chain_owner::ChainCallError::Closed) => return,
             };
             match active_block {
-                None | Some((0, _)) => ServedProofReply::NotFound {
+                None => ServedProofReply::NotFound {
                     not_found: crate::protocol::NotFound::utreexo_proof(block_hash),
                     reason: crate::utreexo_bridge::UProofNotFoundReason::UnknownBlock,
                 },
-                Some((height, header_time)) => {
-                    if check_historical_serve_policy(
-                        &config.chain,
-                        &config.upload_target,
-                        config.upload_target_exempt,
-                        config.clock,
-                        header_time,
-                    ) == HistoricalServeDecision::DisconnectUploadTarget
-                    {
-                        disconnect_peer_upload_target(config.peer_id, &config.inbox_tx).await;
-                        return;
+                Some(active) => {
+                    match read_and_budget_proof(&config, wire, &request, active).await {
+                        ProofServeOutcome::Reply(reply) => reply,
+                        ProofServeOutcome::DisconnectUploadTarget => {
+                            disconnect_peer_upload_target(config.peer_id, &config.inbox_tx).await;
+                            return;
+                        }
+                        ProofServeOutcome::Closed => return,
                     }
-                    let Some(reply) = read_and_budget_proof(&config, wire, &request, height).await
-                    else {
-                        return;
-                    };
-                    reply
                 }
             }
         };
@@ -2129,9 +2145,25 @@ struct FilterServeWorkerConfig {
     send_budget: crate::net::OutboundSendBudget,
     counters: std::sync::Arc<crate::metrics::FilterServeCounters>,
     error_tx: tokio::sync::mpsc::Sender<FilterServeFault>,
-    upload_target: UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
+    historical_gate: HistoricalServeGate,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterServeOutcome {
+    Sent,
+    Skipped,
+    DisconnectUploadTarget,
+    Closed,
+}
+
+impl From<WorkerSendOutcome> for FilterServeOutcome {
+    fn from(outcome: WorkerSendOutcome) -> Self {
+        match outcome {
+            WorkerSendOutcome::Sent => Self::Sent,
+            WorkerSendOutcome::Closed => Self::Closed,
+        }
+    }
 }
 
 async fn report_filter_range_error_to_owner(
@@ -2154,18 +2186,15 @@ async fn report_filter_range_error_to_owner(
 struct FilterServeContext<'a> {
     peer_id: crate::peer_manager::PeerId,
     peer_tx: &'a tokio::sync::mpsc::Sender<crate::net::OwnerToConn>,
-    inbox_tx: &'a tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     send_budget: &'a crate::net::OutboundSendBudget,
     read_context: &'a FilterReadContext<'a>,
-    upload_target: &'a UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
+    historical_gate: &'a HistoricalServeGate,
 }
 
 async fn serve_filter_range_plan(
     serve: &FilterServeContext<'_>,
     range_plan: crate::chain::FilterRangeReadPlan,
-) -> WorkerSendOutcome {
+) -> FilterServeOutcome {
     use crate::net_processing::PeerOutbound;
     use crate::protocol::{BlockFilterType, CFilter};
     use FilterReadOutcome::{Ready, Shutdown, Skip};
@@ -2176,24 +2205,29 @@ async fn serve_filter_range_plan(
     let mut meta_cache = crate::storage::StoredFilterMetaSectorCache::default();
     for plan in plans {
         if serve.peer_tx.is_closed() {
-            return WorkerSendOutcome::Closed;
+            return FilterServeOutcome::Closed;
         }
-        if check_historical_serve_policy(
-            serve.read_context.chain,
-            serve.upload_target,
-            serve.upload_target_exempt,
-            serve.clock,
-            plan.header_time(),
-        ) == HistoricalServeDecision::DisconnectUploadTarget
+        let header_time = plan.header_time();
+        if serve
+            .historical_gate
+            .check(serve.read_context.chain, header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
         {
-            disconnect_peer_upload_target(serve.peer_id, serve.inbox_tx).await;
-            return WorkerSendOutcome::Closed;
+            return FilterServeOutcome::DisconnectUploadTarget;
         }
         let Some(permit) =
             acquire_peer_read_slot(serve.read_context.read_slots, serve.peer_tx).await
         else {
-            return WorkerSendOutcome::Closed;
+            return FilterServeOutcome::Closed;
         };
+        if serve
+            .historical_gate
+            .check(serve.read_context.chain, header_time)
+            == HistoricalServeDecision::DisconnectUploadTarget
+        {
+            drop(permit);
+            return FilterServeOutcome::DisconnectUploadTarget;
+        }
         let expected_hash = plan.expected_hash();
         let FilterStateRead { outcome, state } = read_filter_with_permit(
             serve.read_context,
@@ -2224,11 +2258,11 @@ async fn serve_filter_range_plan(
         meta_cache = state;
         let bytes = match outcome {
             Ready(bytes) => bytes,
-            Skip => return WorkerSendOutcome::Skipped,
-            Shutdown => return WorkerSendOutcome::Closed,
+            Skip => return FilterServeOutcome::Skipped,
+            Shutdown => return FilterServeOutcome::Closed,
         };
         let Ok(cfilter) = CFilter::new(BlockFilterType::Basic, expected_hash, bytes) else {
-            return WorkerSendOutcome::Skipped;
+            return FilterServeOutcome::Skipped;
         };
         if send_worker_outbound(
             serve.peer_id,
@@ -2239,10 +2273,10 @@ async fn serve_filter_range_plan(
         .await
             == WorkerSendOutcome::Closed
         {
-            return WorkerSendOutcome::Closed;
+            return FilterServeOutcome::Closed;
         }
     }
-    WorkerSendOutcome::Sent
+    FilterServeOutcome::Sent
 }
 
 async fn serve_filter_headers_plan(
@@ -2251,22 +2285,17 @@ async fn serve_filter_headers_plan(
     start_height: u32,
     stop_hash: bitcoin_hashes::sha256d::Hash,
     plan: crate::chain::FilterHeadersReadPlan,
-) -> WorkerSendOutcome {
+) -> FilterServeOutcome {
     use crate::net_processing::PeerOutbound;
     use crate::protocol::{BlockFilterType, CFHeaders};
     use FilterReadOutcome::{Ready, Shutdown, Skip};
 
-    if check_historical_serve_policy(
-        serve.read_context.chain,
-        serve.upload_target,
-        serve.upload_target_exempt,
-        serve.clock,
-        plan.header_time(),
-    ) == HistoricalServeDecision::DisconnectUploadTarget
+    if serve
+        .historical_gate
+        .check(serve.read_context.chain, plan.header_time())
+        == HistoricalServeDecision::DisconnectUploadTarget
     {
-        drop(permit);
-        disconnect_peer_upload_target(serve.peer_id, serve.inbox_tx).await;
-        return WorkerSendOutcome::Closed;
+        return FilterServeOutcome::DisconnectUploadTarget;
     }
     let result = match read_filter_with_retry(
         serve.read_context,
@@ -2284,8 +2313,8 @@ async fn serve_filter_headers_plan(
     .await
     {
         Ready(result) => result,
-        Skip => return WorkerSendOutcome::Skipped,
-        Shutdown => return WorkerSendOutcome::Closed,
+        Skip => return FilterServeOutcome::Skipped,
+        Shutdown => return FilterServeOutcome::Closed,
     };
     assert!(!result.filter_hashes.is_empty());
     assert!(result.filter_hashes.len() <= crate::p2p_bounds::CFHEADERS_COUNT_MAX);
@@ -2303,6 +2332,7 @@ async fn serve_filter_headers_plan(
         PeerOutbound::CFHeaders(cfheaders),
     )
     .await
+    .into()
 }
 
 async fn serve_filter_checkpoints_plan(
@@ -2310,22 +2340,17 @@ async fn serve_filter_checkpoints_plan(
     permit: tokio::sync::OwnedSemaphorePermit,
     stop_hash: bitcoin_hashes::sha256d::Hash,
     plan: crate::chain::FilterCheckpointsReadPlan,
-) -> WorkerSendOutcome {
+) -> FilterServeOutcome {
     use crate::net_processing::PeerOutbound;
     use crate::protocol::{BlockFilterType, CFCheckPt};
     use FilterReadOutcome::{Ready, Shutdown, Skip};
 
-    if check_historical_serve_policy(
-        serve.read_context.chain,
-        serve.upload_target,
-        serve.upload_target_exempt,
-        serve.clock,
-        plan.header_time(),
-    ) == HistoricalServeDecision::DisconnectUploadTarget
+    if serve
+        .historical_gate
+        .check(serve.read_context.chain, plan.header_time())
+        == HistoricalServeDecision::DisconnectUploadTarget
     {
-        drop(permit);
-        disconnect_peer_upload_target(serve.peer_id, serve.inbox_tx).await;
-        return WorkerSendOutcome::Closed;
+        return FilterServeOutcome::DisconnectUploadTarget;
     }
     let filter_headers = match read_filter_with_retry(
         serve.read_context,
@@ -2343,8 +2368,8 @@ async fn serve_filter_checkpoints_plan(
     .await
     {
         Ready(filter_headers) => filter_headers,
-        Skip => return WorkerSendOutcome::Skipped,
-        Shutdown => return WorkerSendOutcome::Closed,
+        Skip => return FilterServeOutcome::Skipped,
+        Shutdown => return FilterServeOutcome::Closed,
     };
     let cfcheckpt = CFCheckPt::new(BlockFilterType::Basic, stop_hash, filter_headers)
         .expect("filter checkpoints within BIP157 limit");
@@ -2355,6 +2380,7 @@ async fn serve_filter_checkpoints_plan(
         PeerOutbound::CFCheckPt(cfcheckpt),
     )
     .await
+    .into()
 }
 
 async fn run_filter_serve_worker(
@@ -2370,9 +2396,7 @@ async fn run_filter_serve_worker(
         send_budget,
         counters,
         error_tx,
-        upload_target,
-        upload_target_exempt,
-        clock,
+        historical_gate,
     } = config;
 
     let read_context = FilterReadContext {
@@ -2384,12 +2408,9 @@ async fn run_filter_serve_worker(
     let serve_context = FilterServeContext {
         peer_id,
         peer_tx: &peer_tx,
-        inbox_tx: &inbox_tx,
         send_budget: &send_budget,
         read_context: &read_context,
-        upload_target: &upload_target,
-        upload_target_exempt,
-        clock,
+        historical_gate: &historical_gate,
     };
 
     assert_eq!(rx.max_capacity(), FILTER_SERVE_QUEUE_MAX);
@@ -2397,7 +2418,7 @@ async fn run_filter_serve_worker(
         let Some(read_permit) = acquire_peer_read_slot(&read_slots, &peer_tx).await else {
             return;
         };
-        match job {
+        let outcome = match job {
             FilterServeJob::Filters(request) => {
                 let start_height = request.start_height();
                 let stop_hash = request.stop_hash();
@@ -2419,11 +2440,7 @@ async fn run_filter_serve_worker(
                     Err(crate::chain_owner::ChainCallError::Closed) => return,
                 };
                 drop(read_permit);
-                if serve_filter_range_plan(&serve_context, range_plan).await
-                    == WorkerSendOutcome::Closed
-                {
-                    return;
-                }
+                serve_filter_range_plan(&serve_context, range_plan).await
             }
             FilterServeJob::Headers(request) => {
                 let start_height = request.start_height();
@@ -2447,7 +2464,7 @@ async fn run_filter_serve_worker(
                     }
                     Err(crate::chain_owner::ChainCallError::Closed) => return,
                 };
-                if serve_filter_headers_plan(
+                serve_filter_headers_plan(
                     &serve_context,
                     read_permit,
                     start_height,
@@ -2455,10 +2472,6 @@ async fn run_filter_serve_worker(
                     plan,
                 )
                 .await
-                    == WorkerSendOutcome::Closed
-                {
-                    return;
-                }
             }
             FilterServeJob::Checkpoints(request) => {
                 let stop_hash = request.stop_hash();
@@ -2467,12 +2480,16 @@ async fn run_filter_serve_worker(
                     Ok(None) => continue,
                     Err(crate::chain_owner::ChainCallError::Closed) => return,
                 };
-                if serve_filter_checkpoints_plan(&serve_context, read_permit, stop_hash, plan).await
-                    == WorkerSendOutcome::Closed
-                {
-                    return;
-                }
+                serve_filter_checkpoints_plan(&serve_context, read_permit, stop_hash, plan).await
             }
+        };
+        match outcome {
+            FilterServeOutcome::Sent | FilterServeOutcome::Skipped => {}
+            FilterServeOutcome::DisconnectUploadTarget => {
+                disconnect_peer_upload_target(peer_id, &inbox_tx).await;
+                return;
+            }
+            FilterServeOutcome::Closed => return,
         }
     }
 }
@@ -2723,31 +2740,63 @@ impl UploadTargetPolicy {
     }
 }
 
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoricalServeDecision {
     Allow,
     DisconnectUploadTarget,
 }
 
-fn check_historical_serve_policy(
-    chain: &crate::chain_owner::ChainHandle,
-    upload_target: &UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
-    block_time: u32,
-) -> HistoricalServeDecision {
-    if upload_target_exempt {
-        return HistoricalServeDecision::Allow;
-    }
-    let best_header_time = chain.snapshot().tip_time();
-    let block_age_secs = u64::from(best_header_time.saturating_sub(block_time));
-    if block_age_secs > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS {
-        let now_secs = clock.now_secs(tokio::time::Instant::now());
-        if !upload_target.stats(now_secs).serve_historical_blocks {
-            return HistoricalServeDecision::DisconnectUploadTarget;
+#[derive(Clone)]
+enum HistoricalServeGate {
+    Exempt,
+    Enforced {
+        upload_target: std::sync::Arc<std::sync::Mutex<UploadTargetTracker>>,
+        clock: NodeClock,
+    },
+}
+
+impl HistoricalServeGate {
+    fn new(upload_target: &UploadTargetPolicy, exempt: bool, clock: NodeClock) -> Self {
+        if exempt {
+            return Self::Exempt;
+        }
+        match upload_target {
+            UploadTargetPolicy::Unlimited => Self::Exempt,
+            UploadTargetPolicy::Limited(tracker) => Self::Enforced {
+                upload_target: std::sync::Arc::clone(tracker),
+                clock,
+            },
         }
     }
-    HistoricalServeDecision::Allow
+
+    fn check(
+        &self,
+        chain: &crate::chain_owner::ChainHandle,
+        block_time: u32,
+    ) -> HistoricalServeDecision {
+        let Self::Enforced {
+            upload_target,
+            clock,
+        } = self
+        else {
+            return HistoricalServeDecision::Allow;
+        };
+        let best_header_time = chain.snapshot().tip_time();
+        let block_age_secs = u64::from(best_header_time.saturating_sub(block_time));
+        if block_age_secs > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS {
+            let now_secs = clock.now_secs(tokio::time::Instant::now());
+            let serve_historical_blocks = upload_target
+                .lock()
+                .expect("upload target lock poisoned")
+                .stats(now_secs)
+                .serve_historical_blocks;
+            if !serve_historical_blocks {
+                return HistoricalServeDecision::DisconnectUploadTarget;
+            }
+        }
+        HistoricalServeDecision::Allow
+    }
 }
 
 async fn disconnect_peer_upload_target(
@@ -2769,9 +2818,7 @@ struct BlockServeWorkerConfig {
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     send_budget: crate::net::OutboundSendBudget,
-    upload_target: UploadTargetPolicy,
-    upload_target_exempt: bool,
-    clock: NodeClock,
+    historical_gate: HistoricalServeGate,
     #[cfg(test)]
     read_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
 }
@@ -2837,13 +2884,10 @@ async fn read_block_for_serve(
             return Err(BlockServeFault::Stop(BlockServeStop::Closed));
         }
     };
-    if check_historical_serve_policy(
-        &config.chain,
-        &config.upload_target,
-        config.upload_target_exempt,
-        config.clock,
-        plan.info().header.time,
-    ) == HistoricalServeDecision::DisconnectUploadTarget
+    if config
+        .historical_gate
+        .check(&config.chain, plan.info().header.time)
+        == HistoricalServeDecision::DisconnectUploadTarget
     {
         return Err(BlockServeFault::Stop(BlockServeStop::UploadTargetReached));
     }
@@ -2919,20 +2963,25 @@ async fn read_and_budget_block(
 }
 
 async fn stop_block_serving(config: &BlockServeWorkerConfig, stop: BlockServeStop) {
-    let event = match stop {
-        BlockServeStop::InvalidIndex => crate::net::ConnToOwner::Disconnected {
-            peer_id: config.peer_id,
-            error: crate::net::RunError::from(crate::net_processing::PeerError::GetBlockTxn(
-                crate::protocol::GetBlockTxnError::InvalidDiffIndex,
-            )),
-        },
-        BlockServeStop::UploadTargetReached => crate::net::ConnToOwner::DisconnectPolicy {
-            peer_id: config.peer_id,
-            reason: crate::peer_manager::DisconnectReason::UploadTarget,
-        },
-        BlockServeStop::Closed => return,
-    };
-    let _ = config.inbox_tx.send(event).await;
+    match stop {
+        BlockServeStop::InvalidIndex => {
+            let _ = config
+                .inbox_tx
+                .send(crate::net::ConnToOwner::Disconnected {
+                    peer_id: config.peer_id,
+                    error: crate::net::RunError::from(
+                        crate::net_processing::PeerError::GetBlockTxn(
+                            crate::protocol::GetBlockTxnError::InvalidDiffIndex,
+                        ),
+                    ),
+                })
+                .await;
+        }
+        BlockServeStop::UploadTargetReached => {
+            disconnect_peer_upload_target(config.peer_id, &config.inbox_tx).await;
+        }
+        BlockServeStop::Closed => {}
+    }
 }
 
 async fn run_block_serve_worker(
@@ -5298,9 +5347,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         peer_id: crate::peer_manager::PeerId,
     ) -> Option<tokio::sync::mpsc::Permit<'_, BlockServeJob>> {
-        let upload_target_exempt = self.is_upload_target_exempt(peer_id);
-        let clock = self.node_clock();
-        let upload_target = self.upload_target.clone();
+        let historical_gate = self.historical_serve_gate(peer_id);
         let session = self.connected.get_mut(&peer_id)?;
         if session
             .meta
@@ -5319,9 +5366,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 inbox_tx: self.inbox_tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.block_read_slots),
                 send_budget: self.outbound_send_budget.clone(),
-                upload_target,
-                upload_target_exempt,
-                clock,
+                historical_gate,
                 #[cfg(test)]
                 read_pause_gate: self.block_read_pause_gate.clone(),
             };
@@ -5398,9 +5443,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         peer_id: crate::peer_manager::PeerId,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<Option<tokio::sync::mpsc::Permit<'_, FilterServeJob>>, RunStop> {
-        let upload_target_exempt = self.is_upload_target_exempt(peer_id);
-        let clock = self.node_clock();
-        let upload_target = self.upload_target.clone();
+        let historical_gate = self.historical_serve_gate(peer_id);
         let Some(session) = self.connected.get_mut(&peer_id) else {
             return Ok(None);
         };
@@ -5425,9 +5468,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     send_budget: self.outbound_send_budget.clone(),
                     counters: self.metrics.filter_serve_counters(),
                     error_tx: self.filter_serve_error_tx.clone(),
-                    upload_target,
-                    upload_target_exempt,
-                    clock,
+                    historical_gate,
                 },
             ));
             FilterServeWorker { tx, handle }
@@ -5474,19 +5515,22 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if !self
             .local_services
             .has(crate::protocol::ServiceFlags::COMPACT_FILTERS)
-            || self.is_download_paused_for_peer(peer_id)
         {
             return Ok(None);
         }
-        match decode(payload) {
-            Ok(request) => Ok(Some(request)),
+        let request = match decode(payload) {
+            Ok(request) => request,
             Err(error) => {
                 self.reject_block_filter_peer(peer_id, error, on_log)
                     .await?;
                 assert!(!self.connected.contains_key(&peer_id));
-                Ok(None)
+                return Ok(None);
             }
+        };
+        if self.is_download_paused_for_peer(peer_id) {
+            return Ok(None);
         }
+        Ok(Some(request))
     }
 
     async fn handle_getcfilters(
@@ -5593,9 +5637,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .send_bspent_notfound(peer_id, request.block_hash(), on_log)
                 .await;
         }
-        let upload_target_exempt = self.is_upload_target_exempt(peer_id);
-        let clock = self.node_clock();
-        let upload_target = self.upload_target.clone();
+        let historical_gate = self.historical_serve_gate(peer_id);
         let Some(session) = self.connected.get_mut(&peer_id) else {
             return Ok(());
         };
@@ -5617,9 +5659,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 inbox_tx: self.inbox_tx.clone(),
                 read_slots: std::sync::Arc::clone(&self.bspent_read_slots),
                 send_budget: self.outbound_send_budget.clone(),
-                upload_target,
-                upload_target_exempt,
-                clock,
+                historical_gate,
             };
             let handle = tokio::spawn(run_bspent_serve_worker(rx, config));
             session.meta.bspent_worker = Some(BspentServeWorker {
@@ -6328,9 +6368,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .await;
         };
 
-        let upload_target_exempt = self.is_upload_target_exempt(peer_id);
-        let clock = self.node_clock();
-        let upload_target = self.upload_target.clone();
+        let historical_gate = self.historical_serve_gate(peer_id);
         let Some(session) = self.connected.get_mut(&peer_id) else {
             return Ok(());
         };
@@ -6356,9 +6394,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 read_slots: std::sync::Arc::clone(&self.proof_read_slots),
                 send_budget: self.outbound_send_budget.clone(),
                 counters: std::sync::Arc::clone(&counters),
-                upload_target,
-                upload_target_exempt,
-                clock,
+                historical_gate,
             };
             let handle = tokio::spawn(run_proof_serve_worker(rx, config));
             session.meta.proof_worker = Some(ProofServeWorker {
@@ -8238,6 +8274,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .get(&peer_id)
             .is_some_and(|session| session.meta.role == crate::peer_manager::PeerRole::Manual)
             || self.peer_has_permission(peer_id, crate::net_permissions::NetPermissions::DOWNLOAD)
+    }
+
+    fn historical_serve_gate(&self, peer_id: crate::peer_manager::PeerId) -> HistoricalServeGate {
+        HistoricalServeGate::new(
+            &self.upload_target,
+            self.is_upload_target_exempt(peer_id),
+            self.node_clock(),
+        )
     }
 
     fn is_download_paused_for_peer(&self, peer_id: crate::peer_manager::PeerId) -> bool {
@@ -26310,13 +26354,7 @@ mod tests {
                 inbox_tx,
                 read_slots: std::sync::Arc::clone(&read_slots),
                 send_budget: budget.clone(),
-                upload_target: super::UploadTargetPolicy::Unlimited,
-                upload_target_exempt: true,
-                clock: super::NodeClock {
-                    start_instant: tokio::time::Instant::now(),
-                    start_unix_secs: now_secs,
-                    wall_clock: crate::net::clock,
-                },
+                historical_gate: super::HistoricalServeGate::Exempt,
                 read_pause_gate: Some(gate.clone()),
             };
             let (job_tx, job_rx) = tokio::sync::mpsc::channel(super::BLOCK_SERVE_QUEUE_MAX);
@@ -27683,12 +27721,9 @@ mod tests {
                 let checkpt_serve = super::FilterServeContext {
                     peer_id,
                     peer_tx: &node.connected[&peer_id].meta.tx,
-                    inbox_tx: &node.inbox_tx,
                     send_budget: &node.outbound_send_budget,
                     read_context: &checkpt_context,
-                    upload_target: &node.upload_target,
-                    upload_target_exempt: true,
-                    clock: node.node_clock(),
+                    historical_gate: &super::HistoricalServeGate::Exempt,
                 };
                 let checkpt_permit = std::sync::Arc::clone(&node.filter_read_slots)
                     .acquire_owned()
@@ -27702,7 +27737,7 @@ mod tests {
                         corrupt_checkpt_plan,
                     )
                     .await,
-                    super::WorkerSendOutcome::Skipped
+                    super::FilterServeOutcome::Skipped
                 );
             }
             let fault = node
@@ -27771,12 +27806,9 @@ mod tests {
                 let checkpt_serve = super::FilterServeContext {
                     peer_id,
                     peer_tx: &node.connected[&peer_id].meta.tx,
-                    inbox_tx: &node.inbox_tx,
                     send_budget: &node.outbound_send_budget,
                     read_context: &checkpt_context,
-                    upload_target: &node.upload_target,
-                    upload_target_exempt: true,
-                    clock: node.node_clock(),
+                    historical_gate: &super::HistoricalServeGate::Exempt,
                 };
                 let checkpt_permit = std::sync::Arc::clone(&node.filter_read_slots)
                     .acquire_owned()
@@ -27790,7 +27822,7 @@ mod tests {
                         io_checkpt_plan,
                     )
                     .await,
-                    super::WorkerSendOutcome::Skipped
+                    super::FilterServeOutcome::Skipped
                 );
             }
             let fault = node
@@ -27968,27 +28000,18 @@ mod tests {
             };
             let peer_id = crate::peer_manager::PeerId::new(1);
 
-            let (inbox_tx, _inbox_rx) = tokio::sync::mpsc::channel(16);
-            let upload_target = super::UploadTargetPolicy::Unlimited;
             let serve_context = super::FilterServeContext {
                 peer_id,
                 peer_tx: &peer_tx,
-                inbox_tx: &inbox_tx,
                 send_budget: &send_budget,
                 read_context: &read_context,
-                upload_target: &upload_target,
-                upload_target_exempt: true,
-                clock: super::NodeClock {
-                    start_instant: tokio::time::Instant::now(),
-                    start_unix_secs: crate::net::clock(),
-                    wall_clock: crate::net::clock,
-                },
+                historical_gate: &super::HistoricalServeGate::Exempt,
             };
 
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 assert_ne!(
                     super::serve_filter_range_plan(&serve_context, stale_filters).await,
-                    super::WorkerSendOutcome::Closed
+                    super::FilterServeOutcome::Closed
                 );
                 let permit = std::sync::Arc::clone(&read_slots)
                     .acquire_owned()
@@ -28003,7 +28026,7 @@ mod tests {
                         stale_headers,
                     )
                     .await,
-                    super::WorkerSendOutcome::Closed
+                    super::FilterServeOutcome::Closed
                 );
                 let permit = std::sync::Arc::clone(&read_slots)
                     .acquire_owned()
@@ -28017,7 +28040,7 @@ mod tests {
                         stale_checkpts,
                     )
                     .await,
-                    super::WorkerSendOutcome::Closed
+                    super::FilterServeOutcome::Closed
                 );
             })
             .await
@@ -29063,27 +29086,29 @@ mod tests {
                 )),
                 send_budget: budget.clone(),
                 counters: metrics.utreexo_serve_counters(),
-                upload_target: super::UploadTargetPolicy::Unlimited,
-                upload_target_exempt: true,
-                clock: super::NodeClock {
-                    start_instant: tokio::time::Instant::now(),
-                    start_unix_secs: crate::net::clock(),
-                    wall_clock: crate::net::clock,
-                },
+                historical_gate: super::HistoricalServeGate::Exempt,
+            };
+            let active = crate::chain_owner::ActiveBlockMeta {
+                height: std::num::NonZeroU32::new(2).unwrap(),
+                header_time: 0,
             };
             let task = tokio::spawn(async move {
-                super::read_and_budget_proof(&config, crate::transport::WireVersion::V2, &req, 2)
-                    .await
+                super::read_and_budget_proof(
+                    &config,
+                    crate::transport::WireVersion::V2,
+                    &req,
+                    active,
+                )
+                .await
             });
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert!(!task.is_finished());
             assert_eq!(budget.peer_queued_bytes(peer_id), 0);
 
             drop(blockers);
-            let reply = task
-                .await
-                .unwrap()
-                .expect("proof served after budget freed");
+            let super::ProofServeOutcome::Reply(reply) = task.await.unwrap() else {
+                panic!("proof served after budget freed");
+            };
             let super::ServedProofReply::Proof(queued) = reply else {
                 panic!("expected proof reply after budget release");
             };
@@ -34679,13 +34704,15 @@ mod tests {
                     send_budget: crate::net::OutboundSendBudget::new(),
                     counters: metrics.filter_serve_counters(),
                     error_tx,
-                    upload_target: upload_target.clone(),
-                    upload_target_exempt: false,
-                    clock: super::NodeClock {
-                        start_instant: tokio::time::Instant::now(),
-                        start_unix_secs: now_secs,
-                        wall_clock: crate::net::clock,
-                    },
+                    historical_gate: super::HistoricalServeGate::new(
+                        &upload_target,
+                        false,
+                        super::NodeClock {
+                            start_instant: tokio::time::Instant::now(),
+                            start_unix_secs: now_secs,
+                            wall_clock: crate::net::clock,
+                        },
+                    ),
                 },
             ));
 
@@ -34755,6 +34782,168 @@ mod tests {
                 .expect("worker exit timed out")
                 .unwrap();
 
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn proof_serve_disconnects_when_upload_target_is_crossed_during_budget_wait() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "elo-uproof-budget-upload-target-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let now_secs = crate::net::clock();
+            let raw_chain = crate::chain::Chain::open(
+                network,
+                &dir,
+                now_secs,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let (chain_owner, chain_handle) =
+                crate::chain_owner::ChainOwner::spawn_from_chain(raw_chain);
+
+            let historical_block = mine_regtest_block(1, network.genesis(), 101);
+            assert!(
+                now_secs.saturating_sub(u64::from(historical_block.header.time))
+                    > crate::peer_control::UPLOAD_TARGET_HISTORICAL_BLOCK_AGE_SECS
+            );
+            assert!(
+                chain_handle
+                    .submit_block(encode_block_payload(&historical_block), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let mut recent_block = mine_regtest_block(2, historical_block.header, 102);
+            recent_block.header.time = u32::try_from(now_secs).unwrap();
+            recent_block.header = crate::pow::mined_for_regtest(recent_block.header);
+            assert!(
+                chain_handle
+                    .submit_block(encode_block_payload(&recent_block), now_secs)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+
+            let (mut bridge_runner, bridge_handle) =
+                crate::utreexo_bridge::UtreexoBridgeRunner::open(
+                    chain_handle.clone(),
+                    dir.clone(),
+                    1,
+                )
+                .await
+                .unwrap();
+            let bridge_task = tokio::spawn(async move {
+                let _ = bridge_runner.run(|_| Ok(())).await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let snap = bridge_handle.snapshot();
+                    if snap.status == crate::utreexo_bridge::UtreexoBridgeStatus::Running
+                        && snap.height == 2
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("utreexo bridge must reach height 2");
+
+            let limit = crate::peer_control::UploadTargetLimit::from_mib(600).unwrap();
+            let upload_target = super::UploadTargetPolicy::new(
+                crate::peer_control::UploadTarget::Limited(limit),
+                now_secs,
+            );
+            assert!(
+                upload_target
+                    .stats(crate::net::clock())
+                    .serve_historical_blocks
+            );
+
+            let metrics = crate::metrics::Metrics::from_handle(&chain_handle)
+                .with_utreexo_bridge(bridge_handle.clone());
+            let budget = crate::net::OutboundSendBudget::new();
+            let blockers = budget.fill_bulk(100);
+            let peer_id = crate::peer_manager::PeerId::new(88);
+            let (peer_tx, _peer_rx) = tokio::sync::mpsc::channel(4);
+            let (inbox_tx, _inbox_rx) = tokio::sync::mpsc::channel(4);
+            let config = super::ProofServeWorkerConfig {
+                peer_id,
+                transport: crate::metrics::PeerTransport::V2,
+                chain: chain_handle.clone(),
+                bridge: bridge_handle.clone(),
+                reader: bridge_handle.proof_reader().unwrap(),
+                peer_tx,
+                inbox_tx,
+                read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    super::UPROOF_SERVE_CONCURRENCY_MAX,
+                )),
+                send_budget: budget.clone(),
+                counters: metrics.utreexo_serve_counters(),
+                historical_gate: super::HistoricalServeGate::new(
+                    &upload_target,
+                    false,
+                    super::NodeClock {
+                        start_instant: tokio::time::Instant::now(),
+                        start_unix_secs: now_secs,
+                        wall_clock: crate::net::clock,
+                    },
+                ),
+            };
+            let req = crate::protocol::GetUtreexoProof::all(historical_block.header.hash());
+            let active = chain_handle
+                .active_block_height_and_time(historical_block.header.hash())
+                .await
+                .unwrap()
+                .expect("historical block is active");
+            assert_eq!(active.height.get(), 1);
+            assert_eq!(active.header_time, historical_block.header.time);
+
+            let task = tokio::spawn(async move {
+                super::read_and_budget_proof(
+                    &config,
+                    crate::transport::WireVersion::V2,
+                    &req,
+                    active,
+                )
+                .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(!task.is_finished());
+
+            upload_target
+                .record_bytes_sent(usize::try_from(limit.bytes()).unwrap(), crate::net::clock());
+            assert!(
+                !upload_target
+                    .stats(crate::net::clock())
+                    .serve_historical_blocks
+            );
+
+            drop(blockers);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("proof worker task timed out")
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                super::ProofServeOutcome::DisconnectUploadTarget
+            ));
+            assert_eq!(budget.peer_queued_bytes(peer_id), 0);
+            assert_eq!(budget.global_queued_bytes(), 0);
+
+            bridge_task.abort();
+            chain_owner.shutdown_without_flush().await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
