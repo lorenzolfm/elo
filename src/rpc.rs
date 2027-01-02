@@ -75,18 +75,27 @@ const ACTIVE_COMMANDS_MAX: usize =
     EXCHANGES_MAX * BLOCK_READ_CONCURRENCY_MAX + crate::http::WAITS_MAX;
 
 const _: () = assert!(ACTIVE_COMMANDS_MAX > 0);
-const _: () = assert!(
-    ACTIVE_COMMANDS_MAX == EXCHANGES_MAX * BLOCK_READ_CONCURRENCY_MAX + crate::http::WAITS_MAX
-);
+const _: () = assert!(ACTIVE_COMMANDS_MAX >= EXCHANGES_MAX + crate::http::WAITS_MAX);
+const _: () = assert!(matches!(
+    EXCHANGES_MAX.checked_mul(BLOCK_READ_CONCURRENCY_MAX),
+    Some(count) if count.checked_add(crate::http::WAITS_MAX).is_some()
+));
+
+const LOGGING_CATEGORIES_ARG_MAX: usize = crate::logging::DEBUG_CATEGORIES_MAX * 2;
+
+const _: () = assert!(LOGGING_CATEGORIES_ARG_MAX >= crate::logging::DebugCategory::ALL.len());
 
 const PROC_STATUS_PATH: &str = "/proc/self/status";
 
 const PROC_STATUS_BYTES_MAX: usize = 64 * 1024;
 
+const KIB_BYTES: u64 = 1_024;
+
 const MEMORY_CHUNK_BYTES: u64 = 4_096;
 
 const _: () = assert!(PROC_STATUS_BYTES_MAX > 0);
 const _: () = assert!(MEMORY_CHUNK_BYTES > 0);
+const _: () = assert!(MEMORY_CHUNK_BYTES.is_multiple_of(KIB_BYTES));
 
 const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -2386,8 +2395,14 @@ impl RouteRejection {
 
 #[derive(Clone, Copy)]
 struct ActiveCommandSlot {
-    method: &'static str,
+    method: RpcMethod,
     started: std::time::Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveCommandInfo {
+    method: RpcMethod,
+    duration_us: u64,
 }
 
 struct ActiveCommands {
@@ -2396,7 +2411,7 @@ struct ActiveCommands {
 
 struct ActiveCommandGuard<'a> {
     table: &'a ActiveCommands,
-    slot: Option<usize>,
+    slot: usize,
 }
 
 impl ActiveCommands {
@@ -2406,21 +2421,26 @@ impl ActiveCommands {
         }
     }
 
-    fn enter(&self, method: &'static str) -> ActiveCommandGuard<'_> {
-        assert!(!method.is_empty());
+    fn enter(&self, method: RpcMethod) -> ActiveCommandGuard<'_> {
         let started = std::time::Instant::now();
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = slots.iter().position(Option::is_none);
-        if let Some(index) = slot {
-            slots[index] = Some(ActiveCommandSlot { method, started });
+        let index = slots
+            .iter()
+            .position(Option::is_none)
+            .expect("active command slots bounded by ACTIVE_COMMANDS_MAX");
+        assert!(index < ACTIVE_COMMANDS_MAX);
+        assert!(slots[index].is_none());
+        slots[index] = Some(ActiveCommandSlot { method, started });
+        ActiveCommandGuard {
+            table: self,
+            slot: index,
         }
-        ActiveCommandGuard { table: self, slot }
     }
 
-    fn snapshot(&self) -> Vec<(&'static str, u64)> {
+    fn snapshot(&self) -> Vec<ActiveCommandInfo> {
         let now = std::time::Instant::now();
         let slots = self
             .slots
@@ -2428,9 +2448,13 @@ impl ActiveCommands {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut active = Vec::new();
         for entry in slots.iter().flatten() {
-            let duration = u64::try_from(now.saturating_duration_since(entry.started).as_micros())
-                .unwrap_or(u64::MAX);
-            active.push((entry.method, duration));
+            let duration_us =
+                u64::try_from(now.saturating_duration_since(entry.started).as_micros())
+                    .unwrap_or(u64::MAX);
+            active.push(ActiveCommandInfo {
+                method: entry.method,
+                duration_us,
+            });
         }
         assert!(active.len() <= ACTIVE_COMMANDS_MAX);
         active
@@ -2439,22 +2463,20 @@ impl ActiveCommands {
 
 impl Drop for ActiveCommandGuard<'_> {
     fn drop(&mut self) {
-        if let Some(index) = self.slot.take() {
-            assert!(index < ACTIVE_COMMANDS_MAX);
-            let mut slots = self
-                .table
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(slots[index].is_some());
-            slots[index] = None;
-        }
+        assert!(self.slot < ACTIVE_COMMANDS_MAX);
+        let mut slots = self
+            .table
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(slots[self.slot].is_some());
+        slots[self.slot] = None;
     }
 }
 
 fn attach_active<'a>(
     answer: crate::http::Answer<'a>,
-    guard: Option<ActiveCommandGuard<'a>>,
+    guard: ActiveCommandGuard<'a>,
 ) -> crate::http::Answer<'a> {
     match answer {
         crate::http::Answer::Reply(response) => {
@@ -2960,50 +2982,56 @@ impl Server {
             on_denial(denial)?;
             return Ok(response.into());
         }
-        let parsed_method = RpcMethod::parse(&request.method);
-        let active = parsed_method.map(|method| self.active_commands.enter(method.help().name));
-        match parsed_method {
-            Some(RpcMethod::Wait(method)) => {
+        let Some(method) = RpcMethod::parse(&request.method) else {
+            let response = reply_singleton(request.reply, async |_| {
+                Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into())
+            })
+            .await;
+            return Ok(response.into());
+        };
+        let active = self.active_commands.enter(method);
+        match method {
+            RpcMethod::Wait(wait_method) => {
                 let answer = self
-                    .handle_wait(method, request.params, request.reply)
+                    .handle_wait(wait_method, request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::GetTxOutSetInfo) => {
+            RpcMethod::GetTxOutSetInfo => {
                 let answer = self
                     .answer_tx_out_set_info(request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::DumpSwiftSyncHints) => {
+            RpcMethod::DumpSwiftSyncHints => {
                 let answer = self
                     .answer_dump_swiftsync_hints(request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::DumpTxOutSet) => {
+            RpcMethod::DumpTxOutSet => {
                 let answer = self
                     .answer_dump_tx_out_set(request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::LoadTxOutSet) => {
+            RpcMethod::LoadTxOutSet => {
                 let answer = self
                     .answer_load_tx_out_set(request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::ScanTxOutSet) => {
+            RpcMethod::ScanTxOutSet => {
                 let answer = self
                     .answer_scan_tx_out_set(request.params, request.reply)
                     .await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::ScanBlocks) => {
+            RpcMethod::ScanBlocks => {
                 let answer = self.answer_scan_blocks(request.params, request.reply).await;
                 return Ok(attach_active(answer, active));
             }
-            Some(RpcMethod::GetBlockTemplate) => {
+            RpcMethod::GetBlockTemplate => {
                 let answer = self
                     .answer_block_template(request.params, request.reply)
                     .await;
@@ -3013,8 +3041,7 @@ impl Server {
         }
         let stop = std::cell::Cell::new(false);
         let response = reply_singleton(request.reply, async |target| {
-            self.dispatch(&request.method, request.params, &stop, target)
-                .await
+            self.dispatch(method, request.params, &stop, target).await
         })
         .await;
         drop(active);
@@ -3288,15 +3315,15 @@ impl Server {
         stop: &std::cell::Cell<bool>,
         item_bytes_max: Option<usize>,
     ) -> BatchReply {
-        let _active = RpcMethod::parse(&request.method)
-            .map(|method| self.active_commands.enter(method.help().name));
+        let parsed = RpcMethod::parse(&request.method);
+        let _active = parsed.map(|method| self.active_commands.enter(method));
         match dispatch_reply(
             request.reply,
             ReplyFraming::Batch,
             item_bytes_max,
-            async |target| {
-                self.dispatch(&request.method, request.params, stop, target)
-                    .await
+            async |target| match parsed {
+                Some(method) => self.dispatch(method, request.params, stop, target).await,
+                None => Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into()),
             },
         )
         .await
@@ -3427,14 +3454,11 @@ impl Server {
 
     async fn dispatch(
         &self,
-        method: &str,
+        method: RpcMethod,
         params: Params,
         stop: &std::cell::Cell<bool>,
         target: ReplyTarget,
     ) -> Result<DispatchReply, DispatchError> {
-        let Some(method) = RpcMethod::parse(method) else {
-            return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into());
-        };
         let value = match method {
             RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
@@ -5039,19 +5063,22 @@ impl Server {
 
     fn get_rpc_info(&self) -> crate::json::Value {
         let active = self.active_commands.snapshot();
-        let mut items = Vec::with_capacity(active.len());
-        for (method, duration) in active {
+        let active_count = active.len();
+        assert!(active_count <= ACTIVE_COMMANDS_MAX);
+        let mut items = Vec::with_capacity(active_count);
+        for info in active {
             items.push(crate::json::Value::Object(vec![
                 (
                     String::from("method"),
-                    crate::json::Value::String(String::from(method)),
+                    crate::json::Value::String(String::from(info.method.help().name)),
                 ),
                 (
                     String::from("duration"),
-                    crate::json::Value::unsigned(duration),
+                    crate::json::Value::unsigned(info.duration_us),
                 ),
             ]));
         }
+        assert_eq!(items.len(), active_count);
         crate::json::Value::Object(vec![
             (
                 String::from("active_commands"),
@@ -5066,67 +5093,72 @@ impl Server {
 
     fn logging(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [include_value, exclude_value] = take_params(params, &LOGGING_ARGS)?;
-        let include = parse_logging_categories(include_value.as_ref())?;
-        let exclude = parse_logging_categories(exclude_value.as_ref())?;
-        let mask = if include.is_empty() && exclude.is_empty() {
-            crate::logging::debug_categories_mask()
+        let mut update = crate::logging::DebugCategoryUpdate::identity();
+        parse_logging_categories(include_value.as_ref(), |selection| {
+            update.include(selection);
+        })?;
+        parse_logging_categories(exclude_value.as_ref(), |selection| {
+            update.exclude(selection);
+        })?;
+        let categories = if update.is_identity() {
+            crate::logging::debug_categories()
         } else {
-            crate::logging::update_debug_categories(&include, &exclude)
+            crate::logging::update_debug_categories(update)
         };
         let mut entries = Vec::with_capacity(crate::logging::DebugCategory::ALL.len());
         for &category in crate::logging::DebugCategory::ALL {
             entries.push((
                 String::from(category.name()),
-                crate::json::Value::Bool((mask & category.bit()) != 0),
+                crate::json::Value::Bool(categories.is_enabled(category)),
             ));
         }
+        assert_eq!(entries.len(), crate::logging::DebugCategory::ALL.len());
         Ok(crate::json::Value::Object(entries))
     }
 
     fn get_memory_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [mode_value] = take_params(params, &GET_MEMORY_INFO_ARGS)?;
-        let mode = optional_str_param(mode_value.as_ref())?.unwrap_or("stats");
-        match mode {
-            "stats" => {
+        match MemoryInfoMode::parse(mode_value.as_ref())? {
+            MemoryInfoMode::Stats => {
                 let stats = read_process_memory_stats();
-                assert_eq!(stats.used.checked_add(stats.free), Some(stats.total));
+                assert_eq!(
+                    stats.used_bytes().checked_add(stats.free_bytes()),
+                    Some(stats.total_bytes())
+                );
+                assert!(stats.locked_bytes() <= stats.total_bytes());
                 Ok(crate::json::Value::Object(vec![(
                     String::from("locked"),
                     crate::json::Value::Object(vec![
                         (
                             String::from("used"),
-                            crate::json::Value::unsigned(stats.used),
+                            crate::json::Value::unsigned(stats.used_bytes()),
                         ),
                         (
                             String::from("free"),
-                            crate::json::Value::unsigned(stats.free),
+                            crate::json::Value::unsigned(stats.free_bytes()),
                         ),
                         (
                             String::from("total"),
-                            crate::json::Value::unsigned(stats.total),
+                            crate::json::Value::unsigned(stats.total_bytes()),
                         ),
                         (
                             String::from("locked"),
-                            crate::json::Value::unsigned(stats.locked),
+                            crate::json::Value::unsigned(stats.locked_bytes()),
                         ),
                         (
                             String::from("chunks_used"),
-                            crate::json::Value::unsigned(stats.chunks_used),
+                            crate::json::Value::unsigned(stats.chunks_used()),
                         ),
                         (
                             String::from("chunks_free"),
-                            crate::json::Value::unsigned(stats.chunks_free),
+                            crate::json::Value::unsigned(stats.chunks_free()),
                         ),
                     ]),
                 )]))
             }
-            "mallocinfo" => Err(RpcError::new(
+            MemoryInfoMode::MallocInfo => Err(RpcError::new(
                 RPC_MISC_ERROR,
                 "mallocinfo mode not available",
-            )),
-            _ => Err(RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!("unknown mode {mode}"),
             )),
         }
     }
@@ -5375,9 +5407,10 @@ fn format_command_help(entry: HelpEntry) -> String {
 
 fn parse_logging_categories(
     value: Option<&crate::json::Value>,
-) -> Result<Vec<crate::logging::CategorySelection>, RpcError> {
+    mut on_selection: impl FnMut(crate::logging::CategorySelection),
+) -> Result<(), RpcError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let crate::json::Value::Array(items) = value else {
         return Err(RpcError::new(
@@ -5385,7 +5418,13 @@ fn parse_logging_categories(
             "JSON value is not an array as expected",
         ));
     };
-    let mut parsed = Vec::with_capacity(items.len());
+    if items.len() > LOGGING_CATEGORIES_ARG_MAX {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("Too many logging categories (maximum {LOGGING_CATEGORIES_ARG_MAX})"),
+        ));
+    }
+    assert!(items.len() <= LOGGING_CATEGORIES_ARG_MAX);
     for item in items {
         let name = parse_str_param(item)?;
         let selection = crate::logging::CategorySelection::parse(name).ok_or_else(|| {
@@ -5394,19 +5433,74 @@ fn parse_logging_categories(
                 format!("unknown logging category {name}"),
             )
         })?;
-        parsed.push(selection);
+        on_selection(selection);
     }
-    Ok(parsed)
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryInfoMode {
+    Stats,
+    MallocInfo,
+}
+
+impl MemoryInfoMode {
+    fn parse(value: Option<&crate::json::Value>) -> Result<Self, RpcError> {
+        let mode = optional_str_param(value)?.unwrap_or("stats");
+        match mode {
+            "stats" => Ok(MemoryInfoMode::Stats),
+            "mallocinfo" => Ok(MemoryInfoMode::MallocInfo),
+            _ => Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("unknown mode {mode}"),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ProcessMemoryStats {
-    used: u64,
-    free: u64,
-    total: u64,
-    locked: u64,
-    chunks_used: u64,
-    chunks_free: u64,
+    used_bytes: u64,
+    total_bytes: u64,
+    locked_bytes: u64,
+}
+
+impl ProcessMemoryStats {
+    const fn new(used_bytes: u64, total_bytes: u64, locked_bytes: u64) -> Self {
+        assert!(used_bytes <= total_bytes);
+        assert!(locked_bytes <= total_bytes);
+        Self {
+            used_bytes,
+            total_bytes,
+            locked_bytes,
+        }
+    }
+
+    const fn used_bytes(self) -> u64 {
+        self.used_bytes
+    }
+
+    const fn free_bytes(self) -> u64 {
+        assert!(self.used_bytes <= self.total_bytes);
+        self.total_bytes - self.used_bytes
+    }
+
+    const fn total_bytes(self) -> u64 {
+        self.total_bytes
+    }
+
+    const fn locked_bytes(self) -> u64 {
+        assert!(self.locked_bytes <= self.total_bytes);
+        self.locked_bytes
+    }
+
+    const fn chunks_used(self) -> u64 {
+        self.used_bytes.div_ceil(MEMORY_CHUNK_BYTES)
+    }
+
+    const fn chunks_free(self) -> u64 {
+        self.free_bytes().div_ceil(MEMORY_CHUNK_BYTES)
+    }
 }
 
 fn read_process_memory_stats() -> ProcessMemoryStats {
@@ -5415,53 +5509,49 @@ fn read_process_memory_stats() -> ProcessMemoryStats {
     };
     let mut contents = String::new();
     if file
-        .take(PROC_STATUS_BYTES_MAX as u64)
+        .take(usize_to_u64(PROC_STATUS_BYTES_MAX))
         .read_to_string(&mut contents)
         .is_err()
     {
         return ProcessMemoryStats::default();
     }
+    assert!(contents.len() <= PROC_STATUS_BYTES_MAX);
     parse_proc_status_memory(&contents)
 }
 
 fn parse_proc_status_memory(text: &str) -> ProcessMemoryStats {
+    assert!(text.len() <= PROC_STATUS_BYTES_MAX);
     let mut vm_size_bytes = 0_u64;
     let mut vm_rss_bytes = 0_u64;
     let mut vm_lck_bytes = 0_u64;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmSize:") {
-            if let Some(kb) = parse_proc_kb(rest) {
-                vm_size_bytes = kb.saturating_mul(1024);
-            }
-        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = parse_proc_kb(rest) {
-                vm_rss_bytes = kb.saturating_mul(1024);
-            }
-        } else if let Some(rest) = line.strip_prefix("VmLck:")
-            && let Some(kb) = parse_proc_kb(rest)
-        {
-            vm_lck_bytes = kb.saturating_mul(1024);
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key {
+            "VmSize" => &mut vm_size_bytes,
+            "VmRSS" => &mut vm_rss_bytes,
+            "VmLck" => &mut vm_lck_bytes,
+            _ => continue,
+        };
+        if let Some(kib) = parse_proc_kib(rest) {
+            *target = kib.saturating_mul(KIB_BYTES);
         }
     }
-    let used = vm_rss_bytes;
-    let total = vm_size_bytes.max(used);
-    let free = total.saturating_sub(used);
-    let locked = vm_lck_bytes;
-    let chunks_used = used.div_ceil(MEMORY_CHUNK_BYTES);
-    let chunks_free = free.div_ceil(MEMORY_CHUNK_BYTES);
-    assert_eq!(used.checked_add(free), Some(total));
-    ProcessMemoryStats {
-        used,
-        free,
-        total,
-        locked,
-        chunks_used,
-        chunks_free,
-    }
+    let used_bytes = vm_rss_bytes;
+    let total_bytes = vm_size_bytes.max(used_bytes);
+    let locked_bytes = vm_lck_bytes.min(total_bytes);
+    ProcessMemoryStats::new(used_bytes, total_bytes, locked_bytes)
 }
 
-fn parse_proc_kb(rest: &str) -> Option<u64> {
-    rest.split_ascii_whitespace().next()?.parse::<u64>().ok()
+fn parse_proc_kib(rest: &str) -> Option<u64> {
+    let mut parts = rest.split_ascii_whitespace();
+    let value = parts.next()?.parse::<u64>().ok()?;
+    let unit = parts.next()?;
+    if unit != "kB" || parts.next().is_some() {
+        return None;
+    }
+    Some(value)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7969,6 +8059,7 @@ pub(crate) mod fuzz {
                 let response = wait.reply.await;
                 drop(wait.permit);
                 assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
+                assert!(server.active_commands.snapshot().is_empty());
                 assert!(matches!(
                     response,
                     crate::http::Response::Ok { .. }
@@ -19452,7 +19543,9 @@ mod tests {
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
-        crate::logging::update_debug_categories(&[crate::logging::CategorySelection::None], &[]);
+        let mut clear = crate::logging::DebugCategoryUpdate::identity();
+        clear.include(crate::logging::CategorySelection::None);
+        crate::logging::update_debug_categories(clear);
 
         let initial = call(r#"{"jsonrpc":"2.0","id":1,"method":"logging","params":[]}"#);
         let initial_result = field(&initial, "result");
@@ -19567,7 +19660,20 @@ mod tests {
             Some(super::RPC_MISC_ERROR)
         );
 
-        let reset = call(r#"{"jsonrpc":"2.0","id":11,"method":"logging","params":[["none"]]}"#);
+        let oversized_items: Vec<String> = (0..=super::LOGGING_CATEGORIES_ARG_MAX)
+            .map(|_| String::from("\"rpc\""))
+            .collect();
+        let oversized_body = format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"logging","params":[[{}]]}}"#,
+            oversized_items.join(",")
+        );
+        let oversized = call(&oversized_body);
+        assert_eq!(
+            field(field(&oversized, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let reset = call(r#"{"jsonrpc":"2.0","id":12,"method":"logging","params":[["none"]]}"#);
         let reset_result = field(&reset, "result");
         for &category in crate::logging::DebugCategory::ALL {
             assert_eq!(field(reset_result, category.name()).as_bool(), Some(false));
@@ -19579,12 +19685,24 @@ mod tests {
         let parsed = super::parse_proc_status_memory(
             "Name:\telo\nVmSize:\t    4096 kB\nVmLck:\t      16 kB\nVmRSS:\t    1024 kB\n",
         );
-        assert_eq!(parsed.used, 1024 * 1024);
-        assert_eq!(parsed.total, 4096 * 1024);
-        assert_eq!(parsed.free, 3072 * 1024);
-        assert_eq!(parsed.locked, 16 * 1024);
-        assert_eq!(parsed.chunks_used, 256);
-        assert_eq!(parsed.chunks_free, 768);
+        assert_eq!(parsed.used_bytes(), 1024 * 1024);
+        assert_eq!(parsed.total_bytes(), 4096 * 1024);
+        assert_eq!(parsed.free_bytes(), 3072 * 1024);
+        assert_eq!(parsed.locked_bytes(), 16 * 1024);
+        assert_eq!(parsed.chunks_used(), 256);
+        assert_eq!(parsed.chunks_free(), 768);
+
+        let malformed_units = super::parse_proc_status_memory(
+            "VmSize:\t 4096 MB\nVmRSS:\t 1024\nVmLck:\t 16 kB extra\n",
+        );
+        assert_eq!(malformed_units, super::ProcessMemoryStats::default());
+
+        let clamped_locked =
+            super::parse_proc_status_memory("VmSize:\t 100 kB\nVmRSS:\t 200 kB\nVmLck:\t 500 kB\n");
+        assert_eq!(clamped_locked.used_bytes(), 200 * 1024);
+        assert_eq!(clamped_locked.total_bytes(), 200 * 1024);
+        assert_eq!(clamped_locked.free_bytes(), 0);
+        assert_eq!(clamped_locked.locked_bytes(), 200 * 1024);
 
         let path = temp_cookie("rpc-getmemoryinfo");
         let chain =
@@ -19611,7 +19729,7 @@ mod tests {
             let chunks_used = field(locked, "chunks_used").as_u64().unwrap();
             let chunks_free = field(locked, "chunks_free").as_u64().unwrap();
             assert_eq!(used.checked_add(free), Some(total));
-            assert!(locked_bytes <= total || locked_bytes == 0);
+            assert!(locked_bytes <= total);
             assert!(chunks_used > 0 || used == 0);
             assert!(chunks_free > 0 || free == 0);
         }

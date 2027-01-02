@@ -1103,6 +1103,8 @@ impl Last<'_> {
 
 pub const DEBUG_CATEGORIES_MAX: usize = 64;
 
+const _: () = assert!(DEBUG_CATEGORIES_MAX == u64::BITS as usize);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DebugCategory {
@@ -1165,6 +1167,9 @@ impl DebugCategory {
     }
 
     pub const fn bit(self) -> u64 {
+        let index = self as usize;
+        assert!(index < DebugCategory::ALL.len());
+        assert!(index < DEBUG_CATEGORIES_MAX);
         1_u64 << (self as u8)
     }
 
@@ -1197,6 +1202,19 @@ const fn str_eq(left: &str, right: &str) -> bool {
     true
 }
 
+const fn is_ascii_lowercase_alnum(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !(byte.is_ascii_lowercase() || byte.is_ascii_digit()) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 const fn all_debug_categories_mask() -> u64 {
     assert!(!DebugCategory::ALL.is_empty());
     assert!(DebugCategory::ALL.len() <= DEBUG_CATEGORIES_MAX);
@@ -1204,9 +1222,14 @@ const fn all_debug_categories_mask() -> u64 {
     let mut index = 0;
     while index < DebugCategory::ALL.len() {
         let category = DebugCategory::ALL[index];
+        assert!(category as usize == index);
         let name = category.name();
         assert!(!name.is_empty());
-        assert!((category as usize) < DEBUG_CATEGORIES_MAX);
+        assert!(is_ascii_lowercase_alnum(name));
+        assert!(!str_eq(name, "all"));
+        assert!(!str_eq(name, "1"));
+        assert!(!str_eq(name, "none"));
+        assert!(!str_eq(name, "0"));
         let bit = category.bit();
         assert!(mask & bit == 0);
         mask |= bit;
@@ -1221,6 +1244,29 @@ const fn all_debug_categories_mask() -> u64 {
 }
 
 const _: () = assert!(DebugCategory::ALL_MASK != 0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugCategories(u64);
+
+impl DebugCategories {
+    pub const EMPTY: DebugCategories = DebugCategories(0);
+    pub const ALL: DebugCategories = DebugCategories(DebugCategory::ALL_MASK);
+
+    const fn from_masked(raw: u64) -> Self {
+        assert!(raw & !DebugCategory::ALL_MASK == 0);
+        Self(raw)
+    }
+
+    pub const fn is_enabled(self, category: DebugCategory) -> bool {
+        assert!(self.0 & !DebugCategory::ALL_MASK == 0);
+        (self.0 & category.bit()) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        assert!(self.0 & !DebugCategory::ALL_MASK == 0);
+        self.0 == 0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CategorySelection {
@@ -1239,6 +1285,78 @@ impl CategorySelection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugCategoryUpdate {
+    keep_mask: u64,
+    set_mask: u64,
+}
+
+impl DebugCategoryUpdate {
+    pub const fn identity() -> Self {
+        Self {
+            keep_mask: DebugCategory::ALL_MASK,
+            set_mask: 0,
+        }
+    }
+
+    pub const fn is_identity(self) -> bool {
+        self.assert_invariants();
+        self.keep_mask == DebugCategory::ALL_MASK && self.set_mask == 0
+    }
+
+    pub fn include(&mut self, selection: CategorySelection) {
+        self.assert_invariants();
+        match selection {
+            CategorySelection::All => {
+                self.keep_mask = 0;
+                self.set_mask = DebugCategory::ALL_MASK;
+            }
+            CategorySelection::None => {
+                self.keep_mask = 0;
+                self.set_mask = 0;
+            }
+            CategorySelection::Category(category) => {
+                let bit = category.bit();
+                self.keep_mask &= !bit;
+                self.set_mask |= bit;
+            }
+        }
+        self.assert_invariants();
+    }
+
+    pub fn exclude(&mut self, selection: CategorySelection) {
+        self.assert_invariants();
+        match selection {
+            CategorySelection::All => {
+                self.keep_mask = 0;
+                self.set_mask = 0;
+            }
+            CategorySelection::None => {
+                self.keep_mask = 0;
+                self.set_mask = DebugCategory::ALL_MASK;
+            }
+            CategorySelection::Category(category) => {
+                let bit = category.bit();
+                self.keep_mask &= !bit;
+                self.set_mask &= !bit;
+            }
+        }
+        self.assert_invariants();
+    }
+
+    pub const fn apply(self, current: DebugCategories) -> DebugCategories {
+        self.assert_invariants();
+        assert!(current.0 & !DebugCategory::ALL_MASK == 0);
+        DebugCategories::from_masked((current.0 & self.keep_mask) | self.set_mask)
+    }
+
+    const fn assert_invariants(self) {
+        assert!(self.keep_mask & !DebugCategory::ALL_MASK == 0);
+        assert!(self.set_mask & !DebugCategory::ALL_MASK == 0);
+        assert!(self.keep_mask & self.set_mask == 0);
+    }
+}
+
 struct DebugCategoryMask(std::sync::atomic::AtomicU64);
 
 impl DebugCategoryMask {
@@ -1247,45 +1365,27 @@ impl DebugCategoryMask {
     }
 
     fn is_enabled(&self, category: DebugCategory) -> bool {
-        (self.0.load(std::sync::atomic::Ordering::Relaxed) & category.bit()) != 0
+        let raw = self.0.load(std::sync::atomic::Ordering::Acquire);
+        assert!(raw & !DebugCategory::ALL_MASK == 0);
+        (raw & category.bit()) != 0
     }
 
-    fn mask(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Acquire) & DebugCategory::ALL_MASK
+    fn categories(&self) -> DebugCategories {
+        DebugCategories::from_masked(self.0.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    fn apply_update(&self, include: &[CategorySelection], exclude: &[CategorySelection]) -> u64 {
+    fn apply_update(&self, update: DebugCategoryUpdate) -> DebugCategories {
+        if update.is_identity() {
+            return self.categories();
+        }
         let updated = self.0.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
-            |current| Some(apply_mask_update(current, include, exclude)),
+            |current| Some(update.apply(DebugCategories::from_masked(current)).0),
         );
         let previous = updated.expect("try_update closure always returns Some");
-        apply_mask_update(previous, include, exclude)
+        update.apply(DebugCategories::from_masked(previous))
     }
-}
-
-fn apply_mask_update(
-    current: u64,
-    include: &[CategorySelection],
-    exclude: &[CategorySelection],
-) -> u64 {
-    let mut next = current & DebugCategory::ALL_MASK;
-    for &selection in include {
-        next = match selection {
-            CategorySelection::All => DebugCategory::ALL_MASK,
-            CategorySelection::None => 0,
-            CategorySelection::Category(category) => next | category.bit(),
-        };
-    }
-    for &selection in exclude {
-        next = match selection {
-            CategorySelection::All => 0,
-            CategorySelection::None => DebugCategory::ALL_MASK,
-            CategorySelection::Category(category) => next & !category.bit(),
-        };
-    }
-    next & DebugCategory::ALL_MASK
 }
 
 static DEBUG_CATEGORIES: DebugCategoryMask = DebugCategoryMask::new();
@@ -1294,15 +1394,12 @@ pub fn debug_category_enabled(category: DebugCategory) -> bool {
     DEBUG_CATEGORIES.is_enabled(category)
 }
 
-pub fn debug_categories_mask() -> u64 {
-    DEBUG_CATEGORIES.mask()
+pub fn debug_categories() -> DebugCategories {
+    DEBUG_CATEGORIES.categories()
 }
 
-pub fn update_debug_categories(
-    include: &[CategorySelection],
-    exclude: &[CategorySelection],
-) -> u64 {
-    DEBUG_CATEGORIES.apply_update(include, exclude)
+pub fn update_debug_categories(update: DebugCategoryUpdate) -> DebugCategories {
+    DEBUG_CATEGORIES.apply_update(update)
 }
 
 pub fn write_debug(
@@ -3077,46 +3174,63 @@ mod tests {
         assert_eq!(super::CategorySelection::parse("unknown_category"), None);
 
         let mask = super::DebugCategoryMask::new();
-        assert_eq!(mask.mask(), 0);
+        assert!(mask.categories().is_empty());
         assert!(!mask.is_enabled(super::DebugCategory::Rpc));
 
-        let updated = mask.apply_update(
-            &[
-                super::CategorySelection::Category(super::DebugCategory::Rpc),
-                super::CategorySelection::Category(super::DebugCategory::Net),
-            ],
-            &[],
-        );
-        assert_eq!(
-            updated,
-            super::DebugCategory::Rpc.bit() | super::DebugCategory::Net.bit()
-        );
+        let mut update = super::DebugCategoryUpdate::identity();
+        assert!(update.is_identity());
+        update.include(super::CategorySelection::Category(
+            super::DebugCategory::Rpc,
+        ));
+        update.include(super::CategorySelection::Category(
+            super::DebugCategory::Net,
+        ));
+        assert!(!update.is_identity());
+        let updated = mask.apply_update(update);
+        assert!(updated.is_enabled(super::DebugCategory::Rpc));
+        assert!(updated.is_enabled(super::DebugCategory::Net));
+        assert!(!updated.is_enabled(super::DebugCategory::Mempool));
         assert!(mask.is_enabled(super::DebugCategory::Rpc));
         assert!(mask.is_enabled(super::DebugCategory::Net));
         assert!(!mask.is_enabled(super::DebugCategory::Mempool));
 
-        let updated = mask.apply_update(
-            &[super::CategorySelection::All],
-            &[super::CategorySelection::Category(
-                super::DebugCategory::Net,
-            )],
-        );
-        assert_eq!(
-            updated,
-            super::DebugCategory::ALL_MASK & !super::DebugCategory::Net.bit()
-        );
+        let mut update = super::DebugCategoryUpdate::identity();
+        update.include(super::CategorySelection::All);
+        update.exclude(super::CategorySelection::Category(
+            super::DebugCategory::Net,
+        ));
+        let updated = mask.apply_update(update);
+        assert!(!updated.is_enabled(super::DebugCategory::Net));
+        assert!(updated.is_enabled(super::DebugCategory::Rpc));
         assert!(!mask.is_enabled(super::DebugCategory::Net));
         assert!(mask.is_enabled(super::DebugCategory::Rpc));
 
-        let updated = mask.apply_update(&[super::CategorySelection::None], &[]);
-        assert_eq!(updated, 0);
-        assert_eq!(mask.mask(), 0);
+        let mut update = super::DebugCategoryUpdate::identity();
+        update.include(super::CategorySelection::Category(
+            super::DebugCategory::Rpc,
+        ));
+        update.exclude(super::CategorySelection::Category(
+            super::DebugCategory::Rpc,
+        ));
+        assert!(!update.is_identity());
+        let updated = mask.apply_update(update);
+        assert!(!updated.is_enabled(super::DebugCategory::Rpc));
 
-        let updated = mask.apply_update(&[], &[super::CategorySelection::None]);
-        assert_eq!(updated, super::DebugCategory::ALL_MASK);
+        let mut update = super::DebugCategoryUpdate::identity();
+        update.include(super::CategorySelection::None);
+        let updated = mask.apply_update(update);
+        assert_eq!(updated, super::DebugCategories::EMPTY);
+        assert_eq!(mask.categories(), super::DebugCategories::EMPTY);
 
-        let updated = mask.apply_update(&[], &[super::CategorySelection::All]);
-        assert_eq!(updated, 0);
+        let mut update = super::DebugCategoryUpdate::identity();
+        update.exclude(super::CategorySelection::None);
+        let updated = mask.apply_update(update);
+        assert_eq!(updated, super::DebugCategories::ALL);
+
+        let mut update = super::DebugCategoryUpdate::identity();
+        update.exclude(super::CategorySelection::All);
+        let updated = mask.apply_update(update);
+        assert_eq!(updated, super::DebugCategories::EMPTY);
 
         let line = super::debug_line(super::DebugCategory::Rpc, "request handled");
         assert_eq!(
