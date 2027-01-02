@@ -514,6 +514,77 @@ fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("usize fits in u64")
 }
 
+const PEM_CERT_HEADER: &[u8] = b"-----BEGIN CERTIFICATE-----";
+const PEM_ENCRYPTED_KEY_HEADER: &[u8] = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
+const PEM_RSA_KEY_HEADER: &[u8] = b"-----BEGIN RSA PRIVATE KEY-----";
+const PEM_EC_KEY_HEADER: &[u8] = b"-----BEGIN EC PRIVATE KEY-----";
+const PEM_PRIVATE_KEY_HEADERS: [&[u8]; 4] = [
+    b"-----BEGIN PRIVATE KEY-----",
+    PEM_RSA_KEY_HEADER,
+    PEM_EC_KEY_HEADER,
+    PEM_ENCRYPTED_KEY_HEADER,
+];
+
+fn pem_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    assert!(usize_to_u64(bytes.len()) <= PEM_FILE_BYTES_MAX);
+    bytes
+        .split(|byte| matches!(byte, b'\n' | b'\r'))
+        .map(<[u8]>::trim_ascii_end)
+        .filter(|line| !line.is_empty())
+}
+
+fn legacy_encrypted_key(bytes: &[u8], error: &rustls::pki_types::pem::Error) -> bool {
+    if !matches!(error, rustls::pki_types::pem::Error::Base64Decode(_)) {
+        return false;
+    }
+    let mut lines = pem_lines(bytes);
+    match lines.find(|line| line.starts_with(b"-----BEGIN ")) {
+        Some(PEM_RSA_KEY_HEADER | PEM_EC_KEY_HEADER) => {
+            lines.next() == Some(b"Proc-Type: 4,ENCRYPTED".as_slice())
+        }
+        _ => false,
+    }
+}
+
+fn describe_pem_error(error: &rustls::pki_types::pem::Error) -> String {
+    use rustls::pki_types::pem::Error;
+
+    match error {
+        Error::IllegalSectionStart { .. } => "invalid PEM section start".to_owned(),
+        Error::MissingSectionEnd { .. } => "missing PEM section end marker".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
+fn describe_key_pem_error(
+    cert_flag: &'static str,
+    key_flag: &'static str,
+    key_bytes: &[u8],
+    error: &rustls::pki_types::pem::Error,
+) -> String {
+    use rustls::pki_types::pem::Error;
+
+    const ENCRYPTED: &str = "passphrase-encrypted keys are unsupported. Use a decrypted PEM file readable only by the service account";
+    match error {
+        Error::NoItemsFound => {
+            let mut certificate = false;
+            for line in pem_lines(key_bytes) {
+                match line {
+                    PEM_ENCRYPTED_KEY_HEADER => return ENCRYPTED.to_owned(),
+                    PEM_CERT_HEADER => certificate = true,
+                    _ => {}
+                }
+            }
+            if certificate {
+                return format!("found a certificate (did you swap {cert_flag} and {key_flag}?)");
+            }
+            "no PEM private key found. Expected -----BEGIN PRIVATE KEY-----, -----BEGIN RSA PRIVATE KEY-----, or -----BEGIN EC PRIVATE KEY-----".to_owned()
+        }
+        _ if legacy_encrypted_key(key_bytes, error) => ENCRYPTED.to_owned(),
+        _ => describe_pem_error(error),
+    }
+}
+
 #[derive(Debug)]
 pub enum TlsConfigError {
     ReadFile {
@@ -533,6 +604,7 @@ pub enum TlsConfigError {
     EmptyCertChain {
         flag: &'static str,
         path: std::path::PathBuf,
+        swapped_key_flag: Option<&'static str>,
     },
     TooManyCerts {
         flag: &'static str,
@@ -544,9 +616,11 @@ pub enum TlsConfigError {
         detail: String,
     },
     ServerConfig {
+        cert_flag: &'static str,
         cert_path: std::path::PathBuf,
+        key_flag: &'static str,
         key_path: std::path::PathBuf,
-        source: rustls::Error,
+        source: Box<rustls::Error>,
     },
 }
 
@@ -562,11 +636,28 @@ impl std::fmt::Display for TlsConfigError {
                 path.display()
             ),
             Self::InvalidCertPem { flag, path, detail } => {
-                write!(f, "{flag}: invalid PEM in '{}': {detail}", path.display())
+                write!(
+                    f,
+                    "{flag}: invalid PEM: {detail} (file '{}')",
+                    path.display()
+                )
             }
-            Self::EmptyCertChain { flag, path } => write!(
+            Self::EmptyCertChain {
+                flag,
+                path,
+                swapped_key_flag: Some(key_flag),
+            } => write!(
                 f,
-                "{flag}: no PEM certificates found in '{}'",
+                "{flag}: found a PEM private key instead of a certificate (did you swap {flag} and {key_flag}?) in '{}'",
+                path.display()
+            ),
+            Self::EmptyCertChain {
+                flag,
+                path,
+                swapped_key_flag: None,
+            } => write!(
+                f,
+                "{flag}: no PEM certificates found. Expected -----BEGIN CERTIFICATE----- in '{}'",
                 path.display()
             ),
             Self::TooManyCerts { flag, path } => write!(
@@ -576,19 +667,41 @@ impl std::fmt::Display for TlsConfigError {
             ),
             Self::InvalidKeyPem { flag, path, detail } => write!(
                 f,
-                "{flag}: invalid PEM private key in '{}': {detail}",
+                "{flag}: invalid PEM private key: {detail} (file '{}')",
                 path.display()
             ),
             Self::ServerConfig {
+                cert_flag,
                 cert_path,
+                key_flag,
                 key_path,
                 source,
-            } => write!(
-                f,
-                "invalid TLS certificate '{}' and key '{}': {source}",
-                cert_path.display(),
-                key_path.display()
-            ),
+            } => {
+                write!(
+                    f,
+                    "invalid TLS certificate and key ({cert_flag}, {key_flag}): "
+                )?;
+                match source.as_ref() {
+                    rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch) => {
+                        f.write_str(
+                            "private key does not match certificate public key. Check the key pair",
+                        )?;
+                    }
+                    rustls::Error::NoCertificatesPresented => {
+                        write!(
+                            f,
+                            "empty certificate chain. Check {cert_flag} for -----BEGIN CERTIFICATE-----"
+                        )?;
+                    }
+                    _ => write!(f, "{source}")?,
+                }
+                write!(
+                    f,
+                    " (certificate '{}', key '{}')",
+                    cert_path.display(),
+                    key_path.display()
+                )
+            }
         }
     }
 }
@@ -655,10 +768,19 @@ fn load_tls_acceptor_for(
     let cert_bytes = read_pem_file(cert_flag, cert_path)?;
     let mut certs = Vec::new();
     for entry in rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes) {
-        let cert = entry.map_err(|error| TlsConfigError::InvalidCertPem {
-            flag: cert_flag,
-            path: cert_path.to_path_buf(),
-            detail: error.to_string(),
+        let cert = entry.map_err(|error| {
+            if legacy_encrypted_key(&cert_bytes, &error) {
+                return TlsConfigError::EmptyCertChain {
+                    flag: cert_flag,
+                    path: cert_path.to_path_buf(),
+                    swapped_key_flag: Some(key_flag),
+                };
+            }
+            TlsConfigError::InvalidCertPem {
+                flag: cert_flag,
+                path: cert_path.to_path_buf(),
+                detail: describe_pem_error(&error),
+            }
         })?;
         if certs.len() >= TLS_CERT_CHAIN_MAX {
             return Err(TlsConfigError::TooManyCerts {
@@ -672,6 +794,9 @@ fn load_tls_acceptor_for(
         return Err(TlsConfigError::EmptyCertChain {
             flag: cert_flag,
             path: cert_path.to_path_buf(),
+            swapped_key_flag: pem_lines(&cert_bytes)
+                .any(|line| PEM_PRIVATE_KEY_HEADERS.contains(&line))
+                .then_some(key_flag),
         });
     }
     assert!(certs.len() <= TLS_CERT_CHAIN_MAX);
@@ -681,26 +806,25 @@ fn load_tls_acceptor_for(
         TlsConfigError::InvalidKeyPem {
             flag: key_flag,
             path: key_path.to_path_buf(),
-            detail: error.to_string(),
+            detail: describe_key_pem_error(cert_flag, key_flag, &key_bytes, &error),
         }
     })?;
 
+    let server_config_error = |source| TlsConfigError::ServerConfig {
+        cert_flag,
+        cert_path: cert_path.to_path_buf(),
+        key_flag,
+        key_path: key_path.to_path_buf(),
+        source: Box::new(source),
+    };
     #[expect(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|source| TlsConfigError::ServerConfig {
-            cert_path: cert_path.to_path_buf(),
-            key_path: key_path.to_path_buf(),
-            source,
-        })?
+        .map_err(server_config_error)?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|source| TlsConfigError::ServerConfig {
-            cert_path: cert_path.to_path_buf(),
-            key_path: key_path.to_path_buf(),
-            source,
-        })?;
+        .map_err(server_config_error)?;
 
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
@@ -10182,22 +10306,236 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
         let err = load_tls_acceptor(&bad_cert, &key_path).err().unwrap();
         assert!(matches!(
             err,
-            TlsConfigError::EmptyCertChain { .. } | TlsConfigError::InvalidCertPem { .. }
+            TlsConfigError::EmptyCertChain {
+                swapped_key_flag: None,
+                ..
+            }
         ));
-        assert!(err.to_string().contains("--electrum-tls-cert"));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+        assert!(msg.contains("-----BEGIN CERTIFICATE-----"), "{msg}");
+        assert!(!msg.contains("did you swap"), "{msg}");
 
         let bad_key = dir.join("bad.key");
         std::fs::write(&bad_key, "not a pem key\n").unwrap();
         let err = load_tls_acceptor(&cert_path, &bad_key).err().unwrap();
         assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
-        assert!(err.to_string().contains("--electrum-tls-key"));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains("-----BEGIN PRIVATE KEY-----"), "{msg}");
+        assert!(!msg.contains("no items found"), "{msg}");
+
+        for (name, content) in [
+            ("swapped-pkcs8.crt", TEST_TLS_KEY_B),
+            (
+                "swapped-rsa.crt",
+                "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+            ),
+            (
+                "swapped-ec.crt",
+                "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n",
+            ),
+            (
+                "swapped-encrypted.crt",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            ),
+            (
+                "swapped-legacy.crt",
+                "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n",
+            ),
+        ] {
+            let swapped_cert = dir.join(name);
+            std::fs::write(&swapped_cert, content).unwrap();
+            let err = load_tls_acceptor(&swapped_cert, &key_path).err().unwrap();
+            assert!(matches!(
+                err,
+                TlsConfigError::EmptyCertChain {
+                    flag: "--electrum-tls-cert",
+                    swapped_key_flag: Some("--electrum-tls-key"),
+                    ..
+                }
+            ));
+            let msg = err.to_string();
+            assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+            assert!(msg.contains("--electrum-tls-key"), "{msg}");
+            assert!(msg.contains("did you swap"), "{msg}");
+        }
+
+        let err = load_tls_acceptor(&cert_path, &cert_path).err().unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains("did you swap"), "{msg}");
+
+        let pkcs8_encrypted_key = dir.join("encrypted-pkcs8.key");
+        std::fs::write(
+            &pkcs8_encrypted_key,
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQI\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_tls_acceptor(&cert_path, &pkcs8_encrypted_key)
+            .err()
+            .unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains("passphrase-encrypted"), "{msg}");
+        assert!(msg.contains("decrypt"), "{msg}");
+
+        let legacy_encrypted_key = dir.join("encrypted-legacy.key");
+        std::fs::write(
+            &legacy_encrypted_key,
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_tls_acceptor(&cert_path, &legacy_encrypted_key)
+            .err()
+            .unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains("passphrase-encrypted"), "{msg}");
+        assert!(msg.contains("decrypt"), "{msg}");
+
+        let corrupt_cert = dir.join("corrupt.crt");
+        std::fs::write(
+            &corrupt_cert,
+            "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = load_tls_acceptor(&corrupt_cert, &key_path).err().unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidCertPem { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+        assert!(!msg.contains("did you swap"), "{msg}");
+
+        let corrupt_key = dir.join("corrupt.key");
+        std::fs::write(
+            &corrupt_key,
+            "-----BEGIN PRIVATE KEY-----\n!!!not-base64!!!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_tls_acceptor(&cert_path, &corrupt_key).err().unwrap();
+        assert!(matches!(err, TlsConfigError::InvalidKeyPem { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(!msg.contains("passphrase-encrypted"), "{msg}");
+        assert!(!msg.contains("did you swap"), "{msg}");
+        assert!(!msg.contains("no PEM private key found"), "{msg}");
 
         let mismatch_key = dir.join("mismatch.key");
         std::fs::write(&mismatch_key, TEST_TLS_KEY_B).unwrap();
         let err = load_tls_acceptor(&cert_path, &mismatch_key).err().unwrap();
-        assert!(matches!(err, TlsConfigError::ServerConfig { .. }));
-        assert!(err.to_string().contains("invalid TLS certificate"));
+        assert!(matches!(
+            err,
+            TlsConfigError::ServerConfig {
+                cert_flag: "--electrum-tls-cert",
+                key_flag: "--electrum-tls-key",
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("invalid TLS certificate"), "{msg}");
+        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains(&cert_path.display().to_string()), "{msg}");
+        assert!(msg.contains(&mismatch_key.display().to_string()), "{msg}");
+        assert!(
+            msg.contains("private key does not match certificate public key"),
+            "{msg}"
+        );
 
+        let no_certs_err = TlsConfigError::ServerConfig {
+            cert_flag: "--electrum-tls-cert",
+            cert_path: cert_path.clone(),
+            key_flag: "--electrum-tls-key",
+            key_path: key_path.clone(),
+            source: Box::new(rustls::Error::NoCertificatesPresented),
+        };
+        let msg = no_certs_err.to_string();
+        assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+        assert!(msg.contains("--electrum-tls-key"), "{msg}");
+        assert!(msg.contains("-----BEGIN CERTIFICATE-----"), "{msg}");
+
+        for source in [
+            rustls::Error::General("synthetic rustls failure".to_owned()),
+            rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown),
+        ] {
+            let detail = source.to_string();
+            let error = TlsConfigError::ServerConfig {
+                cert_flag: "--electrum-tls-cert",
+                cert_path: cert_path.clone(),
+                key_flag: "--electrum-tls-key",
+                key_path: key_path.clone(),
+                source: Box::new(source),
+            };
+            let msg = error.to_string();
+            assert!(msg.contains("--electrum-tls-cert"), "{msg}");
+            assert!(msg.contains("--electrum-tls-key"), "{msg}");
+            assert!(msg.contains(&detail), "{msg}");
+            assert!(!msg.contains("does not match"), "{msg}");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pem_hints_ignore_unrelated_text_and_preserve_parse_failures() {
+        let dir = temp_dir("tls-pem-hints");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let bad = dir.join("invalid.pem");
+        std::fs::write(&bad, "example: -----BEGIN PRIVATE KEY-----\n").unwrap();
+        let error = load_tls_acceptor(&bad, &key_path).err().unwrap();
+        assert!(!error.to_string().contains("did you swap"), "{error}");
+
+        for text in [
+            "example: -----BEGIN CERTIFICATE-----\n",
+            "example: -----BEGIN ENCRYPTED PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+        ] {
+            std::fs::write(&bad, text).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(
+                error.to_string().contains("no PEM private key found"),
+                "{error}"
+            );
+        }
+
+        for extra in [
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        ] {
+            let corrupt = "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n";
+            std::fs::write(&bad, format!("{corrupt}{extra}")).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(error.to_string().contains("base64 decode error"), "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_pem_labels_do_not_echo_file_contents() {
+        let dir = temp_dir("tls-pem-labels");
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let bad = dir.join("invalid.pem");
+        for (input, expected) in [
+            (
+                "-----BEGIN PRIVATE KEY-----secret",
+                "invalid PEM section start",
+            ),
+            ("-----BEGIN secret-----\n", "missing PEM section end marker"),
+        ] {
+            std::fs::write(&bad, input).unwrap();
+            let error = load_tls_acceptor(&cert_path, &bad).err().unwrap();
+            assert!(
+                matches!(error, TlsConfigError::InvalidKeyPem { detail, .. } if detail == expected)
+            );
+            let error = load_wss_tls_acceptor(&bad, &key_path).err().unwrap();
+            assert!(
+                matches!(error, TlsConfigError::InvalidCertPem { detail, .. } if detail == expected)
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -10849,12 +11187,71 @@ kcweHjyKT461gtNvI6WO3hF2OugpQqOL+HNwjgq6IymLUejH6zHP0h42
             .unwrap();
         assert!(err.to_string().contains("--electrum-wss-cert"), "{err}");
 
-        let (cert_path, _) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
+        let (cert_path, key_path) = write_test_tls_files(&dir, TEST_TLS_CERT_A, TEST_TLS_KEY_A);
         let missing_key = dir.join("missing.key");
         let err = load_wss_tls_acceptor(&cert_path, &missing_key)
             .err()
             .unwrap();
         assert!(err.to_string().contains("--electrum-wss-key"), "{err}");
+
+        let err = load_wss_tls_acceptor(&key_path, &cert_path).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-cert"), "{msg}");
+        assert!(msg.contains("--electrum-wss-key"), "{msg}");
+        assert!(msg.contains("did you swap"), "{msg}");
+
+        let err = load_wss_tls_acceptor(&cert_path, &cert_path).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-cert"), "{msg}");
+        assert!(msg.contains("--electrum-wss-key"), "{msg}");
+        assert!(msg.contains("did you swap"), "{msg}");
+
+        let encrypted_key = dir.join("wss-encrypted.key");
+        std::fs::write(
+            &encrypted_key,
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_wss_tls_acceptor(&cert_path, &encrypted_key)
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-key"), "{msg}");
+        assert!(msg.contains("passphrase-encrypted"), "{msg}");
+
+        let legacy_encrypted_key = dir.join("wss-legacy-encrypted.key");
+        std::fs::write(
+            &legacy_encrypted_key,
+            "-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAA\n-----END EC PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_wss_tls_acceptor(&cert_path, &legacy_encrypted_key)
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-key"), "{msg}");
+        assert!(msg.contains("passphrase-encrypted"), "{msg}");
+
+        let bad_cert = dir.join("wss-bad.crt");
+        std::fs::write(&bad_cert, "not a pem file\n").unwrap();
+        let err = load_wss_tls_acceptor(&bad_cert, &key_path).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-cert"), "{msg}");
+        assert!(msg.contains("-----BEGIN CERTIFICATE-----"), "{msg}");
+
+        let mismatch_key = dir.join("wss-mismatch.key");
+        std::fs::write(&mismatch_key, TEST_TLS_KEY_B).unwrap();
+        let err = load_wss_tls_acceptor(&cert_path, &mismatch_key)
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("--electrum-wss-cert"), "{msg}");
+        assert!(msg.contains("--electrum-wss-key"), "{msg}");
+        assert!(
+            msg.contains("private key does not match certificate public key"),
+            "{msg}"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
